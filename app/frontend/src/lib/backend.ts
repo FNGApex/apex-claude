@@ -113,6 +113,9 @@ export const SESSION_METHODS = {
   sendPrompt: `${SESSION_SERVICE_FQN}.SendPrompt`,
   cancelTurn: `${SESSION_SERVICE_FQN}.CancelTurn`,
   respondPermission: `${SESSION_SERVICE_FQN}.RespondPermission`,
+  setMode: `${SESSION_SERVICE_FQN}.SetMode`,
+  setModel: `${SESSION_SERVICE_FQN}.SetModel`,
+  setConfigOption: `${SESSION_SERVICE_FQN}.SetConfigOption`,
   clearEvents: `${SESSION_SERVICE_FQN}.ClearEvents`,
   getThreadSnapshot: `${SESSION_SERVICE_FQN}.GetThreadSnapshot`,
 } as const;
@@ -245,6 +248,9 @@ export interface BackendClient {
   sendPrompt(threadId: string, text: string): Promise<void>;
   cancelTurn(threadId: string): Promise<void>;
   respondPermission(threadId: string, req: PermissionResponse): Promise<void>;
+  setMode(threadId: string, modeId: string): Promise<void>;
+  setModel(threadId: string, modelId: string): Promise<void>;
+  setConfigOption(threadId: string, configId: string, value: string): Promise<void>;
   clearEvents(threadId: string): Promise<void>;
   getThreadSnapshot(threadId: string): Promise<SessionSnapshot>;
   onSessionEvent(handler: (event: SessionEvent) => void): () => void;
@@ -655,6 +661,21 @@ export function normalizeSessionSnapshot(raw: unknown): SessionSnapshot {
   }
   if (typeof src.contextSize === 'number' && Number.isFinite(src.contextSize) && src.contextSize > 0) {
     snap.contextSize = Math.floor(src.contextSize);
+  }
+  if (typeof src.costAmount === 'number' && Number.isFinite(src.costAmount) && src.costAmount > 0) {
+    snap.costAmount = src.costAmount;
+  }
+  if (typeof src.costCurrency === 'string' && src.costCurrency.length > 0) {
+    snap.costCurrency = src.costCurrency;
+  }
+  if (Array.isArray(src.availableModes)) {
+    snap.availableModes = src.availableModes as SessionSnapshot['availableModes'];
+  }
+  if (Array.isArray(src.configOptions)) {
+    snap.configOptions = src.configOptions as SessionSnapshot['configOptions'];
+  }
+  if (Array.isArray(src.availableCommands)) {
+    snap.availableCommands = src.availableCommands as SessionSnapshot['availableCommands'];
   }
   if (typeof src.lastActiveAt === 'string' && src.lastActiveAt.length > 0) {
     snap.lastActiveAt = src.lastActiveAt;
@@ -1396,6 +1417,18 @@ export function createWailsBackend(adapter: WailsAdapter = defaultAdapter): Back
 
     async respondPermission(threadId: string, req: PermissionResponse): Promise<void> {
       await adapter.callByName(SESSION_METHODS.respondPermission, threadId, req);
+    },
+
+    async setMode(threadId: string, modeId: string): Promise<void> {
+      await adapter.callByName(SESSION_METHODS.setMode, threadId, modeId);
+    },
+
+    async setModel(threadId: string, modelId: string): Promise<void> {
+      await adapter.callByName(SESSION_METHODS.setModel, threadId, modelId);
+    },
+
+    async setConfigOption(threadId: string, configId: string, value: string): Promise<void> {
+      await adapter.callByName(SESSION_METHODS.setConfigOption, threadId, configId, value);
     },
 
     async clearEvents(threadId: string): Promise<void> {

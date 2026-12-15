@@ -136,7 +136,7 @@ func TestSessionLifecycleAndStreaming(t *testing.T) {
 	if end.StopReason != "end_turn" {
 		t.Fatalf("stopReason = %q", end.StopReason)
 	}
-	want := "user_message state:running thought_chunk thought_chunk agent_chunk agent_chunk agent_chunk agent_chunk " +
+	want := "user_message state:running thought_chunk thought_chunk agent_chunk agent_chunk state:running agent_chunk agent_chunk " +
 		"state:running turn_complete state:idle"
 	if got := strings.Join(log.kinds(mark), " "); got != want {
 		t.Fatalf("turn events:\n got %s\nwant %s", got, want)
@@ -144,6 +144,9 @@ func TestSessionLifecycleAndStreaming(t *testing.T) {
 	snap = m.Snapshot()
 	if snap.PermissionMode != "plan" {
 		t.Fatalf("current_mode_update not applied: %+v", snap)
+	}
+	if len(snap.AvailableModes) != 2 {
+		t.Fatalf("availableModes not captured in snapshot: %+v", snap.AvailableModes)
 	}
 	var texts []string
 	for _, ev := range snap.Events {

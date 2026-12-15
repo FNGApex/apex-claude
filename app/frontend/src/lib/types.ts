@@ -185,6 +185,35 @@ export interface PermissionOption {
   kind: PermissionOptionKind;
 }
 
+export interface SessionMode {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ConfigOptionValue {
+  value: string;
+  name: string;
+  description?: string;
+  group?: string;
+}
+
+export interface ConfigOption {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  type: string;
+  currentValue: string;
+  options?: ConfigOptionValue[];
+}
+
+export interface AvailableCommand {
+  name: string;
+  description?: string;
+  hint?: string;
+}
+
 export interface PermissionRequest {
   requestId: string;
   toolCallId?: string;
@@ -233,11 +262,17 @@ export interface SessionEvent {
   state?: RunState;
   harness?: string;
   model?: string;
+  effort?: string;
   branch?: string;
   cwd?: string;
   permissionMode?: string;
+  availableModes?: SessionMode[];
+  configOptions?: ConfigOption[];
+  availableCommands?: AvailableCommand[];
   contextUsed?: number;
   contextSize?: number;
+  costAmount?: number;
+  costCurrency?: string;
   error?: string;
   recovering?: boolean;
   crashCount?: number;
@@ -296,8 +331,13 @@ export interface SessionSnapshot {
   branch: string;
   cwd: string;
   permissionMode: string;
+  availableModes?: SessionMode[];
+  configOptions?: ConfigOption[];
+  availableCommands?: AvailableCommand[];
   contextUsed?: number;
   contextSize?: number;
+  costAmount?: number;
+  costCurrency?: string;
   error: string;
   lastActiveAt?: string;
   lastSeq: number;

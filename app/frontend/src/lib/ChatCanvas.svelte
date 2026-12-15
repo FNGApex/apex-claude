@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import ApexSelect from './ApexSelect.svelte';
   import { formatError, harnessBadge, type BackendClient } from './backend';
   import { copyTextToClipboard } from './clipboard';
   import CollapsibleBlock from './CollapsibleBlock.svelte';
@@ -15,6 +16,8 @@
   import { countMatchesInText, searchStreamBlocks, stepMatchIndex } from './search';
   import {
     expandBlock,
+    formatContextUsage,
+    formatSessionCost,
     isCollapsibleBlock,
     MAX_CRASH_RETRIES,
     moveBlockFocus,
@@ -42,6 +45,8 @@
     agents: AgentInfo[];
     focused: boolean;
     showSystemLogs?: boolean;
+    showThoughts?: boolean;
+    autoExpandTools?: boolean;
     minimalChrome?: boolean;
     onUpdateSession: (threadId: string, updater: (state: SessionState) => SessionState) => void;
     onResumeThread: (threadId: string) => Promise<void>;
@@ -60,6 +65,8 @@
     agents,
     focused,
     showSystemLogs = false,
+    showThoughts = true,
+    autoExpandTools = false,
     minimalChrome = false,
     onUpdateSession,
     onResumeThread,
@@ -84,10 +91,13 @@
     cmd: string;
     usage?: string;
     description: string;
-    source: 'builtin' | 'skill';
+    source: 'builtin' | 'skill' | 'agent';
     submitImmediately?: boolean;
   }
   const BUILTIN_SLASH_ITEMS: readonly SlashMenuItem[] = [
+    { cmd: '/mode', usage: '/mode <id>', description: 'Switch ACP permission/operation mode', source: 'builtin' },
+    { cmd: '/model', usage: '/model <id>', description: 'Switch active ACP model', source: 'builtin' },
+    { cmd: '/effort', usage: '/effort <level>', description: 'Switch reasoning/thinking effort level', source: 'builtin' },
     { cmd: '/rename', usage: '/rename <title>', description: 'Rename thread & window title', source: 'builtin' },
     { cmd: '/resume', description: 'Resume ACP session preserving scrollback', source: 'builtin', submitImmediately: true },
     { cmd: '/restart', description: 'Start a fresh ACP session', source: 'builtin', submitImmediately: true },
@@ -134,12 +144,33 @@
 
   let slashMenuItems = $derived.by<SlashMenuItem[]>(() => {
     if (slashQuery === null) return [];
-    const skillItems: SlashMenuItem[] = workspaceSkills.map((s) => ({
-      cmd: `/${s.name}`,
-      description: s.description || `Skill (${s.source || 'workspace'})`,
-      source: 'skill',
-    }));
-    const all = [...BUILTIN_SLASH_ITEMS, ...skillItems];
+    const seen = new Set<string>(BUILTIN_SLASH_ITEMS.map((i) => i.cmd.toLowerCase()));
+    const agentItems: SlashMenuItem[] = [];
+    for (const c of session.availableCommands ?? []) {
+      const name = c.name.trim().replace(/^\/+/, '');
+      if (!name) continue;
+      const cmd = `/${name}`;
+      if (seen.has(cmd.toLowerCase())) continue;
+      seen.add(cmd.toLowerCase());
+      agentItems.push({
+        cmd,
+        usage: c.hint ? `${cmd} ${c.hint}` : undefined,
+        description: c.description || 'ACP command',
+        source: 'agent',
+      });
+    }
+    const skillItems: SlashMenuItem[] = [];
+    for (const s of workspaceSkills) {
+      const cmd = `/${s.name}`;
+      if (seen.has(cmd.toLowerCase())) continue;
+      seen.add(cmd.toLowerCase());
+      skillItems.push({
+        cmd,
+        description: s.description || `Skill (${s.source || 'workspace'})`,
+        source: 'skill',
+      });
+    }
+    const all = [...BUILTIN_SLASH_ITEMS, ...agentItems, ...skillItems];
     if (!slashQuery) return all;
     return all.filter(
       (item) =>
@@ -213,10 +244,83 @@
   let badge = $derived(harnessBadge(session.harness || thread.info.harness || 'agy', agents));
 
   let displayBlocks = $derived(
-    showSystemLogs
-      ? session.blocks
-      : session.blocks.filter((b) => b.kind !== 'system' || b.level === 'error'),
+    session.blocks.filter((b) => {
+      if (!showSystemLogs && b.kind === 'system' && b.level !== 'error') return false;
+      if (!showThoughts && b.kind === 'thought') return false;
+      return true;
+    }),
   );
+
+  // Honor per-ACP autoExpandTools pref for newly arriving tool_call blocks without overriding manual collapses.
+  const autoExpandedToolIds = new Set<string>();
+  $effect(() => {
+    if (!autoExpandTools) return;
+    const toExpand: string[] = [];
+    for (const b of session.blocks) {
+      if (b.kind === 'tool_call' && !autoExpandedToolIds.has(b.id)) {
+        autoExpandedToolIds.add(b.id);
+        if (b.collapsed) {
+          toExpand.push(b.id);
+        }
+      }
+    }
+    if (toExpand.length > 0) {
+      const expandSet = new Set(toExpand);
+      onUpdateSession(threadId, (prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((b) =>
+          b.kind === 'tool_call' && expandSet.has(b.id) ? { ...b, collapsed: false } : b,
+        ),
+      }));
+    }
+  });
+
+  // Live ACP config controls (mode, model, effort/thought_level)
+  let configBusy = $state(false);
+  let isLiveSession = $derived(
+    session.runState === 'idle' ||
+      session.runState === 'running' ||
+      session.runState === 'waiting-permission',
+  );
+  let selectConfigOptions = $derived(
+    (session.configOptions ?? []).filter((o) => (o.options?.length ?? 0) > 0),
+  );
+  let hasModeConfigOption = $derived(
+    selectConfigOptions.some(
+      (o) =>
+        o.category?.toLowerCase() === 'mode' || o.id.toLowerCase() === 'mode',
+    ),
+  );
+  let showLiveConfigBar = $derived(
+    isLiveSession &&
+      (selectConfigOptions.length > 0 || (session.availableModes?.length ?? 0) > 0),
+  );
+
+  async function handleSelectConfigOption(configId: string, value: string): Promise<void> {
+    if (!value || configBusy) return;
+    configBusy = true;
+    localError = null;
+    try {
+      await client.setConfigOption(threadId, configId, value);
+    } catch (err) {
+      localError = formatError(err);
+    } finally {
+      configBusy = false;
+    }
+  }
+
+  async function handleSelectMode(modeId: string): Promise<void> {
+    if (!modeId || configBusy) return;
+    configBusy = true;
+    localError = null;
+    try {
+      await client.setMode(threadId, modeId);
+    } catch (err) {
+      localError = formatError(err);
+    } finally {
+      configBusy = false;
+    }
+  }
   let hasCollapsible = $derived(displayBlocks.some(isCollapsibleBlock));
 
   let activeSearchQuery = $derived(searchOpen ? searchQuery.trim() : '');
@@ -662,6 +766,68 @@
             localError = formatError(err);
           }
           return;
+        case 'mode': {
+          if (!cmd.modeId) {
+            const modeOpt = selectConfigOptions.find(
+              (o) => o.category?.toLowerCase() === 'mode' || o.id.toLowerCase() === 'mode',
+            );
+            const names = modeOpt
+              ? (modeOpt.options ?? []).map((o) => o.value)
+              : (session.availableModes ?? []).map((m) => m.id);
+            localNotice =
+              names.length > 0
+                ? `Usage: /mode <id> · available: ${names.join(', ')} (current: ${session.permissionMode || 'default'})`
+                : `Usage: /mode <id> (current: ${session.permissionMode || 'default'})`;
+            return;
+          }
+          await handleSelectMode(cmd.modeId);
+          return;
+        }
+        case 'model': {
+          if (!cmd.modelId) {
+            const modelOpt = selectConfigOptions.find(
+              (o) => o.category?.toLowerCase() === 'model' || o.id.toLowerCase() === 'model',
+            );
+            const names = (modelOpt?.options ?? []).map((o) => o.value);
+            localNotice =
+              names.length > 0
+                ? `Usage: /model <id> · available: ${names.join(', ')} (current: ${session.model || 'default'})`
+                : `Usage: /model <id> (current: ${session.model || 'default'})`;
+            return;
+          }
+          configBusy = true;
+          localError = null;
+          try {
+            await client.setModel(threadId, cmd.modelId);
+          } catch (err) {
+            localError = formatError(err);
+          } finally {
+            configBusy = false;
+          }
+          return;
+        }
+        case 'effort': {
+          const effortOpt = selectConfigOptions.find(
+            (o) =>
+              o.category?.toLowerCase() === 'thought_level' ||
+              o.id.toLowerCase() === 'thought_level' ||
+              o.id.toLowerCase() === 'effort',
+          );
+          if (!cmd.effort) {
+            const names = (effortOpt?.options ?? []).map((o) => o.value);
+            localNotice =
+              names.length > 0
+                ? `Usage: /effort <level> · available: ${names.join(', ')} (current: ${session.effort || effortOpt?.currentValue || 'default'})`
+                : 'This ACP session does not expose a live effort/thought_level option.';
+            return;
+          }
+          if (!effortOpt) {
+            localError = 'This ACP session does not expose a live effort/thought_level option.';
+            return;
+          }
+          await handleSelectConfigOption(effortOpt.id, cmd.effort);
+          return;
+        }
         case 'detach':
           onDetachThread?.();
           return;
@@ -1199,10 +1365,68 @@
           }}
         >
           <span class="slash-cmd">{item.usage ?? item.cmd}</span>
-          <span class="slash-kind">{item.source === 'skill' ? 'skill' : 'cmd'}</span>
+          <span class="slash-kind">
+            {item.source === 'skill' ? 'skill' : item.source === 'agent' ? 'acp' : 'cmd'}
+          </span>
           <span class="slash-desc truncate">{item.description}</span>
         </button>
       {/each}
+    </div>
+  {/if}
+
+  {#if showLiveConfigBar || (minimalChrome && (session.contextUsed > 0 || session.contextSize > 0))}
+    {@const miniCtx = minimalChrome
+      ? formatContextUsage(session.contextUsed, session.contextSize)
+      : null}
+    {@const miniCost = minimalChrome
+      ? formatSessionCost(session.costAmount, session.costCurrency)
+      : null}
+    <div class="acp-config-bar" aria-label="Session ACP controls">
+      <div class="acp-config-left">
+        {#each selectConfigOptions as opt (opt.id)}
+          <div class="acp-config-control">
+            <span class="acp-config-label">{opt.name || opt.id}:</span>
+            <ApexSelect
+              value={opt.currentValue}
+              options={(opt.options ?? []).map((v) => ({
+                value: v.value,
+                label: v.name || v.value,
+                detail: v.group,
+              }))}
+              disabled={configBusy}
+              compact
+              ariaLabel={`Session ${opt.name || opt.id}`}
+              onChange={(val) => void handleSelectConfigOption(opt.id, val)}
+            />
+          </div>
+        {/each}
+        {#if !hasModeConfigOption && (session.availableModes?.length ?? 0) > 0}
+          <div class="acp-config-control">
+            <span class="acp-config-label">mode:</span>
+            <ApexSelect
+              value={session.permissionMode}
+              options={(session.availableModes ?? []).map((m) => ({
+                value: m.id,
+                label: m.name || m.id,
+              }))}
+              disabled={configBusy}
+              compact
+              ariaLabel="Session permission mode"
+              onChange={(val) => void handleSelectMode(val)}
+            />
+          </div>
+        {/if}
+      </div>
+      {#if miniCtx || miniCost}
+        <div class="acp-config-right">
+          {#if miniCtx}
+            <span class="mini-ctx ctx-{miniCtx.level}" title={miniCtx.tooltip}>{miniCtx.label}</span>
+          {/if}
+          {#if miniCost}
+            <span class="mini-cost">{miniCost}</span>
+          {/if}
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -1800,5 +2024,56 @@
   .dim {
     color: var(--fg-dim);
     font-size: 12px;
+  }
+
+  .acp-config-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 10px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-size: 11px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .acp-config-left,
+  .acp-config-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .acp-config-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .acp-config-label {
+    color: var(--fg-dim);
+    font-size: 11px;
+  }
+
+  .mini-ctx {
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-muted);
+  }
+
+  .mini-ctx.ctx-warn {
+    color: var(--warn);
+  }
+
+  .mini-ctx.ctx-err {
+    color: var(--err);
+  }
+
+  .mini-cost {
+    color: var(--fg-dim);
+    font-variant-numeric: tabular-nums;
   }
 </style>

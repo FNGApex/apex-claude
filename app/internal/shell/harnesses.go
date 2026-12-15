@@ -98,7 +98,7 @@ var managedHarnessSpecs = []harnessSpec{
 		name:        "Claude Code",
 		badge:       "CLD",
 		installKind: "npm",
-		npmPackage:  "@zed-industries/claude-agent-acp",
+		npmPackage:  "@agentclientprotocol/claude-agent-acp",
 		binRelPath:  filepath.Join("node_modules", ".bin", "claude-agent-acp"),
 		authEnvKey:  "ANTHROPIC_API_KEY",
 		signInCmd:   "claude auth login",
@@ -108,7 +108,7 @@ var managedHarnessSpecs = []harnessSpec{
 		name:        "Codex",
 		badge:       "CDX",
 		installKind: "npm",
-		npmPackage:  "@zed-industries/codex-acp",
+		npmPackage:  "@agentclientprotocol/codex-acp",
 		binRelPath:  filepath.Join("node_modules", ".bin", "codex-acp"),
 		authEnvKey:  "OPENAI_API_KEY",
 		signInCmd:   "codex login",
@@ -771,7 +771,11 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 	if value == "" {
 		_ = os.Remove(envPath)
 	} else {
-		payload, err := json.Marshal(map[string]string{spec.authEnvKey: value})
+		envMap := map[string]string{spec.authEnvKey: value}
+		if spec.id == "agy" {
+			envMap["GEMINI_API_KEY"] = value
+		}
+		payload, err := json.Marshal(envMap)
 		if err != nil {
 			return err
 		}
@@ -866,8 +870,14 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	}
 
 	env := accountEnvPairs(spec.id, accDir)
-	for k, v := range readAccountEnvFile(accDir) {
+	accEnv := readAccountEnvFile(accDir)
+	for k, v := range accEnv {
 		env = append(env, k+"="+v)
+	}
+	if spec.id == "agy" {
+		if v := strings.TrimSpace(accEnv["ANTIGRAVITY_API_KEY"]); v != "" && strings.TrimSpace(accEnv["GEMINI_API_KEY"]) == "" {
+			env = append(env, "GEMINI_API_KEY="+v)
+		}
 	}
 	args := append([]string(nil), spec.defaultArgs...)
 	args = append(args, accountArgs(spec.id, accDir)...)

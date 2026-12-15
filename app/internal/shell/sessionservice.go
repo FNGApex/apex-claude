@@ -73,6 +73,21 @@ func (s *SessionService) RespondPermission(threadID string, resp PermissionRespo
 	return s.m.RespondPermission(threadID, resp)
 }
 
+// SetMode switches the active thread's ACP permission/operation mode.
+func (s *SessionService) SetMode(threadID, modeID string) error {
+	return s.m.SetMode(threadID, modeID)
+}
+
+// SetModel switches the active thread's ACP model.
+func (s *SessionService) SetModel(threadID, modelID string) error {
+	return s.m.SetModel(threadID, modelID)
+}
+
+// SetConfigOption updates one ACP session config option (e.g. model, thought_level, mode).
+func (s *SessionService) SetConfigOption(threadID, configID, value string) error {
+	return s.m.SetConfigOption(threadID, configID, value)
+}
+
 // GetThreadSnapshot returns the thread's status, pending permissions and compacted history.
 func (s *SessionService) GetThreadSnapshot(threadID string) (SessionSnapshot, error) {
 	return s.m.Snapshot(threadID)

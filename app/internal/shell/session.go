@@ -604,6 +604,33 @@ func (m *SessionManager) RespondPermission(id string, resp PermissionResponse) e
 	return t.RespondPermission(resp)
 }
 
+// SetMode switches an active thread's ACP permission/operation mode.
+func (m *SessionManager) SetMode(id, modeID string) error {
+	t, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	return t.SetMode(context.Background(), modeID)
+}
+
+// SetModel switches an active thread's ACP model.
+func (m *SessionManager) SetModel(id, modelID string) error {
+	t, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	return t.SetModel(context.Background(), modelID)
+}
+
+// SetConfigOption updates one ACP session config option (e.g. model, thought_level, mode) on an active thread.
+func (m *SessionManager) SetConfigOption(id, configID, value string) error {
+	t, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	return t.SetConfigOption(context.Background(), configID, value)
+}
+
 // ClearEvents empties a thread's history.
 func (m *SessionManager) ClearEvents(id string) error {
 	t, err := m.get(id)

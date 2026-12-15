@@ -127,11 +127,17 @@ type thread struct {
 	sessionID      string
 	lastSessionID  string // retained across Stop/crash/restart so ResumeThread can call session/load
 	suppressReplay bool   // true while resuming a session with existing scrollback so replayed frames do not duplicate
-	model          string
-	mode         string
-	contextUsed  int64
-	contextSize  int64
-	errMsg       string
+	model                string
+	mode                 string
+	supportsSessionClose bool
+	availableModes       []SessionMode
+	configOptions        []ConfigOption
+	availableCommands    []AvailableCommand
+	contextUsed          int64
+	contextSize          int64
+	costAmount           float64
+	costCurrency         string
+	errMsg               string
 	client       *acp.Client
 	startCancel  context.CancelFunc
 	pending      []*pendingPermission // FIFO
@@ -228,8 +234,13 @@ func (t *thread) update(fn func() []SessionEvent) {
 
 func (t *thread) stateEventLocked() SessionEvent {
 	return SessionEvent{
-		Kind: EvState, State: t.state, Harness: t.harness, Model: t.model, Branch: t.branchName, Cwd: t.cwd,
-		PermissionMode: t.mode, ContextUsed: t.contextUsed, ContextSize: t.contextSize,
+		Kind: EvState, State: t.state, Harness: t.harness, Model: t.model, Effort: t.effort,
+		Branch: t.branchName, Cwd: t.cwd,
+		PermissionMode: t.mode,
+		AvailableModes: cloneSessionModes(t.availableModes), ConfigOptions: cloneConfigOptions(t.configOptions),
+		AvailableCommands: cloneAvailableCommands(t.availableCommands),
+		ContextUsed: t.contextUsed, ContextSize: t.contextSize,
+		CostAmount: t.costAmount, CostCurrency: t.costCurrency,
 		Error: t.errMsg, Recovering: t.recovering, CrashCount: t.crashCount,
 	}
 }
@@ -250,7 +261,11 @@ func (t *thread) Snapshot() SessionSnapshot {
 		ThreadID: t.id, WorkspaceID: t.workspaceID, Scratch: t.scratch, Title: t.title, TitleSource: t.titleSource,
 		SessionID: t.sessionID, State: t.state, Archived: t.archived, Harness: t.harness, AccountID: t.accountID,
 		Model: t.model, Effort: t.effort, Branch: t.branchName, Cwd: t.cwd,
-		PermissionMode: t.mode, ContextUsed: t.contextUsed, ContextSize: t.contextSize,
+		PermissionMode: t.mode,
+		AvailableModes: cloneSessionModes(t.availableModes), ConfigOptions: cloneConfigOptions(t.configOptions),
+		AvailableCommands: cloneAvailableCommands(t.availableCommands),
+		ContextUsed: t.contextUsed, ContextSize: t.contextSize,
+		CostAmount: t.costAmount, CostCurrency: t.costCurrency,
 		Error: t.errMsg, Recovering: t.recovering, CrashCount: t.crashCount,
 		LastActiveAt: lastActive,
 		ParentThreadID: t.parentThreadID, WorkerID: t.workerID, WorkerRepoPath: t.workerRepoPath, Role: t.role,
@@ -650,16 +665,17 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 	}
 
 	var (
-		sessID     string
-		sessModes  *acp.SessionModeState
-		sessModels *acp.SessionModelState
-		startMsg   string
+		sessID        string
+		sessModes     *acp.SessionModeState
+		sessModels    *acp.SessionModelState
+		sessConfig    []acp.ConfigOption
+		startMsg      string
 	)
 	if p.resume {
 		if p.priorSessionID != "" && init.SupportsLoadSession() {
 			loaded, loadErr := client.LoadSession(ctx, p.priorSessionID, cwd, mcpServers...)
 			if loadErr == nil {
-				sessID, sessModes, sessModels = loaded.SessionID, loaded.Modes, loaded.Models
+				sessID, sessModes, sessModels, sessConfig = loaded.SessionID, loaded.Modes, loaded.Models, loaded.ConfigOptions
 				if p.autoRecover {
 					startMsg = fmt.Sprintf("session recovered via session/load: %s in %s", agent, cwd)
 				} else {
@@ -678,7 +694,7 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 				if newErr != nil {
 					return SessionSnapshot{}, t.failStart(p, client, newErr)
 				}
-				sessID, sessModes, sessModels = sess.SessionID, sess.Modes, sess.Models
+				sessID, sessModes, sessModels, sessConfig = sess.SessionID, sess.Modes, sess.Models, sess.ConfigOptions
 				startMsg = fmt.Sprintf("prior session %s could not be loaded (%v); started new session in %s with scrollback preserved",
 					p.priorSessionID, loadErr, cwd)
 			}
@@ -687,7 +703,7 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 			if newErr != nil {
 				return SessionSnapshot{}, t.failStart(p, client, newErr)
 			}
-			sessID, sessModes, sessModels = sess.SessionID, sess.Modes, sess.Models
+			sessID, sessModes, sessModels, sessConfig = sess.SessionID, sess.Modes, sess.Models, sess.ConfigOptions
 			if p.priorSessionID == "" {
 				startMsg = fmt.Sprintf("session resumed as new session (no prior sessionId): %s in %s", agent, cwd)
 			} else {
@@ -699,8 +715,14 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		if newErr != nil {
 			return SessionSnapshot{}, t.failStart(p, client, newErr)
 		}
-		sessID, sessModes, sessModels = sess.SessionID, sess.Modes, sess.Models
+		sessID, sessModes, sessModels, sessConfig = sess.SessionID, sess.Modes, sess.Models, sess.ConfigOptions
 		startMsg = fmt.Sprintf("session started: %s in %s", agent, cwd)
+	}
+
+	reqModel, reqEffort := t.getModelAndEffort()
+	appliedModel, appliedEffort, updatedConfig := applyInitialSessionConfig(ctx, client, sessID, sessModels, sessConfig, reqModel, reqEffort)
+	if len(updatedConfig) > 0 {
+		sessConfig = updatedConfig
 	}
 
 	var firstTurn *queuedTurn
@@ -718,15 +740,26 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		t.recoverCancel = nil
 		t.sessionID = sessID
 		t.lastSessionID = sessID
+		t.supportsSessionClose = init.SupportsSessionClose()
 		sid = sessID
-		if sessModels != nil && sessModels.CurrentModelID != "" {
+		t.availableModes = convertSessionModes(sessModes)
+		if len(sessConfig) > 0 {
+			t.configOptions = convertConfigOptions(sessConfig)
+		}
+		if appliedModel != "" {
+			t.model = appliedModel
+		} else if sessModels != nil && sessModels.CurrentModelID != "" {
 			t.model = sessModels.CurrentModelID
 		} else if t.requestedModel != "" {
 			t.model = t.requestedModel
 		}
+		if appliedEffort != "" {
+			t.effort = appliedEffort
+		}
 		if sessModes != nil && t.mode == "" {
 			t.mode = sessModes.CurrentModeID
 		}
+		t.syncFromConfigOptionsLocked()
 		evs := []SessionEvent{
 			{Kind: EvSystem, Message: startMsg},
 		}
@@ -1026,6 +1059,8 @@ func (t *thread) close() { t.stop(true, "session stopped") }
 func (t *thread) stop(closing bool, notice string) {
 	var (
 		client        *acp.Client
+		closeSession  bool
+		closeSID      string
 		cancelStart   context.CancelFunc
 		cancelRecover context.CancelFunc
 		waitDones     []chan struct{}
@@ -1048,12 +1083,15 @@ func (t *thread) stop(closing bool, notice string) {
 		}
 		t.gen++
 		client, cancelStart = t.client, t.startCancel
+		closeSession, closeSID = t.supportsSessionClose, t.sessionID
 		t.client, t.startCancel = nil, nil
+		t.supportsSessionClose = false
 		t.suppressReplay = false
 		evs := t.dropPendingLocked(&resolved)
 		evs = append(evs, t.dropInboxLocked("session stopped")...)
 		t.state = StateStopped
 		t.sessionID, t.model, t.mode, t.errMsg, t.cancelling = "", "", "", "", false
+		t.availableModes, t.configOptions, t.availableCommands = nil, nil, nil
 		return append(evs, SessionEvent{Kind: EvSystem, Message: notice}, t.stateEventLocked())
 	})
 	if cancelRecover != nil {
@@ -1067,6 +1105,11 @@ func (t *thread) stop(closing bool, notice string) {
 	}
 	replyCancelled(resolved)
 	if client != nil {
+		if closeSession && closeSID != "" {
+			closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_ = client.CloseSession(closeCtx, closeSID)
+			cancel()
+		}
 		client.Close()
 	}
 	for _, done := range waitDones {
@@ -1427,14 +1470,17 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			return nil
 		}
 		if t.suppressReplay {
-			if u.Kind == acp.UpdateCurrentMode {
+			switch u.Kind {
+			case acp.UpdateCurrentMode:
 				t.mode = u.CurrentModeID
-			} else if u.Kind == acp.UpdateUsage && u.Usage != nil {
-				if u.Usage.Used >= 0 {
-					t.contextUsed = u.Usage.Used
-				}
-				if u.Usage.Size > 0 {
-					t.contextSize = u.Usage.Size
+			case acp.UpdateAvailableCommands:
+				t.availableCommands = convertAvailableCommands(u.AvailableCommands)
+			case acp.UpdateConfigOption:
+				t.configOptions = convertConfigOptions(u.ConfigOptions)
+				t.syncFromConfigOptionsLocked()
+			case acp.UpdateUsage:
+				if u.Usage != nil {
+					t.applyUsageLocked(u.Usage)
 				}
 			}
 			return nil
@@ -1474,19 +1520,21 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 		case acp.UpdateCurrentMode:
 			t.mode = u.CurrentModeID
 			return []SessionEvent{t.stateEventLocked()}
+		case acp.UpdateAvailableCommands:
+			t.availableCommands = convertAvailableCommands(u.AvailableCommands)
+			return []SessionEvent{t.stateEventLocked()}
+		case acp.UpdateConfigOption:
+			t.configOptions = convertConfigOptions(u.ConfigOptions)
+			t.syncFromConfigOptionsLocked()
+			return []SessionEvent{t.stateEventLocked()}
 		case acp.UpdateUsage:
 			if u.Usage == nil {
 				return nil
 			}
-			if u.Usage.Used >= 0 {
-				t.contextUsed = u.Usage.Used
-			}
-			if u.Usage.Size > 0 {
-				t.contextSize = u.Usage.Size
-			}
+			t.applyUsageLocked(u.Usage)
 			return []SessionEvent{t.stateEventLocked()}
 		default:
-			return nil // user_message_chunk, available_commands_update and kinds from later ACP versions
+			return nil // user_message_chunk and kinds from later ACP versions
 		}
 	})
 	if agentTitle != "" && t.onTitle != nil {
