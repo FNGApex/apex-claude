@@ -65,7 +65,7 @@ type Emitter interface {
 }
 
 // ClientInfo is what ApexCode tells agents in initialize.
-var ClientInfo = acp.Implementation{Name: "apexcode", Title: "ApexCode", Version: "0.4.0"}
+var ClientInfo = acp.Implementation{Name: "apexcode", Title: "ApexCode", Version: "0.1.0"}
 
 // handshakeTimeout bounds initialize plus session/new.
 var handshakeTimeout = 2 * time.Minute
