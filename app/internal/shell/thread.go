@@ -45,6 +45,7 @@ const (
 
 type queuedTurn struct {
 	prompt     string
+	blocks     []acp.ContentBlock
 	autoReport bool // true only for the initial brief turn dispatched by delegate_worker
 }
 
@@ -127,10 +128,11 @@ type thread struct {
 	sessionID      string
 	lastSessionID  string // retained across Stop/crash/restart so ResumeThread can call session/load
 	suppressReplay bool   // true while resuming a session with existing scrollback so replayed frames do not duplicate
-	model                string
-	mode                 string
-	supportsSessionClose bool
-	availableModes       []SessionMode
+	model                   string
+	mode                    string
+	supportsSessionClose    bool
+	supportsEmbeddedContext bool
+	availableModes          []SessionMode
 	configOptions        []ConfigOption
 	availableCommands    []AvailableCommand
 	contextUsed          int64
@@ -741,6 +743,7 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		t.sessionID = sessID
 		t.lastSessionID = sessID
 		t.supportsSessionClose = init.SupportsSessionClose()
+		t.supportsEmbeddedContext = init.SupportsEmbeddedContext()
 		sid = sessID
 		t.availableModes = convertSessionModes(sessModes)
 		if len(sessConfig) > 0 {
@@ -1086,6 +1089,7 @@ func (t *thread) stop(closing bool, notice string) {
 		closeSession, closeSID = t.supportsSessionClose, t.sessionID
 		t.client, t.startCancel = nil, nil
 		t.supportsSessionClose = false
+		t.supportsEmbeddedContext = false
 		t.suppressReplay = false
 		evs := t.dropPendingLocked(&resolved)
 		evs = append(evs, t.dropInboxLocked("session stopped")...)
@@ -1122,11 +1126,42 @@ func (t *thread) resetTurnTrackingLocked() {
 	t.sentToParent = false
 }
 
-// SendPrompt starts a turn with text and returns once it is accepted; the turn streams as events.
+// ListFiles searches workspace files rooted at this thread's cwd for @file autocomplete.
+func (t *thread) ListFiles(query string) ([]FileMatch, error) {
+	t.mu.Lock()
+	cwd := t.cwd
+	if cwd == "" {
+		cwd = t.dir
+	}
+	t.mu.Unlock()
+	return listWorkspaceFiles(cwd, query, defaultFileLimit)
+}
+
+// SendPrompt starts a turn with text and returns once it is accepted; inline @file mentions in text are automatically
+// resolved against the thread's cwd and attached as ACP resource blocks.
 func (t *thread) SendPrompt(text string) error {
+	return t.SendPromptWithFiles(text, nil)
+}
+
+// SendPromptWithFiles starts a turn with text plus explicit workspace file paths attached as ACP resource blocks (or
+// inline text fallback when the agent does not advertise promptCapabilities.embeddedContext).
+func (t *thread) SendPromptWithFiles(text string, files []string) error {
 	if strings.TrimSpace(text) == "" {
 		return ErrEmptyPrompt
 	}
+	t.mu.Lock()
+	cwd := t.cwd
+	if cwd == "" {
+		cwd = t.dir
+	}
+	embedded := t.supportsEmbeddedContext
+	t.mu.Unlock()
+
+	blocks, buildErr := buildPromptBlocks(cwd, text, files, embedded)
+	if buildErr != nil {
+		return buildErr
+	}
+
 	var (
 		err    error
 		client *acp.Client
@@ -1155,7 +1190,7 @@ func (t *thread) SendPrompt(text string) error {
 	if err != nil {
 		return err
 	}
-	go t.runTurn(gen, client, sid, queuedTurn{prompt: text})
+	go t.runTurn(gen, client, sid, queuedTurn{prompt: text, blocks: blocks})
 	return nil
 }
 
@@ -1243,7 +1278,11 @@ func (t *thread) recordOutgoing(ev SessionEvent, targetThreadID string) {
 
 func (t *thread) runTurn(gen uint64, client *acp.Client, sid string, current queuedTurn) {
 	for {
-		reason, err := client.Prompt(context.Background(), sid, []acp.ContentBlock{acp.TextBlock(current.prompt)})
+		blocks := current.blocks
+		if len(blocks) == 0 {
+			blocks = []acp.ContentBlock{acp.TextBlock(current.prompt)}
+		}
+		reason, err := client.Prompt(context.Background(), sid, blocks)
 		dead := err != nil && errors.Is(err, acp.ErrClosed)
 		if dead {
 			// The agent is going away; give the exit watcher the chance to report why.

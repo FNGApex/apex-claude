@@ -141,6 +141,26 @@ func (r InitializeResponse) SupportsImagePrompt() bool {
 	return (caps.Prompt != nil && caps.Prompt.Image) || (caps.PromptSnake != nil && caps.PromptSnake.Image)
 }
 
+// SupportsEmbeddedContext reports whether AgentCapabilities advertises promptCapabilities.embeddedContext.
+func (r InitializeResponse) SupportsEmbeddedContext() bool {
+	if len(r.AgentCapabilities) == 0 {
+		return false
+	}
+	var caps struct {
+		Prompt *struct {
+			EmbeddedContext bool `json:"embeddedContext"`
+		} `json:"promptCapabilities"`
+		PromptSnake *struct {
+			EmbeddedContext bool `json:"embedded_context"`
+		} `json:"prompt_capabilities"`
+	}
+	if err := json.Unmarshal(r.AgentCapabilities, &caps); err != nil {
+		return false
+	}
+	return (caps.Prompt != nil && caps.Prompt.EmbeddedContext) ||
+		(caps.PromptSnake != nil && caps.PromptSnake.EmbeddedContext)
+}
+
 type AuthenticateRequest struct {
 	MethodID string `json:"methodId"`
 }
@@ -331,6 +351,28 @@ type ContentBlock struct {
 
 // TextBlock is a text content block.
 func TextBlock(text string) ContentBlock { return ContentBlock{Type: "text", Text: text} }
+
+// ResourceBlock is an embedded text resource content block (type: "resource").
+func ResourceBlock(uri, mimeType, text string) ContentBlock {
+	return ContentBlock{
+		Type: "resource",
+		Resource: &EmbeddedResource{
+			URI:      uri,
+			Text:     text,
+			MimeType: mimeType,
+		},
+	}
+}
+
+// ResourceLinkBlock is a lightweight resource reference block (type: "resource_link").
+func ResourceLinkBlock(uri, name, mimeType string) ContentBlock {
+	return ContentBlock{
+		Type:     "resource_link",
+		URI:      uri,
+		Name:     name,
+		MimeType: mimeType,
+	}
+}
 
 // Display renders a block as text; non-text blocks become a bracketed placeholder.
 func (b ContentBlock) Display() string {

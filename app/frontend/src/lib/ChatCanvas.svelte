@@ -26,7 +26,7 @@
     type StreamBlock,
   } from './stream';
   import type { ThreadRecord } from './threads';
-  import type { AgentInfo, PermissionResponse, SkillSummary } from './types';
+  import type { AgentInfo, FileMatch, PermissionResponse, SkillSummary } from './types';
   import {
     blockMeasureKey,
     buildLayoutMetrics,
@@ -200,6 +200,98 @@
       resizePrompt();
       promptEl?.focus();
     });
+  }
+
+  // @file mention autocomplete & attached context chips
+  let attachedFiles = $state<string[]>([]);
+  let fileMenuItems = $state<FileMatch[]>([]);
+  let fileMenuDismissed = $state(false);
+  let fileMenuIndex = $state(0);
+  let fileSearchTimer: ReturnType<typeof setTimeout> | null = null;
+  let fileSearchSeq = 0;
+
+  let atMention = $derived.by<{ start: number; query: string } | null>(() => {
+    if (fileMenuDismissed || slashQuery !== null) return null;
+    const match = /(?:^|\s)@([^\s@]*)$/.exec(promptText);
+    if (!match) return null;
+    const atOffset = promptText.lastIndexOf('@');
+    if (atOffset < 0) return null;
+    return { start: atOffset, query: match[1] ?? '' };
+  });
+
+  $effect(() => {
+    const tid = threadId;
+    const mention = atMention;
+    if (fileSearchTimer) {
+      clearTimeout(fileSearchTimer);
+      fileSearchTimer = null;
+    }
+    if (!mention) {
+      fileMenuItems = [];
+      fileMenuIndex = 0;
+      return;
+    }
+    const seq = ++fileSearchSeq;
+    const query = mention.query;
+    fileSearchTimer = setTimeout(() => {
+      void client
+        .listThreadFiles(tid, query)
+        .then((items) => {
+          if (seq === fileSearchSeq && tid === threadId) {
+            fileMenuItems = items;
+            fileMenuIndex = 0;
+          }
+        })
+        .catch(() => {
+          if (seq === fileSearchSeq) {
+            fileMenuItems = [];
+          }
+        });
+    }, 80);
+    return () => {
+      if (fileSearchTimer) {
+        clearTimeout(fileSearchTimer);
+        fileSearchTimer = null;
+      }
+    };
+  });
+
+  $effect(() => {
+    if (fileMenuItems.length === 0) {
+      fileMenuIndex = 0;
+    } else if (fileMenuIndex >= fileMenuItems.length) {
+      fileMenuIndex = 0;
+    }
+  });
+
+  $effect(() => {
+    if (threadId !== lastThreadId) {
+      attachedFiles = [];
+      fileMenuItems = [];
+      fileMenuDismissed = false;
+    }
+  });
+
+  function applyFileMenuItem(item: FileMatch): void {
+    const mention = atMention;
+    if (mention) {
+      promptText = `${promptText.slice(0, mention.start)}@${item.path} `;
+    } else {
+      promptText = `${promptText}${promptText.endsWith(' ') || promptText.length === 0 ? '' : ' '}@${item.path} `;
+    }
+    if (!attachedFiles.includes(item.path)) {
+      attachedFiles = [...attachedFiles, item.path];
+    }
+    fileMenuItems = [];
+    fileMenuDismissed = true;
+    void tick().then(() => {
+      resizePrompt();
+      promptEl?.focus();
+    });
+  }
+
+  function removeAttachedFile(path: string): void {
+    attachedFiles = attachedFiles.filter((p) => p !== path);
   }
 
   // Inline scrollback search state (Cmd/Ctrl+F)
@@ -857,15 +949,24 @@
       return;
     }
 
+    const filesToSend = [...attachedFiles];
     promptText = '';
+    attachedFiles = [];
+    fileMenuItems = [];
+    fileMenuDismissed = false;
     void tick().then(resizePrompt);
     localError = null;
     pinnedToBottom = true;
 
     try {
-      await client.sendPrompt(threadId, trimmed);
+      if (filesToSend.length > 0) {
+        await client.sendPromptWithFiles(threadId, trimmed, filesToSend);
+      } else {
+        await client.sendPrompt(threadId, trimmed);
+      }
     } catch (err) {
       promptText = raw;
+      attachedFiles = filesToSend;
       void tick().then(resizePrompt);
       localError = formatError(err);
     }
@@ -893,9 +994,67 @@
         slashMenuDismissed = true;
         return;
       }
+      if (fileMenuItems.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        fileMenuIndex = (fileMenuIndex + 1) % fileMenuItems.length;
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        fileMenuIndex = (fileMenuIndex - 1 + fileMenuItems.length) % fileMenuItems.length;
+        return;
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        applyFileMenuItem(fileMenuItems[fileMenuIndex]);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        fileMenuDismissed = true;
+        fileMenuItems = [];
+        return;
+      }
       if (shouldSubmitPrompt(event)) {
         event.preventDefault();
+        applyFileMenuItem(fileMenuItems[fileMenuIndex]);
+        return;
+      }
+    }
+
+    if (shouldSubmitPrompt(event)) {
+        event.preventDefault();
         applySlashMenuItem(slashMenuItems[slashMenuIndex]);
+        return;
+      }
+    }
+
+    if (fileMenuItems.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        fileMenuIndex = (fileMenuIndex + 1) % fileMenuItems.length;
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        fileMenuIndex = (fileMenuIndex - 1 + fileMenuItems.length) % fileMenuItems.length;
+        return;
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        applyFileMenuItem(fileMenuItems[fileMenuIndex]);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        fileMenuDismissed = true;
+        fileMenuItems = [];
+        return;
+      }
+      if (shouldSubmitPrompt(event)) {
+        event.preventDefault();
+        applyFileMenuItem(fileMenuItems[fileMenuIndex]);
         return;
       }
     }
@@ -1374,6 +1533,47 @@
     </div>
   {/if}
 
+  {#if fileMenuItems.length > 0}
+    <div class="slash-menu" role="listbox" aria-label="Workspace files">
+      {#each fileMenuItems as item, idx (item.path)}
+        <button
+          type="button"
+          role="option"
+          aria-selected={idx === fileMenuIndex}
+          class="slash-item"
+          class:active={idx === fileMenuIndex}
+          onmousedown={(e) => {
+            e.preventDefault();
+            applyFileMenuItem(item);
+          }}
+        >
+          <span class="slash-cmd">@{item.name}</span>
+          <span class="slash-kind">file</span>
+          <span class="slash-desc truncate">{item.path}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
+
+  {#if attachedFiles.length > 0}
+    <div class="attached-files-bar" aria-label="Attached files">
+      {#each attachedFiles as filePath (filePath)}
+        <span class="file-chip" title={filePath}>
+          <span class="file-chip-tag">@</span>
+          <span class="file-chip-path truncate">{filePath}</span>
+          <button
+            type="button"
+            class="file-chip-rm"
+            aria-label={`Remove ${filePath}`}
+            onclick={() => removeAttachedFile(filePath)}
+          >
+            ×
+          </button>
+        </span>
+      {/each}
+    </div>
+  {/if}
+
   {#if showLiveConfigBar || (minimalChrome && (session.contextUsed > 0 || session.contextSize > 0))}
     {@const miniCtx = minimalChrome
       ? formatContextUsage(session.contextUsed, session.contextSize)
@@ -1445,7 +1645,7 @@
       placeholder={isRecovering
         ? 'recovering agent… (/resume or /stop)'
         : session.runState === 'idle'
-          ? 'prompt or / for commands & skills (Enter send, Shift+Enter newline)'
+          ? 'prompt, @file, or / for commands & skills (Enter send, Shift+Enter newline)'
           : session.runState === 'starting'
             ? 'starting agent…'
             : session.runState === 'running'
@@ -1457,6 +1657,7 @@
       onfocus={() => onFocusPane?.()}
       oninput={() => {
         slashMenuDismissed = false;
+        fileMenuDismissed = false;
         resizePrompt();
       }}
       onkeydown={handlePromptKeydown}
@@ -2075,5 +2276,51 @@
   .mini-cost {
     color: var(--fg-dim);
     font-variant-numeric: tabular-nums;
+  }
+
+  .attached-files-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-panel);
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .file-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 280px;
+    padding: 1px 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    font-size: 11px;
+    color: var(--fg);
+  }
+
+  .file-chip-tag {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .file-chip-path {
+    min-width: 0;
+  }
+
+  .file-chip-rm {
+    border: 0;
+    background: transparent;
+    color: var(--fg-muted);
+    padding: 0 2px;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .file-chip-rm:hover {
+    color: var(--err);
   }
 </style>

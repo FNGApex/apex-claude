@@ -214,6 +214,13 @@ export interface AvailableCommand {
   hint?: string;
 }
 
+export interface FileMatch {
+  path: string;
+  name: string;
+  dir?: string;
+  size?: number;
+}
+
 export interface PermissionRequest {
   requestId: string;
   toolCallId?: string;

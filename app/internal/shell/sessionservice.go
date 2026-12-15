@@ -65,6 +65,16 @@ func (s *SessionService) SendPrompt(threadID, text string) error {
 	return s.m.SendPrompt(threadID, text)
 }
 
+// SendPromptWithFiles starts a turn with attached workspace file paths embedded as ACP resource blocks.
+func (s *SessionService) SendPromptWithFiles(threadID, text string, files []string) error {
+	return s.m.SendPromptWithFiles(threadID, text, files)
+}
+
+// ListThreadFiles searches files inside the thread's cwd for @file autocomplete.
+func (s *SessionService) ListThreadFiles(threadID, query string) ([]FileMatch, error) {
+	return s.m.ListThreadFiles(threadID, query)
+}
+
 // CancelTurn cancels the thread's running turn; with none running it does nothing.
 func (s *SessionService) CancelTurn(threadID string) error { return s.m.CancelTurn(threadID) }
 

@@ -10,6 +10,7 @@ import type {
   CloneWorkspaceRequest,
   CreateThreadRequest,
   DiffFileStat,
+  FileMatch,
   GitPolicy,
   GitPolicyRow,
   HarnessAccount,
@@ -111,6 +112,8 @@ export const SESSION_METHODS = {
   closeThread: `${SESSION_SERVICE_FQN}.CloseThread`,
   renameThread: `${SESSION_SERVICE_FQN}.RenameThread`,
   sendPrompt: `${SESSION_SERVICE_FQN}.SendPrompt`,
+  sendPromptWithFiles: `${SESSION_SERVICE_FQN}.SendPromptWithFiles`,
+  listThreadFiles: `${SESSION_SERVICE_FQN}.ListThreadFiles`,
   cancelTurn: `${SESSION_SERVICE_FQN}.CancelTurn`,
   respondPermission: `${SESSION_SERVICE_FQN}.RespondPermission`,
   setMode: `${SESSION_SERVICE_FQN}.SetMode`,
@@ -246,6 +249,8 @@ export interface BackendClient {
   closeThread(threadId: string): Promise<void>;
   renameThread(threadId: string, title: string): Promise<void>;
   sendPrompt(threadId: string, text: string): Promise<void>;
+  sendPromptWithFiles(threadId: string, text: string, files: string[]): Promise<void>;
+  listThreadFiles(threadId: string, query: string): Promise<FileMatch[]>;
   cancelTurn(threadId: string): Promise<void>;
   respondPermission(threadId: string, req: PermissionResponse): Promise<void>;
   setMode(threadId: string, modeId: string): Promise<void>;
@@ -1409,6 +1414,15 @@ export function createWailsBackend(adapter: WailsAdapter = defaultAdapter): Back
 
     async sendPrompt(threadId: string, text: string): Promise<void> {
       await adapter.callByName(SESSION_METHODS.sendPrompt, threadId, text);
+    },
+
+    async sendPromptWithFiles(threadId: string, text: string, files: string[]): Promise<void> {
+      await adapter.callByName(SESSION_METHODS.sendPromptWithFiles, threadId, text, files);
+    },
+
+    async listThreadFiles(threadId: string, query: string): Promise<FileMatch[]> {
+      const result = await adapter.callByName(SESSION_METHODS.listThreadFiles, threadId, query);
+      return Array.isArray(result) ? (result as FileMatch[]) : [];
     },
 
     async cancelTurn(threadId: string): Promise<void> {
