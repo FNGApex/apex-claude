@@ -131,6 +131,7 @@ int cefhost_platform_app_is_active(void);
 char* cefhost_platform_pick_folder(const char* title);
 #if defined(_WIN32)
 void cefhost_platform_configure_window(void* hwnd);
+void cefhost_platform_set_window_bounds(void* hwnd, int x, int y, int w, int h, int has_pos);
 #endif
 
 /* URL guard helper (exposed for unit tests too). */

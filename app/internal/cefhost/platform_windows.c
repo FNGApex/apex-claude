@@ -239,6 +239,20 @@ void cefhost_platform_configure_window(void* raw_hwnd) {
     subclass_render_children(hwnd);
 }
 
+void cefhost_platform_set_window_bounds(void* raw_hwnd, int x, int y, int w, int h, int has_pos) {
+    HWND hwnd = (HWND)raw_hwnd;
+    if (!hwnd || w <= 0 || h <= 0) return;
+    /* Scale DIP size to physical pixels for the window's DPI; coordinates in virtual screen space. */
+    double scale = (double)get_window_dpi_safe(hwnd) / 96.0;
+    int pw = (int)(w * scale + 0.5);
+    int ph = (int)(h * scale + 0.5);
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if (!has_pos) {
+        flags |= SWP_NOMOVE;
+    }
+    SetWindowPos(hwnd, NULL, x, y, pw, ph, flags);
+}
+
 int cefhost_platform_app_is_active(void) {
     const char* bg = getenv("APEXCODE_BACKGROUND");
     if (bg && strcmp(bg, "1") == 0) return 0;

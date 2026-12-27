@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"apex/app/internal/browser"
 	"apex/app/internal/cefhost"
@@ -109,7 +110,12 @@ func (h *cefShellHost) OpenWindow(spec shell.WindowSpec) error {
 
 func (h *cefShellHost) RestoreMainBounds(saved *shell.Bounds, defW, defH, minW, minH int) {
 	if saved != nil {
-		p := shell.FitBounds(saved, h.screens(), defW, defH, minW, minH)
+		screens := h.screens()
+		if len(screens) == 0 {
+			time.Sleep(50 * time.Millisecond)
+			screens = h.screens()
+		}
+		p := shell.FitBounds(saved, screens, defW, defH, minW, minH)
 		bounds := cefhost.Rect{Width: p.Width, Height: p.Height}
 		hasPos := false
 		if !p.Centered {
@@ -123,6 +129,8 @@ func (h *cefShellHost) RestoreMainBounds(saved *shell.Bounds, defW, defH, minW, 
 		if saved.Maximized {
 			_ = h.cef.ToggleMaximizeWindow(shell.MainID)
 		}
+		// Give the async UI task time to settle before recording subsequent bounds changes.
+		time.Sleep(150 * time.Millisecond)
 	}
 	h.mainRestored.Store(true)
 }

@@ -2243,6 +2243,10 @@ static void ui_set_bounds(void* raw) {
                 cef_size_t sz = {a->w, a->h};
                 v->set_size(v, &sz);
             }
+#if defined(_WIN32)
+            cefhost_platform_set_window_bounds(
+                (void*)win->get_window_handle(win), a->x, a->y, a->w, a->h, a->flag);
+#endif
         }
         cef_base_ref_counted_t* wb = (cef_base_ref_counted_t*)win;
         wb->release(wb);
