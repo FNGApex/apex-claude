@@ -90,6 +90,8 @@ static void load_app_icons_once(void) {
 }
 
 static const wchar_t* kApexOrigWndProcProp = L"ApexCodeOrigWndProc";
+static const wchar_t* kApexChildOrigProcProp = L"ApexCodeChildOrigWndProc";
+static const wchar_t* kApexParentHwndProp = L"ApexCodeParentHwnd";
 
 static UINT get_window_dpi_safe(HWND hwnd) {
     typedef UINT(WINAPI* GetDpiForWindowFn)(HWND);
@@ -109,6 +111,72 @@ static UINT get_window_dpi_safe(HWND hwnd) {
     return 96;
 }
 
+static int is_point_in_max_button(HWND top_hwnd, LPARAM screen_lparam) {
+    if (!top_hwnd) return 0;
+    POINT pt = { (int)(short)LOWORD(screen_lparam), (int)(short)HIWORD(screen_lparam) };
+    ScreenToClient(top_hwnd, &pt);
+    RECT rc;
+    if (!GetClientRect(top_hwnd, &rc)) return 0;
+    double scale = (double)get_window_dpi_safe(top_hwnd) / 96.0;
+    /* Top-right Maximize button in MainShell/SettingsShell (28px wide, left of Close button). */
+    int right_pad = (int)(10.0 * scale);
+    int btn_w = (int)(28.0 * scale);
+    int btn_gap = (int)(2.0 * scale);
+    int max_right = rc.right - right_pad - btn_w - btn_gap;
+    int max_left = max_right - btn_w;
+    int top_y = (int)(4.0 * scale);
+    int bot_y = (int)(40.0 * scale);
+    return (pt.x >= max_left && pt.x <= max_right && pt.y >= top_y && pt.y <= bot_y) ? 1 : 0;
+}
+
+static LRESULT CALLBACK apexcode_child_rwh_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = (WNDPROC)GetPropW(hwnd, kApexChildOrigProcProp);
+    if (!orig) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NCDESTROY) {
+        RemovePropW(hwnd, kApexChildOrigProcProp);
+        RemovePropW(hwnd, kApexParentHwndProp);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+        return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NCHITTEST) {
+        HWND top_hwnd = (HWND)GetPropW(hwnd, kApexParentHwndProp);
+        if (!top_hwnd) {
+            top_hwnd = GetAncestor(hwnd, GA_ROOT);
+        }
+        if (is_point_in_max_button(top_hwnd, lParam)) {
+            /* Return HTTRANSPARENT so Windows bubbles WM_NCHITTEST to top_hwnd -> HTMAXBUTTON (Win11 Snap Layouts). */
+            return HTTRANSPARENT;
+        }
+    }
+    return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+}
+
+static BOOL CALLBACK subclass_rwh_child_enum(HWND child, LPARAM lParam) {
+    HWND top_hwnd = (HWND)lParam;
+    wchar_t cls[128];
+    if (GetClassNameW(child, cls, (int)(sizeof(cls) / sizeof(cls[0]))) > 0) {
+        if (wcscmp(cls, L"Chrome_RenderWidgetHostHWND") == 0 ||
+            wcscmp(cls, L"Chrome_WidgetWin_0") == 0 ||
+            wcscmp(cls, L"Intermediate D3D Window") == 0) {
+            if (!GetPropW(child, kApexChildOrigProcProp)) {
+                WNDPROC prev = (WNDPROC)SetWindowLongPtrW(child, GWLP_WNDPROC, (LONG_PTR)apexcode_child_rwh_proc);
+                if (prev && prev != apexcode_child_rwh_proc) {
+                    SetPropW(child, kApexChildOrigProcProp, (HANDLE)prev);
+                    SetPropW(child, kApexParentHwndProp, (HANDLE)top_hwnd);
+                }
+            }
+        }
+    }
+    return TRUE;
+}
+
+static void subclass_render_children(HWND top_hwnd) {
+    if (!top_hwnd) return;
+    EnumChildWindows(top_hwnd, subclass_rwh_child_enum, (LPARAM)top_hwnd);
+}
+
 static LRESULT CALLBACK apexcode_win_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     WNDPROC orig = (WNDPROC)GetPropW(hwnd, kApexOrigWndProcProp);
     if (!orig) {
@@ -119,26 +187,16 @@ static LRESULT CALLBACK apexcode_win_subclass_proc(HWND hwnd, UINT msg, WPARAM w
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
         return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
     }
+    if (msg == WM_PARENTNOTIFY && LOWORD(wParam) == WM_CREATE) {
+        subclass_render_children(hwnd);
+    }
     if (msg == WM_NCHITTEST) {
+        subclass_render_children(hwnd);
         LRESULT hit = CallWindowProcW(orig, hwnd, msg, wParam, lParam);
         if (hit == HTCLIENT || hit == HTCAPTION) {
-            POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
-            ScreenToClient(hwnd, &pt);
-            RECT rc;
-            if (GetClientRect(hwnd, &rc)) {
-                double scale = (double)get_window_dpi_safe(hwnd) / 96.0;
-                /* Top-right Maximize button in MainShell/SettingsShell (28px wide, left of Close button). */
-                int right_pad = (int)(10.0 * scale);
-                int btn_w = (int)(28.0 * scale);
-                int btn_gap = (int)(2.0 * scale);
-                int max_right = rc.right - right_pad - btn_w - btn_gap;
-                int max_left = max_right - btn_w;
-                int top_y = (int)(4.0 * scale);
-                int bot_y = (int)(40.0 * scale);
-                if (pt.x >= max_left && pt.x <= max_right && pt.y >= top_y && pt.y <= bot_y) {
-                    /* Returning HTMAXBUTTON enables the native Windows 11 Snap Layouts flyout on hover. */
-                    return HTMAXBUTTON;
-                }
+            if (is_point_in_max_button(hwnd, lParam)) {
+                /* Returning HTMAXBUTTON enables the native Windows 11 Snap Layouts flyout on hover. */
+                return HTMAXBUTTON;
             }
         }
         return hit;
@@ -178,6 +236,7 @@ void cefhost_platform_configure_window(void* raw_hwnd) {
             SetPropW(hwnd, kApexOrigWndProcProp, (HANDLE)prev);
         }
     }
+    subclass_render_children(hwnd);
 }
 
 int cefhost_platform_app_is_active(void) {

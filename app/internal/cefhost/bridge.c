@@ -1060,6 +1060,11 @@ static void CEF_CALLBACK apex_ls_on_after_created(
                 w->browser->base.release((cef_base_ref_counted_t*)w->browser);
             }
             w->browser = browser;
+#if defined(_WIN32)
+            if (w->window) {
+                cefhost_platform_configure_window((void*)w->window->get_window_handle(w->window));
+            }
+#endif
         } else {
             browser->base.release((cef_base_ref_counted_t*)browser);
         }
@@ -2941,6 +2946,8 @@ static void CEF_CALLBACK apex_bph_on_context_initialized(cef_browser_process_han
         a->has_pos = g_cfg.main_has_pos;
         ui_open_window(a);
     }
+    /* Mark CEF initialized before OnStarted so GetDisplays/SetWindowBounds/SetAllZoom/OpenWindow succeed. */
+    atomic_store(&g_initialized, 1);
     goCEFOnStarted();
 }
 
