@@ -76,6 +76,18 @@ usage: apex lease <verb> [args] [--json]
   set-priority --level <idle|low|below_normal|normal>   set default child priority class
   pause --pool <p> [--reason msg] | resume --pool <p>   pause or resume new grants on a pool
 
+usage: apex precommit [--owned <prefix/glob>...] [--allow-protected] [--run-checks] [--merge-gate] [--json]
+  validate staged Git index blobs for CR regressions, --owned scope, protected paths, and optional check routing
+
+usage: apex doctor [--strict] [--json]
+  inspect Git loose objects, MIDX/commit-graph, garbage refs, disk headroom, worktree count, leases, and Tier-3 anti-patterns
+
+usage: apex repo maintain [--dry-run|--apply] [--repack] [--json]
+  run quiet-window Git MIDX, commit-graph, and optional repack (refuses if active workers or leases exist)
+
+usage: apex bench [--warmup 1] [--runs 3] [--timeout 120] [--json] -- <cmd...>
+  run warmup-discarded command benchmark with direct child CPU time and wall/CPU wait_ratio
+
 usage: apex config <verb> [args] [--json]
   show                                                  print static config (.apex/config.json or apex.config.json) and resolved paths
   init [--state-dir d] [--workers-dir d] [--skills-dir d] [--project-dir d] [--name n] [--workflow w]
@@ -115,7 +127,8 @@ func run(dir string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
-	if verb == "lease" {
+	switch verb {
+	case "lease":
 		rc, err := leaseCmd(dir, args, stdout, stderr)
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
@@ -123,6 +136,39 @@ func run(dir string, args []string, stdout, stderr io.Writer) int {
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "apex lease: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
+	case "precommit":
+		rc, err := precommitCmd(dir, args, stdout, stderr)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex precommit: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
+	case "doctor":
+		rc, err := doctorCmd(dir, args, stdout)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex doctor: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
+	case "bench":
+		rc, err := benchCmd(dir, args, stdout)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex bench: %v\n", err)
 			return exit.Code(err)
 		}
 		return rc
@@ -168,6 +214,8 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		return envCmd(dir, args, stdout)
 	case "ledger":
 		return ledgerCmd(dir, args, stdout)
+	case "repo":
+		return repoCmd(dir, args, stdout)
 	}
 	fs := flag.NewFlagSet(verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
