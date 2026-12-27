@@ -13,6 +13,18 @@ import {
   type SpacePTTContext,
   type VoiceAudioCaptureLike,
 } from './voice';
+import {
+  VOICE_DRAFT_STORAGE_PREFIX,
+  attachVoiceOwner,
+  cancelVoiceRecording,
+  getPendingVoiceDraft,
+  handleVoiceWindowBlur,
+  resetVoiceSessionForTesting,
+  startManualVoiceRecording,
+  stopVoiceForOwner,
+  stopVoiceRecording,
+  voiceSessionState,
+} from './voiceSession.svelte';
 
 function makeMockCapture(opts: {
   snapshot?: string | null;
@@ -529,5 +541,250 @@ describe('createPTTController', () => {
     resolveFinal({ text: 'stale cancelled transcript' });
     await stopPromise;
     expect(onFinalTranscript).not.toHaveBeenCalled();
+  });
+});
+
+describe('persistent voiceSession manager', () => {
+  function createMemoryStorage(): Storage {
+    const store = new Map<string, string>();
+    return {
+      get length() {
+        return store.size;
+      },
+      clear() {
+        store.clear();
+      },
+      getItem(key: string) {
+        return store.has(key) ? store.get(key)! : null;
+      },
+      key(index: number) {
+        return Array.from(store.keys())[index] ?? null;
+      },
+      removeItem(key: string) {
+        store.delete(key);
+      },
+      setItem(key: string, value: string) {
+        store.set(key, String(value));
+      },
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', createMemoryStorage());
+    resetVoiceSessionForTesting();
+  });
+
+  afterEach(() => {
+    resetVoiceSessionForTesting();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('does NOT stop or cancel an active recording when the owner detaches/unmounts, and keeps manual recording running on window blur', async () => {
+    const cap = makeMockCapture({ snapshot: 'cHJldmlldw==', finalWav: 'ZmluYWw=' });
+    const transcribe = vi.fn<(_: PTTTranscribeRequest) => Promise<PTTTranscribeResponse>>(
+      async (req) => ({ text: req.isPreview ? 'still recording in background' : 'final words' }),
+    );
+    const onFinal1 = vi.fn();
+
+    const detach = attachVoiceOwner('thread-1', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap,
+      previewIntervalMs: 1000,
+      levelPollIntervalMs: 100,
+      transcribe,
+      onFinalTranscript: onFinal1,
+    });
+
+    await startManualVoiceRecording('thread-1');
+    expect(voiceSessionState.snapshot.state).toBe('recording');
+    expect(voiceSessionState.activeOwnerId).toBe('thread-1');
+    expect(voiceSessionState.manualToggled).toBe(true);
+    expect(cap.started).toBe(true);
+
+    // Simulate component unmount (switching tabs or opening Settings) + window blur (Alt+Tab).
+    detach();
+    handleVoiceWindowBlur();
+
+    expect(cap.cancelled).toBe(false);
+    expect(cap.stopped).toBe(false);
+    expect(voiceSessionState.snapshot.state).toBe('recording');
+    expect(voiceSessionState.activeOwnerId).toBe('thread-1');
+
+    // Live preview continues running in the background while unmounted and persists to localStorage.
+    await vi.advanceTimersByTimeAsync(1000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(voiceSessionState.snapshot.previewText).toBe('still recording in background');
+    expect(voiceSessionState.lastSavedPreview).toBe('still recording in background');
+    expect(localStorage.getItem(`${VOICE_DRAFT_STORAGE_PREFIX}thread-1`)).toContain(
+      'still recording in background',
+    );
+
+    // Re-attaching immediately sees live recording state without flushing in-progress preview early.
+    const onFinal2 = vi.fn();
+    const detach2 = attachVoiceOwner('thread-1', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap,
+      transcribe,
+      onFinalTranscript: onFinal2,
+    });
+    expect(onFinal2).not.toHaveBeenCalled();
+    expect(voiceSessionState.snapshot.state).toBe('recording');
+    expect(voiceSessionState.snapshot.previewText).toBe('still recording in background');
+
+    // Explicitly stopping delivers final transcript to the re-attached owner.
+    await stopVoiceRecording('thread-1');
+    expect(onFinal2).toHaveBeenCalledWith('final words', { recovered: false });
+    expect(localStorage.getItem(`${VOICE_DRAFT_STORAGE_PREFIX}thread-1`)).toBeNull();
+    detach2();
+  });
+
+  it('queues finalized transcript while detached and automatically flushes when re-attached', async () => {
+    const cap = makeMockCapture({ finalWav: 'ZmluYWw=' });
+    let resolveFinal!: (res: PTTTranscribeResponse) => void;
+    const transcribe = vi.fn<(_: PTTTranscribeRequest) => Promise<PTTTranscribeResponse>>(
+      () =>
+        new Promise((resolve) => {
+          resolveFinal = resolve;
+        }),
+    );
+    const onFinalInitial = vi.fn();
+
+    const detach = attachVoiceOwner('thread-2', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap,
+      previewIntervalMs: 0,
+      levelPollIntervalMs: 0,
+      transcribe,
+      onFinalTranscript: onFinalInitial,
+    });
+
+    await startManualVoiceRecording('thread-2');
+    const stopPromise = stopVoiceRecording('thread-2');
+    await Promise.resolve();
+    expect(voiceSessionState.snapshot.state).toBe('transcribing');
+
+    // User switches away to another tab while final transcription is in flight.
+    detach();
+
+    // Transcription completes while thread-2 is unmounted.
+    resolveFinal({ text: 'never lose these dictated words' });
+    await stopPromise;
+
+    expect(onFinalInitial).not.toHaveBeenCalled();
+    expect(getPendingVoiceDraft('thread-2')).toBe('never lose these dictated words');
+    expect(localStorage.getItem(`${VOICE_DRAFT_STORAGE_PREFIX}thread-2`)).toContain(
+      'never lose these dictated words',
+    );
+
+    // Returning to thread-2 automatically flushes the queued transcript and clears storage.
+    const onFinalReattached = vi.fn();
+    const detach2 = attachVoiceOwner('thread-2', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap,
+      transcribe,
+      onFinalTranscript: onFinalReattached,
+    });
+
+    expect(onFinalReattached).toHaveBeenCalledTimes(1);
+    expect(onFinalReattached).toHaveBeenCalledWith('never lose these dictated words', {
+      recovered: false,
+    });
+    expect(getPendingVoiceDraft('thread-2')).toBe('');
+    expect(localStorage.getItem(`${VOICE_DRAFT_STORAGE_PREFIX}thread-2`)).toBeNull();
+    detach2();
+  });
+
+  it('preserves last non-empty previewText on unexpected error or empty stop, but discards on explicit Cancel', async () => {
+    const cap1 = makeMockCapture({ snapshot: 'cHJldmlldw==', finalWav: 'ZmluYWw=' });
+    const transcribeFailFinal = vi.fn<(_: PTTTranscribeRequest) => Promise<PTTTranscribeResponse>>(
+      async (req) => {
+        if (req.isPreview) {
+          return { text: 'captured partial preview before failure' };
+        }
+        throw new Error('whisper backend crashed');
+      },
+    );
+
+    const detach1 = attachVoiceOwner('thread-err', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap1,
+      previewIntervalMs: 500,
+      levelPollIntervalMs: 0,
+      transcribe: transcribeFailFinal,
+      onFinalTranscript: vi.fn(),
+    });
+
+    await startManualVoiceRecording('thread-err');
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(voiceSessionState.lastSavedPreview).toBe('captured partial preview before failure');
+
+    // Detach before final transcription fails -> recovered preview must be saved for re-attach.
+    detach1();
+    await stopVoiceRecording('thread-err');
+    expect(voiceSessionState.voiceError).toBe('whisper backend crashed');
+    expect(getPendingVoiceDraft('thread-err')).toBe('captured partial preview before failure');
+
+    const onRecovered = vi.fn();
+    const detachRecovered = attachVoiceOwner('thread-err', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap1,
+      transcribe: transcribeFailFinal,
+      onFinalTranscript: onRecovered,
+    });
+    expect(onRecovered).toHaveBeenCalledWith('captured partial preview before failure', {
+      recovered: true,
+    });
+    detachRecovered();
+
+    // Explicit Cancel discards the preview cleanly.
+    const cap2 = makeMockCapture({ snapshot: 'cHJldmlldw==' });
+    const onCancelOwner = vi.fn();
+    const detach2 = attachVoiceOwner('thread-cancel', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap2,
+      previewIntervalMs: 500,
+      levelPollIntervalMs: 0,
+      transcribe: async () => ({ text: 'discarded on cancel' }),
+      onFinalTranscript: onCancelOwner,
+    });
+
+    await startManualVoiceRecording('thread-cancel');
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(voiceSessionState.lastSavedPreview).toBe('discarded on cancel');
+
+    cancelVoiceRecording('thread-cancel');
+    expect(cap2.cancelled).toBe(true);
+    expect(getPendingVoiceDraft('thread-cancel')).toBe('');
+    expect(onCancelOwner).not.toHaveBeenCalled();
+    detach2();
+
+    // Explicit stopVoiceForOwner stops capture and preserves last preview.
+    const cap3 = makeMockCapture({ snapshot: 'cHJldmlldw==' });
+    const onStopOwner = vi.fn();
+    const detach3 = attachVoiceOwner('thread-close', {
+      getContext: () => ({ voiceEnabled: true }),
+      createCapture: () => cap3,
+      previewIntervalMs: 500,
+      levelPollIntervalMs: 0,
+      transcribe: async () => ({ text: 'saved on thread close' }),
+      onFinalTranscript: onStopOwner,
+    });
+    await startManualVoiceRecording('thread-close');
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.resolve();
+    await Promise.resolve();
+    detach3();
+
+    stopVoiceForOwner('thread-close');
+    expect(cap3.cancelled).toBe(true);
+    expect(voiceSessionState.snapshot.state).toBe('idle');
+    expect(getPendingVoiceDraft('thread-close')).toBe('saved on thread close');
   });
 });

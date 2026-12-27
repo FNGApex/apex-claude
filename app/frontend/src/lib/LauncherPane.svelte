@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import antigravityIcon from '../assets/icons/antigravity.svg';
   import claudeIcon from '../assets/icons/claude.svg';
   import codexIcon from '../assets/icons/codex.svg';
@@ -11,7 +11,19 @@
   import { buildAgySwarmCommand, isSwarmBoardCommand } from './swarm';
   import { copyText, openContextMenu } from './contextMenu';
   import { findSpatialNeighbor, listFocusableElements } from './tuiNav';
-  import { createPTTController, type PTTController, type PTTStateSnapshot } from './voice';
+  import {
+    attachVoiceOwner,
+    cancelVoiceRecording,
+    dismissVoiceError,
+    formatVoiceDuration,
+    handleVoiceKeyDown,
+    handleVoiceKeyUp,
+    handleVoiceWindowBlur,
+    stopVoiceRecording,
+    toggleManualVoiceRecording,
+    voiceSessionState,
+    type VoiceTranscriptDeliveryMeta,
+  } from './voiceSession.svelte';
   import {
     defaultEffortForHarness,
     defaultModelForAccount,
@@ -102,24 +114,24 @@
   let launching = $state(false);
   let launchError = $state<string | null>(null);
 
-  // Push-to-talk local Voice Mode state (100% local whisper.cpp)
-  let pttSnapshot = $state<PTTStateSnapshot>({
-    state: 'idle',
-    level: 0,
-    durationMs: 0,
-    previewText: '',
-    error: null,
-  });
-  let voiceError = $state<string | null>(null);
-  let pttController: PTTController | null = null;
-  let manualMicToggled = $state(false);
+  // Push-to-talk local Voice Mode state (100% local whisper.cpp, persisted at module scope)
+  const VOICE_OWNER_ID = 'launcher';
   let voiceTranscriptEl = $state<HTMLDivElement | null>(null);
-
-  $effect(() => {
-    if (pttSnapshot.state === 'idle') {
-      manualMicToggled = false;
-    }
-  });
+  let isMyVoiceSession = $derived(voiceSessionState.activeOwnerId === VOICE_OWNER_ID);
+  let pttSnapshot = $derived(
+    isMyVoiceSession
+      ? voiceSessionState.snapshot
+      : { state: 'idle' as const, level: 0, durationMs: 0, previewText: '', error: null },
+  );
+  let manualMicToggled = $derived(isMyVoiceSession && voiceSessionState.manualToggled);
+  let voiceError = $derived(
+    voiceSessionState.errorOwnerId === VOICE_OWNER_ID ? voiceSessionState.voiceError : null,
+  );
+  let isOtherVoiceSessionActive = $derived(
+    voiceSessionState.activeOwnerId !== null &&
+      voiceSessionState.activeOwnerId !== VOICE_OWNER_ID &&
+      voiceSessionState.snapshot.state !== 'idle',
+  );
 
   $effect(() => {
     const _text = pttSnapshot.previewText;
@@ -130,7 +142,7 @@
     }
   });
 
-  function insertVoiceTranscript(text: string): void {
+  function insertVoiceTranscript(text: string, meta?: VoiceTranscriptDeliveryMeta): void {
     const clean = text.trim();
     if (!clean) return;
     if (promptText.trim().length === 0) {
@@ -139,97 +151,80 @@
       const sep = /\s$/.test(promptText) ? '' : ' ';
       promptText = `${promptText}${sep}${clean}`;
     }
-    voiceError = null;
+    dismissVoiceError(VOICE_OWNER_ID);
     void tick().then(() => {
       promptEl?.focus();
     });
-    if (voiceStatus?.config.autoSend) {
+    if (voiceStatus?.config.autoSend && !meta?.recovered) {
       void submitLaunch();
     }
   }
 
   $effect(() => {
-    if (!client) return;
-    const ctrl = createPTTController({
-      getHoldDelayMs: () => voiceStatus?.config.holdDelayMs ?? 300,
-      isLivePreviewEnabled: () => voiceStatus?.config.livePreview ?? true,
-      getContext: () => ({
-        voiceEnabled: voiceStatus?.config.enabled ?? true,
-        modalOpen:
-          wsMenuOpen ||
-          (typeof document !== 'undefined' &&
-            Boolean(document.querySelector('[aria-modal="true"]'))),
-        composerElement: promptEl ?? null,
-        composerValue: promptText,
+    const currentClient = client;
+    if (!currentClient) return;
+    return untrack(() =>
+      attachVoiceOwner(VOICE_OWNER_ID, {
+        getHoldDelayMs: () => voiceStatus?.config.holdDelayMs ?? 300,
+        isLivePreviewEnabled: () => voiceStatus?.config.livePreview ?? true,
+        getContext: () => ({
+          voiceEnabled: voiceStatus?.config.enabled ?? true,
+          modalOpen:
+            wsMenuOpen ||
+            (typeof document !== 'undefined' &&
+              Boolean(document.querySelector('[aria-modal="true"]'))),
+          composerElement: promptEl ?? null,
+          composerValue: promptText,
+        }),
+        transcribe: async (req) => {
+          const res = await currentClient.transcribeAudio({
+            audioBase64: req.audioBase64,
+            isPreview: req.isPreview,
+            language: voiceStatus?.config.language || 'en',
+          });
+          return { text: res.text };
+        },
+        onClearEmptySpace: () => {
+          if (promptText.trim() === '') {
+            promptText = '';
+          }
+        },
+        onFinalTranscript: (text, meta) => {
+          insertVoiceTranscript(text, meta);
+        },
       }),
-      transcribe: async (req) => {
-        const res = await client.transcribeAudio({
-          audioBase64: req.audioBase64,
-          isPreview: req.isPreview,
-          language: voiceStatus?.config.language || 'en',
-        });
-        return { text: res.text };
-      },
-      onStateChange: (snap) => {
-        pttSnapshot = snap;
-        if (snap.state === 'recording') {
-          voiceError = null;
-        }
-      },
-      onClearEmptySpace: () => {
-        if (promptText.trim() === '') {
-          promptText = '';
-        }
-      },
-      onFinalTranscript: (text) => {
-        insertVoiceTranscript(text);
-      },
-      onError: (msg) => {
-        voiceError = msg;
-      },
-    });
-    pttController = ctrl;
-    return () => {
-      ctrl.destroy();
-      if (pttController === ctrl) {
-        pttController = null;
-      }
-    };
+    );
   });
 
-  function formatVoiceDuration(ms: number): string {
-    const totalSec = Math.max(0, Math.floor(ms / 1000));
-    const min = Math.floor(totalSec / 60);
-    const sec = totalSec % 60;
-    return `${min}:${String(sec).padStart(2, '0')}`;
-  }
-
   function handleLauncherWindowKeydown(event: KeyboardEvent): void {
-    if (!focused || !pttController) return;
-    if (event.key === 'Escape' && (pttSnapshot.state === 'recording' || pttSnapshot.state === 'holding')) {
+    if (!focused || !client) return;
+    if (
+      event.key === 'Escape' &&
+      isMyVoiceSession &&
+      (pttSnapshot.state === 'recording' ||
+        pttSnapshot.state === 'holding' ||
+        pttSnapshot.state === 'transcribing')
+    ) {
       event.preventDefault();
       event.stopPropagation();
-      pttController.cancel();
+      cancelVoiceRecording(VOICE_OWNER_ID);
       return;
     }
-    pttController.handleKeyDown(event);
+    handleVoiceKeyDown(VOICE_OWNER_ID, event);
   }
 
   function handleLauncherWindowKeyup(event: KeyboardEvent): void {
-    if (!focused || !pttController) return;
-    pttController.handleKeyUp(event);
+    if (!focused || !client) return;
+    handleVoiceKeyUp(VOICE_OWNER_ID, event);
+  }
+
+  function handleLauncherWindowBlur(): void {
+    handleVoiceWindowBlur();
   }
 
   function handleMicToggle(): void {
-    if (!pttController) return;
-    if (pttSnapshot.state === 'recording') {
-      manualMicToggled = false;
-      void pttController.stopAndTranscribe();
-    } else if (pttSnapshot.state === 'idle') {
-      voiceError = null;
-      manualMicToggled = true;
-      void pttController.startManualRecording();
-    }
+    if (!client || isOtherVoiceSessionActive) return;
+    void toggleManualVoiceRecording(VOICE_OWNER_ID);
   }
 
   // Pre-launch Apex skills loaded directly from the selected repository before ACP starts.
@@ -1439,7 +1434,7 @@
   }
 </script>
 
-<svelte:window onkeydown={handleLauncherWindowKeydown} onkeyup={handleLauncherWindowKeyup} />
+<svelte:window onkeydown={handleLauncherWindowKeydown} onkeyup={handleLauncherWindowKeyup} onblur={handleLauncherWindowBlur} />
 
 <div class="launcher" data-slot="launcher-pane" bind:this={launcherEl}>
   <div class="launcher-inner">
@@ -1835,8 +1830,7 @@
                   type="button"
                   class="scope-btn selected"
                   onclick={() => {
-                    manualMicToggled = false;
-                    void pttController?.stopAndTranscribe();
+                    void stopVoiceRecording(VOICE_OWNER_ID);
                   }}
                 >
                   Stop
@@ -1846,8 +1840,7 @@
                 type="button"
                 class="scope-btn"
                 onclick={() => {
-                  manualMicToggled = false;
-                  pttController?.cancel();
+                  cancelVoiceRecording(VOICE_OWNER_ID);
                 }}
               >
                 Cancel
@@ -1878,7 +1871,7 @@
                 type="button"
                 class="scope-btn"
                 onclick={() => {
-                  voiceError = null;
+                  dismissVoiceError(VOICE_OWNER_ID);
                   onOpenVoiceSettings();
                 }}
               >
@@ -1888,7 +1881,7 @@
             <button
               type="button"
               class="ghost-icon-btn"
-              onclick={() => (voiceError = null)}
+              onclick={() => dismissVoiceError(VOICE_OWNER_ID)}
               aria-label="Dismiss voice error"
             >
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1897,6 +1890,27 @@
               </svg>
             </button>
           {/if}
+        </div>
+      {:else if isOtherVoiceSessionActive}
+        <div class="launcher-voice-bar" role="status" aria-live="polite">
+          <div class="launcher-voice-head">
+            <span class="launcher-voice-dot" aria-hidden="true"></span>
+            <span class="launcher-voice-tag">
+              {voiceSessionState.snapshot.state === 'transcribing'
+                ? 'Transcribing in another tab'
+                : `REC ${formatVoiceDuration(voiceSessionState.snapshot.durationMs)} in another tab`}
+            </span>
+            <span class="launcher-voice-hint">Recording continues in background</span>
+            {#if voiceSessionState.snapshot.state === 'recording'}
+              <button
+                type="button"
+                class="scope-btn selected"
+                onclick={() => void stopVoiceRecording()}
+              >
+                Stop
+              </button>
+            {/if}
+          </div>
         </div>
       {/if}
 
@@ -2008,13 +2022,18 @@
               class="launcher-mic-btn"
               class:recording={pttSnapshot.state === 'recording'}
               class:transcribing={pttSnapshot.state === 'transcribing'}
+              disabled={isOtherVoiceSessionActive}
               aria-pressed={pttSnapshot.state === 'recording'}
-              aria-label={pttSnapshot.state === 'recording'
-                ? 'Stop voice recording'
-                : 'Click to toggle dictation (local whisper.cpp)'}
-              title={pttSnapshot.state === 'recording'
-                ? 'Click to stop recording · Esc cancel'
-                : 'Click to toggle dictation · Hold Ctrl+Space for push-to-talk'}
+              aria-label={isOtherVoiceSessionActive
+                ? 'Voice recording active in another tab'
+                : pttSnapshot.state === 'recording'
+                  ? 'Stop voice recording'
+                  : 'Click to toggle dictation (local whisper.cpp)'}
+              title={isOtherVoiceSessionActive
+                ? 'Voice recording is active in another tab'
+                : pttSnapshot.state === 'recording'
+                  ? 'Click to stop recording · Esc cancel'
+                  : 'Click to toggle dictation · Hold Ctrl+Space for push-to-talk'}
               onclick={handleMicToggle}
             >
               {#if pttSnapshot.state === 'recording'}
