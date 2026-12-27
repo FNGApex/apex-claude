@@ -51,6 +51,11 @@ usage: apex worker <verb> [args] [--json]
   remove <id> [--force] [--purge]                       drop worktree and branch; --force drops unmerged work;
                                                         an adopted worker is only untracked unless --purge
   prune                                                 remove every merged worker with nothing unmerged
+  audit [--active-threads-file f] [--active-branch b] [--active-path p] [--no-active-threads-confirmed]
+        [--integration-ref r] [--stale-hours 72] [--full-sizes] [--worktrees-parent d]
+                                                        read-only 6-gate audit of all repo worktrees and orphan dirs
+  reap [--apply] [--remove-empty-orphans] [--fetch] [audit flags...]
+                                                        dry-run (default) or safe 6-gate removal of stale worktrees
 
 usage: apex skill <verb> [args] [--json]
   list [--kind k] [--tag t] [--source s]                every discovered skill, first of a name wins

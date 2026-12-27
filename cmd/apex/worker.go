@@ -27,7 +27,7 @@ type workerView struct {
 // workerCmd validates every flag and argument before touching git or the disk, so usage errors always exit 64.
 func workerCmd(dir string, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("worker needs a verb: spawn, adopt, list, status, merge, remove or prune")
+		return usageErr("worker needs a verb: spawn, adopt, list, status, merge, remove, prune, audit or reap")
 	}
 	sub, args := args[0], args[1:]
 	if sub == "-h" || sub == "--help" {
@@ -36,8 +36,10 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("worker "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "")
-	var base, skill, item, states, message, slug, sparse *string
-	var force, purge *bool
+	var base, skill, item, states, message, slug, sparse, activeThreadsFile *string
+	var force, purge, fullSizes, noActiveThreadsOK, applyReap, removeEmptyOrphans, fetchRefs *bool
+	var staleHours *float64
+	var activeBranches, activePaths, worktreesParents, integrationRefs, protectedBranches stringSliceFlag
 	want := 1
 	switch sub {
 	case "spawn":
@@ -55,6 +57,22 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 		force, purge = fs.Bool("force", false, ""), fs.Bool("purge", false, "")
 	case "prune":
 		want = 0
+	case "audit", "reap":
+		want = 0
+		activeThreadsFile = fs.String("active-threads-file", "", "")
+		fs.Var(&activeBranches, "active-branch", "")
+		fs.Var(&activePaths, "active-path", "")
+		fs.Var(&worktreesParents, "worktrees-parent", "")
+		fs.Var(&integrationRefs, "integration-ref", "")
+		fs.Var(&protectedBranches, "protected-branch", "")
+		staleHours = fs.Float64("stale-hours", 0, "")
+		fullSizes = fs.Bool("full-sizes", false, "")
+		noActiveThreadsOK = fs.Bool("no-active-threads-confirmed", false, "")
+		fetchRefs = fs.Bool("fetch", false, "")
+		if sub == "reap" {
+			applyReap = fs.Bool("apply", false, "")
+			removeEmptyOrphans = fs.Bool("remove-empty-orphans", false, "")
+		}
 	default:
 		return usageErr("unknown worker verb %q", sub)
 	}
@@ -105,6 +123,44 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	root, err := repo.Main(dir)
 	if err != nil {
 		return err
+	}
+	if sub == "audit" || sub == "reap" {
+		opts := worker.AuditOptions{
+			CurrentDir:        dir,
+			WorktreesParents:  []string(worktreesParents),
+			IntegrationRefs:   []string(integrationRefs),
+			ProtectedBranches: []string(protectedBranches),
+			StaleHours:        *staleHours,
+			FullSizes:         *fullSizes,
+			ActiveBranches:    []string(activeBranches),
+			ActivePaths:       []string(activePaths),
+			ActiveThreadsFile: *activeThreadsFile,
+			NoActiveThreadsOK: *noActiveThreadsOK,
+			Fetch:             *fetchRefs,
+		}
+		if sub == "audit" {
+			rep, err := worker.AuditWorktrees(root, opts)
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				return printJSON(stdout, rep)
+			}
+			printAuditReport(stdout, rep)
+			return nil
+		}
+		opts.Apply = *applyReap
+		opts.RemoveEmptyOrphans = *removeEmptyOrphans
+		res, err := worker.ReapWorktrees(root, opts)
+		if *asJSON && res != nil {
+			_ = printJSON(stdout, res)
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		printReapResult(stdout, res)
+		return nil
 	}
 	if !layout.WorkersEnabled(root) {
 		return errors.New("worker tracking is not enabled in this repo")
@@ -294,4 +350,75 @@ func printWorker(w io.Writer, v workerView) {
 			fmt.Fprintf(w, "%s: %s\n", p[0], p[1])
 		}
 	}
+}
+
+func printAuditReport(w io.Writer, rep *worker.AuditReport) {
+	fmt.Fprintf(w, "root: %s\n", rep.Root)
+	fmt.Fprintf(w, "integration_refs: %s | stale_hours: %.1f | elapsed: %.1f ms\n",
+		strings.Join(rep.IntegrationRefs, ", "), rep.StaleHours, rep.ElapsedMS)
+	if rep.Gate1Notice != "" {
+		fmt.Fprintf(w, "notice: %s\n", rep.Gate1Notice)
+	}
+	if rep.ProcessCheckError != "" {
+		fmt.Fprintf(w, "process_check_error: %s\n", rep.ProcessCheckError)
+	}
+	if rep.LeaseCheckError != "" {
+		fmt.Fprintf(w, "lease_check_error: %s\n", rep.LeaseCheckError)
+	}
+	for _, wt := range rep.Worktrees {
+		age := "-"
+		if wt.EffectiveAgeHours != nil {
+			age = fmt.Sprintf("%.1fh", *wt.EffectiveAgeHours)
+		}
+		br := wt.Branch
+		if br == "" {
+			br = "(detached)"
+		}
+		extra := ""
+		if len(wt.FailedGates) > 0 {
+			extra = " [" + strings.Join(wt.FailedGates, ",") + "]"
+		}
+		fmt.Fprintf(w, "%-24s  %-28s  age %-8s  dirty %-3d  ignored %-2d  %s%s\n",
+			wt.Classification, br, age, wt.DirtyFiles, len(wt.NonAllowlistedIgnored), wt.Path, extra)
+		for _, ig := range wt.NonAllowlistedIgnored {
+			if ig.Large {
+				fmt.Fprintf(w, "  ! large ignored (>1 MiB): %s (%.2f MiB)\n", ig.Path, float64(ig.SizeBytes)/(1024*1024))
+			}
+		}
+	}
+	if len(rep.Orphans) > 0 {
+		fmt.Fprintf(w, "orphans (%d total, %d empty):\n", rep.Counts.Orphans, rep.Counts.EmptyOrphans)
+		for _, o := range rep.Orphans {
+			state := "non-empty"
+			if o.Empty {
+				state = "empty"
+			}
+			fmt.Fprintf(w, "  %-10s  %s\n", state, o.Path)
+		}
+	}
+	fmt.Fprintf(w, "summary: %d total, %d ready, %d pending-gate1, %d protected, %d locked, %d active/held, %d orphan(s)\n",
+		rep.Counts.TotalRegistered, rep.Counts.CandidatesReady, rep.Counts.CandidatesPendingGate1,
+		rep.Counts.Protected, rep.Counts.Locked, rep.Counts.ActiveOrHeld, rep.Counts.Orphans)
+}
+
+func printReapResult(w io.Writer, res *worker.ReapResult) {
+	if res.DryRun {
+		fmt.Fprintln(w, "DRY-RUN (pass --apply to remove ready worktrees):")
+		printAuditReport(w, res.Audit)
+		return
+	}
+	for _, p := range res.RemovedWorktrees {
+		fmt.Fprintf(w, "removed worktree %s\n", p)
+	}
+	for _, p := range res.RemovedEmptyOrphans {
+		fmt.Fprintf(w, "removed empty orphan %s\n", p)
+	}
+	for _, p := range res.SkippedWorktrees {
+		fmt.Fprintf(w, "skipped %s\n", p)
+	}
+	for _, e := range res.Errors {
+		fmt.Fprintf(w, "error: %s\n", e)
+	}
+	fmt.Fprintf(w, "%d worktree(s) removed, %d empty orphan(s) removed, %d skipped, %d error(s)\n",
+		len(res.RemovedWorktrees), len(res.RemovedEmptyOrphans), len(res.SkippedWorktrees), len(res.Errors))
 }
