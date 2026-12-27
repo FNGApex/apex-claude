@@ -4,13 +4,24 @@ package store
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
+	"time"
 
 	"apex/internal/exit"
+)
+
+const maxPlaceAttempts = 8
+
+var (
+	transientPlaceErr = isTransientPlaceErr
+	placeRetrySleep   = func() {
+		time.Sleep(time.Duration(25+rand.IntN(25)) * time.Millisecond)
+	}
 )
 
 // Name is the canonical file name of id: zero-padded to three digits.
@@ -64,5 +75,18 @@ func Write(dir, name string, data []byte, place func(oldpath, newpath string) er
 	if err != nil {
 		return err
 	}
-	return place(tmp.Name(), filepath.Join(dir, name))
+	dst := filepath.Join(dir, name)
+	var lastErr error
+	for attempt := range maxPlaceAttempts {
+		err = place(tmp.Name(), dst)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !transientPlaceErr(err) || attempt == maxPlaceAttempts-1 {
+			break
+		}
+		placeRetrySleep()
+	}
+	return lastErr
 }
