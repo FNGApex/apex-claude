@@ -142,8 +142,8 @@ enforce LF line endings on Windows.
 | `worker merge <id> [--message m]` | `--no-ff` merge into `base` (exits `5` on conflict) |
 | `worker remove <id> [--force] [--purge]` | checks both dirty tracked/untracked files AND non-allowlisted git-ignored artifacts before removal |
 | `worker prune` | removes clean `merged` workers and prunes stale worktree refs |
-| `worker audit [--active-threads-file f] [--active-branch b] [--active-path p] [--age 72h] [--full-sizes] [--json]` | fail-closed 6-gate audit across all git worktrees + empty orphan dirs (works even without `.apex/workers/`) |
-| `worker reap [--apply] [--active-threads-file f] [--active-branch b] [--active-path p] [--age 72h] [--json]` | dry-run by default; `--apply` safely removes only worktrees passing all 6 gates (never `--force`/`rm -rf`, preserves branches) + verified-empty orphan dirs |
+| `worker audit [--active-threads-file f] [--active-branch b] [--active-path p] [--stale-hours 72] [--full-sizes] [--json]` | fail-closed 6-gate audit across all git worktrees + empty orphan dirs (works even without `.apex/workers/`) |
+| `worker reap [--apply] [--remove-empty-orphans] [--fetch] [--active-threads-file f] [--active-branch b] [--active-path p] [--stale-hours 72] [--json]` | dry-run by default; `--apply` safely removes only worktrees passing all 6 gates (never `--force`/`rm -rf`, preserves branches) + verified-empty orphan dirs |
 
 ### Hardware Resource Leases (`apex lease`)
 
@@ -153,18 +153,18 @@ fail-closed state locking, and optional dual-drive scratch environment injection
 
 | Verb | Does |
 |---|---|
-| `lease run --pool <p> --owner <o> [--ttl s] [--max-runtime s] [--enforce-runtime] [--priority idle\|below_normal\|normal] [--wait-timeout s] -- <cmd...>` | runs a heavy GPU/build/editor/server command under a named pool lease |
+| `lease run --pool <p> --owner <o> [--ttl s] [--wait s] [--max-runtime s] [--enforce-max-runtime] [--priority idle\|low\|below_normal\|normal] -- <cmd...>` | runs a heavy GPU/build/editor/server command under a named pool lease |
 | `lease status [--json]` | lists active leases, FIFO waiters, pool limits, and pause state |
 | `lease reap [--json]` | cleans dead holder/waiter PIDs (using `pid_start_time` anti-PID-reuse checks) and stale temp files |
-| `lease set-limit --pool <p> --max <n> [--min-free-ram-gb g] [--min-free-vram-mb m]` | dynamically adjusts runtime pool limits in `lease-overrides.json` |
-| `lease pause [--pool <p>]` / `lease resume [--pool <p>]` | pauses or resumes new lease grants without killing running jobs |
-| `lease set-priority --pool <p> --priority <idle\|below_normal\|normal>` | overrides default process priority for new leased jobs |
+| `lease set-limit --pool <p> --max <n> [--min-free-vram mb]` | dynamically adjusts runtime pool limits in `lease-overrides.json` |
+| `lease pause --pool <p> [--reason msg]` / `lease resume --pool <p>` | pauses or resumes new lease grants without killing running jobs |
+| `lease set-priority --level <idle\|low\|below_normal\|normal>` | overrides default process priority for new leased jobs |
 
 ### Precommit, Doctor, Maintenance & Benchmarks
 
 | Verb | Does |
 |---|---|
-| `precommit [--owned <prefix\|glob>...] [--base <ref>] [--json]` | reads staged blobs directly from the Git index (unborn-HEAD safe): blocks introduced CR bytes, enforces `--owned` scope + protected paths, and computes path-scoped check routing |
+| `precommit [--owned <prefix\|glob>...] [--allow-protected] [--run-checks] [--merge-gate] [--json]` | reads staged blobs directly from the Git index (unborn-HEAD safe): blocks introduced CR bytes, enforces `--owned` scope + protected paths, and computes path-scoped check routing |
 | `doctor [--json]` | checks loose objects, `gc.auto`, pack count, MIDX, commit-graph, `0 B` garbage refs (capturing git stderr), disk headroom, worktree sprawl, active leases, and Tier-3 anti-patterns (Windows `core.fsmonitor=true`, auto-GC, partial clone, WindowsApps Python stub) |
 | `repo maintain [--dry-run\|--apply] [--json]` | quiet-window `multi-pack-index write --verify`, `commit-graph write --reachable`, and conditional repack; refuses if active workers or active leases exist |
 | `bench [--warmup 1] [--runs 3] [--json] -- <cmd...>` | discards cold warmup run(s), measures child `user+kernel` CPU vs wall time, and flags Defender/I/O contention (`wait_ratio > 2.0x`) |
@@ -188,7 +188,7 @@ fail-closed state locking, and optional dual-drive scratch environment injection
 | 4 | corrupt state (ledger, config, manifest, or skill frontmatter) |
 | 5 | merge conflict (`apex worker merge`) |
 | 64 | usage |
-| 124 | runtime limit exceeded (`apex lease run --enforce-runtime`) |
+| 124 | runtime limit exceeded (`apex lease run --enforce-max-runtime`) |
 
 ## Skills
 
