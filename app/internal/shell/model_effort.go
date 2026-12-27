@@ -7,9 +7,9 @@ import (
 )
 
 // ValidEffortLevels lists canonical normalized reasoning/thinking effort levels.
-var ValidEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+var ValidEffortLevels = []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 
-// NormalizeEffort returns a canonical lowercase effort level ("low", "medium", "high", "xhigh", "max"),
+// NormalizeEffort returns a canonical lowercase effort level ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
 // or "" for default/unrecognized values.
 func NormalizeEffort(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -23,6 +23,10 @@ func NormalizeEffort(raw string) string {
 		return "xhigh"
 	case "max":
 		return "max"
+	case "ultra":
+		return "ultra"
+	case "persistent":
+		return "persistent"
 	default:
 		return ""
 	}
@@ -38,15 +42,17 @@ func SplitModelAndEffort(rawModel, rawEffort string) (model string, effort strin
 		return "", effort
 	}
 
-	// 1. Parenthesized suffix: "Model Name (Medium)"
-	if open := strings.LastIndex(model, "("); open > 0 && strings.HasSuffix(model, ")") {
-		inner := strings.TrimSpace(model[open+1 : len(model)-1])
-		if parsed := NormalizeEffort(inner); parsed != "" {
-			model = strings.TrimSpace(model[:open])
-			if effort == "" {
-				effort = parsed
+	// 1. Parenthesized or bracketed suffix: "Model Name (Medium)" or "gpt-6.3-astra[medium]"
+	for _, pair := range [][2]string{{"(", ")"}, {"[", "]"}} {
+		if open := strings.LastIndex(model, pair[0]); open > 0 && strings.HasSuffix(model, pair[1]) {
+			inner := strings.TrimSpace(model[open+1 : len(model)-1])
+			if parsed := NormalizeEffort(inner); parsed != "" {
+				model = strings.TrimSpace(model[:open])
+				if effort == "" {
+					effort = parsed
+				}
+				return model, effort
 			}
-			return model, effort
 		}
 	}
 

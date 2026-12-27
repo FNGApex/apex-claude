@@ -80,11 +80,13 @@ func accountCatalogKey(harnessID, accountID string) string {
 }
 
 var effortRank = map[string]int{
-	"low":    1,
-	"medium": 2,
-	"high":   3,
-	"xhigh":  4,
-	"max":    5,
+	"low":        1,
+	"medium":     2,
+	"high":       3,
+	"xhigh":      4,
+	"max":        5,
+	"ultra":      6,
+	"persistent": 7,
 }
 
 func sortEfforts(efforts []string) []string {
@@ -303,11 +305,18 @@ func buildAccountCatalog(spec harnessSpec, accountID, accountLabel string, saved
 		Models:       []RegisteredModel{},
 	}
 	if hasSaved {
-		cat.CurrentModelID = saved.CurrentModelID
+		if cur := strings.TrimSpace(saved.CurrentModelID); cur != "" {
+			if baseCur, _ := stripEffortLabel(cur); baseCur != "" && !isEffortOnly(baseCur) {
+				cat.CurrentModelID = baseCur
+			} else {
+				cat.CurrentModelID = cur
+			}
+		}
 		cat.LastProbedAt = saved.LastProbedAt
 		cat.ProbeError = saved.ProbeError
 		cat.DriftDetected = saved.DriftDetected
 		cat.DriftSummary = saved.DriftSummary
+		idxByKey := map[string]int{}
 		for _, rm := range saved.Models {
 			if rm.Source != ModelSourceACP && rm.Source != ModelSourceCustom {
 				continue
@@ -315,7 +324,35 @@ func buildAccountCatalog(spec harnessSpec, accountID, accountLabel string, saved
 			if isEffortOnly(rm.ID) {
 				continue
 			}
-			rm.Efforts = sortEfforts(rm.Efforts)
+			baseID, idEff := stripEffortLabel(rm.ID)
+			if baseID == "" || isEffortOnly(baseID) {
+				continue
+			}
+			baseName, nameEff := stripEffortLabel(rm.Name)
+			if baseName == "" || isEffortOnly(baseName) {
+				baseName = baseID
+			}
+			mergedEfforts := append([]string(nil), rm.Efforts...)
+			if idEff != "" {
+				mergedEfforts = append(mergedEfforts, idEff)
+			}
+			if nameEff != "" {
+				mergedEfforts = append(mergedEfforts, nameEff)
+			}
+			key := strings.ToLower(baseID)
+			if existingIdx, ok := idxByKey[key]; ok {
+				ex := &cat.Models[existingIdx]
+				ex.Efforts = sortEfforts(append(ex.Efforts, mergedEfforts...))
+				ex.Enabled = ex.Enabled || rm.Enabled
+				if ex.Name == ex.ID && baseName != baseID {
+					ex.Name = baseName
+				}
+				continue
+			}
+			rm.ID = baseID
+			rm.Name = baseName
+			rm.Efforts = sortEfforts(mergedEfforts)
+			idxByKey[key] = len(cat.Models)
 			cat.Models = append(cat.Models, rm)
 		}
 	}

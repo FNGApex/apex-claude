@@ -34,21 +34,10 @@ export const PROJECT_WORKFLOW_OPTIONS: ReadonlyArray<{
   label: string;
   detail: string;
 }> = [
-  { value: '', label: 'Unspecified', detail: 'Let /apex-init decide' },
   {
-    value: 'mono-harness',
-    label: 'Mono-Harness',
-    detail: 'Single harness orchestrator + native subagents',
-  },
-  {
-    value: 'multi-harness',
-    label: 'Multi-Harness',
-    detail: 'Orchestrator spawning cross-harness workers',
-  },
-  {
-    value: 'multi-agent',
-    label: 'Multi-Agent',
-    detail: 'Named peer Collaboration Agents with ledgers',
+    value: 'apexcode',
+    label: 'ApexCode Orchestrator',
+    detail: 'Single Orchestrator fanning out to multi-ACP subagents, workers, and peer threads',
   },
 ];
 

@@ -1472,6 +1472,8 @@ export function normalizeTiersDoc(raw: unknown): TiersDoc {
 function isProjectWorkflowMode(value: unknown): value is ProjectWorkflowMode {
   return (
     value === '' ||
+    value === 'apexcode' ||
+    value === 't3' ||
     value === 'mono-harness' ||
     value === 'multi-harness' ||
     value === 'multi-agent'

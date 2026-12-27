@@ -40,7 +40,6 @@
     normalizeEnvForPayload,
     parseTagsInput,
     PROJECT_ENV_OPTIONS,
-    PROJECT_WORKFLOW_OPTIONS,
     slugifyProjectName,
     suggestOffloadPath,
     validateEnvironmentConfigInput,
@@ -152,7 +151,7 @@
 
   let description = $state('');
   let tagsText = $state('');
-  let workflow = $state<ProjectWorkflowMode>('');
+  let workflow = $state<ProjectWorkflowMode>('apexcode');
   let defaultHarness = $state('');
   let defaultModel = $state('');
   let defaultEffort = $state('');
@@ -783,7 +782,7 @@
     writeConfig = true;
     description = '';
     tagsText = '';
-    workflow = '';
+    workflow = 'apexcode';
     defaultHarness = '';
     defaultModel = '';
     defaultEffort = '';
@@ -882,7 +881,7 @@
     projectName = cfg?.project?.name ?? workspace?.name ?? '';
     description = cfg?.project?.description ?? '';
     tagsText = (cfg?.project?.tags ?? []).join(', ');
-    workflow = cfg?.project?.workflow ?? '';
+    workflow = cfg?.project?.workflow || 'apexcode';
     offloadStateDir = cfg?.directories?.stateDir ?? '';
     offloadWorkersDir = cfg?.directories?.workersDir ?? '';
     skillsDir = cfg?.directories?.skillsDir ?? '';
@@ -2509,7 +2508,9 @@
                           {inspection.hasApex ? `apex (${inspection.layout || 'apex'})` : 'No apex yet'}
                         </span>
                         {#if inspection.offloaded}
-                          <span class="pill pill-warn">Offloaded</span>
+                          <span class="pill pill-ok">Global Store</span>
+                        {:else if inspection.hasApex}
+                          <span class="pill">Stored in repo</span>
                         {/if}
                         {#if inspection.alreadyRegisteredId}
                           <span class="pill">Already in workspaces</span>
@@ -2832,30 +2833,7 @@
           {:else}
             <section class="section">
               <div class="section-header">
-                <h3 class="section-title">Workflow, Defaults &amp; Target Environment</h3>
-              </div>
-
-              <div class="field-group">
-                <span class="field-label">Apex Workflow Mode</span>
-                <div class="choice-grid" role="radiogroup" aria-label="Apex workflow mode">
-                  {#each PROJECT_WORKFLOW_OPTIONS as opt (opt.value)}
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={workflow === opt.value}
-                      data-state={workflow === opt.value ? 'active' : 'inactive'}
-                      class="choice-card"
-                      class:selected={workflow === opt.value}
-                      onclick={() => (workflow = opt.value)}
-                    >
-                      <span class="choice-top">
-                        <span class="choice-title">{opt.label}</span>
-                        <span class="choice-radio" class:active={workflow === opt.value} aria-hidden="true"></span>
-                      </span>
-                      <span class="choice-sub">{opt.detail}</span>
-                    </button>
-                  {/each}
-                </div>
+                <h3 class="section-title">Defaults &amp; Target Environment</h3>
               </div>
 
               <div class="grid-3">
@@ -2980,7 +2958,9 @@
                     <span class="pill">Not created yet</span>
                   {/if}
                   {#if configSnapshot?.offloaded}
-                    <span class="pill pill-warn">Offloaded</span>
+                    <span class="pill pill-ok">Global Store</span>
+                  {:else if configSnapshot?.exists}
+                    <span class="pill">Stored in repo</span>
                   {/if}
                 </div>
               </div>
@@ -3037,25 +3017,6 @@
                   placeholder="Optional project description…"
                   disabled={busy}
                 />
-              </div>
-
-              <div class="field-group">
-                <span class="field-label">Workflow Mode</span>
-                <div class="seg-group" role="radiogroup" aria-label="Workflow mode">
-                  {#each PROJECT_WORKFLOW_OPTIONS as opt (opt.value)}
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={workflow === opt.value}
-                      data-state={workflow === opt.value ? 'active' : 'inactive'}
-                      class="seg-btn"
-                      class:selected={workflow === opt.value}
-                      onclick={() => (workflow = opt.value)}
-                    >
-                      {opt.label}
-                    </button>
-                  {/each}
-                </div>
               </div>
 
               <div class="grid-3">
@@ -3547,8 +3508,8 @@
               <div class="section-head-row">
                 <h3 class="section-title">Offload / Move Apex State</h3>
                 {#if configSnapshot}
-                  <span class="pill" class:pill-warn={configSnapshot.offloaded} class:pill-ok={!configSnapshot.offloaded}>
-                    {configSnapshot.offloaded ? 'Offloaded' : 'Local (.apex)'}
+                  <span class="pill" class:pill-ok={configSnapshot.offloaded}>
+                    {configSnapshot.offloaded ? 'Encapsulated in Global Store' : 'Stored in repo (.apex)'}
                   </span>
                 {/if}
               </div>

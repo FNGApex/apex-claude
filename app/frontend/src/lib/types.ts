@@ -72,7 +72,7 @@ export interface Workspace {
 
 // --- Static Per-Repo Config, Guided Onboarding & Offloading (Item 112) ---
 
-export type ProjectWorkflowMode = '' | 'mono-harness' | 'multi-harness' | 'multi-agent';
+export type ProjectWorkflowMode = '' | 'apexcode' | 't3' | 'mono-harness' | 'multi-harness' | 'multi-agent';
 export type ProjectEnvTarget = '' | 'local' | 'wsl' | 'tart' | 'vm' | 'remote';
 export type HostKeyPolicy = '' | 'accept-new' | 'strict' | 'pinned';
 export type SandboxMode = '' | 'off' | 'workspace' | 'strict';

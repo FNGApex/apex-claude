@@ -6,7 +6,7 @@ import type {
   RegisteredModel,
 } from './types';
 
-export type EffortLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type EffortLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -19,6 +19,8 @@ const EFFORT_LABELS: Record<Exclude<EffortLevel, ''>, string> = {
   high: 'High',
   xhigh: 'XHigh',
   max: 'Max',
+  ultra: 'Ultra',
+  persistent: 'Persistent',
 };
 
 export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[]> = {
@@ -41,6 +43,9 @@ export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[
     { value: 'medium', label: 'Medium' },
     { value: 'high', label: 'High' },
     { value: 'xhigh', label: 'XHigh' },
+    { value: 'max', label: 'Max' },
+    { value: 'ultra', label: 'Ultra' },
+    { value: 'persistent', label: 'Persistent' },
   ],
 };
 
@@ -274,6 +279,10 @@ export function normalizeEffort(raw: string): EffortLevel {
       return 'xhigh';
     case 'max':
       return 'max';
+    case 'ultra':
+      return 'ultra';
+    case 'persistent':
+      return 'persistent';
     default:
       return '';
   }
@@ -290,6 +299,14 @@ export function splitModelAndEffort(
   let model = rawModel.trim();
   let effort = normalizeEffort(rawEffort);
   if (!model) return { model: '', effort };
+
+  const bracket = /^(.*?)\s*\[([^\[\]]+)\]\s*$/.exec(model);
+  if (bracket) {
+    const parsed = normalizeEffort(bracket[2]);
+    if (parsed) {
+      return { model: bracket[1].trim(), effort: effort || parsed };
+    }
+  }
 
   const paren = /^(.*?)\s*\(([^()]+)\)\s*$/.exec(model);
   if (paren) {
