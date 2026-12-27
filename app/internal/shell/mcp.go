@@ -14,6 +14,7 @@ import (
 
 	"apex/app/internal/acp"
 	"apex/app/internal/mcpbroker"
+	"apex/internal/config"
 	"apex/internal/layout"
 	"apex/internal/repo"
 	"apex/internal/worker"
@@ -162,6 +163,9 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 	if strings.TrimSpace(args.Body) == "" {
 		return mcpbroker.SendMessageResult{}, errors.New("send_message requires non-empty 'body'")
 	}
+	if args.Delivery != "" && args.Delivery != "queue" && args.Delivery != "steer" {
+		return mcpbroker.SendMessageResult{}, fmt.Errorf("send_message delivery must be \"queue\" or \"steer\", got %q", args.Delivery)
+	}
 
 	target, err := m.resolveTargetThread(to)
 	if err != nil {
@@ -170,14 +174,8 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 	if target.id == caller.id {
 		return mcpbroker.SendMessageResult{}, fmt.Errorf("cannot send_message to self (%s)", caller.id)
 	}
-	if isolated, _, callerWS, callerSbx := m.threadIsolationContext(caller); isolated {
-		targetInfo := target.info()
-		if callerWS == "" || strings.TrimSpace(targetInfo.WorkspaceID) != callerWS {
-			return mcpbroker.SendMessageResult{}, errors.New("send_message cannot target a thread in another workspace from a sandboxed or non-local thread")
-		}
-		if callerSbx != "" && strings.TrimSpace(targetInfo.SandboxMode) == "" {
-			return mcpbroker.SendMessageResult{}, errors.New("send_message cannot target an unsandboxed thread from a sandboxed thread")
-		}
+	if err := m.checkPeerTarget(caller, target); err != nil {
+		return mcpbroker.SendMessageResult{}, fmt.Errorf("send_message %w", err)
 	}
 
 	callerLabel := caller.displayLabel()
@@ -194,7 +192,11 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 		A2ABody:         args.Body,
 	}
 
-	delivery, depth, err := target.deliverIncoming(ev, queuedTurn{prompt: prompt, autoReport: false})
+	deliver := target.deliverIncoming
+	if args.Delivery == "steer" {
+		deliver = target.deliverSteer
+	}
+	delivery, depth, err := deliver(ev, queuedTurn{prompt: prompt, autoReport: false})
 	if err != nil {
 		return mcpbroker.SendMessageResult{}, err
 	}
@@ -208,6 +210,22 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 		ToTitle:      targetLabel,
 		QueueDepth:   depth,
 	}, nil
+}
+
+// checkPeerTarget keeps a sandboxed or non-local caller inside its own workspace and sandbox.
+func (m *SessionManager) checkPeerTarget(caller, target *thread) error {
+	isolated, _, callerWS, callerSbx := m.threadIsolationContext(caller)
+	if !isolated {
+		return nil
+	}
+	targetInfo := target.info()
+	if callerWS == "" || strings.TrimSpace(targetInfo.WorkspaceID) != callerWS {
+		return errors.New("cannot target a thread in another workspace from a sandboxed or non-local thread")
+	}
+	if callerSbx != "" && strings.TrimSpace(targetInfo.SandboxMode) == "" {
+		return errors.New("cannot target an unsandboxed thread from a sandboxed thread")
+	}
+	return nil
 }
 
 func (m *SessionManager) resolveTargetThread(to string) (*thread, error) {
@@ -689,6 +707,11 @@ func (m *SessionManager) resolveSessionCwd(workspaceID, callerCwd, reqCwd string
 
 // DelegateWorker implements mcpbroker.Backend.
 func (m *SessionManager) DelegateWorker(ctx context.Context, callerThreadID string, args mcpbroker.DelegateWorkerArgs) (mcpbroker.DelegateWorkerResult, error) {
+	return m.delegateWorker(ctx, callerThreadID, args, "", "")
+}
+
+// delegateWorker is DelegateWorker plus the child's model and effort, which only delegate_task exposes.
+func (m *SessionManager) delegateWorker(ctx context.Context, callerThreadID string, args mcpbroker.DelegateWorkerArgs, model, effort string) (mcpbroker.DelegateWorkerResult, error) {
 	caller, err := m.get(callerThreadID)
 	if err != nil {
 		return mcpbroker.DelegateWorkerResult{}, err
@@ -767,7 +790,7 @@ func (m *SessionManager) DelegateWorker(ctx context.Context, callerThreadID stri
 			"worker tracking is not enabled in %s (no %s)", root, layout.Workers(root))
 	}
 
-	mf, worktreePath, err := m.spawnWorkerWorktree(root, slug, strings.TrimSpace(args.Base), skillList, args.Item)
+	mf, worktreePath, err := m.spawnWorkerWorktree(root, slug, strings.TrimSpace(args.Base), args.SparseProfile, skillList, args.Item)
 	if err != nil {
 		return mcpbroker.DelegateWorkerResult{}, err
 	}
@@ -802,6 +825,7 @@ func (m *SessionManager) DelegateWorker(ctx context.Context, callerThreadID stri
 	child.workerRepoPath = root
 	child.workerSlug = mf.Slug
 	child.role = RoleWorker
+	child.setModelAndEffort(model, effort)
 	m.threads[child.id] = child
 	m.order = append(m.order, child)
 	m.starts.Add(1)
@@ -1139,25 +1163,45 @@ func (m *SessionManager) repoMutex(root string) *sync.Mutex {
 	return mu
 }
 
-func (m *SessionManager) spawnWorkerWorktree(root, slug, base string, skills []string, item string) (worker.Manifest, string, error) {
+func (m *SessionManager) spawnWorkerWorktree(root, slug, base, sparseProfile string, skills []string, item string) (worker.Manifest, string, error) {
+	m.regMu.RLock()
+	apexSvc := m.apex
+	m.regMu.RUnlock()
+	// ApexService owns the repo lock, checkout semaphore, sparse profile lookup, watcher refresh and event.
+	if apexSvc != nil {
+		info, err := apexSvc.SpawnWorker(SpawnWorkerRequest{
+			RepoPath: root, Slug: slug, Base: base, Skills: skills, Item: item, SparseProfile: sparseProfile,
+		})
+		if err != nil {
+			return worker.Manifest{}, "", err
+		}
+		mf := worker.Manifest{ID: info.ID, Slug: info.Slug, Branch: info.Branch, Base: info.Base}
+		return mf, worker.New(root).Worktree(info.ID), nil
+	}
+
+	profile := strings.TrimSpace(sparseProfile)
+	var patterns []string
+	if profile != "" {
+		cfg, _, err := config.Load(root)
+		if err != nil {
+			return worker.Manifest{}, "", coded(err)
+		}
+		if cfg != nil && cfg.Worktrees != nil {
+			patterns = cfg.Worktrees.SparseProfiles[profile]
+		}
+		if len(patterns) == 0 {
+			return worker.Manifest{}, "", apexErr(CodeNotFound, "sparse profile %q is not defined in .apex/config.json worktrees.sparseProfiles", profile)
+		}
+	}
 	mu := m.repoMutex(root)
 	mu.Lock()
 	wm := worker.New(root)
-	mf, err := wm.Spawn(root, slug, base, skills, item)
+	mf, err := wm.SpawnSparse(root, slug, base, profile, patterns, skills, item)
 	mu.Unlock()
 	if err != nil {
 		return worker.Manifest{}, "", coded(err)
 	}
-
-	m.regMu.RLock()
-	apexSvc := m.apex
-	m.regMu.RUnlock()
-	if apexSvc != nil {
-		apexSvc.watch.refresh(root)
-		apexSvc.emit(root, ScopeWorkers)
-	} else {
-		m.emitter.Emit(EventApexChanged, ApexChangedEvent{RepoPath: root, Scope: ScopeWorkers})
-	}
+	m.emitter.Emit(EventApexChanged, ApexChangedEvent{RepoPath: root, Scope: ScopeWorkers})
 	return mf, wm.Worktree(mf.ID), nil
 }
 

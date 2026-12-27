@@ -527,3 +527,113 @@ func TestSteerNudgeAppendedToToolCallResult(t *testing.T) {
 		t.Fatalf("unexpected steer nudge block: %q", nudgeText)
 	}
 }
+
+type parityBackend struct{ *stubBackend }
+
+func (p parityBackend) DelegateTask(_ context.Context, c string, a mcpbroker.DelegateTaskArgs) (mcpbroker.DelegateTaskResult, error) {
+	return mcpbroker.DelegateTaskResult{TaskID: c + "/" + a.Task + "/" + a.SparseProfile}, p.errToRet
+}
+
+func (p parityBackend) TaskStatus(_ context.Context, c string, a mcpbroker.TaskStatusArgs) (mcpbroker.TaskStatusResult, error) {
+	return mcpbroker.TaskStatusResult{TaskID: c + "/" + a.TaskID}, p.errToRet
+}
+
+func (p parityBackend) TaskCancel(_ context.Context, c string, a mcpbroker.TaskCancelArgs) (mcpbroker.TaskCancelResult, error) {
+	return mcpbroker.TaskCancelResult{TaskID: c + "/" + a.TaskID}, p.errToRet
+}
+
+func (p parityBackend) SettleThread(_ context.Context, c string, a mcpbroker.SettleThreadArgs) (mcpbroker.SettleThreadResult, error) {
+	return mcpbroker.SettleThreadResult{ThreadID: c + "/" + a.ThreadID}, p.errToRet
+}
+
+func (p parityBackend) HandoffThread(_ context.Context, c string, a mcpbroker.HandoffThreadArgs) (mcpbroker.HandoffThreadResult, error) {
+	return mcpbroker.HandoffThreadResult{SourceThreadID: c + "/" + a.TargetEnv}, p.errToRet
+}
+
+func (p parityBackend) LinkPullRequest(_ context.Context, c string, a mcpbroker.LinkPRArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.URL}, p.errToRet
+}
+
+func (p parityBackend) WatchPullRequest(_ context.Context, c string, a mcpbroker.WatchPRArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.URL}, p.errToRet
+}
+
+func (p parityBackend) CILogs(_ context.Context, c string, a mcpbroker.CILogsArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.RunID}, p.errToRet
+}
+
+func (p parityBackend) CIRerun(_ context.Context, c string, a mcpbroker.CIRerunArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.RunID}, p.errToRet
+}
+
+func (p parityBackend) ScheduleTask(_ context.Context, c string, a mcpbroker.ScheduleTaskArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.Action}, p.errToRet
+}
+
+func (p parityBackend) HTMLPreview(_ context.Context, c string, a mcpbroker.HTMLPreviewArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.HTML}, p.errToRet
+}
+
+func (p parityBackend) HTMLRender(_ context.Context, c string, a mcpbroker.HTMLRenderArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.PreviewID}, p.errToRet
+}
+
+func (p parityBackend) RequestSecret(_ context.Context, c string, a mcpbroker.RequestSecretArgs) (any, error) {
+	return map[string]any{"got": c + "/" + a.Label}, p.errToRet
+}
+
+func TestOptionalParityToolDiscoveryAndDispatch(t *testing.T) {
+	rpc := func(t *testing.T, backend mcpbroker.Backend, body string) string {
+		t.Helper()
+		b, err := mcpbroker.Start(backend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		tok, err := b.IssueToken("t1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, raw, _ := doReq(t, http.MethodPost, b.URL(), "Bearer "+tok, "", "", []byte(body))
+		if code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s", code, raw)
+		}
+		return string(raw)
+	}
+	call := func(name, args string) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":` + args + `}}`
+	}
+	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	full := parityBackend{&stubBackend{}}
+	baseList, fullList := rpc(t, &stubBackend{}, list), rpc(t, full, list)
+
+	for _, tc := range []struct{ name, args, want string }{
+		{"delegate_task", `{"task":"x","sparseProfile":"p"}`, `"taskId":"t1/x/p"`},
+		{"task_status", `{"taskId":"t2"}`, `"taskId":"t1/t2"`},
+		{"task_cancel", `{"taskId":"t2","reason":"r"}`, `"taskId":"t1/t2"`},
+		{"settle_thread", `{"threadId":"t2","archive":false}`, `"threadId":"t1/t2"`},
+		{"handoff_thread", `{"targetEnv":"wsl"}`, `"sourceThreadId":"t1/wsl"`},
+		{"link_pull_request", `{"url":"u"}`, `"got":"t1/u"`},
+		{"watch_pull_request", `{"url":"u","watch":false}`, `"got":"t1/u"`},
+		{"ci_logs", `{"runId":"7","maxBytes":10}`, `"got":"t1/7"`},
+		{"ci_rerun", `{"runId":"7","failedOnly":true}`, `"got":"t1/7"`},
+		{"schedule_task", `{"action":"list"}`, `"got":"t1/list"`},
+		{"html_preview", `{"html":"h"}`, `"got":"t1/h"`},
+		{"html_render", `{"previewId":"p1"}`, `"got":"t1/p1"`},
+		{"request_secret", `{"label":"l","delivery":"env"}`, `"got":"t1/l"`},
+	} {
+		quoted := `"name":"` + tc.name + `"`
+		if strings.Contains(baseList, quoted) || !strings.Contains(fullList, quoted) {
+			t.Fatalf("%s: listed wrongly\nbase=%s\nfull=%s", tc.name, baseList, fullList)
+		}
+		if got := rpc(t, full, call(tc.name, tc.args)); !strings.Contains(got, tc.want) {
+			t.Fatalf("%s -> %s, want %s", tc.name, got, tc.want)
+		}
+		if got := rpc(t, &stubBackend{}, call(tc.name, tc.args)); !strings.Contains(got, "unknown tool") {
+			t.Fatalf("%s on base backend -> %s", tc.name, got)
+		}
+		if got := rpc(t, full, call(tc.name, `{"bogus":1}`)); !strings.Contains(got, "-32602") {
+			t.Fatalf("%s unknown field -> %s", tc.name, got)
+		}
+	}
+}
