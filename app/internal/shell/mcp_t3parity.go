@@ -418,10 +418,11 @@ func (m *SessionManager) resolveHandoffTarget(sourceWS, targetEnv string) (works
 	return "", "", fmt.Errorf("handoff_thread: targetEnv %q matches several workspaces: %s; pass a workspace id", q, strings.Join(ids, ", "))
 }
 
-// deliverSteer is deliverIncoming for a busy thread's active turn: the message goes to the head of the prompt queue
-// as a steer, so it reaches the agent with its next apexcode tool result, or runs right after the turn. In any other
-// state it is deliverIncoming.
-// shortcut: a harness's native mid-turn steering is not used; add it if the nudge arrives too late.
+// deliverSteer is the default soft non-interrupting steer delivery for send_message when targeting a busy thread:
+// the message is prioritized at the front of the prompt queue without cancelling the active turn or blocking the
+// sender, so it reaches the agent on its next apexcode tool result (via drainSteerNudge) or runs immediately when the
+// active turn yields, and emits EvA2AMessage immediately. In any non-busy state (idle, starting, etc.) it falls back
+// to deliverIncoming.
 func (t *thread) deliverSteer(ev SessionEvent, qt queuedTurn) (string, int, error) {
 	var depth int
 	t.update(func() []SessionEvent {

@@ -173,6 +173,7 @@ import type {
   WorkspaceRepoInfo,
   WSLDistroInfo,
 } from './types';
+import type { UsageSnapshot } from './types';
 import { normalizeUIPrefsValue } from './prefs';
 
 export const APP_SERVICE_FQN = 'apex/app/internal/shell.AppService';
@@ -262,6 +263,8 @@ export const HARNESS_METHODS = {
   listHarnesses: `${HARNESS_SERVICE_FQN}.ListHarnesses`,
   installHarness: `${HARNESS_SERVICE_FQN}.InstallHarness`,
   uninstallHarness: `${HARNESS_SERVICE_FQN}.UninstallHarness`,
+  checkHarnessUpdates: `${HARNESS_SERVICE_FQN}.CheckHarnessUpdates`,
+  updateHarness: `${HARNESS_SERVICE_FQN}.UpdateHarness`,
   addAccount: `${HARNESS_SERVICE_FQN}.AddAccount`,
   setActiveAccount: `${HARNESS_SERVICE_FQN}.SetActiveAccount`,
   removeAccount: `${HARNESS_SERVICE_FQN}.RemoveAccount`,
@@ -444,6 +447,24 @@ export const EVENTS = {
   voiceStatus: EVENT_VOICE_STATUS,
 } as const;
 
+export interface HarnessUpdateInfo {
+  harnessId: string;
+  installedVersion?: string;
+  latestVersion?: string;
+  updateAvailable: boolean;
+  canUpdateInPlace: boolean;
+  note?: string;
+  checkedAt: string;
+}
+
+export interface HarnessUpdateResult {
+  harnessId: string;
+  previousVersion?: string;
+  newVersion?: string;
+  updated: boolean;
+  status: ManagedHarnessStatus;
+}
+
 export interface ApexRPCConfig {
   rpcUrl: string;
   wsUrl: string;
@@ -532,6 +553,10 @@ export interface BackendClient {
   listHarnesses(): Promise<ManagedHarnessStatus[]>;
   installHarness(id: string, sourcePath?: string): Promise<ManagedHarnessStatus>;
   uninstallHarness(id: string): Promise<void>;
+  checkHarnessUpdates(): Promise<HarnessUpdateInfo[]>;
+  updateHarness(harnessId: string): Promise<HarnessUpdateResult>;
+  getUsageSnapshot(windowDays: number): Promise<UsageSnapshot>;
+  setUsageBudget(harnessId: string, limitTokens: number, period: string): Promise<UsageSnapshot>;
   addAccount(harnessId: string, label: string): Promise<HarnessAccount>;
   setActiveAccount(harnessId: string, accountId: string): Promise<void>;
   removeAccount(harnessId: string, accountId: string): Promise<void>;
@@ -4716,6 +4741,26 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
 
     async uninstallHarness(id: string): Promise<void> {
       await adapter.callByName(HARNESS_METHODS.uninstallHarness, id);
+    },
+
+    async checkHarnessUpdates(): Promise<HarnessUpdateInfo[]> {
+      const result = unwrapEventData(await adapter.callByName(HARNESS_METHODS.checkHarnessUpdates));
+      return Array.isArray(result) ? (result as HarnessUpdateInfo[]) : [];
+    },
+
+    async updateHarness(harnessId: string): Promise<HarnessUpdateResult> {
+      const result = await adapter.callByName(HARNESS_METHODS.updateHarness, harnessId);
+      return unwrapEventData(result) as HarnessUpdateResult;
+    },
+
+    async getUsageSnapshot(windowDays: number): Promise<UsageSnapshot> {
+      const result = await adapter.callByName('apex/app/internal/shell.UsageService.GetUsageSnapshot', windowDays);
+      return unwrapEventData(result) as UsageSnapshot;
+    },
+
+    async setUsageBudget(harnessId: string, limitTokens: number, period: string): Promise<UsageSnapshot> {
+      const result = await adapter.callByName('apex/app/internal/shell.UsageService.SetUsageBudget', harnessId, limitTokens, period);
+      return unwrapEventData(result) as UsageSnapshot;
     },
 
     async addAccount(harnessId: string, label: string): Promise<HarnessAccount> {

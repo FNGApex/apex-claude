@@ -38,7 +38,7 @@ Every ACP session running inside ApexCode is connected to the in-process ` + "`a
 ## Peer discovery & messaging
 
 - ` + "`list_sessions`" + `: list active threads across workspaces (` + "`callerThreadId`" + `, ` + "`threadId`" + `, ` + "`title`" + `, ` + "`harness`" + `, ` + "`role`" + `, ` + "`parentThreadId`" + `).
-- ` + "`send_message`" + `: send a direct message to any thread by ` + "`threadId`" + ` or unique title (wakes idle sessions immediately or queues FIFO if busy).
+- ` + "`send_message`" + `: send a direct message by ` + "`threadId`" + ` or unique title. Wakes idle sessions immediately; when busy, defaults to soft non-interrupting ` + "`steer`" + ` (front-of-queue priority delivery that does not cancel the active turn or block the sender; pass ` + "`delivery: \"queue\"`" + ` for FIFO tail queueing). Top-level threads can message any peer or child thread across harnesses; subagents and workers can only message their own parent thread.
 - ` + "`worker_status`" + `: inspect live status and latest output of your delegated workers.
 `
 
@@ -51,7 +51,7 @@ Cross-ACP communication primitives available to you:
 1. Top-Level Thread: call MCP tool "launch_thread" (optional: title, prompt, harness [agy|claude|codex], model, effort, workspaceId, cwd, skills) to start an independent peer thread. Communicate via "list_sessions" and "send_message" (no auto-report).
 2. Cross-ACP Subagent: call MCP tool "spawn_subagent" (brief, optional: title, role, harness [agy|claude|codex], model, effort, cwd, skills) to spawn a child subagent on ANY ACP harness. It auto-reports its final result back to you.
 3. Internal Subagent: call MCP tool "spawn_internal_subagent" (brief, optional: title, role, model, effort, cwd, skills) to spawn a same-harness child subagent locked to your current ACP harness. It auto-reports its final result back to you.
-4. Peer messaging & workers: use "list_sessions" and "send_message" to coordinate across threads (self-prompting is blocked), and "delegate_worker" / "worker_status" for git-worktree-isolated Apex workers.
+4. Peer messaging & workers: use "list_sessions" and "send_message" to coordinate across threads (defaults to soft non-interrupting steer when busy, or pass delivery="queue" for FIFO tail; top-level threads can message any thread across harnesses, while subagents/workers can only message their own parent; self-prompting is blocked), and "delegate_worker" / "worker_status" for git-worktree-isolated Apex workers.
 5. App control & guide: use "get_app_state", "configure_settings", "manage_app_window", and "manage_mcp_servers" to inspect or configure ApexCode; call the passive "read_apexcode_guide" tool whenever you need to understand how ApexCode works.
 </apexcode_comms>`
 }

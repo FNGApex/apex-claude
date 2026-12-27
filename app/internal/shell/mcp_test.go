@@ -415,9 +415,10 @@ func TestTopLevelA2AExchangeIdleWakeupAndBusyFIFOQueueing(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		msgText := fmt.Sprintf("fifo-payload-%d", i)
 		if err := m.SendPrompt(backend.ThreadID, mcpPrompt("send_message", map[string]any{
-			"to":      frontend.ThreadID,
-			"summary": fmt.Sprintf("item-%d", i),
-			"body":    msgText,
+			"to":       frontend.ThreadID,
+			"summary":  fmt.Sprintf("item-%d", i),
+			"body":     msgText,
+			"delivery": "queue",
 		})); err != nil {
 			t.Fatal(err)
 		}
@@ -572,8 +573,9 @@ func TestStateStartingQueueingFailedHandshakeAndInboxCap64(t *testing.T) {
 
 	for i := 1; i <= maxA2AInbox; i++ {
 		r, sErr := m.SendMessage(context.Background(), sender.ThreadID, mcpbroker.SendMessageArgs{
-			To:   slow.ThreadID,
-			Body: fmt.Sprintf("msg-%d", i),
+			To:       slow.ThreadID,
+			Body:     fmt.Sprintf("msg-%d", i),
+			Delivery: "queue",
 		})
 		if sErr != nil || r.QueueDepth != i {
 			t.Fatalf("queue #%d failed: %+v err=%v", i, r, sErr)
@@ -581,8 +583,9 @@ func TestStateStartingQueueingFailedHandshakeAndInboxCap64(t *testing.T) {
 	}
 	senderBefore65, _ := m.Snapshot(sender.ThreadID)
 	if _, err := m.SendMessage(context.Background(), sender.ThreadID, mcpbroker.SendMessageArgs{
-		To:   slow.ThreadID,
-		Body: "msg-65-overflow",
+		To:       slow.ThreadID,
+		Body:     "msg-65-overflow",
+		Delivery: "queue",
 	}); !errors.Is(err, ErrA2AInboxFull) {
 		t.Fatalf("65th message err = %v, want ErrA2AInboxFull", err)
 	}
@@ -912,5 +915,174 @@ func TestServiceShutdownWithInFlightDelegateWorkerIsPromptAndIdempotent(t *testi
 	if conn, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond); dialErr == nil {
 		_ = conn.Close()
 		t.Fatalf("MCP broker port %s still open after ServiceShutdown", addr)
+	}
+}
+
+// TestSendMessageDefaultSoftSteerAndSubagentParentOnlyGuard verifies:
+//   - default send_message (delivery == "") delivers as non-interrupting soft steer (front-of-queue priority, does not
+//     cancel active turn, emits EvA2AMessage immediately on both caller and target threads),
+//   - subagent/worker messaging its own parent succeeds,
+//   - subagent/worker messaging a sibling or another top-level thread is rejected,
+//   - top-level thread messaging any other top-level thread across harnesses succeeds.
+func TestSendMessageDefaultSoftSteerAndSubagentParentOnlyGuard(t *testing.T) {
+	repoDir := initGitRepo(t, true)
+	m, _, _, rec := newCP5Env(t, repoDir)
+	ctx := context.Background()
+
+	topA := createThread(t, m, CreateThreadRequest{WorkspaceID: "w1", Harness: "fake", Title: "TopA"})
+	topB := createThread(t, m, CreateThreadRequest{WorkspaceID: "w1", Harness: "fake2", Title: "TopB"})
+	waitThreadState(t, m, topA.ThreadID, StateIdle)
+	waitThreadState(t, m, topB.ThreadID, StateIdle)
+
+	// 1. Default send_message on a busy target delivers as non-interrupting soft steer with front-of-queue priority.
+	busyGate := filepath.Join(t.TempDir(), "topB-busy")
+	if err := m.SendPrompt(topB.ThreadID, acptest.PrefixWaitFile+busyGate+":active-turn-finished"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "topB running busy turn", func() bool {
+		s, _ := m.Snapshot(topB.ThreadID)
+		return s.State == StateRunning && strings.Contains(lastAgentChunk(s), "waiting")
+	})
+
+	// Queue a FIFO message first, then send a default (delivery == "") soft steer message.
+	qRes, err := m.SendMessage(ctx, topA.ThreadID, mcpbroker.SendMessageArgs{
+		To:       topB.ThreadID,
+		Body:     "fifo-after-steer",
+		Delivery: "queue",
+	})
+	if err != nil || !qRes.Delivered || qRes.Delivery != "queued" {
+		t.Fatalf("explicit queue send = %+v, err=%v", qRes, err)
+	}
+
+	steerRes, err := m.SendMessage(ctx, topA.ThreadID, mcpbroker.SendMessageArgs{
+		To:   topB.ThreadID,
+		Body: "soft-steer-first",
+	})
+	if err != nil || !steerRes.Delivered || steerRes.Delivery != "steering" || steerRes.QueueDepth != 1 {
+		t.Fatalf("default soft steer send = %+v, err=%v", steerRes, err)
+	}
+
+	// Active turn must NOT be cancelled, and both threads must immediately record EvA2AMessage.
+	midTarget, err := m.Snapshot(topB.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if midTarget.State != StateRunning {
+		t.Fatalf("default soft steer cancelled active turn: state=%s", midTarget.State)
+	}
+	hasIncoming := false
+	for _, ev := range midTarget.Events {
+		if ev.Kind == EvA2AMessage && ev.A2ADirection == A2AIncoming &&
+			ev.A2AFromThreadID == topA.ThreadID && ev.A2ABody == "soft-steer-first" {
+			hasIncoming = true
+		}
+	}
+	if !hasIncoming {
+		t.Fatalf("target missing immediate incoming EvA2AMessage for soft steer: %+v", midTarget.Events)
+	}
+
+	midCaller, err := m.Snapshot(topA.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasOutgoing := false
+	for _, ev := range midCaller.Events {
+		if ev.Kind == EvA2AMessage && ev.A2ADirection == A2AOutgoing &&
+			ev.A2AToThreadID == topB.ThreadID && ev.A2ABody == "soft-steer-first" {
+			hasOutgoing = true
+		}
+	}
+	if !hasOutgoing {
+		t.Fatalf("caller missing immediate outgoing EvA2AMessage for soft steer: %+v", midCaller.Events)
+	}
+
+	// Release active turn: soft steer runs before the earlier FIFO queued message.
+	if err := os.WriteFile(busyGate, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, &rec.recorder, topB.ThreadID, 3)
+	afterTarget, _ := m.Snapshot(topB.ThreadID)
+	stream := allAgentText(afterTarget)
+	iActive := strings.Index(stream, "active-turn-finished")
+	iSteer := strings.Index(stream, "soft-steer-first")
+	iQueue := strings.Index(stream, "fifo-after-steer")
+	if iActive < 0 || iSteer <= iActive || iQueue <= iSteer {
+		t.Fatalf("expected active -> soft steer -> fifo queue order, got iActive=%d iSteer=%d iQueue=%d stream=%q",
+			iActive, iSteer, iQueue, stream)
+	}
+
+	// 2. Top-level thread messaging another top-level thread across harnesses succeeds.
+	peerRes, err := m.SendMessage(ctx, topA.ThreadID, mcpbroker.SendMessageArgs{
+		To:   topB.ThreadID,
+		Body: "cross-harness top-level hello",
+	})
+	if err != nil || !peerRes.Delivered || peerRes.Delivery != "woken" {
+		t.Fatalf("top-level cross-harness send_message = %+v, err=%v", peerRes, err)
+	}
+	waitThreadTurns(t, m, &rec.recorder, topB.ThreadID, 4)
+
+	// 3. Subagent/worker parent-only targeting guard.
+	sub1, err := m.SpawnSubagent(ctx, topA.ThreadID, mcpbroker.SpawnSubagentArgs{
+		Brief:   "sub1 initial",
+		Harness: "fake2",
+		Title:   "Sub1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub2, err := m.SpawnSubagent(ctx, topA.ThreadID, mcpbroker.SpawnSubagentArgs{
+		Brief:   "sub2 initial",
+		Harness: "fake",
+		Title:   "Sub2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrk1, err := m.DelegateWorker(ctx, topA.ThreadID, mcpbroker.DelegateWorkerArgs{
+		Slug:  "guard-worker",
+		Brief: "worker initial",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, &rec.recorder, sub1.ThreadID, 1)
+	waitThreadTurns(t, m, &rec.recorder, sub2.ThreadID, 1)
+	waitThreadTurns(t, m, &rec.recorder, wrk1.ThreadID, 1)
+	waitThreadState(t, m, topA.ThreadID, StateIdle)
+
+	// Subagent messaging its own parent succeeds.
+	if res, err := m.SendMessage(ctx, sub1.ThreadID, mcpbroker.SendMessageArgs{
+		To:   topA.ThreadID,
+		Body: "sub1 reporting to parent",
+	}); err != nil || !res.Delivered {
+		t.Fatalf("subagent -> parent send_message failed: res=%+v err=%v", res, err)
+	}
+
+	// Worker messaging its own parent succeeds.
+	if res, err := m.SendMessage(ctx, wrk1.ThreadID, mcpbroker.SendMessageArgs{
+		To:   topA.ThreadID,
+		Body: "worker reporting to parent",
+	}); err != nil || !res.Delivered {
+		t.Fatalf("worker -> parent send_message failed: res=%+v err=%v", res, err)
+	}
+
+	// Subagent messaging a sibling subagent, sibling worker, or unrelated top-level thread is rejected.
+	for _, tc := range []struct {
+		name   string
+		caller string
+		target string
+	}{
+		{"subagent->sibling-subagent", sub1.ThreadID, sub2.ThreadID},
+		{"subagent->sibling-worker", sub1.ThreadID, wrk1.ThreadID},
+		{"subagent->unrelated-toplevel", sub1.ThreadID, topB.ThreadID},
+		{"worker->sibling-subagent", wrk1.ThreadID, sub1.ThreadID},
+		{"worker->unrelated-toplevel", wrk1.ThreadID, topB.ThreadID},
+	} {
+		if _, err := m.SendMessage(ctx, tc.caller, mcpbroker.SendMessageArgs{
+			To:   tc.target,
+			Body: "should be blocked",
+		}); err == nil || !strings.Contains(err.Error(), "parent thread") {
+			t.Fatalf("%s: err = %v, want parent-only rejection", tc.name, err)
+		}
 	}
 }

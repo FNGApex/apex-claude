@@ -189,6 +189,7 @@ func main() {
 	appService := shell.NewAppService(windows, dir)
 	appService.SetStateStore(stateStore, workspaces, host)
 	appService.SetMCPStore(mcpStore)
+	appService.SetQuitFunc(host.Quit)
 	sessions.SetAppService(appService)
 	wsService := shell.NewWorkspaceService(workspaces, sessions)
 	wsService.SetFolderPicker(host)
@@ -201,8 +202,9 @@ func main() {
 	envService := shell.NewEnvService(envMgr, workspaces, sessions)
 	voiceMgr := voice.NewManager(stateDir, host)
 	voiceService := shell.NewVoiceService(voiceMgr)
+	usageService := shell.NewUsageService(stateDir, sessions, stateStore)
 
-	// Register all 9 shell services on the authenticated loopback RPC server.
+	// Register all shell services on the authenticated loopback RPC server.
 	services := []struct {
 		fqn string
 		svc any
@@ -217,6 +219,7 @@ func main() {
 		{"apex/app/internal/shell.EnvService", envService},
 		{"apex/app/internal/shell.VoiceService", voiceService},
 		{"apex/app/internal/shell.ParityService", parityService},
+		{"apex/app/internal/shell.UsageService", usageService},
 	}
 	for _, entry := range services {
 		if err := rpcSrv.RegisterService(entry.fqn, entry.svc); err != nil {
@@ -229,6 +232,7 @@ func main() {
 		windows.Shutdown()
 		_ = appService.ServiceShutdown()
 		_ = voiceService.ServiceShutdown()
+		_ = usageService.ServiceShutdown()
 		_ = browserService.ServiceShutdown()
 		_ = vaultService.ServiceShutdown()
 		_ = sessionService.ServiceShutdown()

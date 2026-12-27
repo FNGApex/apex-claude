@@ -164,7 +164,7 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 		return mcpbroker.SendMessageResult{}, errors.New("send_message requires non-empty 'body'")
 	}
 	if args.Delivery != "" && args.Delivery != "queue" && args.Delivery != "steer" {
-		return mcpbroker.SendMessageResult{}, fmt.Errorf("send_message delivery must be \"queue\" or \"steer\", got %q", args.Delivery)
+		return mcpbroker.SendMessageResult{}, fmt.Errorf("send_message delivery must be \"steer\" or \"queue\", got %q", args.Delivery)
 	}
 
 	target, err := m.resolveTargetThread(to)
@@ -173,6 +173,9 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 	}
 	if target.id == caller.id {
 		return mcpbroker.SendMessageResult{}, fmt.Errorf("cannot send_message to self (%s)", caller.id)
+	}
+	if parentID := caller.info().ParentThreadID; parentID != "" && target.id != parentID {
+		return mcpbroker.SendMessageResult{}, fmt.Errorf("subagent/worker %s can only send_message to its parent thread (%s), not %s", caller.id, parentID, target.id)
 	}
 	if err := m.checkPeerTarget(caller, target); err != nil {
 		return mcpbroker.SendMessageResult{}, fmt.Errorf("send_message %w", err)
@@ -192,9 +195,9 @@ func (m *SessionManager) SendMessage(_ context.Context, callerThreadID string, a
 		A2ABody:         args.Body,
 	}
 
-	deliver := target.deliverIncoming
-	if args.Delivery == "steer" {
-		deliver = target.deliverSteer
+	deliver := target.deliverSteer
+	if args.Delivery == "queue" {
+		deliver = target.deliverIncoming
 	}
 	delivery, depth, err := deliver(ev, queuedTurn{prompt: prompt, autoReport: false})
 	if err != nil {

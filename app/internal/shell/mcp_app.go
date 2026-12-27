@@ -227,7 +227,8 @@ func (m *SessionManager) ConfigureSettings(_ context.Context, callerThreadID str
 
 // ManageAppWindow implements mcpbroker.Backend.
 func (m *SessionManager) ManageAppWindow(_ context.Context, callerThreadID string, args mcpbroker.ManageAppWindowArgs) (mcpbroker.ManageAppWindowResult, error) {
-	if _, err := m.get(callerThreadID); err != nil {
+	caller, err := m.get(callerThreadID)
+	if err != nil {
 		return mcpbroker.ManageAppWindowResult{}, err
 	}
 	action := strings.ToLower(strings.TrimSpace(args.Action))
@@ -309,6 +310,27 @@ func (m *SessionManager) ManageAppWindow(_ context.Context, callerThreadID strin
 			return mcpbroker.ManageAppWindowResult{}, err
 		}
 		return mcpbroker.ManageAppWindowResult{Action: action, OK: true, ActiveWorkspaceID: wsID}, nil
+
+	case "restart", "queue_restart":
+		if isolated, _, _, _ := m.threadIsolationContext(caller); isolated {
+			return mcpbroker.ManageAppWindowResult{}, errors.New("manage_app_window restart is denied for sandboxed or non-local threads")
+		}
+		if appSvc == nil {
+			return mcpbroker.ManageAppWindowResult{}, errors.New("app service is not available")
+		}
+		res, err := appSvc.RequestRestart(args.Reason, args.DelayMs)
+		if err != nil {
+			return mcpbroker.ManageAppWindowResult{}, err
+		}
+		return mcpbroker.ManageAppWindowResult{
+			Action:           "restart",
+			OK:               true,
+			Scheduled:        res.Scheduled,
+			AlreadyScheduled: res.AlreadyScheduled,
+			DelayMs:          res.DelayMs,
+			ExePath:          res.ExePath,
+			Reason:           res.Reason,
+		}, nil
 
 	default:
 		return mcpbroker.ManageAppWindowResult{}, fmt.Errorf("unknown manage_app_window action %q", args.Action)

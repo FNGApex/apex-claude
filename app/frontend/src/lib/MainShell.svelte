@@ -16,6 +16,8 @@
   } from './tuiNav';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
   import SecretPromptModal from './SecretPromptModal.svelte';
+  import UsageModal from './UsageModal.svelte';
+  import type { UsageSnapshot } from './types';
   import PRStatusBadge from './PRStatusBadge.svelte';
   import type { PRLinkView, SecretRequestView } from './parity';
   import {
@@ -227,6 +229,41 @@
       dragOverlayActive ||
       documentHidden,
   );
+
+  let usageModalOpen = $state(false);
+  let usageSnapshot = $state<UsageSnapshot | null>(null);
+  let usageLoading = $state(false);
+  let usageWindowDays = $state(7);
+
+  async function refreshUsage(days = usageWindowDays): Promise<void> {
+    usageWindowDays = days;
+    usageLoading = true;
+    try {
+      usageSnapshot = await client.getUsageSnapshot(days);
+    } catch {
+      // Keep last snapshot visible if RPC fails transiently.
+    } finally {
+      usageLoading = false;
+    }
+  }
+
+  function openUsageModal(): void {
+    usageModalOpen = true;
+    void refreshUsage(usageWindowDays);
+  }
+
+  async function handleSaveUsageBudget(
+    harnessId: string,
+    limitTokens: number,
+    period: string,
+  ): Promise<void> {
+    usageLoading = true;
+    try {
+      usageSnapshot = await client.setUsageBudget(harnessId, limitTokens, period);
+    } finally {
+      usageLoading = false;
+    }
+  }
 
   function handleOpenOnboarding(): void {
     projectModalMode = 'onboard';
@@ -2406,6 +2443,15 @@
       {/if}
       <button
         type="button"
+        class="topbar-btn"
+        title="Usage & Limits"
+        aria-label="Usage and Limits"
+        onclick={openUsageModal}
+      >
+        Usage
+      </button>
+      <button
+        type="button"
         class="ghostty-add-btn"
         title={isMac ? 'New Screen (⌘T)' : 'New Screen (Ctrl+T)'}
         aria-label="New Screen"
@@ -2881,6 +2927,17 @@
     onClose={() => (fallbackSettingsOpen = false)}
   />
 {/if}
+
+<UsageModal
+  open={usageModalOpen}
+  snapshot={usageSnapshot}
+  loading={usageLoading}
+  windowDays={usageWindowDays}
+  onClose={() => (usageModalOpen = false)}
+  onChangeWindow={(days) => void refreshUsage(days)}
+  onSaveBudget={handleSaveUsageBudget}
+  onRefresh={() => void refreshUsage(usageWindowDays)}
+/>
 
 <ContextMenu />
 

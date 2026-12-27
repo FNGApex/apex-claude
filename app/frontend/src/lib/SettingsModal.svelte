@@ -2,7 +2,7 @@
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect from './ApexSelect.svelte';
   import VaultPane from './VaultPane.svelte';
-  import { formatError, type BackendClient } from './backend';
+  import { formatError, type BackendClient, type HarnessUpdateInfo } from './backend';
   import { copyTextToClipboard } from './clipboard';
   import {
     buildExternalMCPConfigSnippet,
@@ -110,6 +110,9 @@
   let loading = $state(false);
   let probingHarnessId = $state<string | null>(null);
   let busyHarnessId = $state<string | null>(null);
+  let checkingUpdates = $state(false);
+  let updatingHarnessId = $state<string | null>(null);
+  let harnessUpdates = $state<Record<string, HarnessUpdateInfo>>({});
   let error = $state<string | null>(null);
   let signInNotice = $state<string | null>(null);
   let hasLoaded = $state(false);
@@ -959,11 +962,71 @@
     error = null;
     try {
       await client.uninstallHarness(id);
+      const nextUpdates = { ...harnessUpdates };
+      delete nextUpdates[id];
+      harnessUpdates = nextUpdates;
       await refreshHarnesses();
     } catch (err) {
       error = formatError(err);
     } finally {
       busyHarnessId = null;
+    }
+  }
+
+  async function handleCheckHarnessUpdates(): Promise<void> {
+    if (checkingUpdates) return;
+    checkingUpdates = true;
+    error = null;
+    signInNotice = null;
+    try {
+      const infos = await client.checkHarnessUpdates();
+      const next: Record<string, HarnessUpdateInfo> = {};
+      for (const info of infos) {
+        next[info.harnessId] = info;
+      }
+      harnessUpdates = next;
+      const available = infos.filter((i) => i.updateAvailable);
+      if (infos.length === 0) {
+        signInNotice = 'No installed harnesses to check for updates.';
+      } else if (available.length > 0) {
+        signInNotice = `Updates available for ${available.map((i) => i.harnessId).join(', ')}.`;
+      } else {
+        signInNotice = 'All checked harnesses are up to date.';
+      }
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      checkingUpdates = false;
+    }
+  }
+
+  async function handleUpdateHarness(h: ManagedHarnessStatus): Promise<void> {
+    if (updatingHarnessId || busyHarnessId) return;
+    updatingHarnessId = h.id;
+    error = null;
+    signInNotice = null;
+    try {
+      const res = await client.updateHarness(h.id);
+      const prevInfo = harnessUpdates[h.id];
+      harnessUpdates = {
+        ...harnessUpdates,
+        [h.id]: {
+          harnessId: h.id,
+          installedVersion: res.newVersion || res.status?.version || prevInfo?.installedVersion,
+          latestVersion: res.newVersion || res.status?.version || prevInfo?.latestVersion,
+          updateAvailable: false,
+          canUpdateInPlace: true,
+          note: 'Up to date',
+          checkedAt: new Date().toISOString(),
+        },
+      };
+      const verLabel = res.newVersion ? ` to v${res.newVersion.replace(/^v/, '')}` : '';
+      signInNotice = `${h.name} updated in-place${verLabel} (accounts preserved).`;
+      await refreshHarnesses(true);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      updatingHarnessId = null;
     }
   }
 
@@ -2298,6 +2361,14 @@
                       <button
                         type="button"
                         class="btn-secondary"
+                        disabled={checkingUpdates || loading || updatingHarnessId !== null}
+                        onclick={() => void handleCheckHarnessUpdates()}
+                      >
+                        {checkingUpdates ? 'Checking Updates…' : 'Check for Updates'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-secondary"
                         disabled={loading}
                         onclick={() => void refreshHarnesses()}
                       >
@@ -2318,7 +2389,10 @@
                   {:else}
                     <ul class="health-list">
                       {#each harnesses as h (h.id)}
-                        {@const busy = busyHarnessId === h.id}
+                        {@const busy = busyHarnessId === h.id || updatingHarnessId === h.id}
+                        {@const updating = updatingHarnessId === h.id}
+                        {@const updateInfo = harnessUpdates[h.id]}
+                        {@const displayVer = updateInfo?.installedVersion || h.version}
                         <li class="health-row">
                           <div class="health-top">
                             <span class="h-badge" translate="no">{h.badge}</span>
@@ -2328,12 +2402,35 @@
                               class:pill-ok={h.installed}
                               class:pill-err={!h.installed}
                             >
-                              {h.installed ? (h.version ? `Installed · ${h.version}` : 'Installed') : 'Not installed'}
+                              {h.installed ? (displayVer ? `Installed · ${displayVer}` : 'Installed') : 'Not installed'}
                             </span>
+                            {#if h.installed && updateInfo?.updateAvailable && updateInfo.latestVersion}
+                              <span
+                                class="status-pill pill-accent"
+                                title={updateInfo.note || 'Update available'}
+                              >
+                                {updateInfo.installedVersion
+                                  ? `v${updateInfo.installedVersion.replace(/^v/, '')} → v${updateInfo.latestVersion.replace(/^v/, '')}`
+                                  : `v${updateInfo.latestVersion.replace(/^v/, '')} available`}
+                              </span>
+                            {/if}
                             <div class="btn-group">
                               {#if h.installed}
+                                <button
+                                  type="button"
+                                  class={updateInfo?.updateAvailable ? 'btn-primary' : 'btn-secondary'}
+                                  disabled={busy || checkingUpdates}
+                                  title={updateInfo?.note || 'Update harness in-place while preserving accounts and credentials'}
+                                  onclick={() => void handleUpdateHarness(h)}
+                                >
+                                  {updating
+                                    ? 'Updating…'
+                                    : updateInfo?.updateAvailable && updateInfo.latestVersion
+                                      ? `Update`
+                                      : 'Update'}
+                                </button>
                                 <button type="button" class="btn-secondary" disabled={busy} onclick={() => beginInstall(h)}>
-                                  {busy ? 'Installing…' : 'Reinstall'}
+                                  {busyHarnessId === h.id ? 'Installing…' : 'Reinstall'}
                                 </button>
                                 <button type="button" class="btn-danger" disabled={busy} onclick={() => void handleUninstall(h.id)}>
                                   Uninstall

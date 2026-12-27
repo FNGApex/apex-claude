@@ -1732,6 +1732,18 @@ func (s *HarnessService) UninstallHarness(id string) error {
 	return s.manager.UninstallHarness(id)
 }
 
+func (s *HarnessService) CheckHarnessUpdates() []HarnessUpdateInfo {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return s.manager.CheckHarnessUpdates(ctx)
+}
+
+func (s *HarnessService) UpdateHarness(harnessID string) (HarnessUpdateResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	return s.manager.UpdateHarness(ctx, harnessID)
+}
+
 func (s *HarnessService) AddAccount(harnessID, label string) (HarnessAccount, error) {
 	return s.manager.AddAccount(harnessID, label)
 }

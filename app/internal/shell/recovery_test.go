@@ -205,8 +205,9 @@ func TestCrashRecoveryPreservesScrollbackCancelsPermissionsAndDrainsQueuedA2A(t 
 
 	for _, msg := range []string{"a2a-before-crash-1", "a2a-before-crash-2"} {
 		res, err := m.SendMessage(context.Background(), sender.ThreadID, mcpbroker.SendMessageArgs{
-			To:   target.ThreadID,
-			Body: msg,
+			To:       target.ThreadID,
+			Body:     msg,
+			Delivery: "queue",
 		})
 		if err != nil || res.Delivery != "queued" {
 			t.Fatalf("queueing A2A before crash: res=%+v err=%v", res, err)
@@ -546,8 +547,9 @@ func TestCrashRecoveryRetryCapExponentialBackoffAndRollingWindow(t *testing.T) {
 	}
 	waitThreadState(t, m, th.ThreadID, StateWaitingPermission)
 	if _, err := m.SendMessage(context.Background(), sender.ThreadID, mcpbroker.SendMessageArgs{
-		To:   th.ThreadID,
-		Body: "queued-at-exhaustion",
+		To:       th.ThreadID,
+		Body:     "queued-at-exhaustion",
+		Delivery: "queue",
 	}); err != nil {
 		t.Fatal(err)
 	}

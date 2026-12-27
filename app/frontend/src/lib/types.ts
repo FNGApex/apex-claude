@@ -2009,3 +2009,72 @@ export interface TranscriptResult {
   engineKind: string;
   isPreview: boolean;
 }
+
+export interface UsageBudgetConfig {
+  harnessId: string;
+  limitTokens: number;
+  limitCostUsd?: number;
+  period: 'daily' | 'weekly' | 'monthly' | string;
+  updatedAt?: string;
+}
+
+export interface ProviderUsageBucket {
+  harnessId: string;
+  displayName: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  turnCount: number;
+  sessionCount: number;
+  estimatedCostUsd: number;
+  reportedCostUsd?: number;
+  limitTokens: number;
+  limitPeriod: string;
+  usedPercent: number;
+  remainingTokens: number;
+  remainingPercent: number;
+  nativeContextSize?: number;
+  customLimit?: boolean;
+}
+
+export interface ModelUsageBucket {
+  model: string;
+  harnessId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  turnCount: number;
+  sessionCount: number;
+  estimatedCostUsd: number;
+}
+
+export interface UsageTimePoint {
+  timestamp: string;
+  label: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  turnCount: number;
+  estimatedCostUsd: number;
+  byHarness?: Record<string, number>;
+}
+
+export interface UsageSnapshot {
+  windowDays: number;
+  granularity: 'hour' | 'day' | string;
+  generatedAt: string;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalTokens: number;
+  totalTurns: number;
+  totalSessions: number;
+  totalEstimatedCostUsd: number;
+  providers: ProviderUsageBucket[];
+  models: ModelUsageBucket[];
+  series: UsageTimePoint[];
+  budgets: Record<string, UsageBudgetConfig>;
+}

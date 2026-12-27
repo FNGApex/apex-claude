@@ -309,13 +309,15 @@ type ConfigureSettingsResult struct {
 	UIPrefs any `json:"uiPrefs"`
 }
 
-// ManageAppWindowArgs controls ApexCode windows and workspace focus (no self-prompting).
+// ManageAppWindowArgs controls ApexCode windows, workspace focus, and clean app restart (no self-prompting).
 type ManageAppWindowArgs struct {
-	Action      string `json:"action"` // spawn_secondary | focus_window | close_window | detach_thread | redock_thread | set_active_workspace
+	Action      string `json:"action"` // spawn_secondary | focus_window | close_window | detach_thread | redock_thread | set_active_workspace | restart
 	WindowID    string `json:"windowId,omitempty"`
 	ThreadID    string `json:"threadId,omitempty"`
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	Title       string `json:"title,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	DelayMs     int    `json:"delayMs,omitempty"`
 }
 
 // ManageAppWindowResult reports the outcome of manage_app_window.
@@ -324,6 +326,11 @@ type ManageAppWindowResult struct {
 	OK                bool   `json:"ok"`
 	Window            any    `json:"window,omitempty"`
 	ActiveWorkspaceID string `json:"activeWorkspaceId,omitempty"`
+	Scheduled         bool   `json:"scheduled,omitempty"`
+	AlreadyScheduled  bool   `json:"alreadyScheduled,omitempty"`
+	DelayMs           int    `json:"delayMs,omitempty"`
+	ExePath           string `json:"exePath,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 // ManageMCPServersArgs lists, creates/updates, toggles, or deletes global MCP servers.
@@ -1545,14 +1552,14 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        ToolManageAppWindow,
-			Description: "Control ApexCode windows and workspace focus (spawn_secondary, focus_window, close_window, detach_thread, redock_thread, set_active_workspace). Cannot self-prompt or close the main window.",
+			Description: "Control ApexCode windows, workspace focus, or queue a clean detached app restart (spawn_secondary, focus_window, close_window, detach_thread, redock_thread, set_active_workspace, restart). Cannot self-prompt or close the main window.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action": map[string]any{
 						"type":        "string",
-						"enum":        []string{"spawn_secondary", "focus_window", "close_window", "detach_thread", "redock_thread", "set_active_workspace"},
-						"description": "Window or workspace action to perform.",
+						"enum":        []string{"spawn_secondary", "focus_window", "close_window", "detach_thread", "redock_thread", "set_active_workspace", "restart"},
+						"description": "Window, workspace, or app lifecycle action to perform.",
 					},
 					"windowId": map[string]any{
 						"type":        "string",
@@ -1569,6 +1576,14 @@ func toolDefinitions() []toolDefinition {
 					"title": map[string]any{
 						"type":        "string",
 						"description": "Optional window title (for spawn_secondary).",
+					},
+					"reason": map[string]any{
+						"type":        "string",
+						"description": "Optional reason for restarting ApexCode (for restart).",
+					},
+					"delayMs": map[string]any{
+						"type":        "integer",
+						"description": "Optional delay in milliseconds before quitting so the MCP response returns cleanly first (for restart, default 1200).",
 					},
 				},
 				"required":             []string{"action"},
