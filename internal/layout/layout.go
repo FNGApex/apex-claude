@@ -31,7 +31,7 @@ var (
 )
 
 // Reserved names are directories of .apex/ itself, so on the apex layout an Agent's private dir would collide.
-var Reserved = []string{"ledger", "workers", "worktrees"}
+var Reserved = []string{"ledger", "workers", "worktrees", "board"}
 
 // StateDir returns the resolved absolute state directory for root.
 func (l Layout) StateDir(root string) string {

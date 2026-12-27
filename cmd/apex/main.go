@@ -103,6 +103,20 @@ usage: apex config <verb> [args] [--json]
   offload --state-dir d [--workers-dir d] [--copy-only] [--root-file]
                                                         copy or move state (and optional workers) to a new directory and save pointer
 
+usage: apex board [--json] [--watch] [--interval 2s] [--coordinator <name>]
+  multi-coordinator board: Needs-You attention items, coordinator cards, active items, path overlaps, and merge queue
+  board need --coordinator <c> --kind <approval|blocker|question> [--item ref] <summary> [--json]
+  board resolve <id> [--note msg] [--json]
+
+usage: apex own --coordinator <c> [--item ref] [--ttl 4h] [--json] <path...>
+  claim path ownership prefixes/globs and warn on overlaps with other coordinators
+
+usage: apex unown --coordinator <c> [--json] [path...]
+  release owned paths (all paths for coordinator when none are named)
+
+usage: apex merge-queue <enqueue|list|next|complete|fail|cancel> [args] [--json]
+  serialized branch integration queue across parallel coordinators
+
 usage: apex env <verb> [args] [--json]
   status                                                show target, mounts, host-key policy, and local tool availability
   check                                                 validate environment config and mount boundaries
@@ -217,6 +231,14 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		return ledgerCmd(dir, args, stdout)
 	case "repo":
 		return repoCmd(dir, args, stdout)
+	case "board":
+		return boardCmd(dir, args, stdout)
+	case "own":
+		return ownCmd(dir, args, stdout)
+	case "unown":
+		return unownCmd(dir, args, stdout)
+	case "merge-queue":
+		return mergeQueueCmd(dir, args, stdout)
 	}
 	fs := flag.NewFlagSet(verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

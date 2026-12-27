@@ -148,6 +148,23 @@ workers and zero `apex lease` holders are active and run `apex repo maintain --a
 objects exceed threshold). Never enable Tier-3 anti-patterns (`core.fsmonitor=true` on Windows, automatic background
 `git gc` / `maintenance.auto=true` across multi-worktree fleets, partial clones, or shared `obj/`/`dist/` dirs).
 
+## Multi-Coordinator Swarms
+
+When scaling past one Orchestrator's context window, run **3–10 area-scoped coordinators** (e.g. `ui`, `engine`,
+`assets`), each owning its own ledger (`--agent <area>`), handoff, and worktree, with stateless workers reporting to
+their single coordinator:
+
+1. **Check the board first:** run `apex board` before claiming work so you see active coordinators, path ownership,
+   overlaps, merge-queue state, and open operator needs.
+2. **Claim items & paths atomically:** claim shared or area items with `apex claim <id> --owner <area> --start --agent <ledger>`
+   (expiring TTL prevents dead sessions from stalling work) and declare editable scopes with
+   `apex own --coordinator <area> --item <area>/<id> <path...>`. Resolve any overlap warning before editing.
+3. **Surface blockers to the operator:** post approvals, blockers, or questions with
+   `apex board need --coordinator <area> --kind <approval|blocker|question> "<summary>"` so they pin to the top of
+   `apex board` and ApexCode's Coordinator Board pane.
+4. **Serialize merges:** enqueue verified branches with `apex merge-queue enqueue --coordinator <area> --branch <b> --base <base>`;
+   only one entry may be `running` (`apex merge-queue next`) at a time so combined tests verify each landing cleanly.
+
 ## Peers (ApexCode)
 
 Use `list_sessions`, `send_message`, and `launch_thread` (only when an independent top-level peer thread is warranted).

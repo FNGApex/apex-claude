@@ -330,6 +330,12 @@ func Open(root, agent string) (*Ledger, error) {
 	return &Ledger{dir: lay.Ledger(root, agent), now: time.Now}, nil
 }
 
+// OpenDir opens a ledger directory directly without requiring a matching agent skill file. Used by board and tooling
+// aggregators that read every coordinator ledger under <state>/ledger/.
+func OpenDir(dir string) *Ledger {
+	return &Ledger{dir: dir, now: time.Now}
+}
+
 // PerTicketMarker is the file in an Agent's ledger directory that switches it from one mono ledger to one ledger per
 // ticket, each in its own subdirectory.
 const PerTicketMarker = "per-ticket"

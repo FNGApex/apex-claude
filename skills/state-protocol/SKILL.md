@@ -51,8 +51,10 @@ hand-editing raw ledger markdown files so Windows tools never inject CRLF bytes.
 | `apex log <id> "<line>" --agent <a>` | appends one LF-safe bullet under `## Log` |
 | `apex set <id> --section <goal\|approach\|log\|outcome> [--stdin] [text] --agent <a>` | replaces one body section with LF-normalized text |
 | `apex start <id> --agent <a>` | `open` -> `in-progress` |
-| `apex close <id> <reason> --agent <a>` | -> `closed`, from `open` or `in-progress` |
-| `apex reopen <id> --agent <a>` | `in-progress` or `closed` -> `open` |
+| `apex claim <id> --owner <c> [--ttl 30m] [--start] --agent <a>` | atomically acquires/renews an expiring exclusive claim on an item |
+| `apex release <id> [--owner <c>] [--force] --agent <a>` | releases an item claim |
+| `apex close <id> <reason> --agent <a>` | -> `closed`, from `open` or `in-progress` (clears claim) |
+| `apex reopen <id> --agent <a>` | `in-progress` or `closed` -> `open` (clears claim) |
 | `apex retitle <id> <title> --agent <a>` | replaces the item's title in any status |
 | `apex ledger fix-eol [--json] --agent <a>` | atomically repairs CRLF -> LF on ledger items and `handoff.md` |
 
@@ -60,6 +62,9 @@ hand-editing raw ledger markdown files so Windows tools never inject CRLF bytes.
 
 | Command | Does |
 |---|---|
+| `apex board [--json\|--watch] [--coordinator <c>]` | multi-coordinator dashboard: Needs-You items, coordinator cards, active items, path overlaps, and merge queue (`board need`, `board resolve`) |
+| `apex own --coordinator <c> [--item ref] [--ttl 4h] <path...>` | declares path ownership prefixes/globs and warns on cross-coordinator overlaps (`apex unown` releases) |
+| `apex merge-queue <enqueue\|list\|next\|complete\|fail\|cancel>` | serialized branch integration queue across parallel coordinators |
 | `apex worker <spawn\|adopt\|list\|status\|merge\|remove\|prune\|audit\|reap>` | worktree lifecycle (incl. `--sparse <profile>`, `domain/name` skills, ignored-artifact guard, and 6-gate `audit`/`reap`) |
 | `apex lease <run\|acquire\|release\|status\|reap\|set-limit\|set-priority\|pause\|resume>` | cross-process self-healing hardware resource leases (RAM/VRAM/process-tree kill/FIFO queue/scratch env) |
 | `apex precommit [--owned <prefix/glob>...] [--run-checks] [--merge-gate]` | staged Git-index CR/scope/protected-path/check-routing gate |
