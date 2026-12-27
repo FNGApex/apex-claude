@@ -171,7 +171,24 @@
   });
   let voiceError = $state<string | null>(null);
   let pttController: PTTController | null = null;
-  let manualMicHeld = false;
+  let manualMicToggled = $state(false);
+  let voiceTranscriptEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (pttSnapshot.state === 'idle') {
+      manualMicToggled = false;
+    }
+  });
+
+  $effect(() => {
+    // Track previewText & state so the wrapping live transcript always stays scrolled to the newest words.
+    const _text = pttSnapshot.previewText;
+    const _state = pttSnapshot.state;
+    const el = voiceTranscriptEl;
+    if (el && (_state === 'recording' || _state === 'transcribing') && _text) {
+      el.scrollTop = el.scrollHeight;
+    }
+  });
 
   let matchingVaultRequests = $derived(
     pendingVaultRequests.filter(
@@ -256,38 +273,16 @@
     return `${min}:${String(sec).padStart(2, '0')}`;
   }
 
-  function handleMicPointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || !pttController) return;
-    event.preventDefault();
-    onFocusPane?.();
-    manualMicHeld = true;
-    voiceError = null;
-    void pttController.startManualRecording();
-  }
-
-  function handleMicPointerUp(): void {
-    if (!manualMicHeld || !pttController) return;
-    manualMicHeld = false;
-    void pttController.stopAndTranscribe();
-  }
-
-  function handleMicKeydown(event: KeyboardEvent): void {
+  function handleMicToggle(): void {
     if (!pttController) return;
-    if (
-      event.key === 'Enter' &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.altKey &&
-      !event.repeat
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (pttSnapshot.state === 'recording') {
-        void pttController.stopAndTranscribe();
-      } else if (pttSnapshot.state === 'idle') {
-        voiceError = null;
-        void pttController.startManualRecording();
-      }
+    onFocusPane?.();
+    if (pttSnapshot.state === 'recording') {
+      manualMicToggled = false;
+      void pttController.stopAndTranscribe();
+    } else if (pttSnapshot.state === 'idle') {
+      voiceError = null;
+      manualMicToggled = true;
+      void pttController.startManualRecording();
     }
   }
 
@@ -2257,8 +2252,8 @@
   }
 
   function handleGlobalBlur(): void {
-    manualMicHeld = false;
-    if (pttSnapshot.state === 'recording' || pttSnapshot.state === 'holding') {
+    // Only cancel hold-to-talk on blur (the window may miss keyup); click-toggled mic keeps recording.
+    if (!manualMicToggled && (pttSnapshot.state === 'recording' || pttSnapshot.state === 'holding')) {
       pttController?.cancel();
     }
   }
@@ -3035,34 +3030,63 @@
           aria-live="polite"
         >
           {#if pttSnapshot.state === 'recording'}
-            <span class="voice-rec-dot" aria-hidden="true"></span>
-            <span class="voice-tag">REC {formatVoiceDuration(pttSnapshot.durationMs)}</span>
-            <span class="voice-meter" aria-hidden="true">
-              <span
-                class="voice-meter-fill"
-                style="width: {Math.min(100, Math.round(pttSnapshot.level * 280))}%"
-              ></span>
-            </span>
-            <span class="voice-preview truncate">
+            <div class="voice-bar-head">
+              <span class="voice-rec-dot" aria-hidden="true"></span>
+              <span class="voice-tag">REC {formatVoiceDuration(pttSnapshot.durationMs)}</span>
+              <span class="voice-meter" aria-hidden="true">
+                <span
+                  class="voice-meter-fill"
+                  style="width: {Math.min(100, Math.round(pttSnapshot.level * 280))}%"
+                ></span>
+              </span>
+              <span class="voice-hint">
+                {manualMicToggled
+                  ? 'Click mic or Stop to finish · Esc cancel'
+                  : `Release ${voiceShortcutLabel} · Esc cancel`}
+              </span>
+              {#if manualMicToggled}
+                <button
+                  type="button"
+                  class="pill-btn ok"
+                  onclick={() => {
+                    manualMicToggled = false;
+                    void pttController?.stopAndTranscribe();
+                  }}
+                  aria-label="Stop and transcribe voice recording"
+                >
+                  Stop
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="pill-btn"
+                onclick={() => {
+                  manualMicToggled = false;
+                  pttController?.cancel();
+                }}
+                aria-label="Cancel voice recording"
+              >
+                Cancel
+              </button>
+            </div>
+            <div class="voice-preview" bind:this={voiceTranscriptEl}>
               {pttSnapshot.previewText || 'Listening locally (whisper.cpp)…'}
-            </span>
-            <span class="voice-hint">Release {voiceShortcutLabel} · Esc cancel</span>
-            <button
-              type="button"
-              class="pill-btn"
-              onclick={() => pttController?.cancel()}
-              aria-label="Cancel voice recording"
-            >
-              Cancel
-            </button>
+            </div>
           {:else if pttSnapshot.state === 'holding'}
-            <span class="voice-tag">Voice</span>
-            <span class="voice-preview">Hold {voiceShortcutLabel} to start dictation…</span>
+            <div class="voice-bar-head">
+              <span class="voice-tag">Voice</span>
+              <span class="voice-preview-inline">Hold {voiceShortcutLabel} to start dictation…</span>
+            </div>
           {:else if pttSnapshot.state === 'transcribing'}
-            <span class="voice-tag">Transcribing</span>
-            <span class="voice-preview truncate">
-              {pttSnapshot.previewText || 'Finalizing local whisper.cpp transcript…'}
-            </span>
+            <div class="voice-bar-head">
+              <span class="voice-tag">Transcribing</span>
+              <span class="voice-hint">Finalizing local whisper.cpp transcript…</span>
+            </div>
+            {#if pttSnapshot.previewText}
+              <div class="voice-preview" bind:this={voiceTranscriptEl}>
+                {pttSnapshot.previewText}
+              </div>
+            {/if}
           {:else if voiceError}
             <span class="voice-err-text truncate">{voiceError}</span>
             {#if onOpenVoiceSettings}
@@ -3262,13 +3286,14 @@
                 class="voice-mic-btn"
                 class:recording={pttSnapshot.state === 'recording'}
                 class:transcribing={pttSnapshot.state === 'transcribing'}
-                aria-label="Hold to dictate (local whisper.cpp)"
-                title={`Hold to dictate (${voiceShortcutLabel} or ${voiceAltShortcutLabel})`}
-                onpointerdown={handleMicPointerDown}
-                onpointerup={handleMicPointerUp}
-                onpointerleave={handleMicPointerUp}
-                onpointercancel={handleMicPointerUp}
-                onkeydown={handleMicKeydown}
+                aria-pressed={pttSnapshot.state === 'recording'}
+                aria-label={pttSnapshot.state === 'recording'
+                  ? 'Stop voice recording'
+                  : 'Click to toggle dictation (local whisper.cpp)'}
+                title={pttSnapshot.state === 'recording'
+                  ? 'Click to stop recording · Esc cancel'
+                  : `Click to toggle dictation · Hold ${voiceShortcutLabel} or ${voiceAltShortcutLabel} for push-to-talk`}
+                onclick={handleMicToggle}
               >
                 {#if pttSnapshot.state === 'recording'}
                   <span class="mic-rec-dot" aria-hidden="true"></span>
@@ -4691,17 +4716,31 @@
     padding: 2px 6px;
   }
 
-  /* Voice live feedback strip */
+  /* Voice live feedback strip (expands upwards above composer and auto-scrolls) */
   .voice-bar {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 12px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 12px;
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     border-radius: var(--radius-md, 8px);
     background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
     font-size: 12px;
     color: var(--fg);
+    min-width: 0;
+  }
+
+  .voice-bar.has-error {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .voice-bar-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     min-width: 0;
   }
 
@@ -4751,6 +4790,19 @@
   }
 
   .voice-preview {
+    width: 100%;
+    min-width: 0;
+    max-height: 160px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.45;
+    color: var(--fg);
+    font-style: italic;
+    padding-right: 4px;
+  }
+
+  .voice-preview-inline {
     flex: 1 1 auto;
     min-width: 0;
     color: var(--fg);
@@ -4758,6 +4810,7 @@
   }
 
   .voice-hint {
+    margin-left: auto;
     color: var(--fg-dim);
     font-size: 11px;
     flex-shrink: 0;
