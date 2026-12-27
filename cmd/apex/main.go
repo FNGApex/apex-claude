@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"apex/internal/exit"
 	"apex/internal/layout"
@@ -28,6 +29,10 @@ const usage = `usage: apex <verb> [args] --agent <name>
   set <id> --section <goal|approach|log|outcome> [--stdin] [text]
                                        replace one body section with LF-safe text
   start <id>                           open -> in-progress
+  claim <id> --owner <name> [--ttl 30m] [--start] [--json]
+                                       acquire/renew an expiring exclusive claim on an item
+  release <id> [--owner <name>] [--force] [--json]
+                                       release an item claim
   close <id> <reason>                  -> closed
   reopen <id>                          in-progress|closed -> open
   retitle <id> <title>                 replace an item's title, any status
@@ -216,8 +221,8 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet(verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	agent := fs.String("agent", "", "")
-	var status, kind, section *string
-	var asJSON, fromStdin *bool
+	var status, kind, section, owner, ttlStr *string
+	var asJSON, fromStdin, startIfOpen, force *bool
 	var want int
 	var maxWant int
 	switch verb {
@@ -236,6 +241,17 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		fromStdin = fs.Bool("stdin", false, "")
 		want, maxWant = 1, 2
 	case "start", "reopen":
+		want, maxWant = 1, 1
+	case "claim":
+		owner = fs.String("owner", "", "")
+		ttlStr = fs.String("ttl", "30m", "")
+		startIfOpen = fs.Bool("start", false, "")
+		asJSON = fs.Bool("json", false, "")
+		want, maxWant = 1, 1
+	case "release":
+		owner = fs.String("owner", "", "")
+		force = fs.Bool("force", false, "")
+		asJSON = fs.Bool("json", false, "")
 		want, maxWant = 1, 1
 	case "close", "retitle":
 		want, maxWant = 2, 2
@@ -265,6 +281,7 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 	var id int
 	var show map[string]bool
 	var setText string
+	var claimTTL time.Duration
 	switch verb {
 	case "add":
 		err = ledger.CheckNew(pos[0], pos[1])
@@ -280,6 +297,25 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		if err == nil && strings.TrimSpace(pos[1]) == "" {
 			err = usageErr("log line is empty")
 		}
+	case "claim":
+		id, err = ledger.ParseID(pos[0])
+		if err == nil {
+			if strings.TrimSpace(*owner) == "" {
+				err = usageErr("--owner is required")
+			} else {
+				err = ledger.CheckOwner(*owner)
+			}
+		}
+		if err == nil && strings.TrimSpace(*ttlStr) != "" {
+			d, pErr := time.ParseDuration(strings.TrimSpace(*ttlStr))
+			if pErr != nil || d <= 0 {
+				err = usageErr("invalid --ttl %q", *ttlStr)
+			} else {
+				claimTTL = d
+			}
+		}
+	case "release":
+		id, err = ledger.ParseID(pos[0])
 	case "set":
 		id, err = ledger.ParseID(pos[0])
 		if err == nil && strings.TrimSpace(*section) == "" {
@@ -342,17 +378,21 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if *asJSON {
-			return printJSON(stdout, map[string]any{
-				"id":      fmt.Sprintf("%03d", it.ID),
-				"title":   it.Title,
-				"kind":    it.Kind,
-				"status":  it.Status,
-				"created": it.Created,
-				"closed":  it.Closed,
-				"reason":  it.Reason,
-				"body":    it.Body,
-				"path":    l.Path(id),
-			})
+			out := map[string]any{
+				"id":           fmt.Sprintf("%03d", it.ID),
+				"title":        it.Title,
+				"kind":         it.Kind,
+				"status":       it.Status,
+				"created":      it.Created,
+				"closed":       it.Closed,
+				"reason":       it.Reason,
+				"claimed_by":   it.ClaimedBy,
+				"claimed_until": it.ClaimedUntil,
+				"claim_active": it.IsClaimActive(time.Now().UTC()),
+				"body":         it.Body,
+				"path":         l.Path(id),
+			}
+			return printJSON(stdout, out)
 		}
 		raw, err := os.ReadFile(l.Path(id))
 		if err != nil {
@@ -366,6 +406,36 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		err = l.SetSection(id, *section, setText)
 	case "start":
 		err = l.Start(id)
+	case "claim":
+		it, cErr := l.Claim(id, *owner, claimTTL, *startIfOpen)
+		if cErr != nil {
+			return cErr
+		}
+		if *asJSON {
+			return printJSON(stdout, map[string]any{
+				"id":            fmt.Sprintf("%03d", it.ID),
+				"status":        it.Status,
+				"claimed_by":    it.ClaimedBy,
+				"claimed_until": it.ClaimedUntil,
+				"path":          l.Path(id),
+			})
+		}
+		fmt.Fprintln(stdout, l.Path(id))
+		return nil
+	case "release":
+		it, rErr := l.Release(id, *owner, *force)
+		if rErr != nil {
+			return rErr
+		}
+		if *asJSON {
+			return printJSON(stdout, map[string]any{
+				"id":     fmt.Sprintf("%03d", it.ID),
+				"status": it.Status,
+				"path":   l.Path(id),
+			})
+		}
+		fmt.Fprintln(stdout, l.Path(id))
+		return nil
 	case "reopen":
 		err = l.Reopen(id)
 	case "close":

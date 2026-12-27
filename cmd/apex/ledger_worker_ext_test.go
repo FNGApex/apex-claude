@@ -153,3 +153,30 @@ func TestWorkerSpawnSparseAndDomainSkillCLI(t *testing.T) {
 		t.Fatalf("expected code.txt present in sparse worktree: %v", err)
 	}
 }
+
+func TestClaimAndReleaseCLI(t *testing.T) {
+	root := initTestGitRepo(t)
+	addTestAgent(t, root, "orchestrator")
+
+	if code, _, errs := apex(t, root, "add", "task", "claimable work", "--agent", "orchestrator"); code != 0 {
+		t.Fatalf("add: exit %d: %s", code, errs)
+	}
+	code, out, errs := apex(t, root, "claim", "1", "--owner", "coord-ui", "--ttl", "10m", "--start", "--json", "--agent", "orchestrator")
+	if code != 0 {
+		t.Fatalf("claim: exit %d: %s", code, errs)
+	}
+	if !strings.Contains(out, `"claimed_by": "coord-ui"`) || !strings.Contains(out, `"status": "in-progress"`) {
+		t.Fatalf("claim json = %s", out)
+	}
+	// Competing owner fails with exit 3 (ErrTransition).
+	if code, _, _ := apex(t, root, "claim", "1", "--owner", "coord-api", "--agent", "orchestrator"); code != 3 {
+		t.Fatalf("competing claim exit = %d, want 3", code)
+	}
+	// Release by wrong owner fails with exit 3; release by owner succeeds.
+	if code, _, _ := apex(t, root, "release", "1", "--owner", "coord-api", "--agent", "orchestrator"); code != 3 {
+		t.Fatalf("foreign release exit = %d, want 3", code)
+	}
+	if code, _, errs := apex(t, root, "release", "1", "--owner", "coord-ui", "--agent", "orchestrator"); code != 0 {
+		t.Fatalf("owner release exit %d: %s", code, errs)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -45,8 +46,16 @@ func mustAdd(t *testing.T, l *Ledger, title string) Item {
 func TestRenderParseRoundTrip(t *testing.T) {
 	in := Item{ID: 7, Title: "fix: the #1 thing -- now", Kind: "task", Status: "closed", Created: "2026-09-30",
 		Closed: "2026-10-01", Reason: "done: see Outcome", Body: "## Goal\nx\n"}
-	out, err := parse(in.render())
-	if err != nil || out != in {
+	raw := in.render()
+	// Values with ": " or "#" must be YAML-quoted for Obsidian / standard YAML parsers.
+	if !strings.Contains(string(raw), `reason: "done: see Outcome"`) {
+		t.Fatalf("expected YAML-quoted reason, got:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), `title: "fix: the #1 thing -- now"`) {
+		t.Fatalf("expected YAML-quoted title, got:\n%s", raw)
+	}
+	out, err := parse(raw)
+	if err != nil || !reflect.DeepEqual(out, in) {
 		t.Fatalf("round trip:\n got %+v, %v\nwant %+v", out, err, in)
 	}
 }
@@ -265,8 +274,9 @@ func TestParseRejectsMalformed(t *testing.T) {
 		"crlf":            strings.ReplaceAll(ok, "\n", "\r\n"),
 		"no frontmatter":  "id: 001\n",
 		"unterminated":    "---\nid: 001\ntitle: t\n",
-		"unknown key":     strings.Replace(ok, "created: 2026-09-30\n", "created: 2026-09-30\nowner: x\n", 1),
 		"duplicate key":   strings.Replace(ok, "status: open\n", "status: closed\nstatus: open\n", 1),
+		"claimed_by only": strings.Replace(ok, "created: 2026-09-30\n", "created: 2026-09-30\nclaimed_by: ui\n", 1),
+		"bad claim time":  strings.Replace(ok, "created: 2026-09-30\n", "created: 2026-09-30\nclaimed_by: ui\nclaimed_until: nope\n", 1),
 		"bad status":      strings.Replace(ok, "status: open", "status: done", 1),
 		"bad kind":        strings.Replace(ok, "kind: task", "kind: banana", 1),
 		"missing created": strings.Replace(ok, "created: 2026-09-30\n", "", 1),

@@ -42,33 +42,105 @@ var (
 	idRe    = regexp.MustCompile(`^[0-9]+$`)
 )
 
+// ExtraField preserves an unknown YAML frontmatter property (such as Obsidian tags or custom metadata) verbatim across
+// round-trips without rejecting the item.
+type ExtraField struct {
+	Key string
+	Raw string
+}
+
 type Item struct {
-	ID      int
-	Title   string
-	Kind    string
-	Status  string
-	Created string
-	Closed  string
-	Reason  string
-	Body    string
+	ID           int
+	Title        string
+	Kind         string
+	Status       string
+	Created      string
+	Closed       string
+	Reason       string
+	ClaimedBy    string
+	ClaimedUntil string
+	Extra        []ExtraField
+	Body         string
+}
+
+// IsClaimActive reports whether the item currently holds a non-expired claim at now.
+func (it Item) IsClaimActive(now time.Time) bool {
+	if it.ClaimedBy == "" || it.ClaimedUntil == "" {
+		return false
+	}
+	until, err := time.Parse(time.RFC3339, it.ClaimedUntil)
+	if err != nil {
+		return false
+	}
+	return until.After(now)
 }
 
 const bodyTemplate = "## Goal\n\n## Approach\n\n## Log\n\n## Outcome\n"
+
+// formatYAMLValue quotes values containing YAML indicator characters (such as ": " in "done: shipped" or "#") so
+// standard YAML parsers and tools like Obsidian parse every ledger item cleanly.
+func formatYAMLValue(v string) string {
+	if needsYAMLQuote(v) {
+		return strconv.Quote(v)
+	}
+	return v
+}
+
+func needsYAMLQuote(v string) bool {
+	if v == "" {
+		return true
+	}
+	if strings.TrimSpace(v) != v {
+		return true
+	}
+	if strings.Contains(v, ": ") || strings.HasSuffix(v, ":") || strings.Contains(v, " #") || strings.HasPrefix(v, "#") {
+		return true
+	}
+	switch v[0] {
+	case '"', '\'', '[', '{', '>', '|', '!', '&', '*', '%', '@', '`', ',', '?', '-':
+		return true
+	}
+	if strings.ContainsAny(v, "\"\\") {
+		return true
+	}
+	return false
+}
+
+func parseYAMLValue(raw string) (string, error) {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		u, err := strconv.Unquote(raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid quoted value %q: %w", raw, err)
+		}
+		return u, nil
+	}
+	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+		return strings.ReplaceAll(raw[1:len(raw)-1], "''", "'"), nil
+	}
+	return raw, nil
+}
 
 func (it *Item) render() []byte {
 	var b strings.Builder
 	b.WriteString("---\n")
 	fmt.Fprintf(&b, "id: %03d\ntitle: %s\nkind: %s\nstatus: %s\ncreated: %s\n",
-		it.ID, it.Title, it.Kind, it.Status, it.Created)
+		it.ID, formatYAMLValue(it.Title), it.Kind, it.Status, it.Created)
 	if it.Closed != "" {
-		fmt.Fprintf(&b, "closed: %s\nreason: %s\n", it.Closed, it.Reason)
+		fmt.Fprintf(&b, "closed: %s\nreason: %s\n", it.Closed, formatYAMLValue(it.Reason))
+	}
+	if it.ClaimedBy != "" && it.ClaimedUntil != "" {
+		fmt.Fprintf(&b, "claimed_by: %s\nclaimed_until: %s\n", formatYAMLValue(it.ClaimedBy), it.ClaimedUntil)
+	}
+	for _, ef := range it.Extra {
+		b.WriteString(ef.Raw)
+		b.WriteByte('\n')
 	}
 	b.WriteString("---\n")
 	b.WriteString(it.Body)
 	return []byte(b.String())
 }
 
-// parse is strict because the binary wrote the frontmatter: anything it would not have written is corruption.
+// parse validates binary-owned frontmatter keys while preserving unknown YAML properties verbatim.
 func parse(data []byte) (Item, error) {
 	s := string(data)
 	if strings.HasPrefix(s, "---\r\n") {
@@ -86,39 +158,71 @@ func parse(data []byte) (Item, error) {
 	}
 	it := Item{Body: body}
 	seen := map[string]bool{}
-	for _, line := range strings.Split(head, "\n") {
-		k, v, ok := strings.Cut(line, ": ")
-		if !ok {
+	lines := strings.Split(head, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.IndexFunc(line, unicode.IsControl) >= 0 {
+			return Item{}, fmt.Errorf("%w: control character in frontmatter line %q", ErrCorrupt, line)
+		}
+		// Indented continuation line belongs to the preceding unknown property (e.g. YAML list under tags:).
+		if len(it.Extra) > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "- ")) {
+			it.Extra[len(it.Extra)-1].Raw += "\n" + line
+			continue
+		}
+		var k, v string
+		if kk, vv, found := strings.Cut(line, ": "); found {
+			k, v = kk, vv
+		} else if strings.HasSuffix(line, ":") && len(line) > 1 && !strings.ContainsAny(line[:len(line)-1], " \t") {
+			// Block-style YAML key such as "tags:" followed by indented items.
+			k, v = line[:len(line)-1], ""
+		} else {
 			return Item{}, fmt.Errorf("%w: bad frontmatter line %q", ErrCorrupt, line)
+		}
+		if k == "" || strings.ContainsAny(k, " \t") {
+			return Item{}, fmt.Errorf("%w: bad frontmatter key %q", ErrCorrupt, k)
 		}
 		if seen[k] {
 			return Item{}, fmt.Errorf("%w: duplicate key %q", ErrCorrupt, k)
 		}
 		seen[k] = true
-		if err := checkLine(k, v); err != nil {
-			return Item{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
-		}
 		switch k {
-		case "id":
-			n, err := strconv.Atoi(v)
-			if !idRe.MatchString(v) || err != nil {
-				return Item{}, fmt.Errorf("%w: bad id %q", ErrCorrupt, v)
+		case "id", "title", "kind", "status", "created", "closed", "reason", "claimed_by", "claimed_until":
+			parsed, err := parseYAMLValue(v)
+			if err != nil {
+				return Item{}, fmt.Errorf("%w: %s: %v", ErrCorrupt, k, err)
 			}
-			it.ID = n
-		case "title":
-			it.Title = v
-		case "kind":
-			it.Kind = v
-		case "status":
-			it.Status = v
-		case "created":
-			it.Created = v
-		case "closed":
-			it.Closed = v
-		case "reason":
-			it.Reason = v
+			if err := checkLine(k, parsed); err != nil {
+				return Item{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
+			}
+			switch k {
+			case "id":
+				n, err := strconv.Atoi(parsed)
+				if !idRe.MatchString(parsed) || err != nil {
+					return Item{}, fmt.Errorf("%w: bad id %q", ErrCorrupt, parsed)
+				}
+				it.ID = n
+			case "title":
+				it.Title = parsed
+			case "kind":
+				it.Kind = parsed
+			case "status":
+				it.Status = parsed
+			case "created":
+				it.Created = parsed
+			case "closed":
+				it.Closed = parsed
+			case "reason":
+				it.Reason = parsed
+			case "claimed_by":
+				it.ClaimedBy = parsed
+			case "claimed_until":
+				if _, err := time.Parse(time.RFC3339, parsed); err != nil {
+					return Item{}, fmt.Errorf("%w: bad claimed_until %q", ErrCorrupt, parsed)
+				}
+				it.ClaimedUntil = parsed
+			}
 		default:
-			return Item{}, fmt.Errorf("%w: unknown key %q", ErrCorrupt, k)
+			it.Extra = append(it.Extra, ExtraField{Key: k, Raw: line})
 		}
 	}
 	for _, k := range []string{"id", "title", "kind", "status", "created"} {
@@ -135,6 +239,9 @@ func parse(data []byte) (Item, error) {
 	closed := it.Status == StatusClosed
 	if closed != (it.Closed != "") || closed != (it.Reason != "") {
 		return Item{}, fmt.Errorf("%w: closed and reason must be set exactly when status is closed", ErrCorrupt)
+	}
+	if (it.ClaimedBy != "") != (it.ClaimedUntil != "") {
+		return Item{}, fmt.Errorf("%w: claimed_by and claimed_until must be set together", ErrCorrupt)
 	}
 	return it, nil
 }
@@ -183,6 +290,14 @@ func CheckTitle(title string) error {
 // CheckReason validates the one-line reason a close requires.
 func CheckReason(reason string) error {
 	if err := checkLine("reason", strings.TrimSpace(reason)); err != nil {
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	return nil
+}
+
+// CheckOwner validates a claim owner identifier.
+func CheckOwner(owner string) error {
+	if err := checkLine("owner", strings.TrimSpace(owner)); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
 	}
 	return nil
@@ -339,9 +454,38 @@ func (l *Ledger) List() ([]Item, error) {
 	return items, nil
 }
 
+const (
+	defaultLockTimeout = 10 * time.Second
+	DefaultClaimTTL    = 30 * time.Minute
+)
+
+func (l *Ledger) lockLedger() (*store.FileLock, error) {
+	return store.Lock(store.LockPath(l.dir, "ledger"), defaultLockTimeout)
+}
+
+func (l *Ledger) lockItem(id int) (*store.FileLock, error) {
+	return store.Lock(store.LockPath(l.dir, fmt.Sprintf("item-%03d", id)), defaultLockTimeout)
+}
+
 // Start moves an open item to in-progress; the Agent may have only one unless its ledger is concurrent.
-// ponytail: two sessions of one Agent can race past this check; add a lock file if that happens.
+// Serialized with a short OS lock so parallel sessions never double-start the same item or violate the single-active rule.
 func (l *Ledger) Start(id int) error {
+	if !l.Concurrent() {
+		ll, err := l.lockLedger()
+		if err != nil {
+			return err
+		}
+		defer ll.Release()
+	}
+	il, err := l.lockItem(id)
+	if err != nil {
+		return err
+	}
+	defer il.Release()
+	return l.startLocked(id)
+}
+
+func (l *Ledger) startLocked(id int) error {
 	items, err := l.List()
 	if err != nil {
 		return err
@@ -365,11 +509,100 @@ func (l *Ledger) Start(id int) error {
 	return l.writeAtomic(*it, os.Rename)
 }
 
+// Claim grants or renews an expiring ownership claim on an open or in-progress item for owner. When startIfOpen is
+// true and the item is open, it also transitions the item to in-progress atomically under lock.
+func (l *Ledger) Claim(id int, owner string, ttl time.Duration, startIfOpen bool) (Item, error) {
+	if err := CheckOwner(owner); err != nil {
+		return Item{}, err
+	}
+	owner = strings.TrimSpace(owner)
+	if ttl <= 0 {
+		ttl = DefaultClaimTTL
+	}
+	if startIfOpen && !l.Concurrent() {
+		ll, err := l.lockLedger()
+		if err != nil {
+			return Item{}, err
+		}
+		defer ll.Release()
+	}
+	il, err := l.lockItem(id)
+	if err != nil {
+		return Item{}, err
+	}
+	defer il.Release()
+
+	it, err := l.Get(id)
+	if err != nil {
+		return Item{}, err
+	}
+	if it.Status == StatusClosed {
+		return Item{}, fmt.Errorf("%w: %03d is closed and cannot be claimed", ErrTransition, id)
+	}
+	now := l.now().UTC()
+	if it.IsClaimActive(now) && it.ClaimedBy != owner {
+		return Item{}, fmt.Errorf("%w: %03d is claimed by %s until %s", ErrTransition, id, it.ClaimedBy, it.ClaimedUntil)
+	}
+	if startIfOpen && it.Status == StatusOpen {
+		if !l.Concurrent() {
+			items, err := l.List()
+			if err != nil {
+				return Item{}, err
+			}
+			for _, other := range items {
+				if other.ID != id && other.Status == StatusInProgress {
+					return Item{}, fmt.Errorf("%w: %03d is already in progress", ErrTransition, other.ID)
+				}
+			}
+		}
+		it.Status = StatusInProgress
+	}
+	it.ClaimedBy = owner
+	it.ClaimedUntil = now.Add(ttl).Format(time.RFC3339)
+	if err := l.writeAtomic(it, os.Rename); err != nil {
+		return Item{}, err
+	}
+	return it, nil
+}
+
+// Release clears an item's claim. When owner is non-empty and force is false, releasing another owner's active claim
+// fails with ErrTransition.
+func (l *Ledger) Release(id int, owner string, force bool) (Item, error) {
+	owner = strings.TrimSpace(owner)
+	il, err := l.lockItem(id)
+	if err != nil {
+		return Item{}, err
+	}
+	defer il.Release()
+
+	it, err := l.Get(id)
+	if err != nil {
+		return Item{}, err
+	}
+	if it.ClaimedBy == "" && it.ClaimedUntil == "" {
+		return Item{}, fmt.Errorf("%w: %03d is not claimed", ErrTransition, id)
+	}
+	if !force && owner != "" && it.IsClaimActive(l.now().UTC()) && it.ClaimedBy != owner {
+		return Item{}, fmt.Errorf("%w: %03d is claimed by %s, not %s", ErrTransition, id, it.ClaimedBy, owner)
+	}
+	it.ClaimedBy = ""
+	it.ClaimedUntil = ""
+	if err := l.writeAtomic(it, os.Rename); err != nil {
+		return Item{}, err
+	}
+	return it, nil
+}
+
 func (l *Ledger) Close(id int, reason string) error {
 	if err := CheckReason(reason); err != nil {
 		return err
 	}
 	reason = strings.TrimSpace(reason)
+	il, err := l.lockItem(id)
+	if err != nil {
+		return err
+	}
+	defer il.Release()
 	it, err := l.Get(id)
 	if err != nil {
 		return err
@@ -378,10 +611,16 @@ func (l *Ledger) Close(id int, reason string) error {
 		return fmt.Errorf("%w: %03d is already closed", ErrTransition, id)
 	}
 	it.Status, it.Closed, it.Reason = StatusClosed, l.today(), reason
+	it.ClaimedBy, it.ClaimedUntil = "", ""
 	return l.writeAtomic(it, os.Rename)
 }
 
 func (l *Ledger) Reopen(id int) error {
+	il, err := l.lockItem(id)
+	if err != nil {
+		return err
+	}
+	defer il.Release()
 	it, err := l.Get(id)
 	if err != nil {
 		return err
@@ -390,6 +629,7 @@ func (l *Ledger) Reopen(id int) error {
 		return fmt.Errorf("%w: %03d is already open", ErrTransition, id)
 	}
 	it.Status, it.Closed, it.Reason = StatusOpen, "", ""
+	it.ClaimedBy, it.ClaimedUntil = "", ""
 	return l.writeAtomic(it, os.Rename)
 }
 
@@ -398,6 +638,11 @@ func (l *Ledger) Retitle(id int, title string) error {
 	if err := CheckTitle(title); err != nil {
 		return err
 	}
+	il, err := l.lockItem(id)
+	if err != nil {
+		return err
+	}
+	defer il.Release()
 	it, err := l.Get(id)
 	if err != nil {
 		return err
@@ -431,6 +676,11 @@ func (l *Ledger) Log(id int, line string) error {
 	if !strings.HasPrefix(clean, "- ") {
 		clean = "- " + clean
 	}
+	il, err := l.lockItem(id)
+	if err != nil {
+		return err
+	}
+	defer il.Release()
 	it, err := l.Get(id)
 	if err != nil {
 		return err
@@ -445,6 +695,11 @@ func (l *Ledger) SetSection(id int, section, content string) error {
 	if !ok {
 		return fmt.Errorf("%w: unknown section %q (want goal, approach, log or outcome)", ErrUsage, section)
 	}
+	il, err := l.lockItem(id)
+	if err != nil {
+		return err
+	}
+	defer il.Release()
 	it, err := l.Get(id)
 	if err != nil {
 		return err
