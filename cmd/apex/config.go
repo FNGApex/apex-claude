@@ -141,7 +141,7 @@ func configCmd(dir string, args []string, stdout io.Writer) error {
 	switch sub {
 	case "init":
 		if !config.ValidWorkflow(*workflow) {
-			return usageErr("invalid --workflow %q (mono-harness, multi-harness, multi-agent)", *workflow)
+			return usageErr("invalid --workflow %q (t3, apexcode)", *workflow)
 		}
 		if !config.ValidEnvTarget(*envTarget) {
 			return usageErr("invalid --env %q (local, wsl, tart, vm, remote)", *envTarget)

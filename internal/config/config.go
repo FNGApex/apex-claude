@@ -29,6 +29,9 @@ const (
 	RootRelPath      = "apex.config.json"
 	MaxConfigBytes   = 64 << 10
 
+	WorkflowT3       = "t3"
+	WorkflowApexCode = "apexcode"
+	// Legacy workflow values accepted on read for backwards-compatible repo/app loading.
 	WorkflowMonoHarness  = "mono-harness"
 	WorkflowMultiHarness = "multi-harness"
 	WorkflowMultiAgent   = "multi-agent"
@@ -59,6 +62,8 @@ const (
 var (
 	envVarNameRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	hostFingerprintRe = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{32,64}$`)
+	profileNameRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	poolNameRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 	blockedEnvVars = map[string]struct{}{
 		"ANTHROPIC_API_KEY":     {},
@@ -103,6 +108,61 @@ type Config struct {
 	Directories DirectoriesConfig `json:"directories,omitempty"`
 	Defaults    DefaultsConfig    `json:"defaults,omitempty"`
 	Environment EnvironmentConfig `json:"environment,omitempty"`
+	Worktrees   *WorktreesConfig  `json:"worktrees,omitempty"`
+	Leases      *LeasesConfig     `json:"leases,omitempty"`
+	Checks      *ChecksConfig     `json:"checks,omitempty"`
+	Doctor      *DoctorConfig     `json:"doctor,omitempty"`
+}
+
+// WorktreesConfig holds repo-specific worktree safety, audit/reap, concurrency, and sparse-checkout settings.
+type WorktreesConfig struct {
+	IntegrationRefs        []string            `json:"integrationRefs,omitempty"`
+	ProtectedBranches      []string            `json:"protectedBranches,omitempty"`
+	IgnoredAllowlist       []string            `json:"ignoredAllowlist,omitempty"`
+	ParentDirs             []string            `json:"parentDirs,omitempty"`
+	ReapMinAgeHours        int                 `json:"reapMinAgeHours,omitempty"`
+	MaxConcurrentCheckouts int                 `json:"maxConcurrentCheckouts,omitempty"`
+	SparseProfiles         map[string][]string `json:"sparseProfiles,omitempty"`
+}
+
+// LeasePoolConfig defines capacity, TTL, runtime, and hardware headroom thresholds for a lease pool.
+type LeasePoolConfig struct {
+	Max           int     `json:"max,omitempty"`
+	DefaultTTLSec int     `json:"defaultTtlSec,omitempty"`
+	MaxRuntimeSec int     `json:"maxRuntimeSec,omitempty"`
+	MinFreeRAMGB  float64 `json:"minFreeRamGb,omitempty"`
+	MinFreeVRAMMB int     `json:"minFreeVramMb,omitempty"`
+}
+
+// LeasesConfig configures repo-specific hardware lease pools and optional stateDir/enforcement overrides.
+type LeasesConfig struct {
+	StateDir          string                     `json:"stateDir,omitempty"`
+	EnforceMaxRuntime *bool                      `json:"enforceMaxRuntime,omitempty"`
+	Pools             map[string]LeasePoolConfig `json:"pools,omitempty"`
+}
+
+// CheckRoute maps changed path globs/prefixes to check commands for inner-loop vs merge-gate verification.
+type CheckRoute struct {
+	Name          string   `json:"name"`
+	WhenChanged   []string `json:"whenChanged,omitempty"`
+	Commands      []string `json:"commands,omitempty"`
+	MergeGateOnly bool     `json:"mergeGateOnly,omitempty"`
+	SkipChecks    bool     `json:"skipChecks,omitempty"`
+}
+
+// ChecksConfig configures precommit scope guardrails and path-scoped check routing.
+type ChecksConfig struct {
+	ProtectedPaths []string     `json:"protectedPaths,omitempty"`
+	Routing        []CheckRoute `json:"routing,omitempty"`
+}
+
+// DoctorConfig overrides pipeline health warning/critical thresholds for `apex doctor`.
+type DoctorConfig struct {
+	LooseWarn      int     `json:"looseWarn,omitempty"`
+	LooseCrit      int     `json:"looseCrit,omitempty"`
+	MinFreeDiskGB  float64 `json:"minFreeDiskGb,omitempty"`
+	MinFreeDiskPct float64 `json:"minFreeDiskPct,omitempty"`
+	MaxWorktrees   int     `json:"maxWorktrees,omitempty"`
 }
 
 type ProjectMeta struct {
@@ -179,10 +239,20 @@ type OffloadResult struct {
 	CopyOnly      bool   `json:"copyOnly"`
 }
 
-// ValidWorkflow reports whether w is empty or a supported workflow mode.
+// ValidIntegration reports whether w is empty or one of the two supported multi-ACP frontend integrations.
+func ValidIntegration(w string) bool {
+	switch w {
+	case "", WorkflowT3, WorkflowApexCode:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidWorkflow reports whether w is empty, a supported integration workflow, or a legacy workflow kept for read compatibility.
 func ValidWorkflow(w string) bool {
 	switch w {
-	case "", WorkflowMonoHarness, WorkflowMultiHarness, WorkflowMultiAgent:
+	case "", WorkflowT3, WorkflowApexCode, WorkflowMonoHarness, WorkflowMultiHarness, WorkflowMultiAgent:
 		return true
 	default:
 		return false
@@ -722,6 +792,196 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if c.Worktrees != nil {
+		if err := validateWorktreesConfig(c.Worktrees); err != nil {
+			return err
+		}
+	}
+	if c.Leases != nil {
+		if err := validateLeasesConfig(c.Leases); err != nil {
+			return err
+		}
+	}
+	if c.Checks != nil {
+		if err := validateChecksConfig(c.Checks); err != nil {
+			return err
+		}
+	}
+	if c.Doctor != nil {
+		if err := validateDoctorConfig(c.Doctor); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateWorktreesConfig(w *WorktreesConfig) error {
+	if w.ReapMinAgeHours < 0 {
+		return fmt.Errorf("%w: worktrees.reapMinAgeHours must be >= 0", exit.Corrupt)
+	}
+	if w.MaxConcurrentCheckouts < 0 || w.MaxConcurrentCheckouts > 32 {
+		return fmt.Errorf("%w: worktrees.maxConcurrentCheckouts must be 0..32", exit.Corrupt)
+	}
+	for i, ref := range w.IntegrationRefs {
+		if err := validateRefPattern(fmt.Sprintf("worktrees.integrationRefs[%d]", i), ref, false); err != nil {
+			return err
+		}
+	}
+	for i, br := range w.ProtectedBranches {
+		if err := validateRefPattern(fmt.Sprintf("worktrees.protectedBranches[%d]", i), br, true); err != nil {
+			return err
+		}
+	}
+	for i, p := range w.IgnoredAllowlist {
+		if err := validateRelPattern(fmt.Sprintf("worktrees.ignoredAllowlist[%d]", i), p); err != nil {
+			return err
+		}
+	}
+	for i, dir := range w.ParentDirs {
+		if err := validateDirField(fmt.Sprintf("worktrees.parentDirs[%d]", i), dir); err != nil {
+			return err
+		}
+	}
+	for name, patterns := range w.SparseProfiles {
+		if !profileNameRe.MatchString(name) {
+			return fmt.Errorf("%w: worktrees.sparseProfiles key %q must match %s", exit.Corrupt, name, profileNameRe)
+		}
+		if len(patterns) == 0 {
+			return fmt.Errorf("%w: worktrees.sparseProfiles.%s must list at least one pattern", exit.Corrupt, name)
+		}
+		for i, pat := range patterns {
+			if err := checkSingleLine(fmt.Sprintf("worktrees.sparseProfiles.%s[%d]", name, i), pat); err != nil {
+				return err
+			}
+			s := strings.TrimSpace(pat)
+			if s == "" {
+				return fmt.Errorf("%w: worktrees.sparseProfiles.%s[%d] must not be blank", exit.Corrupt, name, i)
+			}
+			for _, seg := range strings.FieldsFunc(strings.TrimPrefix(s, "!"), func(r rune) bool { return r == '/' || r == '\\' }) {
+				if seg == ".." {
+					return fmt.Errorf("%w: worktrees.sparseProfiles.%s[%d] %q must not contain '..'", exit.Corrupt, name, i, pat)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateRefPattern(field, raw string, allowGlob bool) error {
+	if err := checkSingleLine(field, raw); err != nil {
+		return err
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fmt.Errorf("%w: %s must not be blank", exit.Corrupt, field)
+	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("%w: %s must not start with '-'", exit.Corrupt, field)
+	}
+	if strings.Contains(s, "..") {
+		return fmt.Errorf("%w: %s must not contain '..'", exit.Corrupt, field)
+	}
+	if strings.ContainsFunc(s, unicode.IsSpace) {
+		return fmt.Errorf("%w: %s must not contain whitespace", exit.Corrupt, field)
+	}
+	if !allowGlob && strings.ContainsAny(s, "*?[") {
+		return fmt.Errorf("%w: %s %q must be a concrete ref, not a glob", exit.Corrupt, field, raw)
+	}
+	return nil
+}
+
+func validateRelPattern(field, raw string) error {
+	if err := checkSingleLine(field, raw); err != nil {
+		return err
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fmt.Errorf("%w: %s must not be blank", exit.Corrupt, field)
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return fmt.Errorf("%w: %s %q must not contain '..'", exit.Corrupt, field, raw)
+		}
+	}
+	return nil
+}
+
+func validateLeasePools(prefix string, pools map[string]LeasePoolConfig) error {
+	for name, pc := range pools {
+		if !poolNameRe.MatchString(name) {
+			return fmt.Errorf("%w: %s key %q must match %s", exit.Corrupt, prefix, name, poolNameRe)
+		}
+		if pc.Max < 0 {
+			return fmt.Errorf("%w: %s.%s.max must be >= 0", exit.Corrupt, prefix, name)
+		}
+		if pc.DefaultTTLSec < 0 {
+			return fmt.Errorf("%w: %s.%s.defaultTtlSec must be >= 0", exit.Corrupt, prefix, name)
+		}
+		if pc.MaxRuntimeSec < 0 {
+			return fmt.Errorf("%w: %s.%s.maxRuntimeSec must be >= 0", exit.Corrupt, prefix, name)
+		}
+		if pc.MinFreeRAMGB < 0 {
+			return fmt.Errorf("%w: %s.%s.minFreeRamGb must be >= 0", exit.Corrupt, prefix, name)
+		}
+		if pc.MinFreeVRAMMB < 0 {
+			return fmt.Errorf("%w: %s.%s.minFreeVramMb must be >= 0", exit.Corrupt, prefix, name)
+		}
+	}
+	return nil
+}
+
+func validateLeasesConfig(l *LeasesConfig) error {
+	if l.StateDir != "" {
+		if err := validateDirField("leases.stateDir", l.StateDir); err != nil {
+			return err
+		}
+	}
+	return validateLeasePools("leases.pools", l.Pools)
+}
+
+func validateChecksConfig(ch *ChecksConfig) error {
+	for i, p := range ch.ProtectedPaths {
+		if err := validateRelPattern(fmt.Sprintf("checks.protectedPaths[%d]", i), p); err != nil {
+			return err
+		}
+	}
+	for i, r := range ch.Routing {
+		if err := checkSingleLine(fmt.Sprintf("checks.routing[%d].name", i), r.Name); err != nil {
+			return err
+		}
+		if strings.TrimSpace(r.Name) == "" {
+			return fmt.Errorf("%w: checks.routing[%d].name must not be blank", exit.Corrupt, i)
+		}
+		for j, pat := range r.WhenChanged {
+			if err := validateRelPattern(fmt.Sprintf("checks.routing[%d].whenChanged[%d]", i, j), pat); err != nil {
+				return err
+			}
+		}
+		for j, cmd := range r.Commands {
+			if err := checkSingleLine(fmt.Sprintf("checks.routing[%d].commands[%d]", i, j), cmd); err != nil {
+				return err
+			}
+			if strings.TrimSpace(cmd) == "" {
+				return fmt.Errorf("%w: checks.routing[%d].commands[%d] must not be blank", exit.Corrupt, i, j)
+			}
+		}
+	}
+	return nil
+}
+
+func validateDoctorConfig(d *DoctorConfig) error {
+	if d.LooseWarn < 0 || d.LooseCrit < 0 || d.MaxWorktrees < 0 {
+		return fmt.Errorf("%w: doctor integer thresholds must be >= 0", exit.Corrupt)
+	}
+	if d.LooseWarn > 0 && d.LooseCrit > 0 && d.LooseCrit < d.LooseWarn {
+		return fmt.Errorf("%w: doctor.looseCrit (%d) must be >= doctor.looseWarn (%d)", exit.Corrupt, d.LooseCrit, d.LooseWarn)
+	}
+	if d.MinFreeDiskGB < 0 {
+		return fmt.Errorf("%w: doctor.minFreeDiskGb must be >= 0", exit.Corrupt)
+	}
+	if d.MinFreeDiskPct < 0 || d.MinFreeDiskPct > 100 {
+		return fmt.Errorf("%w: doctor.minFreeDiskPct must be 0..100", exit.Corrupt)
+	}
 	return nil
 }
 
@@ -762,6 +1022,18 @@ func (c *Config) validateDirsForRoot(root string) error {
 	}
 	if _, err := ParseMounts(root, c.Environment.Mounts); err != nil {
 		return err
+	}
+	if c.Worktrees != nil {
+		for i, dir := range c.Worktrees.ParentDirs {
+			if _, err := ResolvePath(root, dir); err != nil {
+				return fmt.Errorf("%w: invalid worktrees.parentDirs[%d]: %v", exit.Corrupt, i, err)
+			}
+		}
+	}
+	if c.Leases != nil && c.Leases.StateDir != "" {
+		if _, err := ResolvePath(root, c.Leases.StateDir); err != nil {
+			return fmt.Errorf("%w: invalid leases.stateDir: %v", exit.Corrupt, err)
+		}
 	}
 	return nil
 }
