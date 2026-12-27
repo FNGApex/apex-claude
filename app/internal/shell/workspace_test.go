@@ -37,6 +37,8 @@ func mkdir(t *testing.T, path string) {
 }
 
 func TestWorkspaceApexLayout(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "apex-store")
+	t.Setenv("APEX_STORE_DIR", storeDir)
 	root := gitInit(t)
 	mkdir(t, filepath.Join(root, ".agents", "skills"))
 	sub := filepath.Join(root, "a", "b")
@@ -47,14 +49,16 @@ func TestWorkspaceApexLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := WorkspaceInfo{
-		Root:    root,
-		Layout:  "apex",
-		State:   filepath.Join(root, ".apex"),
-		Skills:  filepath.Join(root, ".agents", "skills"),
-		Framing: filepath.Join(root, "AGENTS.md"),
-		Live:    filepath.Join(root, ".apex", "LIVE.md"),
-		Git:     filepath.Join(root, ".apex", "git.md"),
-		Tiers:   filepath.Join(root, ".apex", "tiers.md"),
+		Root:        root,
+		Layout:      "apex",
+		State:       filepath.Join(root, ".apex"),
+		Skills:      filepath.Join(root, ".agents", "skills"),
+		Framing:     filepath.Join(root, "AGENTS.md"),
+		Live:        filepath.Join(root, ".apex", "LIVE.md"),
+		Git:         filepath.Join(root, ".apex", "git.md"),
+		Tiers:       filepath.Join(root, ".apex", "tiers.md"),
+		GlobalStore: storeDir,
+		GlobalNotes: filepath.Join(storeDir, "GLOBAL.md"),
 	}
 	if got != want {
 		t.Fatalf("Workspace = %+v\nwant        %+v", got, want)
