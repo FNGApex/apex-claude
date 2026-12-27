@@ -89,6 +89,8 @@ type SessionManager struct {
 	store             *StateStore      // guarded by regMu; nil for memory-only
 	archiveEnabled    atomic.Bool      // true when a disk-backed StateStore is attached (lock-free read in newThread)
 	mcpStore          *MCPStore       // guarded by regMu; global MCP servers injected into all ACP sessions
+	apexMCPEnabled    bool            // guarded by regMu; auto-injects role-scoped `apex mcp serve` stdio server
+	apexMCPBin        string          // guarded by regMu; optional explicit path to apex binary
 	broker            *mcpbroker.Broker
 	apex              *ApexService
 	appSvc                 *AppService
@@ -144,6 +146,54 @@ func (m *SessionManager) SetMCPStore(store *MCPStore) {
 	m.regMu.Lock()
 	m.mcpStore = store
 	m.regMu.Unlock()
+}
+
+// SetApexMCP enables or disables automatic role-scoped `apex mcp serve` stdio MCP injection into ACP sessions
+// (coordinator role for top-level threads, read-only worker role for delegated workers and subagents).
+func (m *SessionManager) SetApexMCP(enabled bool, binPath string) {
+	m.regMu.Lock()
+	m.apexMCPEnabled = enabled
+	m.apexMCPBin = strings.TrimSpace(binPath)
+	m.regMu.Unlock()
+}
+
+func (m *SessionManager) issueApexMCPServer(threadID string) (acp.McpServer, bool) {
+	m.regMu.RLock()
+	enabled := m.apexMCPEnabled
+	bin := m.apexMCPBin
+	t := m.threads[threadID]
+	m.regMu.RUnlock()
+	if !enabled || t == nil {
+		return acp.McpServer{}, false
+	}
+	if bin == "" {
+		resolved, err := acp.Resolve("apex", acp.FallbackDirs())
+		if err != nil {
+			return acp.McpServer{}, false
+		}
+		bin = resolved
+	}
+	t.mu.Lock()
+	isChild := t.parentThreadID != "" || t.workerID != ""
+	cwd := t.cwd
+	if cwd == "" {
+		cwd = t.dir
+	}
+	t.mu.Unlock()
+	role := "coordinator"
+	if isChild {
+		role = "worker"
+	}
+	args := []string{"mcp", "serve", "--role", role}
+	if cwd != "" {
+		args = append(args, "--root", cwd)
+	}
+	return acp.McpServer{
+		Type:    "stdio",
+		Name:    "apex",
+		Command: bin,
+		Args:    args,
+	}, true
 }
 
 func (m *SessionManager) globalMCPServers(supportsHTTP, supportsSSE bool) []acp.McpServer {
@@ -1926,6 +1976,7 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 	t.mcpServer = m.issueMCPServer
 	t.vaultMCP = m.issueVaultMCPServer
 	t.browserMCP = m.issueBrowserMCPServer
+	t.apexMCP = m.issueApexMCPServer
 	t.globalMCP = m.globalMCPServers
 	t.revokeMCP = m.revokeMCPToken
 	t.revokeVaultMCP = m.revokeVaultMCPToken

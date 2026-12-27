@@ -157,6 +157,7 @@ func main() {
 	sessions.SetApex(apex)
 	sessions.SetHarnessManager(harnesses)
 	sessions.SetMCPStore(mcpStore)
+	sessions.SetApexMCP(true, "")
 	sessions.SetVaultManager(vaultManager)
 	sessions.SetBrowserManager(browserManager)
 	sessions.SetEnvManager(envMgr)

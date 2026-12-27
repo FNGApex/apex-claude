@@ -125,6 +125,7 @@ type thread struct {
 	mcpServer        func(threadID string) (*acp.McpServer, error) // issues per-thread HTTP MCP server descriptor; nil for none
 	vaultMCP         func(threadID string) (acp.McpServer, bool)   // issues per-thread apexcode-vault HTTP MCP server descriptor; nil for none
 	browserMCP       func(threadID string) (acp.McpServer, bool)   // issues per-thread apexcode-browser HTTP MCP server descriptor; nil for none
+	apexMCP          func(threadID string) (acp.McpServer, bool)   // issues per-thread role-scoped `apex mcp serve` stdio server; nil for none
 	globalMCP        func(supportsHTTP, supportsSSE bool) []acp.McpServer
 	revokeMCP        func(threadID string)                         // revokes thread's MCP bearer token; nil for none
 	revokeVaultMCP   func(threadID string)                         // revokes thread's vault MCP bearer token; nil for none
@@ -1110,6 +1111,20 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 					continue
 				}
 				mcpServers = append(mcpServers, gs)
+			}
+		}
+		if t.apexMCP != nil {
+			hasCustomApex := false
+			for _, existing := range mcpServers {
+				if strings.EqualFold(existing.Name, "apex") {
+					hasCustomApex = true
+					break
+				}
+			}
+			if !hasCustomApex {
+				if as, ok := t.apexMCP(t.id); ok {
+					mcpServers = append(mcpServers, as)
+				}
 			}
 		}
 	}

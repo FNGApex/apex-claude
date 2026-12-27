@@ -191,3 +191,49 @@ func TestGlobalMCPInjectedIntoACPSessions(t *testing.T) {
 	}
 	_ = acp.ProtocolVersion
 }
+
+func TestApexMCPInjectedRoleScoped(t *testing.T) {
+	dir := t.TempDir()
+	rec := &recorder{}
+	reg := NewWorkspaceRegistry(rec)
+	if err := reg.Seed(dir); err != nil {
+		t.Fatal(err)
+	}
+	wsID := reg.List()[0].ID
+
+	m := NewSessionManager(rec, reg)
+	m.lookup = cp5Lookup
+	m.SetApexMCP(true, "/usr/local/bin/apex")
+	t.Cleanup(m.Shutdown)
+
+	// Top-level coordinator thread receives `apex mcp serve --role coordinator`.
+	th, err := m.CreateThread(CreateThreadRequest{WorkspaceID: wsID, Title: "Coord", Harness: "fake", Cwd: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitThreadIdle(t, m, th.ThreadID, 5*time.Second)
+	if err := m.SendPrompt(th.ThreadID, acptest.PromptInspectMCP); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadIdle(t, m, th.ThreadID, 5*time.Second)
+	snap, _ := m.Snapshot(th.ThreadID)
+	out := collectAgentText(snap.Events)
+	for _, want := range []string{`"apex"`, `"/usr/local/bin/apex"`, `"--role"`, `"coordinator"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("coordinator thread missing %s in mcpServers: %s", want, out)
+		}
+	}
+
+	// Child worker/subagent thread receives `--role worker`.
+	child, err := m.get(th.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.mu.Lock()
+	child.parentThreadID = "parent-1"
+	child.mu.Unlock()
+	srv, ok := m.issueApexMCPServer(th.ThreadID)
+	if !ok || srv.Name != "apex" || !strings.Contains(strings.Join(srv.Args, " "), "--role worker") {
+		t.Fatalf("child thread apex MCP = (%+v, %v), want --role worker", srv, ok)
+	}
+}
