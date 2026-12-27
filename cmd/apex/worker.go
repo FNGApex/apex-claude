@@ -380,10 +380,28 @@ func printAuditReport(w io.Writer, rep *worker.AuditReport) {
 		}
 		fmt.Fprintf(w, "%-24s  %-28s  age %-8s  dirty %-3d  ignored %-2d  %s%s\n",
 			wt.Classification, br, age, wt.DirtyFiles, len(wt.NonAllowlistedIgnored), wt.Path, extra)
+		var large []worker.IgnoredEntry
 		for _, ig := range wt.NonAllowlistedIgnored {
 			if ig.Large {
-				fmt.Fprintf(w, "  ! large ignored (>1 MiB): %s (%.2f MiB)\n", ig.Path, float64(ig.SizeBytes)/(1024*1024))
+				large = append(large, ig)
 			}
+		}
+		slices.SortFunc(large, func(a, b worker.IgnoredEntry) int {
+			if a.SizeBytes != b.SizeBytes {
+				if a.SizeBytes > b.SizeBytes {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Path, b.Path)
+		})
+		const maxLargeHuman = 5
+		for i, ig := range large {
+			if i >= maxLargeHuman {
+				fmt.Fprintf(w, "  ! ... and %d more large ignored (>1 MiB) items (use --json for full list)\n", len(large)-maxLargeHuman)
+				break
+			}
+			fmt.Fprintf(w, "  ! large ignored (>1 MiB): %s (%.2f MiB)\n", ig.Path, float64(ig.SizeBytes)/(1024*1024))
 		}
 	}
 	if len(rep.Orphans) > 0 {
