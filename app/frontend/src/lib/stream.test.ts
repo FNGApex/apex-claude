@@ -11,6 +11,7 @@ import {
   isCollapsibleBlock,
   moveBlockFocus,
   nextDisplayBlockFocus,
+  prependHistoryPage,
   setAllCollapsible,
   summarizeA2ABody,
   toggleBlock,
@@ -921,5 +922,127 @@ describe('groupToolBlocks and nextDisplayBlockFocus', () => {
     const hydrated = hydrateSnapshot(snap);
     expect(hydrated.activeToolCount).toBe(1);
     expect(hydrated.queuedPrompts).toEqual([{ id: 'q9', text: 'hydrated prompt', mode: 'interrupt' }]);
+  });
+
+  it('auto-expands inline shell-* tool blocks and keeps consecutive shell blocks ungrouped', () => {
+    let state = createInitialSessionState();
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'shell-1',
+        title: '! pwd',
+        toolKind: 'shell',
+        status: 'completed',
+        content: [{ type: 'text', text: '/repo' }],
+      }),
+    );
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 2,
+        kind: 'tool_call',
+        toolCallId: 'shell-2',
+        title: '! ls',
+        toolKind: 'shell',
+        status: 'completed',
+        content: [{ type: 'text', text: 'README.md' }],
+      }),
+    );
+
+    expect(state.blocks).toHaveLength(2);
+    expect(state.blocks[0].kind === 'tool_call' && state.blocks[0].collapsed).toBe(false);
+    expect(state.blocks[1].kind === 'tool_call' && state.blocks[1].collapsed).toBe(false);
+
+    const grouped = groupToolBlocks(state.blocks);
+    expect(grouped).toHaveLength(2);
+    expect(grouped[0].kind).toBe('tool_call');
+    expect(grouped[1].kind).toBe('tool_call');
+  });
+
+  it('prepends archived history pages in order without duplicates and updates oldestSeq/hasEarlierHistory', () => {
+    const snap: SessionSnapshot = {
+      threadId: 't1',
+      workspaceId: 'w1',
+      title: 'Long',
+      sessionId: 's1',
+      state: 'idle',
+      harness: 'agy',
+      model: '',
+      branch: '',
+      cwd: '/repo',
+      permissionMode: 'turbo',
+      error: '',
+      lastSeq: 12,
+      truncated: false,
+      hasEarlierHistory: true,
+      pendingPermissions: [],
+      events: [
+        ev({ seq: 11, kind: 'user_message', text: 'later question' }),
+        ev({ seq: 12, kind: 'agent_chunk', text: 'later answer' }),
+      ],
+    };
+    let state = hydrateSnapshot(snap);
+    expect(state.oldestSeq).toBe(11);
+    expect(state.hasEarlierHistory).toBe(true);
+
+    state = prependHistoryPage(
+      state,
+      [
+        ev({ seq: 1, kind: 'user_message', text: 'first question' }),
+        ev({ seq: 2, kind: 'agent_chunk', text: 'first answer' }),
+      ],
+      false,
+      1,
+    );
+    expect(state.oldestSeq).toBe(1);
+    expect(state.hasEarlierHistory).toBe(false);
+    expect(state.truncated).toBe(false);
+    expect(state.blocks.map((b) => (b.kind === 'user' || b.kind === 'assistant' ? b.text : ''))).toEqual([
+      'first question',
+      'first answer',
+      'later question',
+      'later answer',
+    ]);
+  });
+
+  it('tracks steer delivery metadata and steer_read timestamps on user blocks', () => {
+    let state = createInitialSessionState();
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 10,
+        kind: 'user_message',
+        text: 'pivot now',
+        delivery: 'hard',
+        timestamp: '2026-12-24T22:56:18Z',
+      }),
+    );
+
+    expect(state.blocks).toHaveLength(1);
+    const before = state.blocks[0];
+    expect(before.kind).toBe('user');
+    if (before.kind === 'user') {
+      expect(before.delivery).toBe('hard');
+      expect(before.steerReadAt).toBeUndefined();
+    }
+
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 11,
+        kind: 'steer_read',
+        targetSeq: 10,
+        timestamp: '2026-12-24T22:56:25Z',
+      }),
+    );
+
+    const after = state.blocks[0];
+    expect(after.kind).toBe('user');
+    if (after.kind === 'user') {
+      expect(after.delivery).toBe('hard');
+      expect(after.steerReadAt).toBe('2026-12-24T22:56:25Z');
+    }
   });
 });

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"apex/app/internal/acp"
@@ -35,8 +36,8 @@ var (
 // maxThreads caps active (non-archived) threads in the roster, stopped threads included.
 const maxThreads = 32
 
-// maxArchivedThreads caps retained archived threads so history stays bounded.
-const maxArchivedThreads = 200
+// maxArchivedThreads caps retained archived threads alongside 6-month automatic age pruning.
+const maxArchivedThreads = 2000
 
 // maxWorkersPerParent caps concurrent live worker threads delegated by a single parent Orchestrator.
 const maxWorkersPerParent = 8
@@ -86,6 +87,7 @@ type SessionManager struct {
 	browser           *BrowserManager  // guarded by regMu; nil when browser unavailable
 	env               *envexec.Manager // guarded by regMu; nil when env manager unavailable
 	store             *StateStore      // guarded by regMu; nil for memory-only
+	archiveEnabled    atomic.Bool      // true when a disk-backed StateStore is attached (lock-free read in newThread)
 	mcpStore          *MCPStore       // guarded by regMu; global MCP servers injected into all ACP sessions
 	broker            *mcpbroker.Broker
 	apex              *ApexService
@@ -121,10 +123,20 @@ func (m *SessionManager) SetCommsInstructions(preamble string) {
 
 // SetAutoApprovePermissions enables or disables Turbo/Bypass permissions across all ACP sessions:
 // selects each harness's bypass/turbo ACP mode on session start and auto-approves session/request_permission calls.
+// Propagates immediately to all already-registered (including restored) threads as well as future threads.
 func (m *SessionManager) SetAutoApprovePermissions(enabled bool) {
 	m.regMu.Lock()
 	m.autoApprovePermissions = enabled
+	threads := make([]*thread, 0, len(m.threads))
+	for _, t := range m.threads {
+		threads = append(threads, t)
+	}
 	m.regMu.Unlock()
+	for _, t := range threads {
+		t.mu.Lock()
+		t.autoApprovePermissions = enabled
+		t.mu.Unlock()
+	}
 }
 
 // SetMCPStore attaches the persistent global MCP server store injected into every ACP session.
@@ -183,7 +195,14 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 		return
 	}
 	s.SetSessionProviders(m.persistedThreads, m.persistedTranscript)
+	if s.Dir() != "" {
+		s.SetArchiveDeltaProvider(m.takeArchiveDelta)
+	}
 	nextID, loaded, ok := s.LoadThreads()
+	pruneCutoff := m.now().UTC().Add(-archiveRetentionDuration)
+	var expiredArchivedIDs []string
+	diskBacked := s.Dir() != ""
+	m.archiveEnabled.Store(diskBacked)
 
 	type readyThread struct {
 		t *thread
@@ -191,14 +210,26 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 	var restored []readyThread
 	if ok {
 		for _, lt := range loaded {
-			isScratch := lt.Meta.Scratch || (strings.TrimSpace(lt.Meta.WorkspaceID) == "" && isManagedScratchPath(s.Dir(), lt.Meta.ThreadID, lt.Meta.Cwd))
+			// Self-prune archived threads older than 6 months (180 days) before restoring.
+			if lt.Meta.Archived {
+				if ref := persistedArchiveRefTime(lt.Meta); !ref.IsZero() && ref.Before(pruneCutoff) {
+					expiredArchivedIDs = append(expiredArchivedIDs, lt.Meta.ThreadID)
+					continue
+				}
+			}
+			isProjectless := lt.Meta.Scratch || (strings.TrimSpace(lt.Meta.WorkspaceID) == "" && isManagedProjectlessPath(s.Dir(), lt.Meta.ThreadID, lt.Meta.Cwd))
 			wsID := strings.TrimSpace(lt.Meta.WorkspaceID)
-			if isScratch {
+			if isProjectless {
 				wsID = ""
 				if lt.Meta.Cwd == "" && s.Dir() != "" {
-					lt.Meta.Cwd = filepath.Join(s.Dir(), "scratch", lt.Meta.ThreadID)
+					legacyDir := filepath.Join(s.Dir(), "scratch", lt.Meta.ThreadID)
+					if info, err := os.Stat(legacyDir); err == nil && info.IsDir() {
+						lt.Meta.Cwd = legacyDir
+					} else {
+						lt.Meta.Cwd = filepath.Join(s.Dir(), "projectless", lt.Meta.ThreadID)
+					}
 				}
-				if lt.Meta.Cwd != "" && isManagedScratchPath(s.Dir(), lt.Meta.ThreadID, lt.Meta.Cwd) {
+				if lt.Meta.Cwd != "" && isManagedProjectlessPath(s.Dir(), lt.Meta.ThreadID, lt.Meta.Cwd) {
 					_ = os.MkdirAll(lt.Meta.Cwd, 0o700)
 				}
 			} else if !m.workspaces.has(wsID) {
@@ -212,7 +243,7 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 				title = lt.Meta.ThreadID
 			}
 			t := m.newThread(lt.Meta.ThreadID, wsID, title)
-			t.scratch = isScratch
+			t.scratch = isProjectless
 			t.titleSource = lt.Meta.TitleSource
 			if t.titleSource == TitleSourceUser {
 				t.userRenamed = true
@@ -260,7 +291,14 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 			t.workerSlug = lt.Meta.WorkerSlug
 			t.role = lt.Meta.Role
 			t.seq = lt.Meta.LastSeq
-			t.ring.load(lt.Events, lt.Truncated)
+			t.archiveEnabled = diskBacked
+			if lt.LazyOnDisk {
+				t.lazyEvents = true
+			} else {
+				t.ring.load(lt.Events, false)
+				t.hasEarlierHistory = lt.HasEarlierHistory
+				t.legacyTruncated = lt.Truncated
+			}
 			restored = append(restored, readyThread{t: t})
 		}
 	}
@@ -274,6 +312,11 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 	archivedCount := len(m.order) - activeCount
 	liveIDs := make(map[string]bool, len(m.order)+len(restored))
 	for _, existing := range m.order {
+		if diskBacked {
+			existing.mu.Lock()
+			existing.archiveEnabled = true
+			existing.mu.Unlock()
+		}
 		liveIDs[existing.id] = true
 	}
 	for _, rt := range restored {
@@ -299,15 +342,36 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 		liveIDs[rt.t.id] = true
 	}
 	m.regMu.Unlock()
-	s.CleanupOrphanScratchDirs(liveIDs)
+	for _, id := range expiredArchivedIDs {
+		s.MarkThreadClosed(id)
+	}
+	s.CleanupOrphanTranscripts(liveIDs)
+	if len(expiredArchivedIDs) > 0 {
+		s.MarkThreadsDirty()
+		_ = s.Flush()
+	}
 }
 
-func isManagedScratchPath(stateDir, threadID, cwd string) bool {
+func persistedArchiveRefTime(meta persistedThread) time.Time {
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(meta.ArchivedAt)); err == nil {
+		return ts.UTC()
+	}
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(meta.LastActiveAt)); err == nil {
+		return ts.UTC()
+	}
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(meta.CreatedAt)); err == nil {
+		return ts.UTC()
+	}
+	return time.Time{}
+}
+
+func isManagedProjectlessPath(stateDir, threadID, cwd string) bool {
 	if stateDir == "" || threadID == "" || cwd == "" {
 		return false
 	}
-	want := filepath.Clean(filepath.Join(stateDir, "scratch", threadID))
-	return filepath.Clean(cwd) == want
+	clean := filepath.Clean(cwd)
+	return clean == filepath.Clean(filepath.Join(stateDir, "projectless", threadID)) ||
+		clean == filepath.Clean(filepath.Join(stateDir, "scratch", threadID))
 }
 
 // CheckHarnessHealth probes every registered harness concurrently with a bounded per-harness timeout.
@@ -453,7 +517,7 @@ func (m *SessionManager) vaultRunPolicyForThread(threadID, rawCwd string) (bool,
 	}
 	if wsID == "" {
 		if sbxMode != "" {
-			return false, nil, "vault_run denied: sandboxed scratch session has no workspace root"
+			return false, nil, "vault_run denied: sandboxed projectless session has no workspace root"
 		}
 		return true, nil, ""
 	}
@@ -932,19 +996,19 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 	m.nextID++
 	n := strconv.Itoa(m.nextID)
 	if req.Scratch {
-		scratchBase := ""
+		projectlessBase := ""
 		if m.store != nil && m.store.Dir() != "" {
-			scratchBase = filepath.Join(m.store.Dir(), "scratch", "t"+n)
-			if mkErr := os.MkdirAll(scratchBase, 0o700); mkErr != nil {
+			projectlessBase = filepath.Join(m.store.Dir(), "projectless", "t"+n)
+			if mkErr := os.MkdirAll(projectlessBase, 0o700); mkErr != nil {
 				m.regMu.Unlock()
-				return ThreadInfo{}, fmt.Errorf("create scratch directory: %w", mkErr)
+				return ThreadInfo{}, fmt.Errorf("create projectless directory: %w", mkErr)
 			}
-			cwd = scratchBase
+			cwd = projectlessBase
 		} else {
-			tmpDir, mkErr := os.MkdirTemp("", "apexcode-scratch-t"+n+"-")
+			tmpDir, mkErr := os.MkdirTemp("", "apexcode-projectless-t"+n+"-")
 			if mkErr != nil {
 				m.regMu.Unlock()
-				return ThreadInfo{}, fmt.Errorf("create scratch directory: %w", mkErr)
+				return ThreadInfo{}, fmt.Errorf("create projectless directory: %w", mkErr)
 			}
 			cwd = tmpDir
 		}
@@ -954,7 +1018,7 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 	if title == "" {
 		titleSource = TitleSourceDefault
 		if req.Scratch {
-			title = "Scratch"
+			title = "Projectless"
 		} else if wsName := strings.TrimSpace(m.workspaces.name(wsID)); wsName != "" {
 			title = wsName
 		} else {
@@ -1064,8 +1128,8 @@ func (m *SessionManager) StopThread(id string) error {
 }
 
 // ArchiveThread dismisses a thread from the active sidebar roster: it stops any live agent process and closes any
-// detached window without tombstoning the thread ID, while retaining its transcript, metadata, and scratch directory
-// so it can be restored later with UnarchiveThread.
+// detached window without tombstoning the thread ID, while retaining its transcript, metadata, and projectless
+// session directory so it can be restored later with UnarchiveThread.
 func (m *SessionManager) ArchiveThread(id string) error {
 	t, err := m.get(id)
 	if err != nil {
@@ -1082,6 +1146,8 @@ func (m *SessionManager) ArchiveThread(id string) error {
 	}
 	if changed {
 		if st != nil {
+			_ = st.CompressTranscript(id)
+			t.evictHotRingForArchive()
 			st.MarkThreadsDirty()
 		}
 		m.emitRoster()
@@ -1121,8 +1187,8 @@ func (m *SessionManager) UnarchiveThread(id string) (ThreadInfo, error) {
 	return t.info(), nil
 }
 
-// CloseThread stops a thread and permanently removes it from the roster, deleting its transcript and any managed
-// scratch directory; the observer closes and tombstones any window bound to it.
+// CloseThread stops a thread and permanently removes it from the roster, deleting its transcript while preserving
+// any persisted projectless session directory on disk; the observer closes and tombstones any window bound to it.
 func (m *SessionManager) CloseThread(id string) error {
 	m.regMu.Lock()
 	t := m.threads[id]
@@ -1130,7 +1196,6 @@ func (m *SessionManager) CloseThread(id string) error {
 		m.removeLocked(t)
 	}
 	obs := m.observer
-	st := m.store
 	m.regMu.Unlock()
 	if t == nil {
 		return fmt.Errorf("%w: %q", ErrUnknownThread, id)
@@ -1139,7 +1204,6 @@ func (m *SessionManager) CloseThread(id string) error {
 		obs.ThreadClosed(id)
 	}
 	t.close()
-	m.cleanupScratchForThread(st, t)
 	m.notifyThreadClosed(id)
 	m.emitRoster()
 	return nil
@@ -1195,6 +1259,24 @@ func (m *SessionManager) SubmitPrompt(id, text string, files []string, mode Prom
 		return SubmitPromptResult{}, err
 	}
 	return t.SubmitPrompt(text, files, mode)
+}
+
+// RunShellCommand runs a user-initiated `!` shell command in the thread's current working directory.
+func (m *SessionManager) RunShellCommand(id, command string) (ShellCommandResult, error) {
+	t, err := m.get(id)
+	if err != nil {
+		return ShellCommandResult{}, err
+	}
+	return t.RunShellCommand(command)
+}
+
+// CancelShellCommand cancels a running `!` shell command (or all running shell commands when toolCallID == "").
+func (m *SessionManager) CancelShellCommand(id, toolCallID string) error {
+	t, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	return t.CancelShellCommand(toolCallID)
 }
 
 // UpdateQueuedPrompt changes the delivery mode of a queued user prompt on a thread.
@@ -1317,12 +1399,46 @@ func (m *SessionManager) ClearEvents(id string) error {
 }
 
 // Snapshot returns a thread's status, pending permissions and compacted history.
+// For archived threads kept lazy on disk, it hydrates the hot tail from the compressed archive on demand.
 func (m *SessionManager) Snapshot(id string) (SessionSnapshot, error) {
 	t, err := m.get(id)
 	if err != nil {
 		return SessionSnapshot{}, err
 	}
+	if t.isLazyEvents() {
+		m.regMu.RLock()
+		st := m.store
+		m.regMu.RUnlock()
+		if st != nil {
+			if evs, legacyTrunc, found, rerr := st.ReadTranscriptArchive(id); rerr == nil && found {
+				t.hydrateFromArchive(evs, legacyTrunc)
+			}
+		}
+	}
 	return t.Snapshot(), nil
+}
+
+// LoadThreadHistory returns one page of older archived events (seq < beforeSeq) for a thread directly from
+// its full on-disk archive (.jsonl, .jsonl.gz, or legacy .json), enabling full history rendering without truncation.
+func (m *SessionManager) LoadThreadHistory(id string, beforeSeq int64, limit int) (ThreadHistoryPage, error) {
+	t, err := m.get(id)
+	if err != nil {
+		return ThreadHistoryPage{}, err
+	}
+	m.regMu.RLock()
+	st := m.store
+	m.regMu.RUnlock()
+	if st == nil || st.Dir() == "" {
+		return sliceHistoryPage(id, t.Snapshot().Events, beforeSeq, limit), nil
+	}
+	evs, _, found, rerr := st.ReadTranscriptArchive(id)
+	if rerr != nil {
+		return ThreadHistoryPage{}, rerr
+	}
+	if !found {
+		return sliceHistoryPage(id, t.Snapshot().Events, beforeSeq, limit), nil
+	}
+	return sliceHistoryPage(id, evs, beforeSeq, limit), nil
 }
 
 // Roster returns every thread with the version of the last EventThreadsChanged.
@@ -1498,15 +1614,62 @@ func (m *SessionManager) StartIdleReaper(idleTimeout, checkInterval time.Duratio
 		defer close(done)
 		ticker := time.NewTicker(checkInterval)
 		defer ticker.Stop()
+		lastPrune := m.now().UTC()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				m.ReapIdle(idleTimeout)
+				if now := m.now().UTC(); now.Sub(lastPrune) >= archivePruneInterval {
+					lastPrune = now
+					m.PruneExpiredArchivedThreads()
+				}
 			}
 		}
 	}()
+}
+
+// PruneExpiredArchivedThreads permanently removes archived threads whose archive/activity timestamp is older
+// than archiveRetentionDuration (6 months = 180 days), along with their compressed transcript archives while
+// preserving any persisted projectless session directories on disk. Active (non-archived) threads are never pruned.
+func (m *SessionManager) PruneExpiredArchivedThreads() int {
+	cutoff := m.now().UTC().Add(-archiveRetentionDuration)
+	var expired []*thread
+	m.regMu.Lock()
+	if m.closed {
+		m.regMu.Unlock()
+		return 0
+	}
+	for _, t := range m.order {
+		if !t.isArchived() {
+			continue
+		}
+		if ref := t.archiveRefTime(); !ref.IsZero() && ref.Before(cutoff) {
+			expired = append(expired, t)
+		}
+	}
+	for _, t := range expired {
+		m.removeLocked(t)
+	}
+	st := m.store
+	m.regMu.Unlock()
+
+	if len(expired) == 0 {
+		return 0
+	}
+	for _, t := range expired {
+		t.close()
+		if st != nil {
+			st.MarkThreadClosed(t.id)
+		}
+	}
+	if st != nil {
+		st.MarkThreadsDirty()
+		st.FlushSoon()
+	}
+	m.emitRoster()
+	return len(expired)
 }
 
 // ReapIdle stops every idle thread whose last activity is at or before now - idleTimeout, preserving its transcript
@@ -1596,6 +1759,7 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 	t.id, t.workspaceID, t.title = id, workspaceID, title
 	t.createdAt = now.Format(time.RFC3339)
 	t.lastActiveAt = now
+	t.archiveEnabled = m.archiveEnabled.Load()
 	t.lookup = func(harnessID string) (acp.AgentConfig, error) {
 		var (
 			cfg acp.AgentConfig
@@ -1815,6 +1979,14 @@ func (m *SessionManager) persistedTranscript(id string) (transcriptFile, bool) {
 	return t.persistedTranscript(), true
 }
 
+func (m *SessionManager) takeArchiveDelta(id string) (archiveDelta, bool) {
+	t, err := m.get(id)
+	if err != nil {
+		return archiveDelta{}, false
+	}
+	return t.takeArchiveDelta(), true
+}
+
 func (m *SessionManager) get(id string) (*thread, error) {
 	m.regMu.RLock()
 	defer m.regMu.RUnlock()
@@ -1829,13 +2001,12 @@ func (m *SessionManager) drop(t *thread) {
 	m.regMu.Lock()
 	m.removeLocked(t)
 	obs := m.observer
-	st := m.store
 	m.regMu.Unlock()
 	if obs != nil {
 		obs.ThreadClosed(t.id)
 	}
 	t.close()
-	m.cleanupScratchForThread(st, t)
+	m.removeEmptyProjectlessDirForThread(t)
 	m.notifyThreadClosed(t.id)
 	m.emitRoster()
 }
@@ -1850,22 +2021,16 @@ func (m *SessionManager) activeThreadCountLocked() int {
 	return n
 }
 
-func (m *SessionManager) cleanupScratchForThread(st *StateStore, t *thread) {
+func (m *SessionManager) removeEmptyProjectlessDirForThread(t *thread) {
 	t.mu.Lock()
-	isScratch := t.scratch
+	isProjectless := t.scratch
 	cwd := t.cwd
-	id := t.id
 	t.mu.Unlock()
-	if !isScratch {
+	if !isProjectless || cwd == "" {
 		return
 	}
-	if st != nil && st.Dir() != "" {
-		_ = st.RemoveScratchDir(id)
-		return
-	}
-	if cwd != "" && strings.HasPrefix(filepath.Base(cwd), "apexcode-scratch-"+id+"-") {
-		_ = os.RemoveAll(cwd)
-	}
+	// Only remove an empty directory on failed start; never delete user files.
+	_ = os.Remove(cwd)
 }
 
 func (m *SessionManager) removeLocked(t *thread) {

@@ -24,7 +24,7 @@ an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 | Loopback RPC & Events | `app/internal/rpcserver/` | Loopback-only (`127.0.0.1:0`) 256-bit Bearer-authenticated `/rpc` reflection dispatcher and `/events` WebSocket broadcaster with DNS-rebinding and iframe guards |
 | ACP Transport & Client | `app/internal/acp/` | JSON-RPC 2.0 over stdio, process lifecycle, session streaming, permissions, slash commands |
 | Managed Harnesses & Auth | `app/internal/shell/harnesses.go` | User-approved harness installs, isolated multi-account profiles, official per-provider auth & probes |
-| Session & Thread Runtime | `app/internal/shell/session.go`, `thread.go`, `events.go` | Thread creation, ACP supervision, auto-recovery, event fan-out, `/rename`, scratch threads |
+| Session & Thread Runtime | `app/internal/shell/session.go`, `thread.go`, `events.go` | Thread creation, ACP supervision, auto-recovery, event fan-out, `/rename`, projectless threads |
 | Model & Effort Split | `app/internal/shell/model_effort.go` | Splits combined model/effort strings into separate `model` and `effort` fields and ACP env vars |
 | Static Repo Config & CLI | `internal/config/`, `internal/layout/`, `cmd/apex/config.go`, `cmd/apex/env.go` | Zero-dep stdlib static per-repo config (`.apex/config.json` / `apex.config.json`), mount boundary validation, offloaded dir resolution, safe `OffloadState`, `apex config <show\|init\|check\|offload>`, and `apex env <status\|check\|map>` |
 | Workspaces & Onboarding | `app/internal/shell/workspaces.go`, `project_onboarding.go`, `workspaceservice.go` | Multi-root workspaces, git discovery, `CloneWorkspace`, `InspectProjectPath`, `OnboardProject`, `RelocateWorkspace`, workspace host/guest file browsing, root-filesystem pruning |
@@ -91,7 +91,16 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `tokyo-night`, `gruvbox-dark`, `nord`, `catppuccin-mocha`, `light-tui`, `solarized-light`), font size, UI scale,
   `defaultProjectsDir` (used by `CloneWorkspace` and onboarding when no parent dir is supplied), `defaultOffloadRoot`
   (used to suggest per-project offload targets during onboarding), and per-harness default model, default effort, thought
-  visibility, and tool-call auto-expand toggles in `ui_state.json` (`Settings → General` / `Settings → TUI`). Both
+  visibility, tool-call auto-expand toggles, and per-ACP `midRunDelivery` (`queue` 1-by-1 FIFO vs `steer` immediate
+  mid-turn injection via native `_session/steering` / `session/steer`, Antigravity concurrent `session/prompt`
+  refcounted by `inFlightPrompts` with permission-wait safety and queue fallback, or MCP `<user_steer_nudge>` on
+  non-steering harnesses, with persisted `steer_read` receipt events showing sent/read timestamps on steered user
+  turns; plus keybind-only `Ctrl/Cmd+Enter` Interrupt clearing the full thread backlog) in
+  `ui_state.json` (`Settings → General` / `Settings → TUI`). Chat panes use a full-width left-aligned inline TUI
+  composer (`ChatCanvas.svelte`) with empty prompt box, persistent 100-command history (`drafts.ts`), `↑`-arrow editing
+  of queued prompts, and red-highlighted `!` shell mode (`shell_cmd.go` / `SessionService.RunShellCommand`) executing
+  commands in the thread's
+  current working directory into auto-expanded inline stream blocks without mutating ACP turn state. Both
   directory prefs are validated (empty or absolute path without control chars/NUL, never filesystem root) and normalized
   in `ValidateUIPrefs` / `normalizeUIPrefs`. `midnight-black` renders strictly monochrome black-and-white UI chrome with
   color confined to client-side syntax highlighting (`syntax.ts` / `HighlightedCode.svelte`).
@@ -131,27 +140,44 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   - `OffloadApexState(req)`: runs `config.OffloadState` under the root mutex and emits `workspaces:changed`.
   - `GetRepoOverview` and `apexWatcher.fingerprint` resolve through `layout.ForRepoChecked` and hash the resolved ledger
     dir, `layout.Workers(root)`, and config file path so external config or offloaded state edits trigger `apex:changed`.
-- **Per-Repo Thread Defaults (`SessionManager.CreateThread`):** For non-scratch threads, loads static config from the
+- **Per-Repo Thread Defaults (`SessionManager.CreateThread`):** For workspace threads, loads static config from the
   workspace's primary root and applies `defaults.{harness,model,effort}` whenever the corresponding request field is
   empty.
-- **File Browser & Scratch Threads:** Supports native OS folder selection (`WorkspaceService.PickFolder`),
-  `CloneWorkspace`, `ListDirectory` / `ReadFilePreview` (`FilesPane.svelte`) with bounded text/code, image, and PDF
-  previews, the built-in `open_file` MCP tool (`ui:open-file`), workspaceless scratch threads
-  (`CreateThreadRequest.Scratch`), and macOS `.app` `os.Getwd() == "/"` workspace pruning on `AttachStore`.
+- **File Browser, Rich GFM Chat Markdown & Media, Dedicated Settings Window & Projectless Threads:** Supports native OS folder selection
+  (`WorkspaceService.PickFolder`), `CloneWorkspace`, `ListDirectory` / `ReadFilePreview` (`FilesPane.svelte`) with
+  bounded text/code, image, audio (`25 MiB`), video (`50 MiB`), and PDF (`25 MiB`) previews, responsive `@container`
+  minified hover-unwrap file rail on narrow panes, `#L...` line-range highlighting, XSS-safe inline chat file links and
+  media (`ChatMarkdown.svelte` + `markdown.ts`, opening clicked links in a companion right-side pane via
+  `openFileInRightPane`), the built-in `open_file` MCP tool (`ui:open-file`), `Ctrl+Space` local voice PTT
+  (`voice.ts`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
+  `settings:navigate`, `SettingsShell.svelte`) alongside the Screen / Pane / Subtab model (`layout.ts`, `tabs.ts`),
+  persistent per-session projectless threads (`CreateThreadRequest.Scratch`, stored under `<stateDir>/projectless/<threadId>`), and macOS `.app` `os.Getwd() == "/"` workspace pruning
+  on `AttachStore`.
 
 ### 4. Thread Identity, Persistence, Dismissal, and Lifespan (`session.go`, `thread.go`, `state_store.go`, `windows.go`)
 - **Identity & metadata:** Stable monotonic thread IDs (`t1`, `t2`, ...) advance past `threads.json`, `transcripts/`,
-  and `scratch/` directories on startup. `ThreadInfo`, `SessionSnapshot`, and `persistedThread` carry explicit
+  and `projectless/` (plus legacy `scratch/`) directories on startup. `ThreadInfo`, `SessionSnapshot`, and `persistedThread` carry explicit
   `Scratch`, `TitleSource` (`default` | `auto` | `user`), `AccountID`, `RequestedModel`/`Model`, `Effort`,
   `Archived`/`ArchivedAt`, and `LastActiveAt`. Persisting `TitleSource` prevents ACP `session_info_update`
   notifications from overwriting user-renamed threads across restarts.
-- **Persistence & hydration:** `AttachStore` restores both workspace and scratch threads with their transcripts,
-  `lastSessionID`, account, model/effort, and archive state intact, and garbage-collects orphan scratch directories
-  under `<stateDir>/scratch/`.
-- **Dismissal vs. termination:** `ArchiveThread` / `UnarchiveThread` stops the ACP subprocess and dismisses a thread
-  into the collapsible sidebar Archived drawer while preserving its transcript and scratch directory, freeing active
-  roster capacity (`maxThreads = 32`) and workspace removal without tombstoning detached windows (`RedockArchived`).
-  `CloseThread` permanently deletes the thread, its transcript, and its managed scratch directory.
+- **Persistence, full archives & lazy hydration (`transcript_archive.go`):** Active threads append full untruncated
+  transcript history (up to `64 MiB` per thread) into `<stateDir>/transcripts/<id>.jsonl` while keeping a bounded hot
+  in-memory ring (`4000` events / `4 MiB`) for fast startup and live streaming. When hot-ring eviction occurs on a
+  disk-backed thread, snapshots emit `hasEarlierHistory: true` (with `truncated: false`), and `ChatCanvas.svelte`
+  seamlessly loads older pages via `SessionService.LoadThreadHistory(threadId, beforeSeq, limit)` on scroll-to-top or
+  button click (`prependHistoryPage` in `stream.ts`). Legacy `<id>.json` files remain readable and migrate seamlessly.
+  `AttachStore` restores workspace/projectless threads with `lastSessionID`, account, model/effort, and archive state
+  intact, keeps archived threads lazy on disk (zero RAM until viewed/unarchived), preserves per-session
+  `projectless/<threadId>` (and legacy `scratch/<threadId>`) directories permanently on disk (advancing `nextID` past
+  every directory so folders are never overwritten or deleted), and garbage-collects orphan transcript files.
+- **Dismissal, gzip compression & 6-month self-pruning:** `ArchiveThread` stops the ACP subprocess, compresses
+  `<id>.jsonl` -> `<id>.jsonl.gz` (atomic `0600`), frees its hot ring from RAM, and dismisses the thread into the
+  collapsible sidebar Archived drawer (`maxArchivedThreads = 2000`, freeing `maxThreads = 32` active capacity) without
+  tombstoning detached windows (`RedockArchived`). `PruneExpiredArchivedThreads` automatically deletes archived threads
+  older than **6 months (180 days)**—along with their `.jsonl.gz` archives—on startup (`AttachStore`) and periodically
+  in the background reaper (every `6h`), while preserving any persisted `projectless/<threadId>` folders; active threads
+  are never auto-pruned. `CloseThread` permanently deletes a thread and its transcript archive while preserving its
+  projectless directory on disk.
 - **Idle subprocess reaping:** `SessionManager.StartIdleReaper` / `ReapIdle` stops idle ACP subprocesses after
   `$APEXCODE_IDLE_TIMEOUT` (default `30m`, `0` to disable) while retaining scrollback and `lastSessionID` for seamless
   resume.
@@ -233,7 +259,7 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   threads are strictly confined across `apexcode-vault` (`vault_run` requires `len(secrets) > 0`, refuses non-local
   threads, and sandboxes local threads) and `apexcode` MCP (denies `manage_mcp_servers` mutations & `configure_settings`,
   confines `launch_thread`/`send_message`/`open_file` to the caller's workspace, refuses non-local `delegate_worker`,
-  and confines scratch `cwd`).
+  and confines projectless `cwd`).
 
 ### 9. Packaging & Platform Support
 - macOS builds target **Apple Silicon (`darwin/arm64`) only** (`Makefile`, `app/build/darwin/Taskfile.yml`,

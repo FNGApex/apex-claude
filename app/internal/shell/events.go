@@ -90,6 +90,7 @@ type EventKind string
 const (
 	EvState              EventKind = "state"
 	EvUserMessage        EventKind = "user_message"
+	EvSteerRead          EventKind = "steer_read"
 	EvAgentChunk         EventKind = "agent_chunk"
 	EvThoughtChunk       EventKind = "thought_chunk"
 	EvToolCall           EventKind = "tool_call"
@@ -210,9 +211,12 @@ type SessionEvent struct {
 	QueuedPrompts     []QueuedPromptItem `json:"queuedPrompts,omitempty"`
 	ActiveToolCount   int                `json:"activeToolCount,omitempty"`
 	QueuePaused       bool               `json:"queuePaused,omitempty"`
+	HasEarlierHistory bool               `json:"hasEarlierHistory,omitempty"`
 
-	// user_message, agent_chunk, thought_chunk
-	Text string `json:"text,omitempty"`
+	// user_message, agent_chunk, thought_chunk, steer_read
+	Text      string             `json:"text,omitempty"`
+	Delivery  PromptDeliveryMode `json:"delivery,omitempty"`
+	TargetSeq int64              `json:"targetSeq,omitempty"`
 
 	// tool_call, tool_update, permission_request
 	ToolCallID string          `json:"toolCallId,omitempty"`
@@ -302,6 +306,7 @@ type SessionSnapshot struct {
 	Role               string              `json:"role,omitempty"`
 	LastSeq            int64               `json:"lastSeq"`
 	Truncated          bool                `json:"truncated"`
+	HasEarlierHistory  bool                `json:"hasEarlierHistory,omitempty"`
 	PendingPermissions []PermissionRequest `json:"pendingPermissions"`
 	QueuedPrompts      []QueuedPromptItem  `json:"queuedPrompts,omitempty"`
 	ActiveToolCount    int                 `json:"activeToolCount,omitempty"`
@@ -318,7 +323,7 @@ type StartSessionRequest struct {
 
 // CreateThreadRequest launches a new top-level thread in a workspace. Harness is a registry id (empty is agy); Cwd
 // (empty is the workspace's first root) must be one of the workspace's roots or inside one; Title empty becomes the
-// workspace name (or "Scratch" for scratch threads).
+// workspace name (or "Projectless" for projectless threads).
 type CreateThreadRequest struct {
 	WorkspaceID string `json:"workspaceId"`
 	Scratch     bool   `json:"scratch,omitempty"`

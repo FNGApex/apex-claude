@@ -44,7 +44,7 @@ func (s *SessionService) ResumeThread(threadID string) (ThreadInfo, error) {
 func (s *SessionService) StopThread(threadID string) error { return s.m.StopThread(threadID) }
 
 // ArchiveThread stops a thread's agent process and dismisses it from the active sidebar roster while keeping its
-// transcript and scratch directory for later restoration.
+// transcript and projectless session directory for later restoration.
 func (s *SessionService) ArchiveThread(threadID string) error { return s.m.ArchiveThread(threadID) }
 
 // UnarchiveThread restores an archived thread back into the active roster in stopped state.
@@ -52,7 +52,8 @@ func (s *SessionService) UnarchiveThread(threadID string) (ThreadInfo, error) {
 	return s.m.UnarchiveThread(threadID)
 }
 
-// CloseThread stops a thread and permanently removes it from the roster, deleting its transcript and scratch dir.
+// CloseThread stops a thread and permanently removes it from the roster, deleting its transcript while preserving
+// any persisted projectless session directory on disk.
 func (s *SessionService) CloseThread(threadID string) error { return s.m.CloseThread(threadID) }
 
 // RenameThread retitles a thread.
@@ -70,10 +71,20 @@ func (s *SessionService) SendPromptWithFiles(threadID, text string, files []stri
 	return s.m.SendPromptWithFiles(threadID, text, files)
 }
 
-// SubmitPrompt sends a prompt immediately when idle, or queues (soft), steers after active tools (hard),
+// SubmitPrompt sends a prompt immediately when idle, or queues (soft), steers (hard),
 // or cancels immediately (interrupt) when the thread is busy.
 func (s *SessionService) SubmitPrompt(threadID, text string, files []string, mode PromptDeliveryMode) (SubmitPromptResult, error) {
 	return s.m.SubmitPrompt(threadID, text, files, mode)
+}
+
+// RunShellCommand executes a user-initiated `!` shell command in the thread's current working directory.
+func (s *SessionService) RunShellCommand(threadID, command string) (ShellCommandResult, error) {
+	return s.m.RunShellCommand(threadID, command)
+}
+
+// CancelShellCommand aborts a running `!` shell command (or all running shell commands when toolCallID is empty).
+func (s *SessionService) CancelShellCommand(threadID, toolCallID string) error {
+	return s.m.CancelShellCommand(threadID, toolCallID)
 }
 
 // UpdateQueuedPrompt promotes or demotes a queued prompt's delivery mode (soft | hard | interrupt).
@@ -132,6 +143,11 @@ func (s *SessionService) SetUltracode(threadID string, enabled bool) error {
 // GetThreadSnapshot returns the thread's status, pending permissions and compacted history.
 func (s *SessionService) GetThreadSnapshot(threadID string) (SessionSnapshot, error) {
 	return s.m.Snapshot(threadID)
+}
+
+// LoadThreadHistory returns one page of older archived events (seq < beforeSeq) from a thread's full archive.
+func (s *SessionService) LoadThreadHistory(threadID string, beforeSeq int64, limit int) (ThreadHistoryPage, error) {
+	return s.m.LoadThreadHistory(threadID, beforeSeq, limit)
 }
 
 // GetAgySwarm returns the parsed native Antigravity /swarm state for a thread.

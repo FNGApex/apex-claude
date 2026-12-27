@@ -97,6 +97,17 @@ func (m *SessionManager) revokeMCPToken(threadID string) {
 	}
 }
 
+// DrainSteerNudge implements mcpbroker.SteerNudgeDrainer: when an apexcode MCP tool call completes for a running
+// thread that has pending Steer prompt(s), all pending Steer messages are drained at once and appended to the tool
+// response as a <user_steer_nudge> block without cancelling the active turn.
+func (m *SessionManager) DrainSteerNudge(threadID string) []string {
+	t, err := m.get(threadID)
+	if err != nil {
+		return nil
+	}
+	return t.drainSteerNudge()
+}
+
 // ListSessions implements mcpbroker.Backend.
 func (m *SessionManager) ListSessions(_ context.Context, callerThreadID string, args mcpbroker.ListSessionsArgs) (mcpbroker.ListSessionsResult, error) {
 	if _, err := m.get(callerThreadID); err != nil {
@@ -621,7 +632,7 @@ func (m *SessionManager) resolveSessionCwd(workspaceID, callerCwd, reqCwd string
 			return callerCwd, nil
 		}
 		if strings.TrimSpace(callerCwd) == "" {
-			return "", apexErr(CodeOutsideWorkspace, "scratch thread cannot specify cwd %q without a caller root", c)
+			return "", apexErr(CodeOutsideWorkspace, "projectless thread cannot specify cwd %q without a caller root", c)
 		}
 		canonCaller, err := canonicalDir(callerCwd)
 		if err != nil {
@@ -635,7 +646,7 @@ func (m *SessionManager) resolveSessionCwd(workspaceID, callerCwd, reqCwd string
 			return "", &ApexError{Code: CodeNotFound, Err: err}
 		}
 		if _, err := withinRoots(dir, []string{canonCaller}); err != nil {
-			return "", apexErr(CodeOutsideWorkspace, "%s is outside scratch thread root %s", c, canonCaller)
+			return "", apexErr(CodeOutsideWorkspace, "%s is outside projectless thread root %s", c, canonCaller)
 		}
 		return dir, nil
 	}

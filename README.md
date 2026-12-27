@@ -37,10 +37,50 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   managed under **Settings → Models** with user-approved installs, isolated multi-account profiles, per-account live ACP
   model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), and per-ACP TUI
   defaults (**Settings → TUI → Per-ACP Settings**).
-- **Workspace, security, and tooling UX:** Ghostty-style topbar tab strip, per-tab pane splitting, collapsible sidebars,
-  9 built-in themes, built-in **File Browser** (`open_file`), native Antigravity `/swarm` pane, encrypted **Credential
-  Vault** (`apexcode-vault` MCP), secure **WSL / Tart / SSH VM** environments + `apex-remote` OS sandboxing, and native
-  in-pane Chromium **Agentic Browser** (`apexcode-browser` MCP).
+- **Screen, pane & media UX:** Ghostty-style topbar **Screen** strip (`Cmd+1`–`9`), per-screen **Pane** splitting (`Cmd+D` /
+  `Cmd+Shift+D`) where each Pane hosts a TUI thread and its child **subtabs** (Files, Browser, Swarm, Subagent, Diff,
+  Ledger), a dedicated singleton native **Settings** window (`Cmd+,`, with arrow-key-navigable **General**, **TUI**
+  Basic/Per-ACP, **Sidebars**, **Models**, **Vault**, **MCP**, **Shortcuts & /**), fluid collapsible sidebars with movable
+  sections, 9 built-in themes (including **Midnight Black**
+  monochrome UI with color reserved for syntax highlighting, plus Dark TUI, High Contrast, Tokyo Night, Gruvbox Dark,
+  Nord, Catppuccin, Light TUI, and Solarized Light), client-side code syntax highlighting, native **chat file links &
+  inline media** (clickable `file://` / path / `#L10-L20` links opening in a companion right-side pane, plus inline
+  images, audio, video, and PDF previews), `Ctrl+Space` local `whisper.cpp` Push-to-Talk Voice Mode,
+  built-in **File Browser** subtab (selectable from New Tab or `/files`, or opened by clicking chat links or via the
+  built-in `open_file` MCP tool, with a responsive minified hover-unwrap file rail on narrow panes, line-range
+  highlighting, and text/code, image, audio, video, and PDF previews), native Google Antigravity **`/swarm`**
+  in-TUI tab (`SwarmPane` auto-opens alongside the thread tab whenever the `agy` ACP session detects a swarm, with
+  **Overview**, **Board**, **Members** + worker transcript viewer, and **Graph** + replay backed by Antigravity's
+  `.system_generated/swarm/` files and instant ACP tool-call nudge + `swarm:changed` watcher), `agy`-scoped
+  `/swarm [task|board]` commands + live Swarm status row in `ChatCanvas`, encrypted **Credential Vault** under
+  **Settings → Vault** (`VaultPane`, `/vault`) with 4
+  credential types (`secret` env-var injection with echo scrubbing, domain-checked `password` logins, RFC 6238
+  `auth_code` TOTP codes that never expose seeds, and host-only `ssh_key` PEM credentials strictly excluded from MCP)
+  exposed over a togglable internal + optional external `apexcode-vault`
+  Streamable HTTP MCP server (**Settings → MCP**), secure **WSL, Tart, and SSH VM project environments** (`/env`,
+  **Manage → Environment**) with live distro/VM discovery, Vault-backed scoped SSH key & password transport (ephemeral
+  `0600` zero-wiped keyfiles/askpass, `ForwardAgent=no`, `IdentitiesOnly=yes`, `accept-new`/`strict`/`pinned` SHA256
+  host key verification), fail-closed `:ro`-default explicit mount boundaries, opt-in loopback-only MCP reverse tunnels,
+  transparent guest ACP/git/`@file` routing, **Host | Guest** File Browser scope toggle, sidebar/chat status badges,
+  Start/Stop/Probe/Attach lifecycle controls, and bundled **OS Sandboxing & Remote Helper (`apex-remote`)** (cross-compiled
+  static `darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64` helper binaries bundled with SHA-256 `checksums.json`,
+  macOS Seatbelt SBPL / Linux `bwrap` / Windows process-isolation sandboxes with `workspace`/`strict` & `allow`/`loopback`/`deny`
+  network policies, 1-click SHA-256-verified remote bootstrap, authenticated framed JSON-RPC 2.0 over SSH/WSL stdio or TLS 1.3
+  daemon, and strict MCP/Vault sandbox isolation), built-in native in-pane Chromium **Agentic Browser** (`BrowserPane`,
+  New Tab → **Browser** or `/browser [url]`, real native Chromium embedded directly inside split panes via CEF Views
+  `CefOverlayController` + in-process CDP with zero open TCP ports + 1-click native Chromium **DevTools** + Agent/Human
+  mode + CAPTCHA/SSO handoff + 1-click blind Vault login/2FA autofill + collapsible DOM Refs/Network/Console & on-demand
+  redacted Snapshot drawer, backed by a pure-Go control plane with **`ChromiumCEFDriver`** plus optional external
+  **Chromium CDP** and **Gecko BiDi** fallbacks, 5-layer zero-leak Vault defense, and togglable internal/external 12-tool
+  `apexcode-browser` MCP under **Settings → MCP**), live Claude `/ultracode [on|off]` mid-session, `@file`
+  prompt autocomplete with ACP embedded resource blocks, full-width left-aligned inline TUI chat composer with red-highlighted `!` shell mode (running in the project's current working directory), mid-turn steer read receipts, 100-command prompt history (`↑`/`↓` + `↑` to edit queued commands), and in-place `/mode`/`/model`/`/effort` picker
+  plus agent-advertised slash commands, full GFM Markdown chat rendering (tables, task lists, ordered/nested lists, H1–H6, callout alerts, strikethrough, horizontal rules, rich inline media & file chips), diff-rendering permission prompts, session cost/context telemetry, right-click
+  context menus, external & detached windows (`Cmd+Shift+T` / `Cmd+Shift+O`), launcher prompt box with per-account
+  provider/model/effort selectors and `/onboard` guided project onboarding wizard (existing/clone/new repos with static
+  per-repo config, local vs offloaded state, and workflow/environment defaults), configurable default project and offload
+  directories (**Settings → General**), project/state offloading and workspace relocation (move/copy/relink with active
+  thread safety), native folder picker + git clone workspaces, persistent per-session projectless threads (hosted under the global ApexCode store), and full
+  thread lifecycle controls (stop, compressed 6-month self-pruning archive/restore with full append-only transcript history & on-demand scroll-back rendering, permanent delete, and idle subprocess reaping).
 - **macOS (Apple Silicon `darwin/arm64` only):**
   ```sh
   make app-package-darwin           # builds app/bin/ApexCode.app and app/bin/ApexCode-darwin-arm64.dmg

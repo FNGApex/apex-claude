@@ -231,6 +231,7 @@ export function resolvePromptSubmitDelivery(
     isComposing?: boolean;
   },
   isBusy: boolean,
+  defaultBusyMode: 'soft' | 'hard' = 'soft',
 ): 'soft' | 'hard' | 'interrupt' | null {
   if (!shouldSubmitPrompt(event)) {
     return null;
@@ -241,10 +242,7 @@ export function resolvePromptSubmitDelivery(
   if (event.ctrlKey || event.metaKey) {
     return 'interrupt';
   }
-  if (event.altKey) {
-    return 'hard';
-  }
-  return 'soft';
+  return defaultBusyMode;
 }
 
 export interface ShortcutKeyEvent {
@@ -418,11 +416,11 @@ export function resolveDetachedShortcut(
 
 export const HELP_TEXT = [
   'commands: /mode <id> · /model <id> · /effort <level> · /ultracode [on|off] · /swarm [task|board] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
-  'prompt: Enter send · Shift+Enter newline · / command & skill menu · Esc/Ctrl+C cancel turn',
-  'tabs & windows: Cmd/Ctrl+T new tab · Cmd/Ctrl+Shift+T new window · Cmd/Ctrl+W close tab · Cmd/Ctrl+Shift+O pop out / re-dock',
-  'sidebars & settings: Cmd/Ctrl+[ or B left sidebar · Cmd/Ctrl+] or Shift+B right sidebar · Cmd/Ctrl+, settings · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',
-  'voice: Hold Spacebar push-to-talk dictation',
-  'panes: Shift+Tab next split pane · Ctrl+Tab / Ctrl+Shift+Tab cycle tabs · Alt/Cmd+Opt+Arrow focus · Cmd/Ctrl+D split right · Cmd/Ctrl+Shift+D split down · Cmd/Ctrl+Shift+Enter zoom · Cmd/Ctrl+Shift+S swap',
+  'prompt: Enter send (mid-run uses Per-ACP Queue or Steer) · Ctrl/Cmd+Enter interrupt & clear backlog · Shift+Enter newline · / command & skill menu · Esc/Ctrl+C cancel turn',
+  'screens & windows: Cmd/Ctrl+T new screen · Cmd/Ctrl+Shift+T new window · Cmd/Ctrl+W close subtab/pane/screen · Cmd/Ctrl+Shift+O pop out / re-dock',
+  'sidebars & settings: Cmd/Ctrl+[ or B left sidebar · Cmd/Ctrl+] or Shift+B right sidebar · Cmd/Ctrl+, settings window · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',
+  'voice: Ctrl+Space push-to-talk dictation',
+  'panes: Shift+Tab next split pane · Ctrl+Tab / Ctrl+Shift+Tab cycle screens · Alt/Cmd+Opt+Arrow focus · Cmd/Ctrl+D split right · Cmd/Ctrl+Shift+D split down · Cmd/Ctrl+Shift+Enter zoom · Cmd/Ctrl+Shift+S swap',
   'stream: j/k or ↑/↓ focus block · Space/Enter toggle block · i or / focus prompt',
   'permission: y allow once · a allow session · n/Esc deny',
 ].join('\n');

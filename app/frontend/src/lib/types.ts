@@ -1,10 +1,14 @@
-export type WindowKind = 'main' | 'secondary' | 'detached';
+export type WindowKind = 'main' | 'secondary' | 'detached' | 'settings';
 
 export interface WindowInfo {
   id: string;
   kind: WindowKind;
   title: string;
   threadId?: string;
+}
+
+export interface SettingsNavigateEvent {
+  tab: string;
 }
 
 export type RedockReason = 'redock' | 'closed' | 'terminated' | 'archived';
@@ -37,7 +41,8 @@ export interface WorkspaceInfo {
 export type WindowRoute =
   | { kind: 'main'; id: 'main' }
   | { kind: 'secondary'; id: string }
-  | { kind: 'detached'; id: string; threadId: string };
+  | { kind: 'detached'; id: string; threadId: string }
+  | { kind: 'settings'; id: string; tab?: string };
 
 // --- CP2: Workspaces ---
 
@@ -614,6 +619,7 @@ export interface PermissionResponse {
 export type SessionEventKind =
   | 'state'
   | 'user_message'
+  | 'steer_read'
   | 'agent_chunk'
   | 'thought_chunk'
   | 'tool_call'
@@ -641,6 +647,19 @@ export interface SubmitPromptResult {
   delivery: 'sent' | 'queued' | 'steering' | 'interrupting';
   queueId?: string;
   depth: number;
+}
+
+export interface ShellCommandResult {
+  toolCallId: string;
+  cwd: string;
+}
+
+export interface ThreadHistoryPage {
+  threadId: string;
+  events: SessionEvent[];
+  hasMore: boolean;
+  oldestSeq: number;
+  totalCount: number;
 }
 
 /**
@@ -676,14 +695,17 @@ export interface SessionEvent {
   queuedPrompts?: QueuedPromptItem[];
   activeToolCount?: number;
   queuePaused?: boolean;
+  hasEarlierHistory?: boolean;
   envTarget?: string;
   envSummary?: string;
   guestCwd?: string;
   sandboxMode?: string;
   sandboxBackend?: string;
 
-  // user_message | agent_chunk | thought_chunk
+  // user_message | agent_chunk | thought_chunk | steer_read
   text?: string;
+  delivery?: PromptDeliveryMode;
+  targetSeq?: number;
 
   // tool_call | tool_update | permission_request
   toolCallId?: string;
@@ -748,6 +770,7 @@ export interface SessionSnapshot {
   lastActiveAt?: string;
   lastSeq: number;
   truncated: boolean;
+  hasEarlierHistory?: boolean;
   pendingPermissions: PermissionRequest[];
   queuedPrompts?: QueuedPromptItem[];
   activeToolCount?: number;
@@ -1053,6 +1076,7 @@ export interface ACPUIPrefs {
   showThoughts?: boolean;
   autoExpandTools?: boolean;
   ultracode?: boolean;
+  midRunDelivery?: 'queue' | 'steer';
 }
 
 export interface UIPrefs {
@@ -1170,7 +1194,7 @@ export interface ModelRepositorySnapshot {
   accounts?: ProviderModelCatalog[];
 }
 
-export type FileEntryKind = 'dir' | 'text' | 'image' | 'pdf' | 'binary';
+export type FileEntryKind = 'dir' | 'text' | 'image' | 'pdf' | 'audio' | 'video' | 'binary';
 
 export interface DirEntry {
   name: string;
@@ -1213,6 +1237,8 @@ export interface OpenFileEvent {
   title?: string;
   mode: 'tab' | 'split';
   threadId?: string;
+  lineStart?: number;
+  lineEnd?: number;
 }
 
 // --- Native Google Antigravity /swarm protocol ---

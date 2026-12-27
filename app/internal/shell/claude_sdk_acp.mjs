@@ -284,6 +284,66 @@ async function handlePrompt(id, params) {
   const abortController = new AbortController();
   sess.abort = abortController;
 
+  /** @type {Array<Record<string, any>>} */
+  const pendingInputs = [];
+  /** @type {((res: { value: any, done: boolean }) => void) | null} */
+  let inputResolve = null;
+  let inputClosed = false;
+
+  const closeInput = () => {
+    if (inputClosed) return;
+    inputClosed = true;
+    if (inputResolve) {
+      const r = inputResolve;
+      inputResolve = null;
+      r({ value: undefined, done: true });
+    }
+  };
+
+  const pushUserInput = (text) => {
+    if (inputClosed || abortController.signal.aborted) return false;
+    const msg = {
+      type: 'user',
+      message: { role: 'user', content: text },
+      parent_tool_use_id: null,
+      session_id: sess.sdkSessionId ?? '',
+    };
+    if (inputResolve) {
+      const r = inputResolve;
+      inputResolve = null;
+      r({ value: msg, done: false });
+    } else {
+      pendingInputs.push(msg);
+    }
+    return true;
+  };
+
+  const promptStream = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (pendingInputs.length > 0) {
+            return Promise.resolve({ value: pendingInputs.shift(), done: false });
+          }
+          if (inputClosed) {
+            return Promise.resolve({ value: undefined, done: true });
+          }
+          return new Promise((resolve) => {
+            inputResolve = resolve;
+          });
+        },
+        return() {
+          closeInput();
+          return Promise.resolve({ value: undefined, done: true });
+        },
+      };
+    },
+  };
+
+  pushUserInput(promptText);
+  sess.steerPush = pushUserInput;
+  abortController.signal.addEventListener('abort', closeInput, { once: true });
+
   /** @type {Record<string, any>} */
   const options = {
     cwd: sess.cwd || process.cwd(),
@@ -333,8 +393,10 @@ async function handlePrompt(id, params) {
     return lines.join('\n');
   }
 
+  let stream = null;
   try {
-    const stream = query({ prompt: promptText, options });
+    stream = query({ prompt: promptStream, options });
+    sess.activeStream = stream;
     for await (const msg of stream) {
       if (!msg || typeof msg !== 'object') continue;
 
@@ -545,15 +607,18 @@ async function handlePrompt(id, params) {
             content: { type: 'text', text: `\n[error] ${errText}\n` },
           });
         }
+        if (pendingInputs.length === 0) {
+          closeInput();
+        }
       }
     }
 
-    if (abortController.signal.aborted) {
+    if (sess.interrupted || abortController.signal.aborted) {
       stopReason = 'cancelled';
     }
     sendResult(id, { stopReason });
   } catch (err) {
-    if (abortController.signal.aborted) {
+    if (sess.interrupted || abortController.signal.aborted) {
       sendResult(id, { stopReason: 'cancelled' });
       return;
     }
@@ -563,6 +628,14 @@ async function handlePrompt(id, params) {
     }
     sendError(id, CODE_INTERNAL_ERROR, String(err?.message ?? err));
   } finally {
+    closeInput();
+    sess.interrupted = false;
+    if (sess.activeStream === stream) {
+      sess.activeStream = null;
+    }
+    if (sess.steerPush === pushUserInput) {
+      sess.steerPush = null;
+    }
     if (sess.abort === abortController) {
       sess.abort = null;
     }
@@ -582,8 +655,17 @@ async function handleMessage(line) {
 
   if (method === 'session/cancel') {
     const sess = sessions.get(String(params?.sessionId ?? ''));
-    if (sess?.abort) {
-      sess.abort.abort();
+    if (sess) {
+      sess.interrupted = true;
+      // Prefer Claude Agent SDK's graceful turn-level interrupt() to preserve session context;
+      // fall back to AbortController.abort() if interrupt() is unavailable or fails.
+      if (sess.activeStream && typeof sess.activeStream.interrupt === 'function') {
+        void Promise.resolve(sess.activeStream.interrupt()).catch(() => {
+          sess.abort?.abort();
+        });
+      } else if (sess.abort) {
+        sess.abort.abort();
+      }
     }
     return;
   }
@@ -599,6 +681,10 @@ async function handleMessage(line) {
         agentCapabilities: {
           loadSession: true,
           mcpCapabilities: { http: true, sse: true },
+          _meta: {
+            steer: true,
+            steering: { supported: true },
+          },
         },
         agentInfo: {
           name: 'claude-agent-sdk-acp',
@@ -743,9 +829,34 @@ async function handleMessage(line) {
     }
 
     case 'session/prompt':
-      // Run prompt asynchronously so session/cancel notifications can still be read on stdin.
+      // Run prompt asynchronously so session/cancel and session/steer can still be read on stdin.
       void handlePrompt(id, params);
       return;
+
+    case '_session/steering':
+    case 'session/steer': {
+      const sessionId = String(params?.sessionId ?? '');
+      const sess = sessions.get(sessionId);
+      if (!sess) {
+        sendError(id, CODE_INVALID_PARAMS, `unknown sessionId: ${sessionId}`);
+        return;
+      }
+      const steerText = extractPromptText(params?.prompt);
+      if (!steerText) {
+        sendResult(id, { accepted: true, outcome: 'injected' });
+        return;
+      }
+      if (typeof sess.steerPush === 'function' && sess.steerPush(steerText)) {
+        sendResult(id, { accepted: true, outcome: 'injected', messageId: randomUUID() });
+        return;
+      }
+      if (method === '_session/steering') {
+        sendResult(id, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+        return;
+      }
+      sendError(id, CODE_INVALID_PARAMS, 'no active turn to steer');
+      return;
+    }
 
     default:
       sendError(id, CODE_METHOD_NOT_FOUND, `method not found: ${method}`);

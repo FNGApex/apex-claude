@@ -117,12 +117,15 @@ import type {
   SaveProjectConfigRequest,
   SessionEvent,
   SessionSnapshot,
+  SettingsNavigateEvent,
+  ShellCommandResult,
   SkillDetail,
   SkillListResult,
   SkillSummary,
   SpawnWorkerRequest,
   SubmitPromptResult,
   TartVMInfo,
+  ThreadHistoryPage,
   ThreadInfo,
   ThreadRoster,
   TiersDoc,
@@ -265,6 +268,7 @@ export const METHODS = {
   getWorkspaceInfo: `${APP_SERVICE_FQN}.GetWorkspaceInfo`,
   listWindows: `${APP_SERVICE_FQN}.ListWindows`,
   spawnSecondaryWindow: `${APP_SERVICE_FQN}.SpawnSecondaryWindow`,
+  openSettingsWindow: `${APP_SERVICE_FQN}.OpenSettingsWindow`,
   focusWindow: `${APP_SERVICE_FQN}.FocusWindow`,
   closeWindow: `${APP_SERVICE_FQN}.CloseWindow`,
   minimizeWindow: `${APP_SERVICE_FQN}.MinimizeWindow`,
@@ -298,6 +302,8 @@ export const SESSION_METHODS = {
   sendPrompt: `${SESSION_SERVICE_FQN}.SendPrompt`,
   sendPromptWithFiles: `${SESSION_SERVICE_FQN}.SendPromptWithFiles`,
   submitPrompt: `${SESSION_SERVICE_FQN}.SubmitPrompt`,
+  runShellCommand: `${SESSION_SERVICE_FQN}.RunShellCommand`,
+  cancelShellCommand: `${SESSION_SERVICE_FQN}.CancelShellCommand`,
   updateQueuedPrompt: `${SESSION_SERVICE_FQN}.UpdateQueuedPrompt`,
   removeQueuedPrompt: `${SESSION_SERVICE_FQN}.RemoveQueuedPrompt`,
   clearPromptQueue: `${SESSION_SERVICE_FQN}.ClearPromptQueue`,
@@ -311,6 +317,7 @@ export const SESSION_METHODS = {
   setUltracode: `${SESSION_SERVICE_FQN}.SetUltracode`,
   clearEvents: `${SESSION_SERVICE_FQN}.ClearEvents`,
   getThreadSnapshot: `${SESSION_SERVICE_FQN}.GetThreadSnapshot`,
+  loadThreadHistory: `${SESSION_SERVICE_FQN}.LoadThreadHistory`,
   getAgySwarm: `${SESSION_SERVICE_FQN}.GetAgySwarm`,
   listAgySwarms: `${SESSION_SERVICE_FQN}.ListAgySwarms`,
   getAgySwarmMemberLog: `${SESSION_SERVICE_FQN}.GetAgySwarmMemberLog`,
@@ -371,10 +378,12 @@ export const EVENT_BROWSER_HUMAN_REQUIRED = 'browser:human-required';
 export const EVENT_BROWSER_CONFIG_CHANGED = 'browser:config-changed';
 export const EVENT_ENVIRONMENT_CHANGED = 'env:changed';
 export const EVENT_VOICE_STATUS = 'voice:status';
+export const EVENT_SETTINGS_NAVIGATE = 'settings:navigate';
 
 export const EVENTS = {
   windowsChanged: 'windows:changed',
   windowRedocked: 'window:redocked',
+  settingsNavigate: EVENT_SETTINGS_NAVIGATE,
   sessionEvent: 'session:event',
   threadsChanged: 'threads:changed',
   workspacesChanged: 'workspaces:changed',
@@ -425,6 +434,7 @@ export interface BackendClient {
   getWorkspaceInfo(): Promise<WorkspaceInfo>;
   listWindows(): Promise<WindowInfo[]>;
   spawnSecondaryWindow(title: string): Promise<WindowInfo>;
+  openSettingsWindow(tab?: string): Promise<WindowInfo>;
   focusWindow(id: string): Promise<void>;
   closeWindow(id: string): Promise<void>;
   minimizeWindow(id: string): Promise<void>;
@@ -443,6 +453,7 @@ export interface BackendClient {
   deleteMCPServer(id: string): Promise<GlobalMCPServer[]>;
   onWindowsChanged(handler: (windows: WindowInfo[]) => void): () => void;
   onWindowRedocked(handler: (event: RedockEvent) => void): () => void;
+  onSettingsNavigate(handler: (event: SettingsNavigateEvent) => void): () => void;
   onUIPrefsChanged(handler: (prefs: UIPrefs) => void): () => void;
   onOpenFile(handler: (event: OpenFileEvent) => void): () => void;
   onMCPServersChanged(handler: (servers: GlobalMCPServer[]) => void): () => void;
@@ -525,6 +536,8 @@ export interface BackendClient {
     files: string[],
     mode: PromptDeliveryMode,
   ): Promise<SubmitPromptResult>;
+  runShellCommand(threadId: string, command: string): Promise<ShellCommandResult>;
+  cancelShellCommand(threadId: string, toolCallId?: string): Promise<void>;
   updateQueuedPrompt(
     threadId: string,
     queueId: string,
@@ -542,6 +555,11 @@ export interface BackendClient {
   setUltracode(threadId: string, enabled: boolean): Promise<void>;
   clearEvents(threadId: string): Promise<void>;
   getThreadSnapshot(threadId: string): Promise<SessionSnapshot>;
+  loadThreadHistory(
+    threadId: string,
+    beforeSeq?: number,
+    limit?: number,
+  ): Promise<ThreadHistoryPage>;
   getAgySwarm(threadId: string): Promise<AgySwarmSnapshot>;
   listAgySwarms(): Promise<AgySwarmSnapshot[]>;
   getAgySwarmMemberLog(threadId: string, memberName: string): Promise<AgySwarmLogEntry[]>;
@@ -704,7 +722,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isWindowKind(value: unknown): value is WindowKind {
-  return value === 'main' || value === 'secondary' || value === 'detached';
+  return value === 'main' || value === 'secondary' || value === 'detached' || value === 'settings';
 }
 
 function isRedockReason(value: unknown): value is RedockReason {
@@ -1086,6 +1104,11 @@ export function normalizeSessionEvent(raw: unknown): SessionEvent | null {
     } else {
       delete ev.queuePaused;
     }
+    if (candidate.hasEarlierHistory === true) {
+      ev.hasEarlierHistory = true;
+    } else {
+      delete ev.hasEarlierHistory;
+    }
     return ev;
   }
   return candidate as unknown as SessionEvent;
@@ -1224,6 +1247,9 @@ export function normalizeSessionSnapshot(raw: unknown): SessionSnapshot {
   }
   if (src.queuePaused === true) {
     snap.queuePaused = true;
+  }
+  if (src.hasEarlierHistory === true) {
+    snap.hasEarlierHistory = true;
   }
   return snap;
 }
@@ -3479,7 +3505,13 @@ export function normalizeDirListing(raw: unknown): DirListing {
     .map((e) => {
       const k = asString(e.kind);
       const kind: FileEntryKind =
-        k === 'dir' || k === 'text' || k === 'image' || k === 'pdf' || k === 'binary'
+        k === 'dir' ||
+        k === 'text' ||
+        k === 'image' ||
+        k === 'pdf' ||
+        k === 'audio' ||
+        k === 'video' ||
+        k === 'binary'
           ? k
           : e.isDir
             ? 'dir'
@@ -3514,7 +3546,14 @@ export function normalizeFilePreview(raw: unknown): FilePreview {
   const rec = isRecord(unwrapped) ? unwrapped : {};
   const k = asString(rec.kind);
   const kind: FilePreview['kind'] =
-    k === 'text' || k === 'image' || k === 'pdf' || k === 'binary' ? k : 'binary';
+    k === 'text' ||
+    k === 'image' ||
+    k === 'pdf' ||
+    k === 'audio' ||
+    k === 'video' ||
+    k === 'binary'
+      ? k
+      : 'binary';
   const preview: FilePreview = {
     path: asString(rec.path),
     name: asString(rec.name),
@@ -3754,6 +3793,11 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return result as WindowInfo;
     },
 
+    async openSettingsWindow(tab = ''): Promise<WindowInfo> {
+      const result = await adapter.callByName(METHODS.openSettingsWindow, tab);
+      return normalizeWindowInfo(result) ?? (result as WindowInfo);
+    },
+
     async focusWindow(id: string): Promise<void> {
       await adapter.callByName(METHODS.focusWindow, id);
     },
@@ -3840,6 +3884,17 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       });
     },
 
+    onSettingsNavigate(handler: (event: SettingsNavigateEvent) => void): () => void {
+      return adapter.onEvent(EVENTS.settingsNavigate, (event) => {
+        const raw = unwrapEventData(event.data);
+        if (!isRecord(raw)) return;
+        const tab = asString(raw.tab).trim();
+        if (tab) {
+          handler({ tab });
+        }
+      });
+    },
+
     onUIPrefsChanged(handler: (prefs: UIPrefs) => void): () => void {
       return adapter.onEvent(EVENTS.uiPrefsChanged, (event) => {
         handler(normalizeUIPrefs(event.data));
@@ -3854,12 +3909,22 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
         const filePath = asString(raw.filePath) || undefined;
         if (!rootPath && !filePath) return;
         const mode = asString(raw.mode) === 'split' ? 'split' : 'tab';
+        const lineStart =
+          typeof raw.lineStart === 'number' && Number.isInteger(raw.lineStart) && raw.lineStart > 0
+            ? raw.lineStart
+            : undefined;
+        const lineEnd =
+          typeof raw.lineEnd === 'number' && Number.isInteger(raw.lineEnd) && raw.lineEnd > 0
+            ? raw.lineEnd
+            : undefined;
         handler({
           rootPath,
           filePath,
           title: asString(raw.title) || undefined,
           mode,
           threadId: asString(raw.threadId) || undefined,
+          lineStart,
+          lineEnd,
         });
       });
     },
@@ -4087,6 +4152,22 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       await adapter.callByName(SESSION_METHODS.updateQueuedPrompt, threadId, queueId, mode);
     },
 
+    async runShellCommand(threadId: string, command: string): Promise<ShellCommandResult> {
+      const raw = (await adapter.callByName(
+        SESSION_METHODS.runShellCommand,
+        threadId,
+        command,
+      )) as Partial<ShellCommandResult> | null | undefined;
+      return {
+        toolCallId: typeof raw?.toolCallId === 'string' ? raw.toolCallId : '',
+        cwd: typeof raw?.cwd === 'string' ? raw.cwd : '',
+      };
+    },
+
+    async cancelShellCommand(threadId: string, toolCallId = ''): Promise<void> {
+      await adapter.callByName(SESSION_METHODS.cancelShellCommand, threadId, toolCallId);
+    },
+
     async removeQueuedPrompt(threadId: string, queueId: string): Promise<QueuedPromptItem> {
       const raw = await adapter.callByName(SESSION_METHODS.removeQueuedPrompt, threadId, queueId);
       const list = normalizeQueuedPrompts([raw]);
@@ -4137,6 +4218,35 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
     async getThreadSnapshot(threadId: string): Promise<SessionSnapshot> {
       const result = await adapter.callByName(SESSION_METHODS.getThreadSnapshot, threadId);
       return normalizeSessionSnapshot(result);
+    },
+
+    async loadThreadHistory(
+      threadId: string,
+      beforeSeq = 0,
+      limit = 500,
+    ): Promise<ThreadHistoryPage> {
+      const raw = (await adapter.callByName(
+        SESSION_METHODS.loadThreadHistory,
+        threadId,
+        beforeSeq,
+        limit,
+      )) as Partial<ThreadHistoryPage> | null | undefined;
+      const rawEvents = Array.isArray(raw?.events) ? raw.events : [];
+      return {
+        threadId: typeof raw?.threadId === 'string' ? raw.threadId : threadId,
+        events: rawEvents
+          .map((e) => normalizeSessionEvent(e))
+          .filter((e): e is SessionEvent => e !== null),
+        hasMore: Boolean(raw?.hasMore),
+        oldestSeq:
+          typeof raw?.oldestSeq === 'number' && Number.isFinite(raw.oldestSeq)
+            ? Math.floor(raw.oldestSeq)
+            : 0,
+        totalCount:
+          typeof raw?.totalCount === 'number' && Number.isFinite(raw.totalCount)
+            ? Math.floor(raw.totalCount)
+            : rawEvents.length,
+      };
     },
 
     async getAgySwarm(threadId: string): Promise<AgySwarmSnapshot> {
@@ -5200,6 +5310,18 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             envTarget: 'tart',
             envScope: scope,
           } satisfies FilePreview;
+        }
+        case METHODS.openSettingsWindow: {
+          const tab = String(args[0] ?? '').trim();
+          const win: WindowInfo = {
+            id: 'settings',
+            kind: 'settings',
+            title: 'Settings — ApexCode',
+          };
+          if (tab) {
+            emit(EVENT_SETTINGS_NAVIGATE, { tab });
+          }
+          return win;
         }
         default:
           throw new Error(`Mock adapter: unhandled method ${methodName}`);

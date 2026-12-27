@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -64,7 +65,11 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 	cmd.Dir = dir
-	cmd.Env = append(SanitizedEnviron(), cfg.Env...)
+	var extraDirs []string
+	if d := filepath.Dir(cfg.Command); d != "" && d != "." {
+		extraDirs = append(extraDirs, d)
+	}
+	cmd.Env = append(EnrichedEnviron(extraDirs...), cfg.Env...)
 	setProcAttr(cmd)
 
 	// Own pipes, not cmd.*Pipe: Wait must not close our read ends or wait on copies that a grandchild holding the
@@ -207,6 +212,36 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, prompt []ContentB
 		return "", fmt.Errorf("session/prompt: %w", c.explain(err))
 	}
 	return resp.StopReason, nil
+}
+
+// Steer injects a user steering message into an active turn without cancelling it. Only call when
+// InitializeResponse.SteerMethod() is non-empty (`_session/steering` for Codex-ACP / Claude-SDK-ACP,
+// or `session/steer`).
+func (c *Client) Steer(ctx context.Context, sessionID, method string, prompt []ContentBlock) error {
+	if method == "" {
+		method = MethodSessionSteer
+	}
+	if method == MethodSessionSteering {
+		var resp SteerResponse
+		req := SteerRequest{
+			SessionID: sessionID,
+			Prompt:    prompt,
+			Meta: &SteerMeta{
+				Steering: &SteerOptions{IdleBehavior: "promptRequired"},
+			},
+		}
+		if err := c.conn.Call(ctx, method, req, &resp); err != nil {
+			return fmt.Errorf("%s: %w", method, c.explain(err))
+		}
+		if resp.Outcome == "promptRequired" || resp.Reason == "noRunningTurn" {
+			return fmt.Errorf("%s: no running turn (%s)", method, resp.Reason)
+		}
+		return nil
+	}
+	if err := c.conn.Call(ctx, method, PromptRequest{SessionID: sessionID, Prompt: prompt}, nil); err != nil {
+		return fmt.Errorf("%s: %w", method, c.explain(err))
+	}
+	return nil
 }
 
 // Cancel asks the agent to stop the session's running turn.
