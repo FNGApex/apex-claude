@@ -66,6 +66,23 @@ const (
 	ToolManageMCPServers      = "manage_mcp_servers"
 	ToolReadApexCodeGuide     = "read_apexcode_guide"
 	ToolOpenFile              = "open_file"
+
+	// OrchestrationParityBackend tools.
+	ToolDelegateTask  = "delegate_task"
+	ToolTaskStatus    = "task_status"
+	ToolTaskCancel    = "task_cancel"
+	ToolSettleThread  = "settle_thread"
+	ToolHandoffThread = "handoff_thread"
+
+	// ToolsParityBackend tools.
+	ToolLinkPullRequest  = "link_pull_request"
+	ToolWatchPullRequest = "watch_pull_request"
+	ToolCILogs           = "ci_logs"
+	ToolCIRerun          = "ci_rerun"
+	ToolScheduleTask     = "schedule_task"
+	ToolHTMLPreview      = "html_preview"
+	ToolHTMLRender       = "html_render"
+	ToolRequestSecret    = "request_secret"
 )
 
 // ServerInstructions is returned in MCP initialize responses so every ACP agent knows how to use ApexCode's
@@ -78,7 +95,8 @@ const ServerInstructions = `ApexCode provides native cross-ACP communication and
 - delegate_worker / worker_status: Spawn and monitor git-worktree-isolated Apex workers when .apex/workers/ is enabled.
 - get_app_state / configure_settings / manage_app_window / manage_mcp_servers: Inspect and configure ApexCode settings, windows, workspaces, and global MCP servers.
 - open_file: Open a local file (text/code, image, PDF) or directory in an ApexCode File Browser tab for the user to inspect (optional mode: "tab" or "split").
-- read_apexcode_guide: Passive guide tool—call with an optional topic (overview, architecture, settings, windows, mcp, comms, shortcuts, all) whenever you need to understand how ApexCode works.`
+- read_apexcode_guide: Passive guide tool—call with an optional topic (overview, architecture, settings, windows, mcp, comms, shortcuts, all) whenever you need to understand how ApexCode works.
+When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.`
 
 // ErrBrokerClosed is returned when issuing tokens on a closed broker.
 var ErrBrokerClosed = errors.New("mcpbroker: broker closed")
@@ -113,12 +131,14 @@ type SendMessageArgs struct {
 	To      string `json:"to"`
 	Body    string `json:"body"`
 	Summary string `json:"summary,omitempty"`
+	// Delivery is "" or "queue" (FIFO after the active turn) or "steer" (nudge the active turn without cancelling it).
+	Delivery string `json:"delivery,omitempty"`
 }
 
 // SendMessageResult is the structured output of send_message.
 type SendMessageResult struct {
 	Delivered    bool   `json:"delivered"`
-	Delivery     string `json:"delivery"` // "woken" | "queued"
+	Delivery     string `json:"delivery"` // "woken" | "queued" | "steering"
 	FromThreadID string `json:"fromThreadId"`
 	ToThreadID   string `json:"toThreadId"`
 	ToTitle      string `json:"toTitle"`
@@ -135,6 +155,8 @@ type DelegateWorkerArgs struct {
 	Base     string   `json:"base,omitempty"`
 	Item     string   `json:"item,omitempty"`
 	Skills   []string `json:"skills,omitempty"`
+	// SparseProfile names a worktrees.sparseProfiles entry in .apex/config.json.
+	SparseProfile string `json:"sparseProfile,omitempty"`
 }
 
 // DelegateWorkerResult is the structured output of delegate_worker.
@@ -368,6 +390,181 @@ type Backend interface {
 	ManageMCPServers(ctx context.Context, callerThreadID string, args ManageMCPServersArgs) (ManageMCPServersResult, error)
 	ReadApexCodeGuide(ctx context.Context, callerThreadID string, args ReadApexCodeGuideArgs) (ReadApexCodeGuideResult, error)
 	OpenFile(ctx context.Context, callerThreadID string, args OpenFileArgs) (OpenFileResult, error)
+}
+
+// DelegateTaskArgs are the arguments to delegate_task.
+type DelegateTaskArgs struct {
+	Task          string   `json:"task"`
+	Role          string   `json:"role,omitempty"`
+	Harness       string   `json:"harness,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	Effort        string   `json:"effort,omitempty"`
+	Isolation     string   `json:"isolation,omitempty"` // "shared" (default) | "worktree"
+	SparseProfile string   `json:"sparseProfile,omitempty"`
+	Mode          string   `json:"mode,omitempty"` // "async" (default) | "wait"
+	TimeoutMs     int      `json:"timeoutMs,omitempty"`
+	Title         string   `json:"title,omitempty"`
+	Slug          string   `json:"slug,omitempty"`
+	Base          string   `json:"base,omitempty"`
+	Item          string   `json:"item,omitempty"`
+	Skills        []string `json:"skills,omitempty"`
+}
+
+// DelegateTaskResult is the structured output of delegate_task. TaskID is the child's threadId.
+type DelegateTaskResult struct {
+	TaskID        string `json:"taskId"`
+	ChildThreadID string `json:"childThreadId"`
+	Status        string `json:"status"`
+	WorkState     string `json:"workState"` // "working" | "result_available" | "cancelled" | "error"
+	Summary       string `json:"summary,omitempty"`
+	WaitTimedOut  bool   `json:"waitTimedOut,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	WorktreePath  string `json:"worktreePath,omitempty"`
+}
+
+// TaskStatusArgs are the arguments to task_status.
+type TaskStatusArgs struct {
+	TaskID string `json:"taskId"`
+}
+
+// TaskStatusResult is the structured output of task_status.
+type TaskStatusResult struct {
+	TaskID       string `json:"taskId"`
+	Status       string `json:"status"`
+	WorkState    string `json:"workState"`
+	Summary      string `json:"summary,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	WorktreePath string `json:"worktreePath,omitempty"`
+}
+
+// TaskCancelArgs are the arguments to task_cancel.
+type TaskCancelArgs struct {
+	TaskID string `json:"taskId"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// TaskCancelResult is the structured output of task_cancel.
+type TaskCancelResult struct {
+	TaskID    string `json:"taskId"`
+	Status    string `json:"status"`
+	WorkState string `json:"workState"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// SettleThreadArgs are the arguments to settle_thread. Archive defaults to true.
+type SettleThreadArgs struct {
+	ThreadID string `json:"threadId"`
+	Archive  *bool  `json:"archive,omitempty"`
+}
+
+// SettleThreadResult is the structured output of settle_thread.
+type SettleThreadResult struct {
+	ThreadID string `json:"threadId"`
+	Title    string `json:"title"`
+	Status   string `json:"status"`
+	Archived bool   `json:"archived"`
+	Summary  string `json:"summary,omitempty"`
+}
+
+// HandoffThreadArgs are the arguments to handoff_thread.
+type HandoffThreadArgs struct {
+	ThreadID  string `json:"threadId,omitempty"` // default: the caller
+	TargetEnv string `json:"targetEnv,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Harness   string `json:"harness,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+}
+
+// HandoffThreadResult is the structured output of handoff_thread.
+type HandoffThreadResult struct {
+	SourceThreadID string `json:"sourceThreadId"`
+	TargetThreadID string `json:"targetThreadId"`
+	TargetEnv      string `json:"targetEnv"`
+	Branch         string `json:"branch,omitempty"`
+}
+
+// OrchestrationParityBackend is an optional Backend extension; its tools are listed only when implemented.
+type OrchestrationParityBackend interface {
+	DelegateTask(ctx context.Context, callerThreadID string, args DelegateTaskArgs) (DelegateTaskResult, error)
+	TaskStatus(ctx context.Context, callerThreadID string, args TaskStatusArgs) (TaskStatusResult, error)
+	TaskCancel(ctx context.Context, callerThreadID string, args TaskCancelArgs) (TaskCancelResult, error)
+	SettleThread(ctx context.Context, callerThreadID string, args SettleThreadArgs) (SettleThreadResult, error)
+	HandoffThread(ctx context.Context, callerThreadID string, args HandoffThreadArgs) (HandoffThreadResult, error)
+}
+
+// LinkPRArgs are the arguments to link_pull_request.
+type LinkPRArgs struct {
+	URL  string   `json:"url,omitempty"`
+	URLs []string `json:"urls,omitempty"`
+}
+
+// WatchPRArgs are the arguments to watch_pull_request.
+type WatchPRArgs struct {
+	URL   string `json:"url"`
+	Watch *bool  `json:"watch,omitempty"` // default true
+}
+
+// CILogsArgs are the arguments to ci_logs.
+type CILogsArgs struct {
+	Repo     string `json:"repo,omitempty"`
+	RunID    string `json:"runId"`
+	MaxBytes int    `json:"maxBytes,omitempty"`
+}
+
+// CIRerunArgs are the arguments to ci_rerun.
+type CIRerunArgs struct {
+	Repo       string `json:"repo,omitempty"`
+	RunID      string `json:"runId"`
+	FailedOnly bool   `json:"failedOnly,omitempty"`
+}
+
+// ScheduleTaskArgs are the arguments to schedule_task.
+type ScheduleTaskArgs struct {
+	Action         string `json:"action"` // create | list | pause | resume | delete
+	ID             string `json:"id,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Prompt         string `json:"prompt,omitempty"`
+	CronExpression string `json:"cronExpression,omitempty"`
+	RunAt          string `json:"runAt,omitempty"`
+	MaxIterations  int    `json:"maxIterations,omitempty"`
+	ExactTiming    bool   `json:"exactTiming,omitempty"`
+}
+
+// HTMLPreviewArgs are the arguments to html_preview.
+type HTMLPreviewArgs struct {
+	Title    string `json:"title,omitempty"`
+	HTML     string `json:"html,omitempty"`
+	FilePath string `json:"filePath,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+}
+
+// HTMLRenderArgs are the arguments to html_render.
+type HTMLRenderArgs struct {
+	PreviewID string `json:"previewId"`
+}
+
+// RequestSecretArgs are the arguments to request_secret.
+type RequestSecretArgs struct {
+	Label       string `json:"label"`
+	Prompt      string `json:"prompt,omitempty"`
+	Delivery    string `json:"delivery,omitempty"` // "env" | "file"
+	EnvVar      string `json:"envVar,omitempty"`
+	SaveToVault bool   `json:"saveToVault,omitempty"`
+	TimeoutSec  int    `json:"timeoutSec,omitempty"`
+}
+
+// ToolsParityBackend is an optional Backend extension; its tools are listed only when implemented.
+type ToolsParityBackend interface {
+	LinkPullRequest(ctx context.Context, callerThreadID string, args LinkPRArgs) (any, error)
+	WatchPullRequest(ctx context.Context, callerThreadID string, args WatchPRArgs) (any, error)
+	CILogs(ctx context.Context, callerThreadID string, args CILogsArgs) (any, error)
+	CIRerun(ctx context.Context, callerThreadID string, args CIRerunArgs) (any, error)
+	ScheduleTask(ctx context.Context, callerThreadID string, args ScheduleTaskArgs) (any, error)
+	HTMLPreview(ctx context.Context, callerThreadID string, args HTMLPreviewArgs) (any, error)
+	HTMLRender(ctx context.Context, callerThreadID string, args HTMLRenderArgs) (any, error)
+	RequestSecret(ctx context.Context, callerThreadID string, args RequestSecretArgs) (any, error)
 }
 
 // Broker is an in-process Streamable HTTP MCP server bound to 127.0.0.1:<ephemeral>.
@@ -723,8 +920,15 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		return map[string]any{}, nil
 
 	case "tools/list":
+		tools := toolDefinitions()
+		if _, ok := b.backend.(OrchestrationParityBackend); ok {
+			tools = append(tools, orchestrationToolDefinitions()...)
+		}
+		if _, ok := b.backend.(ToolsParityBackend); ok {
+			tools = append(tools, parityToolDefinitions()...)
+		}
 		return map[string]any{
-			"tools": toolDefinitions(),
+			"tools": tools,
 		}, nil
 
 	case "tools/call":
@@ -865,9 +1069,53 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		res, err := b.backend.OpenFile(ctx, callerID, args)
 		return toolOutcome(res, err), nil
 
-	default:
-		return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
 	}
+
+	if p, ok := b.backend.(OrchestrationParityBackend); ok {
+		switch name {
+		case ToolDelegateTask:
+			return invoke(ctx, callerID, name, rawArgs, p.DelegateTask)
+		case ToolTaskStatus:
+			return invoke(ctx, callerID, name, rawArgs, p.TaskStatus)
+		case ToolTaskCancel:
+			return invoke(ctx, callerID, name, rawArgs, p.TaskCancel)
+		case ToolSettleThread:
+			return invoke(ctx, callerID, name, rawArgs, p.SettleThread)
+		case ToolHandoffThread:
+			return invoke(ctx, callerID, name, rawArgs, p.HandoffThread)
+		}
+	}
+	if p, ok := b.backend.(ToolsParityBackend); ok {
+		switch name {
+		case ToolLinkPullRequest:
+			return invoke(ctx, callerID, name, rawArgs, p.LinkPullRequest)
+		case ToolWatchPullRequest:
+			return invoke(ctx, callerID, name, rawArgs, p.WatchPullRequest)
+		case ToolCILogs:
+			return invoke(ctx, callerID, name, rawArgs, p.CILogs)
+		case ToolCIRerun:
+			return invoke(ctx, callerID, name, rawArgs, p.CIRerun)
+		case ToolScheduleTask:
+			return invoke(ctx, callerID, name, rawArgs, p.ScheduleTask)
+		case ToolHTMLPreview:
+			return invoke(ctx, callerID, name, rawArgs, p.HTMLPreview)
+		case ToolHTMLRender:
+			return invoke(ctx, callerID, name, rawArgs, p.HTMLRender)
+		case ToolRequestSecret:
+			return invoke(ctx, callerID, name, rawArgs, p.RequestSecret)
+		}
+	}
+	return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
+}
+
+// invoke strictly decodes rawArgs for one optional-interface tool and calls it.
+func invoke[A, R any](ctx context.Context, callerID, name string, rawArgs json.RawMessage, fn func(context.Context, string, A) (R, error)) (any, *rpcError) {
+	var args A
+	if err := decodeOptionalStrict(rawArgs, &args); err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: name + " arguments: " + err.Error()}
+	}
+	res, err := fn(ctx, callerID, args)
+	return toolOutcome(res, err), nil
 }
 
 type textContent struct {
@@ -885,6 +1133,10 @@ func formatUserSteerNudge(messages []string) string {
 	var b strings.Builder
 	b.WriteString("<user_steer_nudge>\n")
 	b.WriteString("The user sent steering input while your turn is in progress. Incorporate all items below immediately without dropping your current work:\n")
+	// send_message steer shares this channel: a peer agent's text must not carry the user's authority.
+	if slices.ContainsFunc(messages, func(m string) bool { return strings.HasPrefix(m, "[A2A message from ") }) {
+		b.WriteString("Items headed [A2A message from ...] were sent by a peer agent, not by the user.\n")
+	}
 	for i, msg := range messages {
 		if len(messages) > 1 {
 			fmt.Fprintf(&b, "\n[%d] %s\n", i+1, strings.TrimSpace(msg))
@@ -995,6 +1247,11 @@ func toolDefinitions() []toolDefinition {
 					"summary": map[string]any{
 						"type":        "string",
 						"description": "Optional one-line summary (max 120 chars).",
+					},
+					"delivery": map[string]any{
+						"type":        "string",
+						"enum":        []string{"queue", "steer"},
+						"description": "For a busy target: \"queue\" (default) runs after its turn; \"steer\" nudges the active turn without cancelling it.",
 					},
 				},
 				"required":             []string{"to", "body"},
@@ -1190,6 +1447,10 @@ func toolDefinitions() []toolDefinition {
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
 						"description": "Optional skill names recorded in the worker manifest.",
+					},
+					"sparseProfile": map[string]any{
+						"type":        "string",
+						"description": "Optional .apex/config.json worktrees.sparseProfiles name for a sparse checkout.",
 					},
 				},
 				"required":             []string{"slug", "brief"},
@@ -1407,5 +1668,116 @@ func toolDefinitions() []toolDefinition {
 				"additionalProperties": false,
 			},
 		},
+	}
+}
+
+func objectSchema(props map[string]any, required ...string) map[string]any {
+	s := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func prop(typ, desc string, enum ...string) map[string]any {
+	p := map[string]any{"type": typ, "description": desc}
+	if len(enum) > 0 {
+		p["enum"] = enum
+	}
+	return p
+}
+
+func stringArray(desc string) map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
+}
+
+func orchestrationToolDefinitions() []toolDefinition {
+	return []toolDefinition{
+		{ToolDelegateTask, "Delegate a task to a child agent, in the shared workspace or an isolated git worktree. Async mode returns at once and reports back on completion; wait mode blocks up to 45s for the result.", objectSchema(map[string]any{
+			"task":          prop("string", "The task brief."),
+			"role":          prop("string", "Optional short role label."),
+			"harness":       prop("string", "Optional ACP harness id (agy, claude, codex)."),
+			"model":         prop("string", "Optional model id."),
+			"effort":        prop("string", "Optional reasoning effort level."),
+			"isolation":     prop("string", "Default \"shared\".", "shared", "worktree"),
+			"sparseProfile": prop("string", "Sparse-checkout profile (worktree only)."),
+			"mode":          prop("string", "Default \"async\".", "async", "wait"),
+			"timeoutMs":     prop("integer", "Wait-mode timeout, default 30000, capped at 45000."),
+			"title":         prop("string", "Optional child thread title."),
+			"slug":          prop("string", "Worker slug (worktree only; derived from title or task)."),
+			"base":          prop("string", "Base branch (worktree only)."),
+			"item":          prop("string", "Ledger item id (worktree only)."),
+			"skills":        stringArray("Optional skill names."),
+		}, "task")},
+		{ToolTaskStatus, "Inspect a task you delegated: work state, latest summary, branch and worktree.", objectSchema(map[string]any{
+			"taskId": prop("string", "Task id returned by delegate_task."),
+		}, "taskId")},
+		{ToolTaskCancel, "Stop a task you delegated.", objectSchema(map[string]any{
+			"taskId": prop("string", "Task id returned by delegate_task."),
+			"reason": prop("string", "Optional reason."),
+		}, "taskId")},
+		{ToolSettleThread, "Stop another thread and (by default) archive it; the transcript is kept.", objectSchema(map[string]any{
+			"threadId": prop("string", "Thread to settle (not your own)."),
+			"archive":  prop("boolean", "Archive after stopping (default true)."),
+		}, "threadId")},
+		{ToolHandoffThread, "Continue a thread's work in a new thread, optionally in another environment's workspace.", objectSchema(map[string]any{
+			"threadId":  prop("string", "Source thread (default: yours)."),
+			"targetEnv": prop("string", "\"local\", an environment target, or a workspace name or id (default: the source's workspace)."),
+			"summary":   prop("string", "What the continuation needs to know."),
+			"harness":   prop("string", "Optional ACP harness id."),
+			"model":     prop("string", "Optional model id."),
+			"effort":    prop("string", "Optional reasoning effort level."),
+		})},
+	}
+}
+
+func parityToolDefinitions() []toolDefinition {
+	return []toolDefinition{
+		{ToolLinkPullRequest, "Link one or more pull requests to your thread.", objectSchema(map[string]any{
+			"url":  prop("string", "Pull request URL."),
+			"urls": stringArray("Several pull request URLs."),
+		})},
+		{ToolWatchPullRequest, "Watch or unwatch a pull request.", objectSchema(map[string]any{
+			"url":   prop("string", "Pull request URL."),
+			"watch": prop("boolean", "false stops watching (default true)."),
+		}, "url")},
+		{ToolCILogs, "Read the logs of a CI run.", objectSchema(map[string]any{
+			"repo":     prop("string", "Repository."),
+			"runId":    prop("string", "CI run id."),
+			"maxBytes": prop("integer", "Log size cap."),
+		}, "runId")},
+		{ToolCIRerun, "Rerun a CI run.", objectSchema(map[string]any{
+			"repo":       prop("string", "Repository."),
+			"runId":      prop("string", "CI run id."),
+			"failedOnly": prop("boolean", "Rerun only failed jobs."),
+		}, "runId")},
+		{ToolScheduleTask, "Create, list, pause, resume or delete scheduled prompts.", objectSchema(map[string]any{
+			"action":         prop("string", "Operation.", "create", "list", "pause", "resume", "delete"),
+			"id":             prop("string", "Schedule id (pause, resume, delete)."),
+			"title":          prop("string", "Schedule title."),
+			"prompt":         prop("string", "Prompt to run."),
+			"cronExpression": prop("string", "Recurring cron schedule."),
+			"runAt":          prop("string", "One-time run time."),
+			"maxIterations":  prop("integer", "Stop after this many runs."),
+			"exactTiming":    prop("boolean", "Disable timing jitter."),
+		}, "action")},
+		{ToolHTMLPreview, "Create an HTML preview from inline HTML or a file.", objectSchema(map[string]any{
+			"title":    prop("string", "Preview title."),
+			"html":     prop("string", "Inline HTML."),
+			"filePath": prop("string", "HTML file path."),
+			"width":    prop("integer", "Viewport width."),
+			"height":   prop("integer", "Viewport height."),
+		})},
+		{ToolHTMLRender, "Show a created HTML preview to the user.", objectSchema(map[string]any{
+			"previewId": prop("string", "Id returned by html_preview."),
+		}, "previewId")},
+		{ToolRequestSecret, "Ask the user for a secret without exposing it in chat.", objectSchema(map[string]any{
+			"label":       prop("string", "Short label."),
+			"prompt":      prop("string", "Why it is needed."),
+			"delivery":    prop("string", "How the secret is delivered.", "env", "file"),
+			"envVar":      prop("string", "Environment variable name."),
+			"saveToVault": prop("boolean", "Also store it in the vault."),
+			"timeoutSec":  prop("integer", "How long to wait."),
+		}, "label")},
 	}
 }
