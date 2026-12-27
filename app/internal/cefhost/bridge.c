@@ -1944,7 +1944,7 @@ static void CEF_CALLBACK apex_wd_on_bounds_changed(
     cef_window_delegate_t* self,
     cef_window_t* window,
     const cef_rect_t* new_bounds) {
-    if (window && new_bounds) {
+    if (window && new_bounds && !window->is_minimized(window)) {
         apex_win_delegate_t* d = (apex_win_delegate_t*)self;
         int64_t display_id = 0;
         cef_display_t* disp = window->get_display(window);
@@ -1952,8 +1952,13 @@ static void CEF_CALLBACK apex_wd_on_bounds_changed(
             display_id = disp->get_id(disp);
             disp->base.release((cef_base_ref_counted_t*)disp);
         }
-        goCEFOnWindowBoundsChanged(d->id, new_bounds->x, new_bounds->y,
-                                   new_bounds->width, new_bounds->height, display_id);
+        if (window->is_maximized(window)) {
+            /* Sentinel (-1, -1) signals maximized state while preserving the normal restored rect. */
+            goCEFOnWindowBoundsChanged(d->id, new_bounds->x, new_bounds->y, -1, -1, display_id);
+        } else {
+            goCEFOnWindowBoundsChanged(d->id, new_bounds->x, new_bounds->y,
+                                       new_bounds->width, new_bounds->height, display_id);
+        }
     }
     cef_release(window);
 }

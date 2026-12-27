@@ -257,6 +257,7 @@ func (r osCommandRunner) Run(ctx context.Context, name string, args []string, di
 
 func (osCommandRunner) RunWithStdin(ctx context.Context, name string, args []string, dir string, env []string, stdin io.Reader, maxOutput int) (ExecResult, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	hideWindow(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -295,6 +296,7 @@ func (osCommandRunner) RunWithStdin(ctx context.Context, name string, args []str
 
 func (osCommandRunner) StartBackground(name string, args []string, env []string) (ProcessHandle, error) {
 	cmd := exec.Command(name, args...)
+	hideWindow(cmd)
 	if env != nil {
 		cmd.Env = env
 	}

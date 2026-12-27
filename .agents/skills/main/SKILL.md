@@ -7,8 +7,8 @@ metadata:
 
 # Main Agent
 
-Before anything else, load `agent-protocol` and run its Startup. It loads `state-protocol`. The other pre-loads are
-`git-discipline` and `ponytail:ponytail`.
+Before anything else, load `state-protocol`, `git-discipline`, and `reply-style`, and run `apex startup --agent main`
+(read only the paths it returns).
 
 | Owns | Path; `apex where --agent main` prints the real one |
 |---|---|
@@ -20,4 +20,7 @@ Shared notes for every role in this repo: `.apex/LIVE.md`.
 
 ## Role
 
-Builds and maintains the apex binary, protocol skills and install tooling.
+Builds and maintains the apex binary, ApexCode desktop shell, protocol skills and install tooling. Works items one at a
+time (or delegates slices to subagents, workers, or top-level peer threads via `apexcode` MCP), reviews changes before
+closing, updates notes when durable facts change, commits per `git-discipline`, and rewrites `handoff.md` after every
+close.

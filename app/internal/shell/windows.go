@@ -761,6 +761,51 @@ func (m *WindowManager) ThreadRenamed(threadID, title string) {
 
 // BoundsChanged records a window's new bounds (the host reports moves and resizes for main, secondary, and detached
 // windows). It only touches memory and arms the store's debounce timer, so it never waits on the disk.
+// MaximizedChanged records that a window transitioned to maximized state without overwriting its normal restored rect.
+func (m *WindowManager) MaximizedChanged(id string, maximized bool, screenID string) {
+	m.mu.Lock()
+	w, ok := m.windows[id]
+	if !ok || m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	store := m.store
+	kind := w.info.Kind
+	var updated Bounds
+	if w.bounds != nil && w.bounds.valid() {
+		updated = *w.bounds
+	} else if kind == KindMain && store != nil {
+		if prev, ok := store.MainBounds(); ok && prev.valid() {
+			updated = prev
+		}
+	}
+	if !updated.valid() {
+		updated = Bounds{X: 0, Y: 0, Width: 1280, Height: 800, ScreenID: screenID}
+	}
+	if screenID != "" {
+		updated.ScreenID = screenID
+	}
+	updated.Maximized = maximized
+	cp := updated
+	w.bounds = &cp
+	var snap []SavedWindow
+	if kind == KindDetached || kind == KindSecondary {
+		if kind == KindDetached {
+			m.threadBounds[w.info.ThreadID] = updated
+		}
+		snap = m.openWindowsSnapshotLocked()
+	}
+	m.mu.Unlock()
+
+	if store != nil {
+		if kind == KindMain {
+			store.PutMain(updated)
+		} else if len(snap) > 0 {
+			store.PutOpenWindows(snap)
+		}
+	}
+}
+
 func (m *WindowManager) BoundsChanged(id string, b Bounds) {
 	if !b.valid() {
 		return

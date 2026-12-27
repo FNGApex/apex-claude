@@ -1126,13 +1126,8 @@
                 </button>
               </div>
             </div>
-            {#if ws.offloaded || isActiveSandboxMode(wsSandboxMode) || envBadge}
+            {#if isActiveSandboxMode(wsSandboxMode) || envBadge}
               <div class="ws-badges-row">
-                {#if ws.offloaded}
-                  <span class="ws-meta-badge offload-badge" title={`Offloaded state: ${ws.stateDir || 'external'}`}>
-                    offload
-                  </span>
-                {/if}
                 {#if isActiveSandboxMode(wsSandboxMode)}
                   <button
                     type="button"

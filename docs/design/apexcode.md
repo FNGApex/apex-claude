@@ -20,7 +20,7 @@
 
 3. **Multi-Pane Workspace (Many Top-Level Threads)**
    - Binary split-pane tree (horizontal/vertical splits + tabbed stacks inside any pane) so many independent top-level threads can run side by side in the main window.
-   - Any pane can hold a top-level Orchestrator, a Collaboration Agent, a worker, or a diff/ledger inspector.
+   - Any pane can hold a top-level Orchestrator, a subagent, a worker, or a diff/ledger inspector.
 
 4. **Interactive Sidebar**
    - **Workspaces (primary organizational unit):** switch or pin workspaces. Each workspace is a logical working context that can map to a single git repo, multiple git repos, or a plain directory — git is a VCS/worktree tool *inside* a workspace, not the organizational backbone.

@@ -24,11 +24,12 @@ type Rect struct {
 // screen's work area (the screen minus menu bar, dock and taskbars), so a saved placement survives the monitors being
 // rearranged.
 type Bounds struct {
-	X        int    `json:"x"`
-	Y        int    `json:"y"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	ScreenID string `json:"screenId"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	ScreenID  string `json:"screenId"`
+	Maximized bool   `json:"maximized,omitempty"`
 }
 
 // maxDim bounds every coordinate and size read back from disk or the host; anything beyond it is corrupt.

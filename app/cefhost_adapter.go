@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"apex/app/internal/browser"
 	"apex/app/internal/cefhost"
@@ -24,8 +25,9 @@ type cefShellHost struct {
 	zoomMu sync.Mutex
 	zoom   float64
 
-	cbMu    sync.RWMutex
-	browser browser.CEFCallbacks
+	cbMu         sync.RWMutex
+	browser      browser.CEFCallbacks
+	mainRestored atomic.Bool
 }
 
 func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost {
@@ -106,20 +108,23 @@ func (h *cefShellHost) OpenWindow(spec shell.WindowSpec) error {
 }
 
 func (h *cefShellHost) RestoreMainBounds(saved *shell.Bounds, defW, defH, minW, minH int) {
-	if saved == nil {
-		return
-	}
-	p := shell.FitBounds(saved, h.screens(), defW, defH, minW, minH)
-	bounds := cefhost.Rect{Width: p.Width, Height: p.Height}
-	hasPos := false
-	if !p.Centered {
-		if s, ok := h.screenByID(p.ScreenID); ok {
-			bounds.X = s.WorkArea.X + p.X
-			bounds.Y = s.WorkArea.Y + p.Y
-			hasPos = true
+	if saved != nil {
+		p := shell.FitBounds(saved, h.screens(), defW, defH, minW, minH)
+		bounds := cefhost.Rect{Width: p.Width, Height: p.Height}
+		hasPos := false
+		if !p.Centered {
+			if s, ok := h.screenByID(p.ScreenID); ok {
+				bounds.X = s.WorkArea.X + p.X
+				bounds.Y = s.WorkArea.Y + p.Y
+				hasPos = true
+			}
+		}
+		_ = h.cef.SetWindowBounds(shell.MainID, bounds, hasPos)
+		if saved.Maximized {
+			_ = h.cef.ToggleMaximizeWindow(shell.MainID)
 		}
 	}
-	_ = h.cef.SetWindowBounds(shell.MainID, bounds, hasPos)
+	h.mainRestored.Store(true)
 }
 
 func (h *cefShellHost) CloseWindow(id string) error {
@@ -204,6 +209,9 @@ func (h *cefShellHost) onWindowBoundsChanged(windowID string, x, y, w, hgt int, 
 	if windowID == "" {
 		windowID = shell.MainID
 	}
+	if windowID == shell.MainID && !h.mainRestored.Load() {
+		return
+	}
 	s, ok := h.screenByID(fmt.Sprintf("%d", displayID))
 	if !ok {
 		screens := h.screens()
@@ -211,6 +219,10 @@ func (h *cefShellHost) onWindowBoundsChanged(windowID string, x, y, w, hgt int, 
 			return
 		}
 		s = screens[0]
+	}
+	if w == -1 && hgt == -1 {
+		h.windows.MaximizedChanged(windowID, true, s.ID)
+		return
 	}
 	h.windows.BoundsChanged(windowID, shell.RelativeBounds(shell.Rect{X: x, Y: y, Width: w, Height: hgt}, s))
 }

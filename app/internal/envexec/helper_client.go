@@ -191,6 +191,8 @@ func (m *Manager) DialHelperStdio(ctx context.Context, spec WorkspaceSpec, helpe
 		return nil, fmt.Errorf("envexec: unsupported helper target %q", target)
 	}
 
+	hideWindow(cmd)
+
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		if extraCleanup != nil {

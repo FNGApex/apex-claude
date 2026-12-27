@@ -89,6 +89,71 @@ static void load_app_icons_once(void) {
     }
 }
 
+static const wchar_t* kApexOrigWndProcProp = L"ApexCodeOrigWndProc";
+
+static UINT get_window_dpi_safe(HWND hwnd) {
+    typedef UINT(WINAPI* GetDpiForWindowFn)(HWND);
+    static GetDpiForWindowFn fn = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) {
+            fn = (GetDpiForWindowFn)GetProcAddress(u32, "GetDpiForWindow");
+        }
+    }
+    if (fn && hwnd) {
+        UINT d = fn(hwnd);
+        if (d >= 48) return d;
+    }
+    return 96;
+}
+
+static LRESULT CALLBACK apexcode_win_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WNDPROC orig = (WNDPROC)GetPropW(hwnd, kApexOrigWndProcProp);
+    if (!orig) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NCDESTROY) {
+        RemovePropW(hwnd, kApexOrigWndProcProp);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+        return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NCHITTEST) {
+        LRESULT hit = CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+        if (hit == HTCLIENT || hit == HTCAPTION) {
+            POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+            ScreenToClient(hwnd, &pt);
+            RECT rc;
+            if (GetClientRect(hwnd, &rc)) {
+                double scale = (double)get_window_dpi_safe(hwnd) / 96.0;
+                /* Top-right Maximize button in MainShell/SettingsShell (28px wide, left of Close button). */
+                int right_pad = (int)(10.0 * scale);
+                int btn_w = (int)(28.0 * scale);
+                int btn_gap = (int)(2.0 * scale);
+                int max_right = rc.right - right_pad - btn_w - btn_gap;
+                int max_left = max_right - btn_w;
+                int top_y = (int)(4.0 * scale);
+                int bot_y = (int)(40.0 * scale);
+                if (pt.x >= max_left && pt.x <= max_right && pt.y >= top_y && pt.y <= bot_y) {
+                    /* Returning HTMAXBUTTON enables the native Windows 11 Snap Layouts flyout on hover. */
+                    return HTMAXBUTTON;
+                }
+            }
+        }
+        return hit;
+    }
+    if (msg == WM_NCLBUTTONDOWN && wParam == HTMAXBUTTON) {
+        /* Suppress default non-client capture so click-to-toggle maximize fires cleanly on button up. */
+        return 0;
+    }
+    if (msg == WM_NCLBUTTONUP && wParam == HTMAXBUTTON) {
+        PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+        return 0;
+    }
+    return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+}
+
 void cefhost_platform_configure_window(void* raw_hwnd) {
     HWND hwnd = (HWND)raw_hwnd;
     if (!hwnd) return;
@@ -105,6 +170,13 @@ void cefhost_platform_configure_window(void* raw_hwnd) {
     BOOL dark = TRUE;
     if (FAILED(DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark)))) {
         (void)DwmSetWindowAttribute(hwnd, 19 /* pre-20H1 DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    }
+
+    if (!GetPropW(hwnd, kApexOrigWndProcProp)) {
+        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)apexcode_win_subclass_proc);
+        if (prev && prev != apexcode_win_subclass_proc) {
+            SetPropW(hwnd, kApexOrigWndProcProp, (HANDLE)prev);
+        }
     }
 }
 

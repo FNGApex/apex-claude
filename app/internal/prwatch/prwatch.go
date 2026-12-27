@@ -659,6 +659,7 @@ func (g *GHFetcher) execGH(ctx context.Context, args []string, stdoutLimit int) 
 		return g.runner(ctx, g.binPath(), args, stdoutLimit)
 	}
 	cmd := exec.CommandContext(ctx, g.binPath(), args...)
+	hideWindow(cmd)
 	var stderr cappedBuffer
 	stderr.limit = maxStderrBytes
 	if stdoutLimit > 0 {

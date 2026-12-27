@@ -210,7 +210,9 @@
           {@const envBadge = formatEnvBadge(overview.envTarget)}
           <div class="banner-tags">
             {#if overview.offloaded}
-              <span class="meta-pill warn-pill" title={`Offloaded state: ${overview.statePath}`}>offload</span>
+              <span class="meta-pill" title={`Encapsulated in Global Apex Store: ${overview.statePath}`}>Global Store</span>
+            {:else if overview.layout}
+              <span class="meta-pill" title={`Stored in repo: ${overview.statePath || '.apex'}`}>Stored in repo</span>
             {/if}
             {#if envBadge}
               <span class="meta-pill accent-pill" title={`Environment target: ${envBadge}`}>{envBadge}</span>
@@ -262,7 +264,9 @@
         {#if overview.offloaded || envBadge || (overview.configPath && !overview.offloaded) || overview.layout}
           <div class="banner-tags">
             {#if overview.offloaded}
-              <span class="meta-pill warn-pill" title={`Offloaded state: ${overview.statePath}`}>offload</span>
+              <span class="meta-pill" title={`Encapsulated in Global Apex Store: ${overview.statePath}`}>Global Store</span>
+            {:else if overview.layout}
+              <span class="meta-pill" title={`Stored in repo: ${overview.statePath || '.apex'}`}>Stored in repo</span>
             {/if}
             {#if envBadge}
               <span class="meta-pill accent-pill" title={`Environment target: ${envBadge}`}>{envBadge}</span>
@@ -565,11 +569,6 @@
     background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
     color: var(--fg-muted);
     flex-shrink: 0;
-  }
-
-  .meta-pill.warn-pill {
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
-    color: var(--warn);
   }
 
   .meta-pill.accent-pill {
