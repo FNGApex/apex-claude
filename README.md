@@ -1,77 +1,46 @@
 # apex
 
-A skill set and a small CLI for running coding agents on a repo, for any model and any coding harness. The `apex`
-binary owns the deterministic part (ledger, workers, skill index); everything else is plain markdown skills that any
-harness that reads skills can load.
+A deterministic CLI and airtight skill set for running coding agents on a repository across **two** supported multi-ACP
+frontend integrations: **T3 Code (`t3`)** and **ApexCode (`apexcode`)**. The `apex` binary owns everything that must be
+deterministic (ledger, workers, 6-gate worktree audit/reap, hardware leases, staged Git-index precommit gate, pipeline
+doctor/maintenance, warmup-aware benchmarks, and skill index); everything else is plain markdown skills that every ACP
+backend loads.
 
-Two workflows ship:
+## Two Supported Integrations
 
-- **Orchestration-based Workflow** (default). One stateful Master Orchestrator keeps the ledger, plans nothing it
-  cannot file as an item, and delegates work to stateless subagents and isolated workers. The Orchestrator is the only
-  thing that holds state between sessions, defaulting to subagent/worker delegation and a Builder-Verifier split
-  (independent read-only review before merge). Each repo picks one of two airtight per-repo modes via `/apex-init`:
-  - **Mono-Harness Orchestration** (default). Single-harness repos relying on harness-native subagents, native worktree
-    isolation, standard `git`, and harness-native peer messaging (`agent-protocol`). `/apex-init` installs airtight
-    per-repo protocol skills and five starter skills (`implement`, `review`, `research`, `debug`, `draft`) into
-    `.agents/skills/`. Never creates `.apex/workers/` (`apex worker` exits `2`).
-  - **Multi-Harness Orchestration** (opt-in). Repos moving across harnesses with centralized `apex worker` tracking
-    under `.apex/workers/` and `apex channel` for cross-session agent-to-agent messaging. `/apex-init` installs the
-    multi-harness per-repo protocol skills and three starter skills (`implement`, `review`, `research`).
-- **Multi-Agent Collaboration** (legacy). User-defined Agents, each with its own ledger, handoff and private notes,
-  working one item at a time and messaging peers. It is kept for repos that already run it.
+No standalone single-harness integrations ship. Every adopted repository chooses one of two airtight multi-ACP frontend
+integrations via `/apex-init`:
 
-The contracts are [docs/design/orchestration.md](docs/design/orchestration.md) (Orchestration-based Workflow) and
-[docs/design/agents.md](docs/design/agents.md) (shared state and legacy Multi-Agent Collaboration).
+- **T3 Code (`t3`)** — Multi-ACP orchestration via T3 Code's MCP server (`orchestrator_capabilities`, `delegate_task`
+  with `isolation: "worktree"`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_list`, `t3_thread_read`,
+  `t3_thread_organize`). Staggers concurrent worktree launches (2–3 max), settles finished top-level threads promptly,
+  and feeds live unsettled thread paths/branches into `apex worker audit` / `reap` for Gate 1.
+- **ApexCode (`apexcode`)** — Multi-ACP orchestration via ApexCode's built-in MCP broker (`launch_thread`,
+  `spawn_subagent`, `spawn_internal_subagent`, `delegate_worker`, `worker_status`, `list_sessions`, `send_message`,
+  `open_file`). Supports sparse checkouts (`apex worker spawn --sparse`), native session tracking, and hardware-leased
+  heavy commands.
+
+Both integrations share one stateful **Master Orchestrator** (`.apex/` ledger, handoff, live notes), stateless
+skill-based workers in isolated worktrees, an independent Builder-Verifier review split before merge, and all pipeline
+hardening tools built into `apex`.
+
+The contracts are [docs/design/orchestration.md](docs/design/orchestration.md) (Orchestration workflow & two-integration
+primitives) and [docs/design/agents.md](docs/design/agents.md) (shared state, ledger, handoff, and git discipline).
 
 ## ApexCode Desktop App
 
 ApexCode (`app/`) is a native desktop shell (custom Go + CEF C-API host + Svelte 5 TUI frontend; zero Electron, zero
 Wails) for running multiple coding agents side by side over the Agent Client Protocol (ACP):
 
-- **Supported ACP harnesses & Model Repository:** Antigravity (`agy`), Claude Code (`@anthropic-ai/claude-agent-sdk`
+- **Supported ACP backends & Model Repository:** Antigravity (`agy`), Claude Code (`@anthropic-ai/claude-agent-sdk`
   with embedded Claude ACP bridge, Ultracode toggle, and Agent Teams support), and Codex (`@agentclientprotocol/codex-acp`),
   managed under **Settings → Models** with user-approved installs, isolated multi-account profiles, per-account live ACP
   model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), and per-ACP TUI
   defaults (**Settings → TUI → Per-ACP Settings**).
-- **Workspace & pane UX:** Ghostty-style topbar tab strip (`Cmd+1`–`9`), per-tab pane splitting (`Cmd+D` /
-  `Cmd+Shift+D`), fluid collapsible sidebars with movable sections, arrow-key-navigable Settings (**General**, **TUI**
-  Basic/Per-ACP, **Sidebars**, **Models**, **Vault**, **MCP**, **Shortcuts & /**), 9 built-in themes (including **Midnight Black**
-  monochrome UI with color reserved for syntax highlighting, plus Dark TUI, High Contrast, Tokyo Night, Gruvbox Dark,
-  Nord, Catppuccin, Light TUI, and Solarized Light), client-side code syntax highlighting, built-in **File Browser** tab
-  (selectable from New Tab or `/files`, or opened programmatically by running agents via the built-in `open_file` MCP
-  tool, with directory navigation and text/code, image, and PDF previews), native Google Antigravity **`/swarm`**
-  in-TUI tab (`SwarmPane` auto-opens alongside the thread tab whenever the `agy` ACP session detects a swarm, with
-  **Overview**, **Board**, **Members** + worker transcript viewer, and **Graph** + replay backed by Antigravity's
-  `.system_generated/swarm/` files and instant ACP tool-call nudge + `swarm:changed` watcher), `agy`-scoped
-  `/swarm [task|board]` commands + live Swarm status row in `ChatCanvas`, encrypted **Credential Vault** under
-  **Settings → Vault** (`VaultPane`, `/vault`) with 4
-  credential types (`secret` env-var injection with echo scrubbing, domain-checked `password` logins, RFC 6238
-  `auth_code` TOTP codes that never expose seeds, and host-only `ssh_key` PEM credentials strictly excluded from MCP)
-  exposed over a togglable internal + optional external `apexcode-vault`
-  Streamable HTTP MCP server (**Settings → MCP**), secure **WSL, Tart, and SSH VM project environments** (`/env`,
-  **Manage → Environment**) with live distro/VM discovery, Vault-backed scoped SSH key & password transport (ephemeral
-  `0600` zero-wiped keyfiles/askpass, `ForwardAgent=no`, `IdentitiesOnly=yes`, `accept-new`/`strict`/`pinned` SHA256
-  host key verification), fail-closed `:ro`-default explicit mount boundaries, opt-in loopback-only MCP reverse tunnels,
-  transparent guest ACP/git/`@file` routing, **Host | Guest** File Browser scope toggle, sidebar/chat status badges,
-  Start/Stop/Probe/Attach lifecycle controls, and bundled **OS Sandboxing & Remote Helper (`apex-remote`)** (cross-compiled
-  static `darwin/arm64`, `linux/amd64`, `linux/arm64`, `windows/amd64` helper binaries bundled with SHA-256 `checksums.json`,
-  macOS Seatbelt SBPL / Linux `bwrap` / Windows process-isolation sandboxes with `workspace`/`strict` & `allow`/`loopback`/`deny`
-  network policies, 1-click SHA-256-verified remote bootstrap, authenticated framed JSON-RPC 2.0 over SSH/WSL stdio or TLS 1.3
-  daemon, and strict MCP/Vault sandbox isolation), built-in native in-pane Chromium **Agentic Browser** (`BrowserPane`,
-  New Tab → **Browser** or `/browser [url]`, real native Chromium embedded directly inside split panes via CEF Views
-  `CefOverlayController` + in-process CDP with zero open TCP ports + 1-click native Chromium **DevTools** + Agent/Human
-  mode + CAPTCHA/SSO handoff + 1-click blind Vault login/2FA autofill + collapsible DOM Refs/Network/Console & on-demand
-  redacted Snapshot drawer, backed by a pure-Go control plane with **`ChromiumCEFDriver`** plus optional external
-  **Chromium CDP** and **Gecko BiDi** fallbacks, 5-layer zero-leak Vault defense, and togglable internal/external 12-tool
-  `apexcode-browser` MCP under **Settings → MCP**), live Claude `/ultracode [on|off]` + toggle pill mid-session, `@file`
-  prompt autocomplete with ACP embedded resource blocks, live mode/model/effort controls and `/mode`/`/model`/`/effort`
-  plus agent-advertised slash commands, diff-rendering permission prompts, session cost/context telemetry, right-click
-  context menus, external & detached windows (`Cmd+Shift+T` / `Cmd+Shift+O`), launcher prompt box with per-account
-  provider/model/effort selectors and `/onboard` guided project onboarding wizard (existing/clone/new repos with static
-  per-repo config, local vs offloaded state, and workflow/environment defaults), configurable default project and offload
-  directories (**Settings → General**), project/state offloading and workspace relocation (move/copy/relink with active
-  thread safety), native folder picker + git clone workspaces, workspaceless scratch threads, and full
-  thread lifecycle controls (stop, archive/restore with preserved history, permanent delete, and idle subprocess reaping).
+- **Workspace, security, and tooling UX:** Ghostty-style topbar tab strip, per-tab pane splitting, collapsible sidebars,
+  9 built-in themes, built-in **File Browser** (`open_file`), native Antigravity `/swarm` pane, encrypted **Credential
+  Vault** (`apexcode-vault` MCP), secure **WSL / Tart / SSH VM** environments + `apex-remote` OS sandboxing, and native
+  in-pane Chromium **Agentic Browser** (`apexcode-browser` MCP).
 - **macOS (Apple Silicon `darwin/arm64` only):**
   ```sh
   make app-package-darwin           # builds app/bin/ApexCode.app and app/bin/ApexCode-darwin-arm64.dmg
@@ -86,241 +55,174 @@ Requires Go 1.26+ and `git`.
 
 ```sh
 git clone git@github.com:FNGApex/apex-claude.git && cd apex-claude
-make install                  # apex, plus the skills of the default workflow, into your harness
-make install-orchestration    # the Orchestration-based Workflow
-make install-multi-agent      # the Multi-Agent Collaboration (legacy) workflow
-make install-custom           # choose the workflow and the harness interactively
+make install                  # builds apex and installs global skills (default: t3)
+make install-t3               # T3 Code multi-ACP integration
+make install-apexcode         # ApexCode multi-ACP integration
+make install-both             # both T3 Code and ApexCode
 make uninstall
 ```
 
-On Windows, without `make` (PowerShell 5.1 or 7+): `pwsh scripts/install.ps1`. On Linux and macOS, without `make`:
-`scripts/install.sh`. Key flags include `--workflow` (`orchestration|multi-agent|both`), `--harness`
-(`agents|claude|codex|gemini|t3|custom`), `--skills-dir`, `--prefix`, `--config-dir`, `--with-output-style`,
-`--with-claude-mods`, `--check-ponytail`, `--custom` / `--interactive`, `--yes`, `--check`, and `--bin`
-(`-Workflow`, `-Harness`, etc. in PowerShell; pass `--help` / `-Help` for the full list).
+On Windows without `make` (PowerShell 5.1 or 7+): `pwsh -NoProfile -File scripts/install.ps1 -Integration t3 -Yes`. On
+Linux and macOS without `make`: `scripts/install.sh --integration t3 --yes`.
 
-**Harness presets** decide where skills and the reply style go:
+Key flags: `--integration` (`t3|apexcode|both`, alias `--harness`), `--prefix`, `--config-dir`, `--custom` /
+`--interactive`, `--yes`, `--check`, `--bin` (`-Integration`, `-Prefix`, etc. in PowerShell; pass `--help` / `-Help` for
+the full list).
 
-| Preset | Installs skills into |
-|---|---|
-| `agents` | the shared `.agents/skills/` convention that most harnesses read |
-| `claude` | the Claude Code config directory, with its extras (below) |
-| `codex` | the Codex skills directory |
-| `gemini` | the Gemini / Antigravity skills directory, `~/.gemini/config/skills` |
-| `t3` | T3 Code, a multi-provider harness: one run installs into `agents`, `claude`, `codex` and `gemini` |
-| `custom` | a directory you name |
+Both T3 Code and ApexCode host ACP backends (shared `.agents`, Claude, Codex, Gemini/Antigravity), so every install
+writes the four global skills (`state-protocol`, `apex-init`, `pr-review`, `reply-style`) into all four ACP user skill
+roots (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`). The installer never
+overwrites or deletes unmarked user skills. `apex` must be on `PATH`. Restart your frontend after installing.
 
-The installer never overwrites or removes a skill folder it did not install; it marks its own. `apex` must be on the
-`PATH` of the shell your harness runs commands in, since every skill calls a bare `apex`. Restart the harness after
-installing. Upgrading an older install, or switching workflow or harness: see [MIGRATION.md](MIGRATION.md), Part 3.
+Then adopt Apex in a repository by running `/apex-init` and specifying `t3` or `apexcode`. `/apex-init` installs the
+airtight per-repo protocol pack (`orchestrator-protocol`, `worker-protocol`, `sign-off`, `git-discipline`) and five
+starter skills (`implement`, `review`, `research`, `debug`, `draft`) into `.agents/skills/`, populates `.apex/tiers.md`
+via live model discovery, writes `.apex/config.json` with integration defaults, and offers safe Git/build settings.
+Re-running `/apex-init` detects template or `tiers.md` drift and refreshes drifted files cleanly.
 
-### T3 Code harness
-
-T3 Code routes each delegate to one of several providers and creates child worktrees itself. Two things tie it in:
-
-- **Tier routing.** `.apex/tiers.md` maps each capability tier to a T3 Code provider and model id (the T3 Code
-  harness lists them with `orchestrator_capabilities`), so `audit` can run on a different provider than `deep`.
-- **Worktrees.** The Orchestrator delegates with the T3 Code harness's `isolation: "worktree"`, then registers the
-  child's worktree or branch with `apex worker adopt`. From there `apex worker merge` and `apex worker prune` work as
-  for a spawned worker.
-
-### Claude Code extras
-
-Optional, and only for Claude Code:
-
-- `mods/`: Claude Code plugins installed as `<mod>@apex` from the local `apex` marketplace. `token-spend` adds
-  `/spend` (token and dollar spend); `usage-footer` adds a footer with what is left of each limit.
-- `output-styles/apex.md`: the `reply-style` skill as a Claude Code output style. Pick it with `/output-style Apex`.
-- `ponytail`: an optional plugin for the `lean` lens of `/pr-review`. Without it the lens walks its own checklist.
-
-Then adopt the protocol in a repo with one session that runs `/apex-init`. By default `/apex-init` sets up
-Mono-Harness Orchestration, installs the airtight per-repo protocol skills into `.agents/skills/`, and scans available
-harness models to populate `.apex/tiers.md` (pass "multi-harness" or "collaboration" to pick another mode). Re-running
-`/apex-init` later detects template or `tiers.md` drift and refreshes drifted files cleanly. A repo that already holds
-prompts, personas, task lists, harness memory or a paned Multi-Agent Collaboration setup is moved over by
-[MIGRATION.md](MIGRATION.md).
-
-## Repository layout
-
-An adopted repo holds its state under `.apex/` and its skills under `.agents/skills/`:
+## Repository Layout
 
 ```text
 <repo>/
-  AGENTS.md                     entry point for the harness: where Apex state and skills live
+  AGENTS.md                     entry point framing every session
+  CLAUDE.md                     thin @AGENTS.md framing bridge for Claude ACP sessions
   .apex/
-    config.json                 optional static per-repo config (or repo-root apex.config.json): dirs, defaults, env
-    LIVE.md                     shared notes: facts true for everyone working in this repo
-    git.md                      this repo's commit, push and PR conventions
-    tiers.md                    capability tiers, Dev/Review role models, and effort settings
+    config.json                 static per-repo config (workflow: t3|apexcode, worktrees, leases, checks, doctor, env)
+    LIVE.md                     shared notes: facts true for everyone in this repo
+    git.md                      commit, push, and worker merge conventions
+    tiers.md                    capability tiers, Dev/Review role models, and effort/quota guardrails
     ledger/orchestrator/        NNN.md items (never deleted), handoff.md, concurrent marker
-    orchestrator/               private to the checkout: LIVE.md, RULES.md, reminder skills
-    workers/                    Multi-Harness only (git-ignored): <id>.json manifests and <id>/ worktrees
+    orchestrator/               private to the checkout (git-ignored): LIVE.md, RULES.md, skills/*.md
+    workers/                    git-ignored: <id>.json manifests and optional <id>/ worktrees
   .agents/skills/
-    orchestrator/SKILL.md       the Orchestrator's role card
-    orchestrator-protocol/      per-repo airtight protocol skills (plus worker-protocol, sign-off,
-                                git-discipline, and agent-protocol in Mono-Harness)
-    <starter or domain>/        worker skills: implement, review, research (+ debug, draft in Mono-Harness)
+    orchestrator/SKILL.md       Orchestrator role card
+    orchestrator-protocol/      airtight per-repo protocol pack (t3 OR apexcode, never mixed)
+    worker-protocol/
+    sign-off/
+    git-discipline/
+    implement/, review/, research/, debug/, draft/
 ```
 
-### Legacy `.claude/` layout
-
-Repos adopted before this layout keep everything under `.claude/` and keep working: the `apex` CLI finds either layout
-(`apex where` prints which). [MIGRATION.md](MIGRATION.md) covers every move: an ad-hoc or foreign AI repo onto Apex
-Orchestration, a legacy paned Multi-Agent Collaboration setup (coexist, consolidate, or move the layout only), and
-machine installs.
-
-```text
-<repo>/.claude/
-  skills/<agent>/SKILL.md       role card of a legacy Agent
-  apex/<agent>/                 private to the checkout: LIVE.md, RULES.md, reminder skills
-  ledger/<agent>/NNN.md         one ledger per Agent, with handoff.md
-  LIVE.md, git.md, tiers.md     shared notes, git conventions, tier map
-```
+Host-wide machine settings (optional) live in `<UserConfigDir>/apex/machine.json` (`scratchDir`, `scratchEnv`, default
+hardware lease pools), and runtime lease locks live in a non-roaming host directory (`%LOCALAPPDATA%\apex\leases` on
+Windows, `$XDG_STATE_HOME/apex/leases` on Linux).
 
 ## The `apex` CLI
 
-All verbs run in the repo and resolve state paths through `apex where`. Every ledger verb takes `--agent <name>`
-(`--agent orchestrator` in the Orchestration-based Workflow, or a named Agent in Multi-Agent Collaboration).
+All repo-scoped verbs resolve paths via `apex where` and pass `--no-optional-locks` on read-only git probes so 10–30+
+concurrent workers never contend on `.git` index locks. Most verbs accept `--json`.
 
 ### Ledger
+
+Every ledger verb takes `--agent <name>` (`--agent orchestrator` in Orchestration repos). Ledger body mutations always
+enforce LF line endings on Windows.
 
 | Verb | Does |
 |---|---|
 | `add <task\|followup> <title>` | files a new open item, prints its path |
 | `list [--status s,s\|all] [--kind k]` | lists items; default status `in-progress,open` |
+| `show <id> [--json]` | prints an item's frontmatter and body safely |
 | `start <id>` | open to in-progress |
+| `log <id> <line>` | appends one LF-safe entry under `## Log` |
+| `set <id> --section <goal\|approach\|outcome> <text>` | replaces a body section safely with LF line endings |
 | `close <id> <reason>` | to closed |
 | `reopen <id>` | in-progress or closed to open |
 | `retitle <id> <title>` | replaces an item's title, any status |
-| `where [--agent <a>] [--json]` | prints where the repo's Apex state lives; `--agent` narrows it to one Agent |
+| `ledger fix-eol` | repairs CRLF bytes in ledger markdown files to LF |
+| `where [--agent <a>] [--json]` | prints where the repo's Apex state lives |
 
-### Workers
-
-Repo-scoped verbs for managing stateless temporary worker worktrees in **Multi-Harness** repos (all accept `--json`).
-In Mono-Harness repos, `.apex/workers/` does not exist and `apex worker` exits `2`.
+### Workers & 6-Gate Worktree Hygiene
 
 | Verb | Does |
 |---|---|
-| `worker spawn <slug> [--base b] [--skill a,b] [--item ref]` | allocates an id, creates branch `apex/<id>-<slug>`, worktree `.apex/workers/<id>/`, and `<id>.json` |
-| `worker adopt <worktree-or-branch> [--slug s] [--base b] [--skill a,b] [--item ref]` | registers an external harness worktree or branch (e.g. T3 `isolation: "worktree"`) under `.apex/workers/<id>.json` |
-| `worker list [--state s,s\|all]` | lists workers with live git status (`worktree`, `ahead`, `behind`, `dirty`) |
-| `worker status <id>` | shows one worker's manifest and live git status |
-| `worker merge <id> [--message m]` | `--no-ff` merges a worker's branch into `base` (exits `5` on conflict) |
-| `worker remove <id> [--force] [--purge]` | removes an Apex-spawned worktree and branch, or untracks an adopted external worker (`--purge` deletes the external worktree and branch too); keeps `<id>.json` marked `removed` |
-| `worker prune` | removes clean `merged` workers and prunes stale worktrees |
+| `worker spawn <slug> [--base b] [--skill a,b] [--item ref] [--sparse <profile>]` | creates `apex/<id>-<slug>` worktree; `--sparse` uses `--no-checkout` + `sparse-checkout set --no-cone --stdin` before checkout |
+| `worker adopt <worktree-or-branch> [--slug s] [--base b] [--skill a,b] [--item ref]` | registers a frontend-created worktree or branch (supports `domain/name` skills) |
+| `worker list [--state s,s\|all]` | bounded-parallel live git status (`worktree`, `ahead`, `behind`, `dirty`) |
+| `worker status <id>` | manifest and live git status for one worker |
+| `worker merge <id> [--message m]` | `--no-ff` merge into `base` (exits `5` on conflict) |
+| `worker remove <id> [--force] [--purge]` | checks both dirty tracked/untracked files AND non-allowlisted git-ignored artifacts before removal |
+| `worker prune` | removes clean `merged` workers and prunes stale worktree refs |
+| `worker audit [--active-threads-file f] [--active-branch b] [--active-path p] [--age 72h] [--full-sizes] [--json]` | fail-closed 6-gate audit across all git worktrees + empty orphan dirs (works even without `.apex/workers/`) |
+| `worker reap [--apply] [--active-threads-file f] [--active-branch b] [--active-path p] [--age 72h] [--json]` | dry-run by default; `--apply` safely removes only worktrees passing all 6 gates (never `--force`/`rm -rf`, preserves branches) + verified-empty orphan dirs |
 
-### Skills
+### Hardware Resource Leases (`apex lease`)
 
-Repo-scoped verbs for discovering and checking skills across repo, env, and user roots (all accept `--json`):
-
-| Verb | Does |
-|---|---|
-| `skill list [--kind k] [--tag t] [--source s]` | lists discovered skills |
-| `skill search <query...> [--kind k] [--tag t] [--limit n]` | ranks matching skills by name, tags, triggers, description, and domain |
-| `skill show <name\|domain/name> [--body]` | prints one skill's metadata and path (`--body` appends the markdown body) |
-| `skill check [<path-or-name>]` | validates skill frontmatter (`name`, `description`, `kind`, `tier`) |
-
-### Channel
-
-Cross-session agent-to-agent messaging over a local user-only bus (`~/.apex/channel`), used by Multi-Harness setups and
-CLI agents (see [docs/channel.md](docs/channel.md)):
+Cross-process self-healing hardware lease manager with FIFO waiter queues, tiered polling, adaptive TTL-extending
+heartbeats, OS JobObject/process-group tree termination (`--max-runtime`), capacity checks before GPU VRAM probes,
+fail-closed state locking, and optional dual-drive scratch environment injection (`scratchDir` / `scratchEnv`):
 
 | Verb | Does |
 |---|---|
-| `channel join --name <n> [--pid p]` | registers a live member on the bus |
-| `channel list [--json]` | lists live members (name, pid, start folder) |
-| `channel send --from <a> --to <b\|all> [text]` | sends a message to one member or all (reads stdin if text is omitted) |
-| `channel recv --name <n> [--wait]` | consumes pending messages as JSON (`--wait` blocks until one arrives) |
-| `channel rename --name <old> --to <new>` | renames a live member and moves its pending messages |
-| `channel leave --name <n>` | unregisters a member |
-| `channel claude [args...]` | launches Claude Code wired into the `apex-channel` MCP server |
+| `lease run --pool <p> --owner <o> [--ttl s] [--max-runtime s] [--enforce-runtime] [--priority idle\|below_normal\|normal] [--wait-timeout s] -- <cmd...>` | runs a heavy GPU/build/editor/server command under a named pool lease |
+| `lease status [--json]` | lists active leases, FIFO waiters, pool limits, and pause state |
+| `lease reap [--json]` | cleans dead holder/waiter PIDs (using `pid_start_time` anti-PID-reuse checks) and stale temp files |
+| `lease set-limit --pool <p> --max <n> [--min-free-ram-gb g] [--min-free-vram-mb m]` | dynamically adjusts runtime pool limits in `lease-overrides.json` |
+| `lease pause [--pool <p>]` / `lease resume [--pool <p>]` | pauses or resumes new lease grants without killing running jobs |
+| `lease set-priority --pool <p> --priority <idle\|below_normal\|normal>` | overrides default process priority for new leased jobs |
 
-### Config
-
-Repo-scoped verbs for managing optional static per-repo configuration (`.apex/config.json` or repo-root
-`apex.config.json`), custom/offloaded `stateDir`, `workersDir`, and `skillsDir`, workflow/harness/model/effort defaults,
-and target environment (`local`, `wsl`, `tart`, `vm`, `remote`). All verbs accept `--json`, and corrupt configs exit `4`.
+### Precommit, Doctor, Maintenance & Benchmarks
 
 | Verb | Does |
 |---|---|
-| `config show` | prints static config path (if any), resolved `state`/`workers`/`skills` dirs, `offloaded` flag, and configured metadata |
-| `config init [--state-dir d] [--workers-dir d] [--skills-dir d] [--project-dir d] [--name n] [--workflow w] [--harness h] [--model m] [--effort e] [--env t] [--env-distro d] [--env-vm v] [--env-host h] [--env-user u] [--env-port p] [--env-workdir w] [--env-credential id] [--env-host-key-policy p] [--env-fingerprint fp] [--env-mount spec] [--env-auto-start] [--env-forward-mcp] [--root-file] [--force]` | writes `.apex/config.json` (or repo-root `apex.config.json` with `--root-file`) |
-| `config check` | validates static per-repo config and all resolved directory paths |
-| `config offload --state-dir d [--workers-dir d] [--copy-only] [--root-file]` | safely copies or moves Apex state (and optional workers) to a new directory and saves the config pointer |
+| `precommit [--owned <prefix\|glob>...] [--base <ref>] [--json]` | reads staged blobs directly from the Git index (unborn-HEAD safe): blocks introduced CR bytes, enforces `--owned` scope + protected paths, and computes path-scoped check routing |
+| `doctor [--json]` | checks loose objects, `gc.auto`, pack count, MIDX, commit-graph, `0 B` garbage refs (capturing git stderr), disk headroom, worktree sprawl, active leases, and Tier-3 anti-patterns (Windows `core.fsmonitor=true`, auto-GC, partial clone, WindowsApps Python stub) |
+| `repo maintain [--dry-run\|--apply] [--json]` | quiet-window `multi-pack-index write --verify`, `commit-graph write --reachable`, and conditional repack; refuses if active workers or active leases exist |
+| `bench [--warmup 1] [--runs 3] [--json] -- <cmd...>` | discards cold warmup run(s), measures child `user+kernel` CPU vs wall time, and flags Defender/I/O contention (`wait_ratio > 2.0x`) |
 
-### Environment
-
-Repo-scoped verbs for inspecting, validating, and mapping paths for configured project environments (`local`, `wsl`,
-`tart`, `vm`, `remote`). All verbs accept `--json`, and invalid or unsafe mount/host-key configs exit `4`.
+### Skills, Config & Environment
 
 | Verb | Does |
 |---|---|
-| `env status` | prints resolved environment config, sandbox policy & host sandbox capabilities, helper mode/path, mounts (`ro`/`rw`), credential/host-key settings, and host runtime availability (`wsl`, `tart`, `ssh`) |
-| `env check` | validates environment identifiers, sandbox policy/paths, helper/daemon config, `knownHostsPath`, `envAllowlist`, and mount boundaries including symlink traversal checks |
-| `env map <path> [--to-guest\|--to-host]` | maps a path between host and guest via explicit mounts, repo `workDir`, or WSL `/mnt/<drive>` rules |
+| `skill list \| search \| show \| check` | progressive discovery (`domain/name` supported) and frontmatter validation |
+| `config show \| init \| check \| offload` | static per-repo config (`.apex/config.json`) validation and state offloading |
+| `env status \| check \| map` | project environment (`local`, `wsl`, `tart`, `vm`, `remote`) inspection and path mapping |
 
-### Standalone Remote & Sandboxing Helper (`apex-remote`)
-
-Zero-dependency cross-compiled helper binary (`cmd/apex-remote`, built for `darwin/arm64`, `linux/amd64`, `linux/arm64`,
-and `windows/amd64` with SHA-256 `checksums.json` via `make remote-helpers` and bundled inside ApexCode):
-
-| Subcommand | Does |
-|---|---|
-| `apex-remote version [--json]` | prints helper version, protocol version, OS/arch, self SHA-256, and detected OS sandbox capabilities (`seatbelt`, `bwrap`, `process-isolation`) |
-| `apex-remote run --root <dir> [--sandbox off\|workspace\|strict] [--network allow\|loopback\|deny] [--pass-env K] -- <cmd> [args...]` | executes a command or ACP harness inside the OS sandbox with pure stdio passthrough and scrubbed ambient keys |
-| `apex-remote stdio --root <dir> [--sandbox ...] [--require-auth]` | serves authenticated `Content-Length`-framed JSON-RPC 2.0 (`remote/hello`, `exec`, `fs.*`, `git.*`, `acp.*`) over SSH/WSL/Tart stdio |
-| `apex-remote daemon --listen <host:port> --root <dir> [--tls-cert p --tls-key p] [--tls-client-ca p] [--token-file p]` | serves authenticated JSON-RPC 2.0 over TCP (non-loopback fails closed without TLS 1.3 + `>=32`-char token; optional mTLS via `--tls-client-ca`) |
-
-### Exit codes
+### Exit Codes
 
 | Code | Means |
 |---|---|
 | 0 | ok |
-| 1 | not found |
+| 1 | not found / check failed |
 | 2 | environment |
-| 3 | illegal transition |
-| 4 | corrupt state (ledger, worker manifest, or skill frontmatter) |
-| 5 | merge conflict |
+| 3 | illegal transition / active blocker |
+| 4 | corrupt state (ledger, config, manifest, or skill frontmatter) |
+| 5 | merge conflict (`apex worker merge`) |
 | 64 | usage |
+| 124 | runtime limit exceeded (`apex lease run --enforce-runtime`) |
 
 ## Skills
 
-The `orchestration` installer places the global skills in your harness's user skills directory; `/apex-init` installs
-the per-repo protocol skills (`orchestrator-protocol`, `worker-protocol`, `sign-off`, `git-discipline`, plus
-`agent-protocol` in Mono-Harness) into `<repo>/.agents/skills/` so each repo stays airtight to its chosen mode.
+Global skills installed into all four ACP user skill roots:
 
 | Skill | Scope | Use |
 |---|---|---|
-| `orchestrator-protocol` | per-repo | the Orchestrator's session: startup, the item loop, subagent/worker delegation, review |
-| `worker-protocol` | per-repo | a worker's session: take one item, work it in its worktree, verify, report |
-| `git-discipline` | per-repo | commit, push and PR rules, and the repo's conventions from `git.md` |
-| `sign-off` | per-repo | ends a session: log, notes, handoff, cleanup, unpushed commits |
-| `state-protocol` | global | the shared rules for `.apex/`: ledger, handoff, notes |
-| `reply-style` | global | terse, answer-first replies, for any model |
-| `apex-init` | global | adopts or refreshes Apex in a repo: Mono-Harness (default), Multi-Harness, Collaboration, model discovery, drift refresh, or migration |
-| `pr-review` | global | `/pr-review <pr> [general\|lean\|security\|mega]`: reviews one pull request through a one-off workflow and serves the draft review before posting; `ponytail` is an alias for `lean` |
-| `agent-protocol` | per-repo (Mono) / global (legacy) | peer messaging and Collaboration Agent protocol |
+| `state-protocol` | global | shared `.apex/` ledger, LF-safe mutation verbs, handoff, and notes rules |
+| `reply-style` | global | terse, answer-first replies backed by verification commands |
+| `apex-init` | global | adopts or refreshes a repo for `t3` or `apexcode`, discovers models for `tiers.md`, offers safe Git/build defaults |
+| `pr-review` | global | `/pr-review <pr> [general\|lean\|security\|mega]`: parallel reviewer/judge/auditor PR review |
 
-## Capability tiers and effort settings
+Per-repo skills installed into `<repo>/.agents/skills/` by `/apex-init` (airtight to either `t3` or `apexcode`):
 
-Skills and workflows name a capability tier or workflow role, never a model. `.apex/tiers.md` (populated by
-`/apex-init`'s model scanner) maps each one to a concrete model and effort/reasoning level. The Orchestrator always
-passes `model` (and effort where supported) explicitly on delegate calls—never omitting `model`, which would silently
-inherit its own `deep` model.
+| Skill | Use |
+|---|---|
+| `orchestrator-protocol` | startup, item loop, staggered delegation, Builder-Verifier review, hardware leasing, validation discipline |
+| `worker-protocol` | stateless worktree execution, `apex precommit`, `apex lease run`, `apex bench`, and reporting |
+| `git-discipline` | Conventional Commits, staged index hygiene, worktree cleanup, and `git.md` rules |
+| `sign-off` | log/notes/handoff upkeep, thread settlement, 6-gate worktree audit/reap, `apex doctor` check, unpushed summary |
+| `implement`, `review`, `research`, `debug`, `draft` | starter worker skills |
 
-### Workflow role models
+## Capability Tiers and Quota Guardrails
 
-| Role | Effort | For |
+Skills name a capability tier or workflow role, never a model. `.apex/tiers.md` maps each one to concrete provider,
+model, and effort/reasoning settings (explicitly passed on every delegate call — never omitting `model` to inherit
+`deep`).
+
+| Role / Tier | Effort | For |
 |---|---|---|
-| **Dev Model** (implementer) | `medium`–`high` | scoped implementation, bug fixes, refactors (`medium` routine, `high` complex) |
-| **Review Model** (reviewer) | `medium` (always) | independent read-only diff review; `medium` keeps reviews sharp and avoids scope creep |
-
-### Capability tiers
-
-| Tier | Effort | For |
-|---|---|---|
-| `fast` | `low`–`medium` | cheap, mechanical work: search, lookups, formatting, small edits |
-| `standard` | `medium`–`high` | everyday implementation, research, and debugging |
-| `deep` | `medium`–`high` | hard reasoning: architecture, planning, judging, complex debugging |
-| `audit` | `medium` | an independent second opinion on settled work |
-| `security` | `medium`–`high` | security review; has no fallback, so it needs a model mapped |
+| **Dev Model** | `medium`–`high` | scoped implementation, fixes, refactors |
+| **Review Model** | `medium` (always) | independent read-only diff review; sharp signal without scope creep |
+| `fast` | `low`–`medium` | search, lookups, formatting, mechanical edits |
+| `standard` | `medium`–`high` | everyday implementation, research, debugging |
+| `deep` | `medium`–`high` | architecture, planning, judging, hard debugging |
+| `audit` | `medium` | independent second opinion on settled work |
+| `security` | `medium`–`high` | security review (no silent fallback) |

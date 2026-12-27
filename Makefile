@@ -1,38 +1,35 @@
 # Installing is scripts/install.sh and scripts/uninstall.sh; these targets forward their options.
 # Unset variables are not forwarded, so the scripts own every default (see scripts/install.sh --help).
-#   WORKFLOW=orchestration|multi-agent|both   HARNESS=agents,claude,codex,gemini,t3,custom   SKILLS_DIR=DIR
-#   PREFIX=DIR   CONFIG_DIR=DIR (alias CLAUDE_DIR)   WITH_OUTPUT_STYLE=yes|no   WITH_CLAUDE_MODS=yes|no
-#   WITH_APP=yes|no (macOS Apple Silicon arm64 only)   APP_DIR=DIR (default /Applications)
-#   CHECK_PONYTAIL=1   YES=1   BIN=FILE
+#   INTEGRATION=t3|apexcode|both   PREFIX=DIR   CONFIG_DIR=DIR   WITH_APP=yes|no (macOS arm64)   APP_DIR=DIR
+#   YES=1   BIN=FILE
 CONFIG_DIR ?= $(CLAUDE_DIR)
 flag = $(if $($(1)),$(2) "$($(1))")
 onoff = $(if $($(1)),$(2)=$(if $(filter no 0 false,$($(1))),no,yes))
-COMMON = $(call flag,PREFIX,--prefix) $(call flag,CONFIG_DIR,--config-dir) $(call flag,SKILLS_DIR,--skills-dir) $(call flag,APP_DIR,--app-dir)
-INSTALL_ARGS = $(COMMON) $(call flag,WORKFLOW,--workflow) $(call flag,HARNESS,--harness) \
-  $(call onoff,WITH_OUTPUT_STYLE,--with-output-style) $(call onoff,WITH_CLAUDE_MODS,--with-claude-mods) \
+COMMON = $(call flag,PREFIX,--prefix) $(call flag,CONFIG_DIR,--config-dir) $(call flag,APP_DIR,--app-dir)
+INSTALL_ARGS = $(COMMON) $(call flag,INTEGRATION,--integration) \
   $(call onoff,WITH_APP,--with-app) \
-  $(if $(CHECK_PONYTAIL),--check-ponytail) $(if $(YES),--yes) $(call flag,BIN,--bin)
+  $(if $(YES),--yes) $(call flag,BIN,--bin)
 
-.PHONY: build test install install-custom install-orchestration install-multi-agent uninstall check
+.PHONY: build test install install-t3 install-apexcode install-custom uninstall check
 .PHONY: cef-sdk cef-helper remote-helpers
 .PHONY: app-frontend app-test app-soak app-build app-dev app-package-darwin app-package-linux app-package-windows
 .PHONY: app-canary-build app-canary-install app-active-install
 
-# The apex CLI builds and tests with GOWORK=off: it never resolves the app/ (Wails) module graph.
+# The apex CLI builds and tests with GOWORK=off: it never resolves the app/ module graph.
 build:
 	GOWORK=off go build -trimpath -o bin/apex ./cmd/apex
 
 install:
 	sh scripts/install.sh $(INSTALL_ARGS)
 
+install-t3:
+	sh scripts/install.sh $(INSTALL_ARGS) --integration t3
+
+install-apexcode:
+	sh scripts/install.sh $(INSTALL_ARGS) --integration apexcode
+
 install-custom:
 	sh scripts/install.sh $(INSTALL_ARGS) --interactive
-
-install-orchestration:
-	sh scripts/install.sh $(INSTALL_ARGS) --workflow orchestration
-
-install-multi-agent:
-	sh scripts/install.sh $(INSTALL_ARGS) --workflow multi-agent
 
 uninstall:
 	sh scripts/uninstall.sh $(COMMON)

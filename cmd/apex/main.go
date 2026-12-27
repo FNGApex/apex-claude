@@ -63,8 +63,6 @@ usage: apex skill <verb> [args] [--json]
   show <name|domain/name> [--body]                      one skill's fields, and with --body its file
   check [<path|name>]                                   validate frontmatter; default: the repo's skills
 
-usage: apex channel <verb> [args]      message other Claude Code sessions and agents; apex channel help
-
 usage: apex lease <verb> [args] [--json]
   run --pool <p> --owner <o> [--ttl s] [--wait s] [--max-runtime s] [--enforce-max-runtime] [--priority p] -- <cmd...>
                                                         acquire hardware lease, heartbeat-extend TTL, run, auto-release
@@ -206,8 +204,6 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		return workerCmd(dir, args, stdout)
 	case "skill":
 		return skillCmd(dir, args, stdout, stderr)
-	case "channel":
-		return channelCmd(dir, args, stdout)
 	case "config":
 		return configCmd(dir, args, stdout)
 	case "env":
