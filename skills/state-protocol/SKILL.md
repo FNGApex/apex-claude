@@ -33,6 +33,7 @@ apex where --agent <agent>
 | `config` | optional static per-repo config path (`.apex/config.json` or repo-root `apex.config.json`) |
 | `offloaded` | `true` when `stateDir` or `workersDir` resolves outside `<root>/.apex` |
 | `environment` | optional target environment (`local`, `wsl`, `tart`, `vm`, `remote`) |
+| `global_store`, `global_notes` | Apex's encapsulated machine-wide store (`<UserConfigDir>/apex/store`) and cross-project `GLOBAL.md` notes |
 
 Use `apex config <show|init|check|offload>` for static per-repo config (including `worktrees`, `leases`, `checks`,
 `doctor` sections) and `apex env <status|check|map>` for configured project environments. Host-local settings (such as
@@ -65,6 +66,8 @@ hand-editing raw ledger markdown files so Windows tools never inject CRLF bytes.
 | `apex board [--json\|--watch] [--coordinator <c>]` | multi-coordinator dashboard: Needs-You items, coordinator cards, active items, path overlaps, and merge queue (`board need`, `board resolve`) |
 | `apex own --coordinator <c> [--item ref] [--ttl 4h] <path...>` | declares path ownership prefixes/globs and warns on cross-coordinator overlaps (`apex unown` releases) |
 | `apex merge-queue <enqueue\|list\|next\|complete\|fail\|cancel>` | serialized branch integration queue across parallel coordinators |
+| `apex state <path\|init\|status\|sync>` | manage and Git-sync the encapsulated Global Apex Store (notes, offloaded project state, toolbox) |
+| `apex notes <path\|show\|append\|set> [--file GLOBAL.md\|RULES.md]` | read or persist durable cross-project Global Apex Notes (LF-safe) |
 | `apex worker <spawn\|adopt\|list\|status\|merge\|remove\|prune\|audit\|reap>` | worktree lifecycle (incl. `--sparse <profile>`, `domain/name` skills, ignored-artifact guard, and 6-gate `audit`/`reap`) |
 | `apex lease <run\|acquire\|release\|status\|reap\|set-limit\|set-priority\|pause\|resume>` | cross-process self-healing hardware resource leases (RAM/VRAM/process-tree kill/FIFO queue/scratch env) |
 | `apex precommit [--owned <prefix/glob>...] [--run-checks] [--merge-gate]` | staged Git-index CR/scope/protected-path/check-routing gate |
@@ -94,7 +97,7 @@ Two empty files in `<ledger>` alter ledger behavior:
 
 1. Run `apex where --agent <agent>`.
 2. Read `<private>/LIVE.md`, `<private>/RULES.md`, and every `<private>/skills/*.md` (missing files are empty).
-3. Read `<state>/LIVE.md` if it exists.
+3. Read `<state>/LIVE.md` and `<global_notes>` (`GLOBAL.md`) if they exist.
 4. Load every skill your role's skill lists.
 5. Read `<handoff>`. If missing, skip to step 7.
 6. Check freshness (`test -d <checkout>`, `git --no-optional-locks -C <checkout> rev-parse --abbrev-ref HEAD`,

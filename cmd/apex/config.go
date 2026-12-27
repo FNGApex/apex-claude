@@ -12,6 +12,7 @@ import (
 
 	"apex/internal/config"
 	"apex/internal/exit"
+	"apex/internal/globalstore"
 	"apex/internal/repo"
 )
 
@@ -88,7 +89,7 @@ func configCmd(dir string, args []string, stdout io.Writer) error {
 	var envMounts stringSliceFlag
 	var envAutoStart *bool
 	var envForwardMCP optionalBoolFlag
-	var rootFile, force, copyOnly *bool
+	var rootFile, force, copyOnly, useGlobal *bool
 
 	switch sub {
 	case "show", "check":
@@ -122,6 +123,7 @@ func configCmd(dir string, args []string, stdout io.Writer) error {
 		workersDir = fs.String("workers-dir", "", "")
 		copyOnly = fs.Bool("copy-only", false, "")
 		rootFile = fs.Bool("root-file", false, "")
+		useGlobal = fs.Bool("global", false, "")
 	default:
 		return usageErr("unknown config verb %q", sub)
 	}
@@ -172,8 +174,11 @@ func configCmd(dir string, args []string, stdout io.Writer) error {
 			return usageErr("%v", err)
 		}
 	case "offload":
-		if strings.TrimSpace(*stateDir) == "" {
-			return usageErr("--state-dir is required")
+		if strings.TrimSpace(*stateDir) == "" && !*useGlobal {
+			return usageErr("--state-dir or --global is required")
+		}
+		if strings.TrimSpace(*stateDir) != "" && *useGlobal {
+			return usageErr("pass --state-dir or --global, not both")
 		}
 	}
 
@@ -340,8 +345,20 @@ func configCmd(dir string, args []string, stdout io.Writer) error {
 		return nil
 
 	case "offload":
+		targetStateDir := *stateDir
+		if *useGlobal {
+			projName := filepath.Base(root)
+			if cfg, _, err := config.Load(root); err == nil && cfg != nil && strings.TrimSpace(cfg.Project.Name) != "" {
+				projName = cfg.Project.Name
+			}
+			gProjDir, err := globalstore.ProjectStateDir(projName)
+			if err != nil {
+				return err
+			}
+			targetStateDir = gProjDir
+		}
 		res, err := config.OffloadState(root, config.OffloadOptions{
-			StateDir:   *stateDir,
+			StateDir:   targetStateDir,
 			WorkersDir: *workersDir,
 			CopyOnly:   *copyOnly,
 			RootFile:   *rootFile,

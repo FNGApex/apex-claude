@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"apex/internal/exit"
+	"apex/internal/globalstore"
 	"apex/internal/layout"
 	"apex/internal/ledger"
 	"apex/internal/repo"
@@ -116,6 +117,12 @@ usage: apex unown --coordinator <c> [--json] [path...]
 
 usage: apex merge-queue <enqueue|list|next|complete|fail|cancel> [args] [--json]
   serialized branch integration queue across parallel coordinators
+
+usage: apex state <path|init|status|sync> [args] [--json]
+  manage the encapsulated machine-wide Global Apex Store (notes, offloaded project state, toolbox, Git sync)
+
+usage: apex notes <path|show|append|set> [--file GLOBAL.md|RULES.md] [--stdin] [--json]
+  read or persist cross-project Global Apex Notes inside the Global Apex Store
 
 usage: apex env <verb> [args] [--json]
   status                                                show target, mounts, host-key policy, and local tool availability
@@ -239,6 +246,10 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		return unownCmd(dir, args, stdout)
 	case "merge-queue":
 		return mergeQueueCmd(dir, args, stdout)
+	case "state":
+		return stateCmd(args, stdout)
+	case "notes":
+		return notesCmd(args, stdout)
 	}
 	fs := flag.NewFlagSet(verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -601,6 +612,12 @@ func where(dir string, args []string, stdout io.Writer) error {
 		kv{"live", lay.Shared(root, "LIVE.md")}, kv{"git", lay.Shared(root, "git.md")},
 		kv{"tiers", lay.Shared(root, "tiers.md")},
 	)
+	if gDir, err := globalstore.Dir(); err == nil && gDir != "" {
+		out = append(out, kv{"global_store", gDir})
+		if gNotes, err := globalstore.NotesPath(""); err == nil && gNotes != "" {
+			out = append(out, kv{"global_notes", gNotes})
+		}
+	}
 	if *agent != "" {
 		l, _, err := openLedger(dir, root, *agent)
 		if err != nil {

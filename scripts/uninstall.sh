@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd) || exit 1
 APEX_CONF=$here/workflows.conf
 . "$here/apex-install-common.sh"
 
-PREFIX= CONFIG_DIR= APP_DIR=
+PREFIX= CONFIG_DIR= APP_DIR= PURGE_STORE=0
 while [ $# -gt 0 ]; do
   case $1 in
     --prefix | --config-dir | --app-dir)
@@ -16,6 +16,7 @@ while [ $# -gt 0 ]; do
       case $1 in --prefix) PREFIX=$2 ;; --config-dir) CONFIG_DIR=$2 ;; --app-dir) APP_DIR=$2 ;; esac
       shift
       ;;
+    --purge-store) PURGE_STORE=1 ;;
     --yes | --non-interactive) ;;
     -h | --help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: unknown option $1" >&2; exit 64 ;;
@@ -42,5 +43,14 @@ rm -f "$PREFIX/apex" "$PREFIX/apex.exe"
 remove_app "$OLD_APP" "$APP_DIR/ApexCode.app"
 rm -f "$MANIFEST"
 rmdir "$(dirname "$MANIFEST")" 2>/dev/null
+STORE_DIR=${APEX_STORE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/apex/store}
+if [ -d "$STORE_DIR" ]; then
+  if [ "$PURGE_STORE" -eq 1 ]; then
+    rm -rf "$STORE_DIR"
+    echo "[ok] removed Global Apex Store: $STORE_DIR"
+  else
+    echo "[note] Global Apex Store kept at $STORE_DIR (re-run with --purge-store to remove it too)."
+  fi
+fi
 echo "[ok] apex removed. Restart your frontend."
 exit 0

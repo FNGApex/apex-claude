@@ -14,7 +14,7 @@
   Claude ACP config root. Default: the manifest's, else $env:CLAUDE_CONFIG_DIR or ~/.claude.
 #>
 [CmdletBinding()]
-param([string]$Prefix, [string]$ConfigDir, [Alias('NonInteractive')][switch]$Yes)
+param([string]$Prefix, [string]$ConfigDir, [Alias('NonInteractive')][switch]$Yes, [switch]$PurgeStore)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'apex-install-common.ps1')
@@ -34,5 +34,15 @@ foreach ($n in 'apex.exe', 'apex') { Remove-Item -LiteralPath (Join-Path $ctx.Pr
 Remove-Item -LiteralPath $ctx.Manifest -Force -ErrorAction SilentlyContinue
 $mdir = Split-Path $ctx.Manifest -Parent
 if ((Test-Path -LiteralPath $mdir) -and (@(Get-ChildItem -LiteralPath $mdir -Force).Count -eq 0)) { Remove-Item -LiteralPath $mdir -Force }
+
+$storeDir = if ($env:APEX_STORE_DIR) { $env:APEX_STORE_DIR } else { Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'apex\store' }
+if (Test-Path -LiteralPath $storeDir) {
+  if ($PurgeStore) {
+    Remove-Item -LiteralPath $storeDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "[ok] removed Global Apex Store: $storeDir" -ForegroundColor Green
+  } else {
+    Write-Host "[note] Global Apex Store kept at $storeDir (re-run with -PurgeStore to remove it too)." -ForegroundColor Yellow
+  }
+}
 Write-Host '[ok] apex removed. Restart your frontend.' -ForegroundColor Green
 exit 0

@@ -1357,16 +1357,14 @@ func ResolvedStateDir(root string, cfg *Config) (string, error) {
 	return filepath.Join(root, ".apex"), nil
 }
 
-// ResolvedWorkersDir returns the resolved configured workersDir, or <stateDir>/workers when unset.
+// ResolvedWorkersDir returns the resolved configured workersDir, or <root>/.apex/workers when unset.
+// Keeping workers inside <root>/.apex/workers by default when stateDir is offloaded ensures full git worktrees
+// never land inside an offloaded/synced state directory or vault unless explicitly requested via workersDir.
 func ResolvedWorkersDir(root string, cfg *Config) (string, error) {
 	if cfg != nil && strings.TrimSpace(cfg.Directories.WorkersDir) != "" {
 		return ResolvePath(root, cfg.Directories.WorkersDir)
 	}
-	stateDir, err := ResolvedStateDir(root, cfg)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(stateDir, "workers"), nil
+	return filepath.Join(root, ".apex", "workers"), nil
 }
 
 // ResolvedSkillsDir returns the resolved configured skillsDir, or <root>/.agents/skills when unset.
@@ -1434,9 +1432,13 @@ func OffloadState(root string, opts OffloadOptions) (OffloadResult, error) {
 	canonicalCfgPath := filepath.Join(absRoot, filepath.FromSlash(CanonicalRelPath))
 	canonicalCfgCanon := canonicalPath(canonicalCfgPath)
 	defaultApexCanon := canonicalPath(filepath.Join(absRoot, ".apex"))
-	allowOnlyConfig := ""
+	defaultWorkersCanon := canonicalPath(filepath.Join(absRoot, ".apex", "workers"))
+	allowOnlyNames := []string{}
 	if samePath(newStateCanon, defaultApexCanon) {
-		allowOnlyConfig = "config.json"
+		allowOnlyNames = append(allowOnlyNames, "config.json")
+		if samePath(oldWorkersCanon, defaultWorkersCanon) {
+			allowOnlyNames = append(allowOnlyNames, "workers")
+		}
 	}
 
 	if samePath(oldStateCanon, newStateCanon) {
@@ -1445,12 +1447,13 @@ func OffloadState(root string, opts OffloadOptions) (OffloadResult, error) {
 	if pathsOverlap(oldStateCanon, newStateCanon) {
 		return OffloadResult{}, fmt.Errorf("%w: target stateDir (%s) overlaps current stateDir (%s)", exit.Usage, newStateDir, oldStateDir)
 	}
-	if err := ensureEmptyOrAbsentDir(newStateDir, "stateDir", allowOnlyConfig); err != nil {
+	if err := ensureEmptyOrAbsentDirAllowing(newStateDir, "stateDir", allowOnlyNames); err != nil {
 		return OffloadResult{}, err
 	}
 
 	var newWorkersDir string
 	moveWorkersSeparately := false
+	keepWorkersInPlace := false
 	if strings.TrimSpace(opts.WorkersDir) != "" {
 		newWorkersDir, err = ResolvePath(absRoot, opts.WorkersDir)
 		if err != nil {
@@ -1473,13 +1476,13 @@ func OffloadState(root string, opts OffloadOptions) (OffloadResult, error) {
 			return OffloadResult{}, err
 		}
 		moveWorkersSeparately = true
-	} else if !separateOldWorkers && isWithin(oldStateCanon, oldWorkersCanon) {
-		newWorkersDir = filepath.Join(newStateDir, "workers")
 	} else {
+		// Keep workers outside the offloaded stateDir by default so worktree checkouts never pollute synced state.
 		newWorkersDir = oldWorkersDir
+		keepWorkersInPlace = true
 	}
 
-	// Refuse offloading if a separate existing workersDir would collide with the new stateDir/workers.
+	// Refuse offloading if a separate existing workersDir would collide with the new stateDir.
 	if separateOldWorkers && !moveWorkersSeparately && pathsOverlap(oldWorkersCanon, newStateCanon) {
 		return OffloadResult{}, fmt.Errorf("%w: target stateDir (%s) overlaps existing workersDir (%s)", exit.Usage, newStateDir, oldWorkersDir)
 	}
@@ -1489,7 +1492,7 @@ func OffloadState(root string, opts OffloadOptions) (OffloadResult, error) {
 		if samePath(c, canonicalCfgCanon) {
 			return true
 		}
-		if (moveWorkersSeparately || separateOldWorkers) && samePath(c, oldWorkersCanon) {
+		if (moveWorkersSeparately || separateOldWorkers || keepWorkersInPlace) && samePath(c, oldWorkersCanon) {
 			return true
 		}
 		return false
@@ -1570,6 +1573,14 @@ func OffloadState(root string, opts OffloadOptions) (OffloadResult, error) {
 }
 
 func ensureEmptyOrAbsentDir(dir, label, allowOnlyRegularFile string) error {
+	var allow []string
+	if allowOnlyRegularFile != "" {
+		allow = []string{allowOnlyRegularFile}
+	}
+	return ensureEmptyOrAbsentDirAllowing(dir, label, allow)
+}
+
+func ensureEmptyOrAbsentDirAllowing(dir, label string, allowNames []string) error {
 	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -1590,13 +1601,26 @@ func ensureEmptyOrAbsentDir(dir, label, allowOnlyRegularFile string) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	if allowOnlyRegularFile != "" && len(entries) == 1 && entries[0].Name() == allowOnlyRegularFile {
-		eInfo, err := os.Lstat(filepath.Join(dir, entries[0].Name()))
-		if err == nil && eInfo.Mode().IsRegular() {
-			return nil
+	allowed := map[string]bool{}
+	for _, n := range allowNames {
+		allowed[n] = true
+	}
+	for _, e := range entries {
+		if !allowed[e.Name()] {
+			return fmt.Errorf("%w: target %s (%s) is not empty", exit.Usage, label, dir)
+		}
+		eInfo, err := os.Lstat(filepath.Join(dir, e.Name()))
+		if err != nil || eInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: target %s (%s) is not empty", exit.Usage, label, dir)
+		}
+		if e.Name() == "config.json" && !eInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: target %s (%s) is not empty", exit.Usage, label, dir)
+		}
+		if e.Name() == "workers" && !eInfo.IsDir() {
+			return fmt.Errorf("%w: target %s (%s) is not empty", exit.Usage, label, dir)
 		}
 	}
-	return fmt.Errorf("%w: target %s (%s) is not empty", exit.Usage, label, dir)
+	return nil
 }
 
 type copyRecord struct {
