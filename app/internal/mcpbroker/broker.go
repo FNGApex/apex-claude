@@ -942,6 +942,7 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		var call struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      json.RawMessage `json:"_meta,omitempty"`
 		}
 		if err := decodeStrict(params, &call); err != nil {
 			return nil, &rpcError{Code: codeInvalidParams, Message: "tools/call params: " + err.Error()}
