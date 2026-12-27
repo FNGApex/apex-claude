@@ -7,11 +7,63 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
+	"apex/internal/config"
 	"apex/internal/layout"
 	"apex/internal/worker"
 )
+
+const defaultMaxConcurrentCheckouts = 3
+
+type checkoutSem struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	inFlight int
+}
+
+var (
+	checkoutSemsMu sync.Mutex
+	checkoutSems   = map[string]*checkoutSem{}
+)
+
+func repoCheckoutSem(root string) *checkoutSem {
+	checkoutSemsMu.Lock()
+	defer checkoutSemsMu.Unlock()
+	sem, ok := checkoutSems[root]
+	if !ok {
+		sem = &checkoutSem{}
+		sem.cond = sync.NewCond(&sem.mu)
+		checkoutSems[root] = sem
+	}
+	return sem
+}
+
+// acquireCheckoutSlot blocks until the repo has fewer than limit concurrent checkouts in flight (defaulting to
+// defaultMaxConcurrentCheckouts when limit <= 0) and returns an idempotent release function for defer.
+func acquireCheckoutSlot(root string, limit int) func() {
+	if limit <= 0 {
+		limit = defaultMaxConcurrentCheckouts
+	}
+	sem := repoCheckoutSem(root)
+	sem.mu.Lock()
+	for sem.inFlight >= limit {
+		sem.cond.Wait()
+	}
+	sem.inFlight++
+	sem.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			sem.mu.Lock()
+			sem.inFlight--
+			sem.cond.Broadcast()
+			sem.mu.Unlock()
+		})
+	}
+}
 
 // WorkerInfo is a worker's manifest with its derived worktree path and, unless removed, what git says about it now.
 // WorktreeState is ok, missing, drift, branch, or "" for a removed worker. LiveError is set when git could not be
@@ -30,6 +82,7 @@ type WorkerInfo struct {
 	MergedSHA     string   `json:"mergedSha,omitempty"`
 	Removed       string   `json:"removed,omitempty"`
 	External      bool     `json:"external"`
+	SparseProfile string   `json:"sparseProfile,omitempty"`
 	WorktreePath  string   `json:"worktreePath"`
 	WorktreeState string   `json:"worktreeState"`
 	Head          string   `json:"head"`
@@ -61,8 +114,9 @@ type SpawnWorkerRequest struct {
 	RepoPath string   `json:"repoPath"`
 	Slug     string   `json:"slug"`
 	Base     string   `json:"base,omitempty"`
-	Skills   []string `json:"skills,omitempty"`
-	Item     string   `json:"item,omitempty"`
+	Skills        []string `json:"skills,omitempty"`
+	Item          string   `json:"item,omitempty"`
+	SparseProfile string   `json:"sparseProfile,omitempty"`
 }
 
 // MergeWorkerRequest merges a worker into its base. Message is required, in Conventional Commits form, when git.md's
@@ -124,7 +178,7 @@ func parseWorkerID(id string) (int, error) {
 func workerInfo(m *worker.Manager, mf worker.Manifest) WorkerInfo {
 	wi := WorkerInfo{ID: mf.ID, Slug: mf.Slug, State: mf.State, Branch: mf.Branch, Base: mf.Base, BaseSHA: mf.BaseSHA,
 		Skills: mf.Skills, Item: mf.Item, Created: mf.Created, Merged: mf.Merged, MergedSHA: mf.MergedSHA,
-		Removed: mf.Removed, External: mf.External, WorktreePath: m.WorktreePath(mf)}
+		Removed: mf.Removed, External: mf.External, SparseProfile: mf.SparseProfile, WorktreePath: m.WorktreePath(mf)}
 	if wi.Skills == nil {
 		wi.Skills = []string{}
 	}
@@ -232,13 +286,34 @@ func (s *ApexService) SpawnWorker(req SpawnWorkerRequest) (WorkerInfo, error) {
 	if strings.ContainsFunc(req.Base, unicode.IsControl) {
 		return WorkerInfo{}, apexErr(CodeUsage, "base must be one line, got %q", req.Base)
 	}
+	profile := strings.TrimSpace(req.SparseProfile)
+	if strings.ContainsFunc(profile, unicode.IsControl) {
+		return WorkerInfo{}, apexErr(CodeUsage, "sparseProfile must be one line, got %q", req.SparseProfile)
+	}
 	r, m, err := s.workers(req.RepoPath)
 	if err != nil {
 		return WorkerInfo{}, err
 	}
+	cfg, _, err := config.Load(r.root)
+	if err != nil {
+		return WorkerInfo{}, coded(err)
+	}
+	var sparsePatterns []string
+	if profile != "" {
+		if cfg == nil || cfg.Worktrees == nil || len(cfg.Worktrees.SparseProfiles[profile]) == 0 {
+			return WorkerInfo{}, apexErr(CodeNotFound, "sparse profile %q is not defined in .apex/config.json worktrees.sparseProfiles", profile)
+		}
+		sparsePatterns = cfg.Worktrees.SparseProfiles[profile]
+	}
+	maxCheckouts := defaultMaxConcurrentCheckouts
+	if cfg != nil && cfg.Worktrees != nil && cfg.Worktrees.MaxConcurrentCheckouts > 0 {
+		maxCheckouts = cfg.Worktrees.MaxConcurrentCheckouts
+	}
+	release := acquireCheckoutSlot(r.root, maxCheckouts)
+	defer release()
 	var mf worker.Manifest
 	if err := s.mutate(r, ScopeWorkers, func() (err error) {
-		mf, err = m.Spawn(r.root, req.Slug, strings.TrimSpace(req.Base), skillList, req.Item)
+		mf, err = m.SpawnSparse(r.dir, req.Slug, strings.TrimSpace(req.Base), profile, sparsePatterns, skillList, req.Item)
 		return err
 	}); err != nil {
 		return WorkerInfo{}, err
