@@ -406,6 +406,156 @@ func (l *Ledger) Retitle(id int, title string) error {
 	return l.writeAtomic(it, os.Rename)
 }
 
+var sectionHeadings = map[string]string{
+	"goal":     "## Goal",
+	"approach": "## Approach",
+	"log":      "## Log",
+	"outcome":  "## Outcome",
+}
+
+// NormalizeLF converts CRLF and bare CR to LF so body edits never corrupt ledger files on Windows.
+func NormalizeLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// Log appends one bullet line under `## Log` (normalizing line endings to LF) without touching frontmatter.
+func (l *Ledger) Log(id int, line string) error {
+	clean := strings.TrimSpace(NormalizeLF(line))
+	if clean == "" {
+		return fmt.Errorf("%w: log line is empty", ErrUsage)
+	}
+	if strings.ContainsRune(clean, '\n') {
+		return fmt.Errorf("%w: log line must be a single line", ErrUsage)
+	}
+	if !strings.HasPrefix(clean, "- ") {
+		clean = "- " + clean
+	}
+	it, err := l.Get(id)
+	if err != nil {
+		return err
+	}
+	it.Body = appendSectionLine(NormalizeLF(it.Body), "## Log", clean)
+	return l.writeAtomic(it, os.Rename)
+}
+
+// SetSection replaces the contents of one standard body section (goal, approach, log, outcome) with LF-normalized text.
+func (l *Ledger) SetSection(id int, section, content string) error {
+	heading, ok := sectionHeadings[strings.ToLower(strings.TrimSpace(section))]
+	if !ok {
+		return fmt.Errorf("%w: unknown section %q (want goal, approach, log or outcome)", ErrUsage, section)
+	}
+	it, err := l.Get(id)
+	if err != nil {
+		return err
+	}
+	body := NormalizeLF(it.Body)
+	normContent := strings.Trim(NormalizeLF(content), "\n")
+	it.Body = replaceSection(body, heading, normContent)
+	return l.writeAtomic(it, os.Rename)
+}
+
+// FixEOL scans all *.md files in the ledger directory (items and handoff.md) and atomically rewrites any file
+// containing CR bytes to pure LF, returning the sorted list of repaired file paths.
+func (l *Ledger) FixEOL() ([]string, error) {
+	entries, err := os.ReadDir(l.dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var fixed []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		p := filepath.Join(l.dir, e.Name())
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return fixed, err
+		}
+		if !strings.ContainsRune(string(data), '\r') {
+			continue
+		}
+		norm := []byte(NormalizeLF(string(data)))
+		if err := store.Write(l.dir, e.Name(), norm, os.Rename); err != nil {
+			return fixed, err
+		}
+		fixed = append(fixed, p)
+	}
+	sort.Strings(fixed)
+	return fixed, nil
+}
+
+func findSectionBounds(body, heading string) (start, bodyStart, end int, found bool) {
+	lines := strings.SplitAfter(body, "\n")
+	offset := 0
+	for i, ln := range lines {
+		trimmed := strings.TrimRight(ln, "\n")
+		if !found && trimmed == heading {
+			found = true
+			start = offset
+			bodyStart = offset + len(ln)
+		} else if found && strings.HasPrefix(trimmed, "## ") {
+			return start, bodyStart, offset, true
+		}
+		offset += len(ln)
+		if i == len(lines)-1 && found {
+			return start, bodyStart, offset, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+func appendSectionLine(body, heading, line string) string {
+	_, bodyStart, end, found := findSectionBounds(body, heading)
+	if !found {
+		if body != "" && !strings.HasSuffix(body, "\n") {
+			body += "\n"
+		}
+		if body != "" && !strings.HasSuffix(body, "\n\n") {
+			body += "\n"
+		}
+		return body + heading + "\n" + line + "\n"
+	}
+	existing := strings.TrimRight(body[bodyStart:end], "\n")
+	var mid string
+	if existing == "" {
+		mid = line + "\n"
+	} else {
+		mid = existing + "\n" + line + "\n"
+	}
+	if end < len(body) {
+		mid += "\n"
+	}
+	return body[:bodyStart] + mid + body[end:]
+}
+
+func replaceSection(body, heading, content string) string {
+	_, bodyStart, end, found := findSectionBounds(body, heading)
+	if !found {
+		if body != "" && !strings.HasSuffix(body, "\n") {
+			body += "\n"
+		}
+		if body != "" && !strings.HasSuffix(body, "\n\n") {
+			body += "\n"
+		}
+		if content == "" {
+			return body + heading + "\n"
+		}
+		return body + heading + "\n" + content + "\n"
+	}
+	var mid string
+	if content != "" {
+		mid = content + "\n"
+	}
+	if end < len(body) {
+		mid += "\n"
+	}
+	return body[:bodyStart] + mid + body[end:]
+}
+
 // writeAtomic places the item with place (os.Link to create, os.Rename to replace), so readers and crashes never see a
 // partial item.
 func (l *Ledger) writeAtomic(it Item, place func(oldpath, newpath string) error) error {

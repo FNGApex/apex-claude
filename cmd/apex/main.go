@@ -23,10 +23,15 @@ const usage = `usage: apex <verb> [args] --agent <name>
 
   add <task|followup> <title>          file a new open item, print its path
   list [--status s,s|all] [--kind k]   default status: in-progress,open
+  show <id> [--json]                   print one item's frontmatter and body
+  log <id> <line>                      append one LF-safe bullet under ## Log
+  set <id> --section <goal|approach|log|outcome> [--stdin] [text]
+                                       replace one body section with LF-safe text
   start <id>                           open -> in-progress
   close <id> <reason>                  -> closed
   reopen <id>                          in-progress|closed -> open
   retitle <id> <title>                 replace an item's title, any status
+  ledger fix-eol [--json]              repair CRLF -> LF on ledger items and handoff
 
 an Agent whose ledger dir holds a file named per-ticket keeps one ledger per ticket: the ticket id in the current
 branch (ENG-42), else the branch name; detached or outside git, the mono ledger. One holding a file named concurrent
@@ -36,7 +41,8 @@ usage: apex where [--agent <name>] [--json]
   print the resolved root, layout (apex: .apex/ + .agents/skills/, legacy: .claude/) and every protocol path
 
 usage: apex worker <verb> [args] [--json]
-  spawn <slug> [--base b] [--skill a,b] [--item ref]   new worktree on branch apex/<id>-<slug> under .apex/workers/
+  spawn <slug> [--base b] [--skill a,b] [--item ref] [--sparse profile]
+                                                        new worktree on branch apex/<id>-<slug> under .apex/workers/
   adopt <worktree|branch> [--slug s] [--base b] [--skill a,b] [--item ref]
                                                         track an existing worktree or local branch as an external worker
   list [--state s,s|all]                                default state: active,merged; shows live git state
@@ -132,22 +138,35 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		return configCmd(dir, args, stdout)
 	case "env":
 		return envCmd(dir, args, stdout)
+	case "ledger":
+		return ledgerCmd(dir, args, stdout)
 	}
 	fs := flag.NewFlagSet(verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	agent := fs.String("agent", "", "")
-	var status, kind *string
+	var status, kind, section *string
+	var asJSON, fromStdin *bool
 	var want int
+	var maxWant int
 	switch verb {
 	case "add":
-		want = 2
+		want, maxWant = 2, 2
 	case "list":
 		status = fs.String("status", "in-progress,open", "")
 		kind = fs.String("kind", "", "")
+	case "show":
+		asJSON = fs.Bool("json", false, "")
+		want, maxWant = 1, 1
+	case "log":
+		want, maxWant = 2, 2
+	case "set":
+		section = fs.String("section", "", "")
+		fromStdin = fs.Bool("stdin", false, "")
+		want, maxWant = 1, 2
 	case "start", "reopen":
-		want = 1
+		want, maxWant = 1, 1
 	case "close", "retitle":
-		want = 2
+		want, maxWant = 2, 2
 	default:
 		return usageErr("unknown verb %q", verb)
 	}
@@ -158,8 +177,11 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return usageErr("%v", err)
 	}
-	if len(pos) != want {
-		return usageErr("%s takes %d argument(s), got %d", verb, want, len(pos))
+	if len(pos) < want || len(pos) > maxWant {
+		if want == maxWant {
+			return usageErr("%s takes %d argument(s), got %d", verb, want, len(pos))
+		}
+		return usageErr("%s takes %d..%d argument(s), got %d", verb, want, maxWant, len(pos))
 	}
 	if *agent == "" {
 		return usageErr("--agent is required")
@@ -170,6 +192,7 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 
 	var id int
 	var show map[string]bool
+	var setText string
 	switch verb {
 	case "add":
 		err = ledger.CheckNew(pos[0], pos[1])
@@ -177,6 +200,36 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		show, err = parseStatuses(*status)
 		if err == nil && *kind != "" && !ledger.ValidKind(*kind) {
 			err = usageErr("unknown kind %q", *kind)
+		}
+	case "show":
+		id, err = ledger.ParseID(pos[0])
+	case "log":
+		id, err = ledger.ParseID(pos[0])
+		if err == nil && strings.TrimSpace(pos[1]) == "" {
+			err = usageErr("log line is empty")
+		}
+	case "set":
+		id, err = ledger.ParseID(pos[0])
+		if err == nil && strings.TrimSpace(*section) == "" {
+			err = usageErr("--section is required (goal, approach, log or outcome)")
+		}
+		if err == nil {
+			if *fromStdin {
+				if len(pos) > 1 {
+					err = usageErr("set: pass text argument or --stdin, not both")
+				} else {
+					b, rErr := io.ReadAll(os.Stdin)
+					if rErr != nil {
+						err = rErr
+					} else {
+						setText = string(b)
+					}
+				}
+			} else if len(pos) == 2 {
+				setText = pos[1]
+			} else {
+				err = usageErr("set requires text argument or --stdin")
+			}
 		}
 	default:
 		id, err = ledger.ParseID(pos[0])
@@ -211,6 +264,34 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "ledger: %s\n", l.Dir())
 		}
 		return list(l, show, *kind, stdout)
+	case "show":
+		it, err := l.Get(id)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(stdout, map[string]any{
+				"id":      fmt.Sprintf("%03d", it.ID),
+				"title":   it.Title,
+				"kind":    it.Kind,
+				"status":  it.Status,
+				"created": it.Created,
+				"closed":  it.Closed,
+				"reason":  it.Reason,
+				"body":    it.Body,
+				"path":    l.Path(id),
+			})
+		}
+		raw, err := os.ReadFile(l.Path(id))
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(raw)
+		return err
+	case "log":
+		err = l.Log(id, pos[1])
+	case "set":
+		err = l.SetSection(id, *section, setText)
 	case "start":
 		err = l.Start(id)
 	case "reopen":
@@ -224,6 +305,62 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, l.Path(id))
 	}
 	return err
+}
+
+func ledgerCmd(dir string, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return usageErr("ledger needs a verb: fix-eol")
+	}
+	sub, args := args[0], args[1:]
+	if sub == "-h" || sub == "--help" {
+		return flag.ErrHelp
+	}
+	if sub != "fix-eol" {
+		return usageErr("unknown ledger verb %q", sub)
+	}
+	fs := flag.NewFlagSet("ledger fix-eol", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	agent := fs.String("agent", "", "")
+	asJSON := fs.Bool("json", false, "")
+	pos, err := parseInterleaved(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	if err != nil {
+		return usageErr("%v", err)
+	}
+	if len(pos) != 0 {
+		return usageErr("ledger fix-eol takes no arguments, got %d", len(pos))
+	}
+	if *agent == "" {
+		return usageErr("--agent is required")
+	}
+	if err := ledger.CheckAgent(*agent); err != nil {
+		return err
+	}
+	root, err := repo.Main(dir)
+	if err != nil {
+		return err
+	}
+	l, _, err := openLedger(dir, root, *agent)
+	if err != nil {
+		return err
+	}
+	fixed, err := l.FixEOL()
+	if err != nil {
+		return err
+	}
+	if fixed == nil {
+		fixed = []string{}
+	}
+	if *asJSON {
+		return printJSON(stdout, map[string]any{"fixed": fixed, "count": len(fixed)})
+	}
+	for _, p := range fixed {
+		fmt.Fprintf(stdout, "fixed %s\n", p)
+	}
+	fmt.Fprintf(stdout, "%d file(s) repaired\n", len(fixed))
+	return nil
 }
 
 // openLedger opens the Agent's ledger, switching to the current ticket's ledger when the Agent keeps one per ticket.

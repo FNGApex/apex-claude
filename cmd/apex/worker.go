@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 
+	"apex/internal/config"
+	"apex/internal/exit"
 	"apex/internal/layout"
 	"apex/internal/repo"
 	"apex/internal/worker"
@@ -34,12 +36,13 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("worker "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "")
-	var base, skill, item, states, message, slug *string
+	var base, skill, item, states, message, slug, sparse *string
 	var force, purge *bool
 	want := 1
 	switch sub {
 	case "spawn":
 		base, skill, item = fs.String("base", "", ""), fs.String("skill", "", ""), fs.String("item", "", "")
+		sparse = fs.String("sparse", "", "")
 	case "adopt":
 		base, skill, item = fs.String("base", "", ""), fs.String("skill", "", ""), fs.String("item", "", "")
 		slug = fs.String("slug", "", "")
@@ -120,7 +123,19 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	}
 	switch sub {
 	case "spawn":
-		mf, err := m.Spawn(dir, pos[0], *base, skills, *item)
+		var sparsePatterns []string
+		profile := strings.TrimSpace(*sparse)
+		if profile != "" {
+			cfg, _, err := config.Load(root)
+			if err != nil {
+				return err
+			}
+			if cfg == nil || cfg.Worktrees == nil || len(cfg.Worktrees.SparseProfiles[profile]) == 0 {
+				return fmt.Errorf("%w: sparse profile %q is not defined in .apex/config.json worktrees.sparseProfiles", exit.NotFound, profile)
+			}
+			sparsePatterns = cfg.Worktrees.SparseProfiles[profile]
+		}
+		mf, err := m.SpawnSparse(dir, pos[0], *base, profile, sparsePatterns, skills, *item)
 		if err != nil {
 			return err
 		}
@@ -128,6 +143,9 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 			return printJSON(stdout, workerView{Manifest: mf, Worktree: m.WorktreePath(mf)})
 		}
 		fmt.Fprintf(stdout, "id: %s\nworktree: %s\nbranch: %s\nbase: %s\n", mf.ID, m.Worktree(mf.ID), mf.Branch, mf.Base)
+		if mf.SparseProfile != "" {
+			fmt.Fprintf(stdout, "sparse: %s\n", mf.SparseProfile)
+		}
 		return nil
 	case "adopt":
 		mf, err := m.Adopt(dir, pos[0], *slug, *base, skills, *item)
@@ -148,18 +166,22 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		views := []workerView{}
+		var selected []worker.Manifest
 		counts := map[string]int{}
 		for _, mf := range all {
 			counts[mf.State]++
 			if !slices.Contains(show, mf.State) {
 				continue
 			}
-			v, err := view(mf)
-			if err != nil {
-				return err
-			}
-			views = append(views, v)
+			selected = append(selected, mf)
+		}
+		lives, err := m.LiveAll(selected)
+		if err != nil {
+			return err
+		}
+		views := make([]workerView, 0, len(selected))
+		for i, mf := range selected {
+			views = append(views, workerView{Manifest: mf, Worktree: m.WorktreePath(mf), Live: lives[i]})
 		}
 		if *asJSON {
 			return printJSON(stdout, views)
