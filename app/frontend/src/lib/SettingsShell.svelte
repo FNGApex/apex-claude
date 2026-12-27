@@ -199,7 +199,7 @@
         </button>
         <button
           type="button"
-          class="win-ctrl-btn"
+          class="win-ctrl-btn win-max-btn"
           title="Maximize or restore window"
           aria-label="Maximize or restore window"
           onclick={() => void handleToggleMaximize()}
@@ -313,6 +313,10 @@
     cursor: pointer;
     --wails-draggable: no-drag;
     -webkit-app-region: no-drag;
+  }
+
+  .win-max-btn {
+    -webkit-app-region: drag;
   }
 
   .win-ctrl-btn:hover {

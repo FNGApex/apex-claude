@@ -220,6 +220,7 @@ func (p *osKeyProvider) windowsGetOrCreate() ([]byte, error) {
 			`$dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); ` +
 			`[Console]::Out.Write([Convert]::ToBase64String($dec))`
 		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+		hideWindow(cmd)
 		cmd.Stdin = strings.NewReader(b64)
 		var stdout bytes.Buffer
 		cmd.Stdout = &stdout
@@ -244,6 +245,7 @@ func (p *osKeyProvider) windowsGetOrCreate() ([]byte, error) {
 		`$enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); ` +
 		`[Console]::Out.Write([Convert]::ToBase64String($enc))`
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	hideWindow(cmd)
 	cmd.Stdin = strings.NewReader(base64.StdEncoding.EncodeToString(key))
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout

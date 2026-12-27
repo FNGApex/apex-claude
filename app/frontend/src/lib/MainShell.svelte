@@ -2475,7 +2475,7 @@
           </button>
           <button
             type="button"
-            class="topbar-btn win-ctrl-btn"
+            class="topbar-btn win-ctrl-btn win-max-btn"
             title="Maximize or restore window"
             aria-label="Maximize or restore window"
             onclick={() => void handleToggleMaximizeWindow(popout?.windowId ?? 'main')}
@@ -3254,6 +3254,11 @@
     transition:
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .win-max-btn {
+    /* Let Chromium forward WM_NCHITTEST to the top-level Win32 HWND so HTMAXBUTTON triggers Win11 Snap Layouts. */
+    -webkit-app-region: drag;
   }
 
   .win-ctrl-btn:hover {
