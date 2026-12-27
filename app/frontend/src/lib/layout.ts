@@ -5,6 +5,7 @@ export type DropZone = 'center' | 'left' | 'right' | 'top' | 'bottom';
 export type PaneTabKind =
   | 'thread'
   | 'ledger'
+  | 'board'
   | 'worker-diff'
   | 'files'
   | 'swarm'
@@ -23,6 +24,13 @@ export interface LedgerPaneTab {
   repoPath: string;
   agent: string;
   itemId: number;
+  label?: string;
+}
+
+export interface BoardPaneTab {
+  kind: 'board';
+  id: string;
+  repoPath: string;
   label?: string;
 }
 
@@ -69,6 +77,7 @@ export interface BrowserPaneTab {
 export type PaneTab =
   | ThreadPaneTab
   | LedgerPaneTab
+  | BoardPaneTab
   | WorkerDiffPaneTab
   | FilesPaneTab
   | SwarmPaneTab
@@ -147,6 +156,22 @@ export function ledgerTab(
     repoPath,
     agent,
     itemId,
+  };
+  if (label) {
+    tab.label = label;
+  }
+  return tab;
+}
+
+export function boardTabId(repoPath: string): string {
+  return `board:${encodeURIComponent(repoPath)}`;
+}
+
+export function boardTab(repoPath: string, label?: string): BoardPaneTab {
+  const tab: BoardPaneTab = {
+    kind: 'board',
+    id: boardTabId(repoPath),
+    repoPath,
   };
   if (label) {
     tab.label = label;
@@ -1164,6 +1189,18 @@ function sanitizeTabsById(raw: unknown): Record<string, PaneTab> {
         }
         out[key] = tab;
       }
+    } else if (value.kind === 'board') {
+      if (typeof value.repoPath === 'string' && value.repoPath.trim().length > 0) {
+        const tab: BoardPaneTab = {
+          kind: 'board',
+          id: key,
+          repoPath: value.repoPath,
+        };
+        if (typeof value.label === 'string' && value.label.length > 0) {
+          tab.label = value.label;
+        }
+        out[key] = tab;
+      }
     } else if (value.kind === 'worker-diff') {
       if (
         typeof value.repoPath === 'string' &&
@@ -1282,7 +1319,7 @@ function isValidPersistedTab(
     if (meta.kind === 'subagent') {
       return ctx.validThreadIds.has(meta.parentThreadId);
     }
-    if (meta.kind === 'ledger' || meta.kind === 'worker-diff') {
+    if (meta.kind === 'ledger' || meta.kind === 'board' || meta.kind === 'worker-diff') {
       if (ctx.validWorkspaceRoots && ctx.validWorkspaceRoots.size > 0) {
         return isRepoPathInWorkspaceRoots(meta.repoPath, ctx.validWorkspaceRoots);
       }

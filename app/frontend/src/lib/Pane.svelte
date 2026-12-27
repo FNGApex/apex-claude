@@ -22,6 +22,7 @@
     type SplitDirection,
   } from './layout';
   import LedgerPane from './LedgerPane.svelte';
+  import BoardPane from './BoardPane.svelte';
   import SubagentPane from './SubagentPane.svelte';
   import { extractNativeSubagents } from './subagents';
   import SwarmPane from './SwarmPane.svelte';
@@ -567,6 +568,33 @@
                 <span class="unread-dot" title="Unread activity" aria-label="Unread"></span>
               {/if}
             </div>
+          {:else if tab.kind === 'board'}
+            {@const title = tab.label ?? 'Board'}
+            <div
+              class="tab tab-inspector"
+              class:selected={isSelected}
+              data-slot="pane-tab"
+              data-state={isSelected ? 'active' : 'inactive'}
+              role="tab"
+              aria-selected={isSelected}
+              tabindex={isSelected ? 0 : -1}
+              onclick={() => onActivateTab(pane.id, tabId)}
+              oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
+              onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
+            >
+              <span class="tab-badge badge-ledger">Board</span>
+              <span class="tab-title" {title}>{title}</span>
+              <button
+                type="button"
+                class="tab-close"
+                title="Close subtab"
+                aria-label={`Close ${title}`}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(pane.id, tabId);
+                }}
+              >×</button>
+            </div>
           {:else if tab.kind === 'ledger'}
             {@const title = tab.label ?? `#${formatLedgerId(tab.itemId)} (${tab.agent})`}
             <div
@@ -929,6 +957,15 @@
           ? (filePath, lineStart, lineEnd) => onOpenFileLink(pane.id, filePath, lineStart, lineEnd)
           : undefined}
         onFocusPane={() => onFocus(pane.id)}
+      />
+    {:else if activeTab?.kind === 'board'}
+      <BoardPane
+        {client}
+        repoPath={activeTab.repoPath}
+        {apexRevision}
+        {lastApexEvent}
+        {onOpenLedgerItem}
+        onLabelChange={(label) => onUpdateTabLabel(activeTab.id, label)}
       />
     {:else if activeTab?.kind === 'ledger'}
       <LedgerPane

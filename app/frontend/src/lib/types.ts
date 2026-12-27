@@ -822,6 +822,100 @@ export interface LedgerCounts {
   closed: number;
 }
 
+export interface BoardPathClaim {
+  coordinator: string;
+  item?: string;
+  paths: string[];
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface BoardPathOverlap {
+  coordinatorA: string;
+  pathA: string;
+  itemA?: string;
+  coordinatorB: string;
+  pathB: string;
+  itemB?: string;
+}
+
+export interface BoardMergeEntry {
+  id: string;
+  coordinator: string;
+  branch: string;
+  base: string;
+  item?: string;
+  checkCmd?: string;
+  status: string;
+  note?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BoardAttentionItem {
+  id: string;
+  coordinator: string;
+  kind: string;
+  summary: string;
+  item?: string;
+  source: string;
+  createdAt?: string;
+  resolved?: boolean;
+  resolution?: string;
+}
+
+export interface BoardItem {
+  coordinator: string;
+  id: number;
+  idFormatted: string;
+  title: string;
+  kind: string;
+  status: string;
+  created: string;
+  closed?: string;
+  reason?: string;
+  claimedBy?: string;
+  claimedUntil?: string;
+  claimActive?: boolean;
+  path: string;
+}
+
+export interface BoardWorkerSummary {
+  id: string;
+  slug: string;
+  branch: string;
+  item?: string;
+  state: string;
+  worktree?: string;
+}
+
+export interface BoardCoordinatorCard {
+  name: string;
+  branch?: string;
+  checkout?: string;
+  lastActivity?: string;
+  openCount: number;
+  inProgressCount: number;
+  closedCount: number;
+  activeItems: BoardItem[];
+  liveWorkers: BoardWorkerSummary[];
+  ownedPaths: string[];
+  openThreads?: string[];
+  error?: string;
+}
+
+export interface BoardSnapshot {
+  repoRoot: string;
+  stateDir: string;
+  generatedAt: string;
+  coordinators: BoardCoordinatorCard[];
+  items: BoardItem[];
+  needsYou: BoardAttentionItem[];
+  ownership: BoardPathClaim[];
+  overlaps: BoardPathOverlap[];
+  mergeQueue: BoardMergeEntry[];
+}
+
 export interface AgentLedger {
   agent: string;
   layout: string;

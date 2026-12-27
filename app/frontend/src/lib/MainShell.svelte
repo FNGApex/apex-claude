@@ -61,6 +61,7 @@
     getActiveTab,
     getActiveThreadId,
     getVisibleThreadIds,
+    boardTab,
     ledgerTab,
     listLeaves,
     openFileInRightPane,
@@ -710,6 +711,9 @@
     }
     if (meta.kind === 'ledger') {
       return meta.label ?? `#${formatLedgerId(meta.itemId)}`;
+    }
+    if (meta.kind === 'board') {
+      return meta.label ?? 'Board';
     }
     if (meta.kind === 'files') {
       return meta.label ?? 'Files';
@@ -1552,6 +1556,16 @@
 
   // --- Apex inspectable pane handlers (CP4) ---
 
+  function handleOpenBoard(repoRoot: string, mode: 'active' | 'split' = 'active'): void {
+    if (!repoRoot) return;
+    const tab = boardTab(repoRoot, 'Board');
+    if (mode === 'split') {
+      updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { tab }));
+    } else {
+      updateLayout((l) => focusOrOpenTab(l, tab));
+    }
+  }
+
   function handleOpenLedger(
     repoRoot: string,
     agent: string,
@@ -1878,6 +1892,11 @@
       case 'open-files': {
         const root = activeWorkspace?.repos[0]?.path ?? activeWorkspace?.roots[0] ?? '';
         handleOpenFilesInPane(layout.activePaneId, root);
+        return;
+      }
+      case 'open-board': {
+        const root = activeWorkspace?.repos[0]?.path ?? activeWorkspace?.roots[0] ?? '';
+        handleOpenBoard(root, 'active');
         return;
       }
       case 'open-browser':
@@ -2647,6 +2666,10 @@
           <span class="status-sep" aria-hidden="true">·</span>
           <span class="status-cost status-mono" title="Session cost">{costLabel}</span>
         {/if}
+      {:else if activeTab?.kind === 'board'}
+        <span class="status-harness">Board</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="status-path truncate" title={activeTab.repoPath}>{activeTab.repoPath}</span>
       {:else if activeTab?.kind === 'ledger'}
         <span class="status-harness">Ledger</span>
         <span class="status-sep" aria-hidden="true">·</span>

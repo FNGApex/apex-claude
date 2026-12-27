@@ -14,6 +14,8 @@ import type {
   ApexChangedScope,
   ApexErrorCode,
   ApexRepoOverview,
+  BoardAttentionItem,
+  BoardSnapshot,
   BrowserConsoleEntry,
   BrowserDOMRef,
   BrowserFileImportRequest,
@@ -355,6 +357,8 @@ export const APEX_METHODS = {
   closeLedgerItem: `${APEX_SERVICE_FQN}.CloseLedgerItem`,
   reopenLedgerItem: `${APEX_SERVICE_FQN}.ReopenLedgerItem`,
   retitleLedgerItem: `${APEX_SERVICE_FQN}.RetitleLedgerItem`,
+  getBoard: `${APEX_SERVICE_FQN}.GetBoard`,
+  resolveBoardNeed: `${APEX_SERVICE_FQN}.ResolveBoardNeed`,
   listWorkers: `${APEX_SERVICE_FQN}.ListWorkers`,
   getWorker: `${APEX_SERVICE_FQN}.GetWorker`,
   spawnWorker: `${APEX_SERVICE_FQN}.SpawnWorker`,
@@ -595,6 +599,8 @@ export interface BackendClient {
     id: number,
     title: string,
   ): Promise<LedgerItemDetail>;
+  getBoard(repoPath: string, coordinator?: string): Promise<BoardSnapshot>;
+  resolveBoardNeed(repoPath: string, id: string, note?: string): Promise<BoardAttentionItem>;
   listWorkers(repoPath: string, states?: string[]): Promise<WorkerListResult>;
   getWorker(repoPath: string, id: string): Promise<WorkerInfo>;
   spawnWorker(req: SpawnWorkerRequest): Promise<WorkerInfo>;
@@ -4335,6 +4341,20 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
     async listLedgerItems(repoPath: string, agent: string): Promise<LedgerItemList> {
       const result = await adapter.callByName(APEX_METHODS.listLedgerItems, repoPath, agent);
       return normalizeLedgerItemList(result);
+    },
+
+    async getBoard(repoPath: string, coordinator = ''): Promise<BoardSnapshot> {
+      const result = await adapter.callByName(APEX_METHODS.getBoard, repoPath, coordinator);
+      return result as BoardSnapshot;
+    },
+
+    async resolveBoardNeed(
+      repoPath: string,
+      id: string,
+      note = '',
+    ): Promise<BoardAttentionItem> {
+      const result = await adapter.callByName(APEX_METHODS.resolveBoardNeed, repoPath, id, note);
+      return result as BoardAttentionItem;
     },
 
     async getLedgerItem(repoPath: string, agent: string, id: number): Promise<LedgerItemDetail> {

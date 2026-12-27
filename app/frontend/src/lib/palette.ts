@@ -36,6 +36,7 @@ export type PaletteAction =
   | { kind: 'focus-tab'; paneId: string; tabId: string }
   | { kind: 'open-settings'; tab?: string }
   | { kind: 'open-files' }
+  | { kind: 'open-board' }
   | { kind: 'open-browser' }
   | { kind: 'open-vault' }
   | { kind: 'open-onboarding' }
@@ -397,6 +398,15 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     subtitle: 'Open File Browser subtab in active pane',
     keywords: 'files file browser explorer directory folder open files subtab',
     action: { kind: 'open-files' },
+  });
+  items.push({
+    id: 'nav:board',
+    category: 'ledger',
+    badge: 'BRD',
+    title: 'Coordinator Board',
+    subtitle: 'Open multi-coordinator board (Needs-You, coordinators, overlaps, merge queue)',
+    keywords: 'board coordinator swarm needs merge queue overlaps ledger dashboard',
+    action: { kind: 'open-board' },
   });
   items.push({
     id: 'nav:browser',

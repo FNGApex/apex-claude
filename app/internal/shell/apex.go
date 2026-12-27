@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"apex/internal/board"
 	"apex/internal/config"
 	"apex/internal/exit"
 	"apex/internal/layout"
@@ -550,4 +551,47 @@ func (s *ApexService) ReopenLedgerItem(repoPath, agent string, id int) (LedgerIt
 func (s *ApexService) RetitleLedgerItem(repoPath, agent string, id int, title string) (LedgerItemDetail, error) {
 	return s.transition(repoPath, agent, id, func() error { return ledger.CheckTitle(title) },
 		func(l *ledger.Ledger) error { return l.Retitle(id, title) })
+}
+
+// GetBoard aggregates every coordinator's ledger, handoff, live workers, path ownership/overlaps, Needs-You
+// attention items, and serialized merge queue into one read-only snapshot.
+func (s *ApexService) GetBoard(repoPath, coordinator string) (*board.Snapshot, error) {
+	r, err := s.resolve(repoPath)
+	if err != nil {
+		return nil, err
+	}
+	st, err := board.Open(r.root)
+	if err != nil {
+		return nil, coded(err)
+	}
+	snap, err := st.Snapshot(strings.TrimSpace(coordinator))
+	if err != nil {
+		return nil, coded(err)
+	}
+	return snap, nil
+}
+
+// ResolveBoardNeed marks an explicit board attention item resolved and notifies watchers.
+func (s *ApexService) ResolveBoardNeed(repoPath, id, note string) (board.AttentionItem, error) {
+	r, err := s.resolve(repoPath)
+	if err != nil {
+		return board.AttentionItem{}, err
+	}
+	var out board.AttentionItem
+	err = s.mutate(r, ScopeLedger, func() error {
+		st, err := board.Open(r.root)
+		if err != nil {
+			return err
+		}
+		item, err := st.ResolveNeed(id, note)
+		if err != nil {
+			return err
+		}
+		out = item
+		return nil
+	})
+	if err != nil {
+		return board.AttentionItem{}, err
+	}
+	return out, nil
 }

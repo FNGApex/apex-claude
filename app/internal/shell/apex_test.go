@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"apex/internal/board"
 	"apex/internal/ledger"
 	"apex/internal/worker"
 )
@@ -946,5 +947,40 @@ func TestApexInputValidation(t *testing.T) {
 	wantCode(t, err, CodeTransition)
 	if wl := must[WorkerList](t)(s.ListWorkers(root, []string{"active", "removed"})); len(wl.Workers) != 1 {
 		t.Fatalf("filtered list = %+v", wl)
+	}
+}
+
+func TestApexServiceBoardAndResolveNeed(t *testing.T) {
+	isolateGit(t)
+	root := newApexRepo(t, realTemp(t), true)
+	s, rec := newApexSvc(t, root)
+
+	if _, err := s.AddLedgerItem(root, "orch", "task", "ship board pane"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := board.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	need, err := st.PostNeed("orch", "approval", "Approve release cut", "orch/001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.GetBoard(root, "")
+	if err != nil {
+		t.Fatalf("GetBoard: %v", err)
+	}
+	if len(snap.Coordinators) != 1 || len(snap.NeedsYou) != 1 || snap.NeedsYou[0].ID != need.ID {
+		t.Fatalf("unexpected board snapshot: %+v", snap)
+	}
+	skip := len(rec.all())
+	resolved, err := s.ResolveBoardNeed(root, need.ID, "approved")
+	if err != nil || !resolved.Resolved {
+		t.Fatalf("ResolveBoardNeed = (%+v, %v)", resolved, err)
+	}
+	rec.waitEvent(t, skip, ApexChangedEvent{RepoPath: root, Scope: ScopeLedger})
+	snap2, err := s.GetBoard(root, "")
+	if err != nil || len(snap2.NeedsYou) != 0 {
+		t.Fatalf("expected 0 needs after resolve, got %+v (%v)", snap2, err)
 	}
 }

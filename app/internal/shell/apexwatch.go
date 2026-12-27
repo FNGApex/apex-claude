@@ -46,11 +46,14 @@ func fingerprint(root string) repoPrint {
 	lay, _, cfgPath, cfgErr := layout.ForRepoChecked(root)
 	if cfgErr == nil {
 		ledgerDirs = append(ledgerDirs, filepath.Join(lay.StateDir(root), "ledger"))
+		ledgerDirs = append(ledgerDirs, filepath.Join(lay.StateDir(root), "board"))
 	}
 	for _, defLay := range []layout.Layout{layout.Apex, layout.Legacy} {
-		d := filepath.Join(root, defLay.State, "ledger")
-		if !slices.Contains(ledgerDirs, d) {
-			ledgerDirs = append(ledgerDirs, d)
+		for _, sub := range []string{"ledger", "board"} {
+			d := filepath.Join(root, defLay.State, sub)
+			if !slices.Contains(ledgerDirs, d) {
+				ledgerDirs = append(ledgerDirs, d)
+			}
 		}
 	}
 	for _, dir := range ledgerDirs {
