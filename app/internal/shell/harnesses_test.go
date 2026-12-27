@@ -145,7 +145,12 @@ func TestHarnessAuthCommandsAndProbes(t *testing.T) {
 
 	// Stub legacy agy binary install (pre-1.5.28: no `login` subcommand).
 	fakeLegacyAgy := filepath.Join(t.TempDir(), "agy")
-	if err := os.WriteFile(fakeLegacyAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"login\" ]; then exit 1; fi\necho 1.5.27\n"), 0o755); err != nil {
+	legacyScript := "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then exit 1; fi\necho 1.5.27\n"
+	if runtime.GOOS == "windows" {
+		fakeLegacyAgy += ".cmd"
+		legacyScript = "@echo off\r\nif \"%~1\"==\"login\" exit /b 1\r\necho 1.5.27\r\n"
+	}
+	if err := os.WriteFile(fakeLegacyAgy, []byte(legacyScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	var launchedCmd string
