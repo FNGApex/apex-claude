@@ -65,6 +65,17 @@ usage: apex skill <verb> [args] [--json]
 
 usage: apex channel <verb> [args]      message other Claude Code sessions and agents; apex channel help
 
+usage: apex lease <verb> [args] [--json]
+  run --pool <p> --owner <o> [--ttl s] [--wait s] [--max-runtime s] [--enforce-max-runtime] [--priority p] -- <cmd...>
+                                                        acquire hardware lease, heartbeat-extend TTL, run, auto-release
+  acquire --pool <p> --owner <o> [--ttl s] [--wait s]   acquire lease manually (auto-reaps via PID + TTL)
+  release --id <lease-id>                               release a lease
+  status                                                show RAM/GPU, pools, active holders, and FIFO waiters
+  reap                                                  reap expired/dead leases, dead waiters, and stale .tmp files
+  set-limit --pool <p> --max <n> [--min-free-vram mb]   dynamically adjust pool slot cap in lease-overrides.json
+  set-priority --level <idle|low|below_normal|normal>   set default child priority class
+  pause --pool <p> [--reason msg] | resume --pool <p>   pause or resume new grants on a pool
+
 usage: apex config <verb> [args] [--json]
   show                                                  print static config (.apex/config.json or apex.config.json) and resolved paths
   init [--state-dir d] [--workers-dir d] [--skills-dir d] [--project-dir d] [--name n] [--workflow w]
@@ -103,6 +114,18 @@ func run(dir string, args []string, stdout, stderr io.Writer) int {
 	if verb == "-h" || verb == "--help" || verb == "help" {
 		fmt.Fprint(stdout, usage)
 		return 0
+	}
+	if verb == "lease" {
+		rc, err := leaseCmd(dir, args, stdout, stderr)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex lease: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
 	}
 	err := dispatch(dir, verb, args, stdout, stderr)
 	if errors.Is(err, flag.ErrHelp) {
