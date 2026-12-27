@@ -61,6 +61,7 @@ type GitStorage struct {
 	MaintenanceAuto  string   `json:"maintenance_auto"`
 	FetchCommitGraph string   `json:"fetch_write_commit_graph"`
 	UntrackedCache   string   `json:"core_untracked_cache"`
+	CheckoutWorkers  string   `json:"checkout_workers"`
 	FSMonitor        string   `json:"core_fsmonitor"`
 	PartialClone     bool     `json:"partial_clone"`
 }
@@ -264,6 +265,10 @@ func Diagnose(root string) (*Report, error) {
 		if gs.UntrackedCache != "true" {
 			rep.Recommendations = append(rep.Recommendations, "Test `git update-index --test-untracked-cache`; if OK, set `git config --local core.untrackedCache true`.")
 		}
+		cw := strings.TrimSpace(gs.CheckoutWorkers)
+		if cw == "" || cw == "1" {
+			rep.Recommendations = append(rep.Recommendations, "Set `git config --local checkout.workers 4` for faster parallel worktree checkouts (2.4–2.7x speedup on large repos).")
+		}
 	}
 
 	// Windows Store python.exe alias check.
@@ -420,6 +425,7 @@ func inspectGitStorage(root, commonDir string) *GitStorage {
 	gs.MaintenanceAuto, _ = gitRO(root, "config", "--get", "maintenance.auto")
 	gs.FetchCommitGraph, _ = gitRO(root, "config", "--get", "fetch.writeCommitGraph")
 	gs.UntrackedCache, _ = gitRO(root, "config", "--get", "core.untrackedCache")
+	gs.CheckoutWorkers, _ = gitRO(root, "config", "--get", "checkout.workers")
 	gs.FSMonitor, _ = gitRO(root, "config", "--get", "core.fsmonitor")
 
 	if out, err := gitRO(root, "config", "--get-regexp", `^(remote\..*\.promisor|extensions\.partialclone)$`); err == nil && strings.TrimSpace(out) != "" {

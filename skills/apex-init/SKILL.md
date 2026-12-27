@@ -96,10 +96,11 @@ Resolve `<state>`, `<skills>`, and `<workers>` from `apex where --json` (honorin
      when worktrees and scratch are on different NTFS volumes so `uv` hard-links stay intact).
    - **`.gitattributes`:** add `/.apex/** text eol=lf` if missing.
    - **Safe Git defaults & `apex doctor`:** review `apex doctor` output with the operator; offer applying safe local Git
-     settings (`git config --local fetch.writeCommitGraph true`, `git config --local gc.auto 0` paired with `apex doctor`
-     / `apex repo maintain`, and `git config --local core.untrackedCache true` only if `git update-index --test-untracked-cache`
-     passes). Flag any Tier-3 anti-pattern (`core.fsmonitor=true` on Windows, partial clone, background GC) immediately.
-     Never automate antivirus/Defender exclusions.
+     settings (`git config --local fetch.writeCommitGraph true`, `git config --local checkout.workers 4`,
+     `git config --local gc.auto 0` paired with `apex doctor` / `apex repo maintain`, and
+     `git config --local core.untrackedCache true` only if `git update-index --test-untracked-cache` passes). Flag any
+     Tier-3 anti-pattern (`core.fsmonitor=true` on Windows, partial clone, background GC) immediately. Never automate
+     antivirus/Defender exclusions.
 4. Verify:
    - `apex list --status all --agent orchestrator` exits 0;
    - `apex skill check` exits 0;
