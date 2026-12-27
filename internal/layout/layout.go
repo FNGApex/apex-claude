@@ -12,6 +12,7 @@ import (
 
 	"apex/internal/config"
 	"apex/internal/exit"
+	"apex/internal/globalstore"
 )
 
 type Layout struct {
@@ -189,14 +190,20 @@ type Root struct {
 }
 
 // Sources are the Root.Source values, in precedence order.
-var Sources = []string{"repo", "repo-claude", "env", "user", "user-claude", "user-codex", "user-gemini"}
+var Sources = []string{"repo", "repo-claude", "env", "toolbox", "user", "user-claude", "user-codex", "user-gemini"}
 
 // SkillRoots lists every place skills are discovered, highest precedence first.
 func SkillRoots(root string) []Root {
 	repoSkills := filepath.Join(root, Apex.Skills)
+	var cfgToolbox string
 	if cfg, _, err := config.Load(root); err == nil && cfg != nil {
 		if dir, err := config.ResolvedSkillsDir(root, cfg); err == nil {
 			repoSkills = dir
+		}
+		if cfg.Toolbox != nil && cfg.Toolbox.Path != "" {
+			if dir, err := config.ResolvePath(root, cfg.Toolbox.Path); err == nil {
+				cfgToolbox = dir
+			}
 		}
 	}
 	roots := []Root{
@@ -207,6 +214,11 @@ func SkillRoots(root string) []Root {
 		if p != "" {
 			roots = append(roots, Root{p, "env"})
 		}
+	}
+	if cfgToolbox != "" {
+		roots = append(roots, Root{cfgToolbox, "toolbox"})
+	} else if tbDir, err := globalstore.ToolboxDir(); err == nil && tbDir != "" {
+		roots = append(roots, Root{tbDir, "toolbox"})
 	}
 	home, _ := os.UserHomeDir()
 	under := func(env string, rel ...string) string {

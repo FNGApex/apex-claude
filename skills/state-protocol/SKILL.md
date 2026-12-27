@@ -68,6 +68,8 @@ hand-editing raw ledger markdown files so Windows tools never inject CRLF bytes.
 | `apex merge-queue <enqueue\|list\|next\|complete\|fail\|cancel>` | serialized branch integration queue across parallel coordinators |
 | `apex state <path\|init\|status\|sync>` | manage and Git-sync the encapsulated Global Apex Store (notes, offloaded project state, toolbox) |
 | `apex notes <path\|show\|append\|set> [--file GLOBAL.md\|RULES.md]` | read or persist durable cross-project Global Apex Notes (LF-safe) |
+| `apex tool <list\|status\|promote\|pin\|sync>` | manage Central Toolbox shared tools/skills, per-repo version pins, and promotion |
+| `apex mcp serve [--role coordinator\|worker] [--root dir]` | built-in role-scoped MCP server (worker role strictly omits ledger/state write tools) |
 | `apex worker <spawn\|adopt\|list\|status\|merge\|remove\|prune\|audit\|reap>` | worktree lifecycle (incl. `--sparse <profile>`, `domain/name` skills, ignored-artifact guard, and 6-gate `audit`/`reap`) |
 | `apex lease <run\|acquire\|release\|status\|reap\|set-limit\|set-priority\|pause\|resume>` | cross-process self-healing hardware resource leases (RAM/VRAM/process-tree kill/FIFO queue/scratch env) |
 | `apex precommit [--owned <prefix/glob>...] [--run-checks] [--merge-gate]` | staged Git-index CR/scope/protected-path/check-routing gate |

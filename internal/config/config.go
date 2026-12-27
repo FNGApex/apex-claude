@@ -112,6 +112,13 @@ type Config struct {
 	Leases      *LeasesConfig     `json:"leases,omitempty"`
 	Checks      *ChecksConfig     `json:"checks,omitempty"`
 	Doctor      *DoctorConfig     `json:"doctor,omitempty"`
+	Toolbox     *ToolboxConfig    `json:"toolbox,omitempty"`
+}
+
+// ToolboxConfig configures a project's connection and optional version pin to the Central Toolbox store.
+type ToolboxConfig struct {
+	Path string `json:"path,omitempty"`
+	Pin  string `json:"pin,omitempty"`
 }
 
 // WorktreesConfig holds repo-specific worktree safety, audit/reap, concurrency, and sparse-checkout settings.

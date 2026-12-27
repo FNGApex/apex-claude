@@ -124,6 +124,9 @@ usage: apex state <path|init|status|sync> [args] [--json]
 usage: apex notes <path|show|append|set> [--file GLOBAL.md|RULES.md] [--stdin] [--json]
   read or persist cross-project Global Apex Notes inside the Global Apex Store
 
+usage: apex tool <list|status|promote|pin|sync> [args] [--json]
+  Central Toolbox store: list shared tools, promote a project tool with SKILL.md, pin version per repo, and sync
+
 usage: apex mcp serve [--role coordinator|worker] [--root dir]
   run the built-in stdio MCP server backed by apex (worker role strictly omits ledger/state write tools)
 
@@ -255,6 +258,8 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 		return notesCmd(args, stdout)
 	case "mcp":
 		return mcpCmd(dir, args, stdout)
+	case "tool":
+		return toolCmd(dir, args, stdout)
 	}
 	fs := flag.NewFlagSet(verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

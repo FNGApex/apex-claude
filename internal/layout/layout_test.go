@@ -94,6 +94,8 @@ func TestForRepo(t *testing.T) {
 
 func TestSkillRootsOrder(t *testing.T) {
 	root := t.TempDir()
+	storeDir := filepath.Join(t.TempDir(), "apex-store")
+	t.Setenv("APEX_STORE_DIR", storeDir)
 	t.Setenv("APEX_SKILLS_DIR", "one"+string(os.PathListSeparator)+string(os.PathListSeparator)+"two")
 	t.Setenv("CLAUDE_CONFIG_DIR", "cc")
 	t.Setenv("CODEX_HOME", "cx")
@@ -107,6 +109,7 @@ func TestSkillRootsOrder(t *testing.T) {
 		"repo=" + filepath.Join(root, ".agents", "skills"),
 		"repo-claude=" + filepath.Join(root, ".claude", "skills"),
 		"env=one", "env=two",
+		"toolbox=" + filepath.Join(storeDir, "toolbox"),
 		"user=" + filepath.Join(home, ".agents", "skills"),
 		"user-claude=" + filepath.Join("cc", "skills"),
 		"user-codex=" + filepath.Join("cx", "skills"),
