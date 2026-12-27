@@ -1091,6 +1091,10 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	}
 	m.mu.Unlock()
 
+	if accDir != "" {
+		SyncAccountGlobalSkills(spec.id, accDir)
+	}
+
 	if spec.installKind == "claude-sdk" {
 		dir := m.installDir(spec.id)
 		if !isClaudeSDKInstalled(dir) {

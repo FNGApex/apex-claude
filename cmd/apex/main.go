@@ -46,6 +46,9 @@ may have several items in progress.
 usage: apex where [--agent <name>] [--json]
   print the resolved root, layout (apex: .apex/ + .agents/skills/, legacy: .claude/) and every protocol path
 
+usage: apex startup --agent <name> [--json]
+  print a zero-guess startup manifest: only existing startup files, resolved skill paths, handoff freshness, and open ledger items
+
 usage: apex worker <verb> [args] [--json]
   spawn <slug> [--base b] [--skill a,b] [--item ref] [--sparse profile]
                                                         new worktree on branch apex/<id>-<slug> under .apex/workers/
@@ -232,6 +235,8 @@ func dispatch(dir, verb string, args []string, stdout, stderr io.Writer) error {
 	switch verb {
 	case "where":
 		return where(dir, args, stdout)
+	case "startup":
+		return startupCmd(dir, args, stdout)
 	case "worker":
 		return workerCmd(dir, args, stdout)
 	case "skill":

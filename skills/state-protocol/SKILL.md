@@ -97,15 +97,14 @@ Two empty files in `<ledger>` alter ledger behavior:
 
 ## Startup
 
-1. Run `apex where --agent <agent>`.
-2. Read `<private>/LIVE.md`, `<private>/RULES.md`, and every `<private>/skills/*.md` (missing files are empty).
-3. Read `<state>/LIVE.md` and `<global_notes>` (`GLOBAL.md`) if they exist.
-4. Load every skill your role's skill lists.
-5. Read `<handoff>`. If missing, skip to step 7.
-6. Check freshness (`test -d <checkout>`, `git --no-optional-locks -C <checkout> rev-parse --abbrev-ref HEAD`,
-   `git --no-optional-locks -C <checkout> diff --quiet <head> HEAD -- . ':(exclude)<state>'`). An unknown `head` (exit 128)
-   is stale. Reconcile stale handoffs against `git diff --stat` and `git status` before trusting State.
-7. Run `apex list --agent <agent>`.
+1. Run `apex startup --agent <agent>` first. It verifies disk existence once and prints:
+   - `read_files:` — **only** the startup files that actually exist (`<private>/LIVE.md`, `<private>/RULES.md`, `<private>/skills/*.md`, `<state>/LIVE.md`, `<global_notes>`, `<state>/git.md`, `<state>/tiers.md`, `<handoff>`).
+   - `skills:` — exact verified `SKILL.md` paths for your role and protocol skills.
+   - `handoff_status:` — `fresh`, `stale (...)`, or `missing`.
+   - `ledger:` — open/in-progress items and counts.
+2. Read **only** the exact paths listed under `read_files:` and `skills:` (skip any skill already loaded in this turn). **Never** guess paths or speculatively read optional files (`RULES.md`, `tiers.md`, `GLOBAL.md`, or unverified skill directories) that `apex startup` did not list.
+3. If `handoff_status` is `stale`, reconcile against `git diff --stat` and `git status` before trusting `handoff.md`'s State.
+4. Only fall back to `apex where --agent <agent>` and `apex list --agent <agent>` if running an older `apex` binary that lacks `apex startup`.
 
 ## Autonomy and boundaries
 

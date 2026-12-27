@@ -139,7 +139,17 @@ else {
   if ($rc -ne 0) { Fail 1 "go build failed ($rc)" }
   $src = Join-Path (Join-Path $repo 'bin') $ctx.BinName
 }
-Copy-Item -LiteralPath $src -Destination $binDest -Force
+try {
+  Copy-Item -LiteralPath $src -Destination $binDest -Force -ErrorAction Stop
+} catch [System.IO.IOException] {
+  # On Windows, a running `apex mcp serve` locks the target image; NTFS still allows atomic rename-swap.
+  $oldDest = "$binDest.old"
+  if (Test-Path -LiteralPath $oldDest) { Remove-Item -LiteralPath $oldDest -Force -ErrorAction SilentlyContinue }
+  if (Test-Path -LiteralPath $oldDest) { $oldDest = "$binDest.$(Get-Date -Format 'yyyyMMddHHmmss').old" }
+  Move-Item -LiteralPath $binDest -Destination $oldDest -Force
+  Copy-Item -LiteralPath $src -Destination $binDest -Force
+  Remove-Item -LiteralPath $oldDest -Force -ErrorAction SilentlyContinue
+}
 if ($prev.Bin -and ($prev.Bin -ine $binDest) -and (Test-Path -LiteralPath $prev.Bin)) { Remove-Item -LiteralPath $prev.Bin -Force }
 
 # Sweep previous and current marked skill dirs so switching or removing old skills leaves nothing stale.

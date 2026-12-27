@@ -17,13 +17,12 @@ Load `state-protocol`, `git-discipline`, and `reply-style`. Replies follow `repl
 
 ## Startup
 
-1. `apex where --agent <agent>`: note `root`, `state`, `workers`, `tiers`, `config`.
-2. Run `state-protocol` Startup steps 2-6.
-3. Read `<state>/tiers.md`: the ApexCode ACP `harness`, `model`, and `effort` per workflow role and capability tier.
-4. `apex worker list` (reconcile active/merged workers against handoff State) and `apex list --agent <agent>`.
-5. Periodically (and after heavy parallel waves) run `apex doctor` to verify Git loose objects, disk free space, MIDX /
+1. Run `apex startup --agent <agent>` (zero-guess manifest: returns only existing `read_files`, resolved `skills`, `handoff_status`, and open `ledger` items). Read **only** the returned paths (including `tiers.md` when listed); never speculatively read unlisted optional files.
+2. Reconcile against `git diff --stat` / `git status` if `handoff_status` is `stale`.
+3. `apex worker list` (reconcile active/merged workers against handoff State).
+4. Periodically (and after heavy parallel waves) run `apex doctor` to verify Git loose objects, disk free space, MIDX /
    commit-graph health, active leases, and zero Tier-3 anti-patterns.
-6. Report in a few lines: handoff fresh or stale, items in progress and open, live workers with state, and what comes next.
+5. Report in a few lines: handoff fresh or stale, items in progress and open, live workers with state, and what comes next.
 
 ## Pick and approach
 

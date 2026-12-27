@@ -12,6 +12,7 @@ import (
 const CommsSkillName = "apexcode-comms"
 
 const commsManagedMarker = ".apexcode-managed"
+const accountSyncedMarker = ".apexcode-synced"
 
 // CommsSkillMarkdown is the SKILL.md auto-installed by ApexCode for cross-ACP communication.
 const CommsSkillMarkdown = `---
@@ -162,4 +163,128 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+// SyncAccountGlobalSkills mirrors user-level global skills (e.g. ~/.gemini/config/skills, ~/.claude/skills,
+// ~/.codex/skills, ~/.agents/skills) into an isolated ApexCode harness account directory so AGY/Claude/Codex
+// sessions running with account-isolated config dirs still discover globally installed skills like state-protocol.
+// Account-local skill directories without the .apexcode-synced marker are treated as user overrides and left untouched.
+func SyncAccountGlobalSkills(harnessID, accDir string) {
+	accDir = strings.TrimSpace(accDir)
+	if accDir == "" {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	var dest string
+	var sources []string
+	under := func(env string, rel ...string) string {
+		if env != "" {
+			if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+				return filepath.Join(v, "skills")
+			}
+		}
+		return filepath.Join(append([]string{home}, rel...)...)
+	}
+	switch harnessID {
+	case "agy":
+		dest = filepath.Join(accDir, "config", "skills")
+		sources = []string{
+			under("GEMINI_CONFIG_DIR", ".gemini", "config", "skills"),
+			under("", ".agents", "skills"),
+		}
+	case "claude":
+		dest = filepath.Join(accDir, "skills")
+		sources = []string{
+			under("CLAUDE_CONFIG_DIR", ".claude", "skills"),
+			under("", ".agents", "skills"),
+		}
+	case "codex":
+		dest = filepath.Join(accDir, "skills")
+		sources = []string{
+			under("CODEX_HOME", ".codex", "skills"),
+			under("", ".agents", "skills"),
+		}
+	default:
+		return
+	}
+	syncSkillsFromRoots(sources, dest)
+}
+
+func syncSkillsFromRoots(sources []string, dest string) {
+	cleanDest := filepath.Clean(dest)
+	seenSkills := map[string]bool{}
+	for _, srcRoot := range sources {
+		cleanSrc := filepath.Clean(srcRoot)
+		if cleanSrc == "" || strings.EqualFold(cleanSrc, cleanDest) {
+			continue
+		}
+		entries, err := os.ReadDir(cleanSrc)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			name := e.Name()
+			if seenSkills[name] {
+				continue
+			}
+			srcSkillDir := filepath.Join(cleanSrc, name)
+			if st, err := os.Stat(filepath.Join(srcSkillDir, "SKILL.md")); err != nil || st.IsDir() {
+				continue
+			}
+			seenSkills[name] = true
+			dstSkillDir := filepath.Join(cleanDest, name)
+			markerPath := filepath.Join(dstSkillDir, accountSyncedMarker)
+			if _, err := os.Stat(filepath.Join(dstSkillDir, "SKILL.md")); err == nil {
+				// Respect manual account-local overrides that lack our synced marker.
+				if _, mErr := os.Stat(markerPath); mErr != nil {
+					continue
+				}
+			}
+			if err := mirrorSkillDir(srcSkillDir, dstSkillDir); err != nil {
+				log.Printf("apexcode: sync global skill %s -> %s: %v", srcSkillDir, dstSkillDir, err)
+				continue
+			}
+			_ = writeFileAtomic(markerPath, []byte("synced by ApexCode\n"), 0o644)
+		}
+	}
+}
+
+func mirrorSkillDir(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return os.MkdirAll(dstDir, 0o755)
+		}
+		// Never copy foreign markers into the synced copy.
+		if d.Name() == accountSyncedMarker {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if existing, rErr := os.ReadFile(target); rErr == nil && bytes.Equal(existing, data) {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		return writeFileAtomic(target, data, 0o644)
+	})
 }
