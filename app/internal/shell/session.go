@@ -93,6 +93,7 @@ type SessionManager struct {
 	apexMCPBin        string          // guarded by regMu; optional explicit path to apex binary
 	broker            *mcpbroker.Broker
 	apex              *ApexService
+	parity            *ParityService
 	appSvc                 *AppService
 	commsInstructions      string // guarded by regMu; injected on first turn of each ACP session
 	autoApprovePermissions bool   // guarded by regMu; runs all ACP sessions in Turbo/Bypass permissions mode

@@ -37,6 +37,7 @@ export type PaletteAction =
   | { kind: 'open-settings'; tab?: string }
   | { kind: 'open-files' }
   | { kind: 'open-board' }
+  | { kind: 'open-leases' }
   | { kind: 'open-browser' }
   | { kind: 'open-vault' }
   | { kind: 'open-onboarding' }
@@ -407,6 +408,15 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     subtitle: 'Open multi-coordinator board (Needs-You, coordinators, overlaps, merge queue)',
     keywords: 'board coordinator swarm needs merge queue overlaps ledger dashboard',
     action: { kind: 'open-board' },
+  });
+  items.push({
+    id: 'nav:leases',
+    category: 'ledger',
+    badge: 'LSE',
+    title: 'Leases & 6-Gate Reaper',
+    subtitle: 'Inspect hardware RAM/VRAM lease pools and run 6-gate worktree audit/reap',
+    keywords: 'lease hardware gpu ram vram pool pause reaper worktree audit cleanup 6-gate',
+    action: { kind: 'open-leases' },
   });
   items.push({
     id: 'nav:browser',

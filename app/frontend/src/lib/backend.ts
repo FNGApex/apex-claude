@@ -1,4 +1,12 @@
 import type {
+  HTMLPreviewView,
+  LeaseStatusReportView,
+  PRLinkView,
+  SecretRequestView,
+  WorktreeAuditReportView,
+  WorktreeReapResultView,
+} from './parity';
+import type {
   AddWorkspaceRequest,
   AgentInfo,
   AgentLedger,
@@ -370,7 +378,34 @@ export const APEX_METHODS = {
   getSkill: `${APEX_SERVICE_FQN}.GetSkill`,
   watchRepo: `${APEX_SERVICE_FQN}.WatchRepo`,
   unwatchRepo: `${APEX_SERVICE_FQN}.UnwatchRepo`,
+  auditWorktrees: `${APEX_SERVICE_FQN}.AuditWorktrees`,
+  reapWorktrees: `${APEX_SERVICE_FQN}.ReapWorktrees`,
+  getLeaseStatus: `${APEX_SERVICE_FQN}.GetLeaseStatus`,
+  reapLeases: `${APEX_SERVICE_FQN}.ReapLeases`,
+  pauseLeasePool: `${APEX_SERVICE_FQN}.PauseLeasePool`,
+  resumeLeasePool: `${APEX_SERVICE_FQN}.ResumeLeasePool`,
 } as const;
+
+export const PARITY_SERVICE_FQN = 'apex/app/internal/shell.ParityService';
+
+export const PARITY_METHODS = {
+  listPRs: `${PARITY_SERVICE_FQN}.ListPRs`,
+  watchPR: `${PARITY_SERVICE_FQN}.WatchPR`,
+  unlinkPR: `${PARITY_SERVICE_FQN}.UnlinkPR`,
+  getCILogs: `${PARITY_SERVICE_FQN}.GetCILogs`,
+  triggerCIRerun: `${PARITY_SERVICE_FQN}.TriggerCIRerun`,
+  getHTMLPreview: `${PARITY_SERVICE_FQN}.GetHTMLPreview`,
+  renderHTMLPreview: `${PARITY_SERVICE_FQN}.RenderHTMLPreview`,
+  listHTMLPreviews: `${PARITY_SERVICE_FQN}.ListHTMLPreviews`,
+  listPendingSecrets: `${PARITY_SERVICE_FQN}.ListPendingSecrets`,
+  submitSecret: `${PARITY_SERVICE_FQN}.SubmitSecret`,
+  denySecret: `${PARITY_SERVICE_FQN}.DenySecret`,
+} as const;
+
+export const EVENT_PARITY_PR_CHANGED = 'parity:pr-changed';
+export const EVENT_PARITY_SCHEDULES_CHANGED = 'parity:schedules-changed';
+export const EVENT_PARITY_PREVIEW_CHANGED = 'parity:preview-changed';
+export const EVENT_PARITY_SECRET_REQUEST = 'parity:secret-request';
 
 export const EVENT_AGY_SWARM_CHANGED = 'swarm:changed';
 export const EVENT_VAULT_CHANGED = 'vault:changed';
@@ -613,6 +648,28 @@ export interface BackendClient {
   watchRepo(repoPath: string): Promise<void>;
   unwatchRepo(repoPath: string): Promise<void>;
   onApexChanged(handler: (event: ApexChangedEvent) => void): () => void;
+
+  // Phase 2 Worktree Audit/Reap & Hardware Leases + T3 Parity Service
+  auditWorktrees(repoPath: string, activePaths?: string[], activeBranches?: string[]): Promise<WorktreeAuditReportView>;
+  reapWorktrees(repoPath: string, apply: boolean, activePaths?: string[], activeBranches?: string[]): Promise<WorktreeReapResultView>;
+  getLeaseStatus(repoPath: string): Promise<LeaseStatusReportView>;
+  reapLeases(repoPath: string): Promise<{ reaped: number; removedTmp: number }>;
+  pauseLeasePool(repoPath: string, pool: string, reason?: string): Promise<void>;
+  resumeLeasePool(repoPath: string, pool: string): Promise<void>;
+  listPRs(threadId?: string): Promise<PRLinkView[]>;
+  watchPR(threadId: string, url: string, watch: boolean): Promise<PRLinkView>;
+  unlinkPR(threadId: string, url: string): Promise<void>;
+  getCILogs(ownerRepo: string, runId: string, maxBytes?: number): Promise<string>;
+  triggerCIRerun(ownerRepo: string, runId: string, failedOnly: boolean): Promise<void>;
+  getHTMLPreview(id: string): Promise<HTMLPreviewView>;
+  renderHTMLPreview(id: string): Promise<string>;
+  listHTMLPreviews(threadId?: string): Promise<HTMLPreviewView[]>;
+  listPendingSecrets(): Promise<SecretRequestView[]>;
+  submitSecret(id: string, value: string): Promise<void>;
+  denySecret(id: string, reason: string): Promise<void>;
+  onPRLinksChanged(handler: (payload: unknown) => void): () => void;
+  onHTMLPreviewChanged(handler: (payload: unknown) => void): () => void;
+  onSecretRequestChanged(handler: (payload: unknown) => void): () => void;
 
   // VaultService (Encrypted Credential Vault & Built-in MCP)
   listCredentials(kind?: string): Promise<VaultCredentialSummary[]>;
@@ -4532,6 +4589,117 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
           handler(parsed);
         }
       });
+    },
+
+    async auditWorktrees(
+      repoPath: string,
+      activePaths: string[] = [],
+      activeBranches: string[] = [],
+    ): Promise<WorktreeAuditReportView> {
+      const result = await adapter.callByName(APEX_METHODS.auditWorktrees, {
+        repoPath,
+        activePaths,
+        activeBranches,
+        noActiveThreadsConfirmed: activePaths.length === 0 && activeBranches.length === 0,
+      });
+      return result as WorktreeAuditReportView;
+    },
+
+    async reapWorktrees(
+      repoPath: string,
+      apply: boolean,
+      activePaths: string[] = [],
+      activeBranches: string[] = [],
+    ): Promise<WorktreeReapResultView> {
+      const result = await adapter.callByName(APEX_METHODS.reapWorktrees, {
+        repoPath,
+        apply,
+        activePaths,
+        activeBranches,
+        noActiveThreadsConfirmed: activePaths.length === 0 && activeBranches.length === 0,
+      });
+      return result as WorktreeReapResultView;
+    },
+
+    async getLeaseStatus(repoPath: string): Promise<LeaseStatusReportView> {
+      const result = await adapter.callByName(APEX_METHODS.getLeaseStatus, repoPath);
+      return result as LeaseStatusReportView;
+    },
+
+    async reapLeases(repoPath: string): Promise<{ reaped: number; removedTmp: number }> {
+      const result = await adapter.callByName(APEX_METHODS.reapLeases, repoPath);
+      return (result ?? { reaped: 0, removedTmp: 0 }) as { reaped: number; removedTmp: number };
+    },
+
+    async pauseLeasePool(repoPath: string, pool: string, reason = 'paused in ApexCode'): Promise<void> {
+      await adapter.callByName(APEX_METHODS.pauseLeasePool, repoPath, pool, reason);
+    },
+
+    async resumeLeasePool(repoPath: string, pool: string): Promise<void> {
+      await adapter.callByName(APEX_METHODS.resumeLeasePool, repoPath, pool);
+    },
+
+    async listPRs(threadId = ''): Promise<PRLinkView[]> {
+      const result = await adapter.callByName(PARITY_METHODS.listPRs, threadId);
+      return Array.isArray(result) ? (result as PRLinkView[]) : [];
+    },
+
+    async watchPR(threadId: string, url: string, watch: boolean): Promise<PRLinkView> {
+      const result = await adapter.callByName(PARITY_METHODS.watchPR, threadId, url, watch);
+      return result as PRLinkView;
+    },
+
+    async unlinkPR(threadId: string, url: string): Promise<void> {
+      await adapter.callByName(PARITY_METHODS.unlinkPR, threadId, url);
+    },
+
+    async getCILogs(ownerRepo: string, runId: string, maxBytes = 65536): Promise<string> {
+      const result = await adapter.callByName(PARITY_METHODS.getCILogs, ownerRepo, runId, maxBytes);
+      return typeof result === 'string' ? result : '';
+    },
+
+    async triggerCIRerun(ownerRepo: string, runId: string, failedOnly: boolean): Promise<void> {
+      await adapter.callByName(PARITY_METHODS.triggerCIRerun, ownerRepo, runId, failedOnly);
+    },
+
+    async getHTMLPreview(id: string): Promise<HTMLPreviewView> {
+      const result = await adapter.callByName(PARITY_METHODS.getHTMLPreview, id);
+      return result as HTMLPreviewView;
+    },
+
+    async renderHTMLPreview(id: string): Promise<string> {
+      const result = await adapter.callByName(PARITY_METHODS.renderHTMLPreview, id);
+      return typeof result === 'string' ? result : '';
+    },
+
+    async listHTMLPreviews(threadId = ''): Promise<HTMLPreviewView[]> {
+      const result = await adapter.callByName(PARITY_METHODS.listHTMLPreviews, threadId);
+      return Array.isArray(result) ? (result as HTMLPreviewView[]) : [];
+    },
+
+    async listPendingSecrets(): Promise<SecretRequestView[]> {
+      const result = await adapter.callByName(PARITY_METHODS.listPendingSecrets);
+      return Array.isArray(result) ? (result as SecretRequestView[]) : [];
+    },
+
+    async submitSecret(id: string, value: string): Promise<void> {
+      await adapter.callByName(PARITY_METHODS.submitSecret, id, value);
+    },
+
+    async denySecret(id: string, reason: string): Promise<void> {
+      await adapter.callByName(PARITY_METHODS.denySecret, id, reason);
+    },
+
+    onPRLinksChanged(handler: (payload: unknown) => void): () => void {
+      return adapter.onEvent(EVENT_PARITY_PR_CHANGED, (event) => handler(event.data));
+    },
+
+    onHTMLPreviewChanged(handler: (payload: unknown) => void): () => void {
+      return adapter.onEvent(EVENT_PARITY_PREVIEW_CHANGED, (event) => handler(event.data));
+    },
+
+    onSecretRequestChanged(handler: (payload: unknown) => void): () => void {
+      return adapter.onEvent(EVENT_PARITY_SECRET_REQUEST, (event) => handler(event.data));
     },
 
     async listHarnesses(): Promise<ManagedHarnessStatus[]> {

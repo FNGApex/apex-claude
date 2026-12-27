@@ -486,6 +486,20 @@ func (s *ParityService) CIRerun(ctx context.Context, ownerRepo, runID string, fa
 	return s.currentFetcher().CIRerun(ctx, ownerRepo, runID, failedOnly)
 }
 
+// GetCILogs is the JSON-RPC wrapper around CILogs (30s timeout) exposed to the Svelte frontend.
+func (s *ParityService) GetCILogs(ownerRepo, runID string, maxBytes int) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.CILogs(ctx, ownerRepo, runID, maxBytes)
+}
+
+// TriggerCIRerun is the JSON-RPC wrapper around CIRerun (30s timeout) exposed to the Svelte frontend.
+func (s *ParityService) TriggerCIRerun(ownerRepo, runID string, failedOnly bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.CIRerun(ctx, ownerRepo, runID, failedOnly)
+}
+
 // --- Scheduled Tasks ---
 
 func (s *ParityService) schedulerOrErr() (*scheduler.Manager, error) {

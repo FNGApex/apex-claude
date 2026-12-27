@@ -6,6 +6,8 @@ export type PaneTabKind =
   | 'thread'
   | 'ledger'
   | 'board'
+  | 'leases'
+  | 'html-preview'
   | 'worker-diff'
   | 'files'
   | 'swarm'
@@ -31,6 +33,21 @@ export interface BoardPaneTab {
   kind: 'board';
   id: string;
   repoPath: string;
+  label?: string;
+}
+
+export interface LeasesPaneTab {
+  kind: 'leases';
+  id: string;
+  repoPath: string;
+  label?: string;
+}
+
+export interface HtmlPreviewPaneTab {
+  kind: 'html-preview';
+  id: string;
+  previewId: string;
+  title?: string;
   label?: string;
 }
 
@@ -78,6 +95,8 @@ export type PaneTab =
   | ThreadPaneTab
   | LedgerPaneTab
   | BoardPaneTab
+  | LeasesPaneTab
+  | HtmlPreviewPaneTab
   | WorkerDiffPaneTab
   | FilesPaneTab
   | SwarmPaneTab
@@ -175,6 +194,39 @@ export function boardTab(repoPath: string, label?: string): BoardPaneTab {
   };
   if (label) {
     tab.label = label;
+  }
+  return tab;
+}
+
+export function leasesTabId(repoPath: string): string {
+  return `leases:${encodeURIComponent(repoPath)}`;
+}
+
+export function leasesTab(repoPath: string, label?: string): LeasesPaneTab {
+  const tab: LeasesPaneTab = {
+    kind: 'leases',
+    id: leasesTabId(repoPath),
+    repoPath,
+  };
+  if (label) {
+    tab.label = label;
+  }
+  return tab;
+}
+
+export function htmlPreviewTabId(previewId: string): string {
+  return `html-preview:${encodeURIComponent(previewId)}`;
+}
+
+export function htmlPreviewTab(previewId: string, title?: string): HtmlPreviewPaneTab {
+  const tab: HtmlPreviewPaneTab = {
+    kind: 'html-preview',
+    id: htmlPreviewTabId(previewId),
+    previewId,
+  };
+  if (title) {
+    tab.title = title;
+    tab.label = title;
   }
   return tab;
 }
@@ -1201,6 +1253,21 @@ function sanitizeTabsById(raw: unknown): Record<string, PaneTab> {
         }
         out[key] = tab;
       }
+    } else if (value.kind === 'leases') {
+      if (typeof value.repoPath === 'string' && value.repoPath.trim().length > 0) {
+        const tab: LeasesPaneTab = {
+          kind: 'leases',
+          id: key,
+          repoPath: value.repoPath,
+        };
+        if (typeof value.label === 'string' && value.label.length > 0) {
+          tab.label = value.label;
+        }
+        out[key] = tab;
+      }
+    } else if (value.kind === 'html-preview') {
+      // Ephemeral in-memory previews are dropped across app restarts.
+      continue;
     } else if (value.kind === 'worker-diff') {
       if (
         typeof value.repoPath === 'string' &&
@@ -1319,7 +1386,7 @@ function isValidPersistedTab(
     if (meta.kind === 'subagent') {
       return ctx.validThreadIds.has(meta.parentThreadId);
     }
-    if (meta.kind === 'ledger' || meta.kind === 'board' || meta.kind === 'worker-diff') {
+    if (meta.kind === 'ledger' || meta.kind === 'board' || meta.kind === 'leases' || meta.kind === 'worker-diff') {
       if (ctx.validWorkspaceRoots && ctx.validWorkspaceRoots.size > 0) {
         return isRepoPathInWorkspaceRoots(meta.repoPath, ctx.validWorkspaceRoots);
       }

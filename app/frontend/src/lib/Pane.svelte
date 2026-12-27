@@ -23,6 +23,8 @@
   } from './layout';
   import LedgerPane from './LedgerPane.svelte';
   import BoardPane from './BoardPane.svelte';
+  import LeasesTabPane from './LeasesTabPane.svelte';
+  import HtmlPreviewTabPane from './HtmlPreviewTabPane.svelte';
   import SubagentPane from './SubagentPane.svelte';
   import { extractNativeSubagents } from './subagents';
   import SwarmPane from './SwarmPane.svelte';
@@ -595,6 +597,60 @@
                 }}
               >×</button>
             </div>
+          {:else if tab.kind === 'leases'}
+            {@const title = tab.label ?? 'Leases & Reaper'}
+            <div
+              class="tab tab-inspector"
+              class:selected={isSelected}
+              data-slot="pane-tab"
+              data-state={isSelected ? 'active' : 'inactive'}
+              role="tab"
+              aria-selected={isSelected}
+              tabindex={isSelected ? 0 : -1}
+              onclick={() => onActivateTab(pane.id, tabId)}
+              oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
+              onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
+            >
+              <span class="tab-badge badge-ledger">Leases</span>
+              <span class="tab-title" {title}>{title}</span>
+              <button
+                type="button"
+                class="tab-close"
+                title="Close subtab"
+                aria-label={`Close ${title}`}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(pane.id, tabId);
+                }}
+              >×</button>
+            </div>
+          {:else if tab.kind === 'html-preview'}
+            {@const title = tab.label ?? tab.title ?? 'HTML Preview'}
+            <div
+              class="tab tab-inspector"
+              class:selected={isSelected}
+              data-slot="pane-tab"
+              data-state={isSelected ? 'active' : 'inactive'}
+              role="tab"
+              aria-selected={isSelected}
+              tabindex={isSelected ? 0 : -1}
+              onclick={() => onActivateTab(pane.id, tabId)}
+              oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
+              onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
+            >
+              <span class="tab-badge badge-ledger">HTML</span>
+              <span class="tab-title" {title}>{title}</span>
+              <button
+                type="button"
+                class="tab-close"
+                title="Close subtab"
+                aria-label={`Close ${title}`}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(pane.id, tabId);
+                }}
+              >×</button>
+            </div>
           {:else if tab.kind === 'ledger'}
             {@const title = tab.label ?? `#${formatLedgerId(tab.itemId)} (${tab.agent})`}
             <div
@@ -965,6 +1021,19 @@
         {apexRevision}
         {lastApexEvent}
         {onOpenLedgerItem}
+        onLabelChange={(label) => onUpdateTabLabel(activeTab.id, label)}
+      />
+    {:else if activeTab?.kind === 'leases'}
+      <LeasesTabPane
+        {client}
+        repoPath={activeTab.repoPath}
+      />
+    {:else if activeTab?.kind === 'html-preview'}
+      <HtmlPreviewTabPane
+        {client}
+        previewId={activeTab.previewId}
+        title={activeTab.title}
+        onClose={() => onCloseTab(pane.id, activeTab.id)}
         onLabelChange={(label) => onUpdateTabLabel(activeTab.id, label)}
       />
     {:else if activeTab?.kind === 'ledger'}

@@ -15,6 +15,9 @@
     installGlobalTuiNavigation,
   } from './tuiNav';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
+  import SecretPromptModal from './SecretPromptModal.svelte';
+  import PRStatusBadge from './PRStatusBadge.svelte';
+  import type { PRLinkView, SecretRequestView } from './parity';
   import {
     applyRuntimeMetadataToInfo,
     formatSandboxBadge,
@@ -62,6 +65,8 @@
     getActiveThreadId,
     getVisibleThreadIds,
     boardTab,
+    htmlPreviewTab,
+    leasesTab,
     ledgerTab,
     listLeaves,
     openFileInRightPane,
@@ -715,6 +720,12 @@
     if (meta.kind === 'board') {
       return meta.label ?? 'Board';
     }
+    if (meta.kind === 'leases') {
+      return meta.label ?? 'Leases & Reaper';
+    }
+    if (meta.kind === 'html-preview') {
+      return meta.label ?? meta.title ?? 'HTML Preview';
+    }
     if (meta.kind === 'files') {
       return meta.label ?? 'Files';
     }
@@ -1184,6 +1195,29 @@
     const offVaultRequests = client.onVaultRequestsChanged((reqs) => {
       pendingVaultRequests = reqs;
     });
+    const offSecretRequests = client.onSecretRequestChanged(() => {
+      void client.listPendingSecrets().then((reqs) => {
+        pendingSecretRequests = reqs;
+      }).catch(() => {});
+    });
+    const offPRLinks = client.onPRLinksChanged(() => {
+      void client.listPRs('').then((links) => {
+        allPRLinks = links;
+      }).catch(() => {});
+    });
+    const offHTMLPreview = client.onHTMLPreviewChanged((payload) => {
+      const rec = payload as { action?: string; preview?: { id?: string; title?: string } } | null;
+      if (rec?.action === 'created' && rec.preview?.id) {
+        const tab = htmlPreviewTab(rec.preview.id, rec.preview.title);
+        updateLayout((l) => focusOrOpenTab(l, tab));
+      }
+    });
+    void client.listPendingSecrets().then((reqs) => {
+      pendingSecretRequests = reqs;
+    }).catch(() => {});
+    void client.listPRs('').then((links) => {
+      allPRLinks = links;
+    }).catch(() => {});
 
     const onWindowFocus = (): void => {
       focusRefreshTick += 1;
@@ -1220,6 +1254,9 @@
       offBrowserHuman();
       offVoiceStatus();
       offVaultRequests();
+      offSecretRequests();
+      offPRLinks();
+      offHTMLPreview();
       window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('beforeunload', onPageHide);
       window.removeEventListener('pagehide', onPageHide);
@@ -1566,6 +1603,18 @@
     }
   }
 
+  function handleOpenLeases(repoRoot: string): void {
+    const tab = leasesTab(repoRoot || 'global', 'Leases & Reaper');
+    updateLayout((l) => focusOrOpenTab(l, tab));
+  }
+
+  let pendingSecretRequests = $state<SecretRequestView[]>([]);
+  let allPRLinks = $state<PRLinkView[]>([]);
+  const activeSecretRequest = $derived(pendingSecretRequests[0] ?? null);
+  const activeThreadPRLinks = $derived(
+    activeThreadId ? allPRLinks.filter((l) => l.threadId === activeThreadId) : [],
+  );
+
   function handleOpenLedger(
     repoRoot: string,
     agent: string,
@@ -1897,6 +1946,11 @@
       case 'open-board': {
         const root = activeWorkspace?.repos[0]?.path ?? activeWorkspace?.roots[0] ?? '';
         handleOpenBoard(root, 'active');
+        return;
+      }
+      case 'open-leases': {
+        const root = activeWorkspace?.repos[0]?.path ?? activeWorkspace?.roots[0] ?? '';
+        handleOpenLeases(root);
         return;
       }
       case 'open-browser':
@@ -2543,6 +2597,17 @@
           onUpdateTabLabel={handleUpdateTabLabel}
         />
       </div>
+      {#if activeThreadPRLinks.length > 0 && activeThreadId}
+        <PRStatusBadge
+          links={activeThreadPRLinks}
+          onToggleWatch={(url, watched) =>
+            void client.watchPR(activeThreadId!, url, watched).catch(() => {})}
+          onViewCILogs={(ownerRepo, runId) => client.getCILogs(ownerRepo, runId)}
+          onRerunCI={(ownerRepo, runId, failedOnly) =>
+            client.triggerCIRerun(ownerRepo, runId, failedOnly)}
+          onUnlink={(url) => void client.unlinkPR(activeThreadId!, url).catch(() => {})}
+        />
+      {/if}
       {#if activeFallbackVaultRequest}
         <VaultRequestPrompt
           request={activeFallbackVaultRequest}
@@ -2551,6 +2616,19 @@
           error={vaultReqError}
           onApprove={handleApproveFallbackVaultRequest}
           onDeny={handleDenyFallbackVaultRequest}
+        />
+      {/if}
+      {#if activeSecretRequest}
+        <SecretPromptModal
+          request={activeSecretRequest}
+          onSubmit={async (id, value) => {
+            await client.submitSecret(id, value);
+            pendingSecretRequests = await client.listPendingSecrets();
+          }}
+          onDeny={async (id, reason) => {
+            await client.denySecret(id, reason);
+            pendingSecretRequests = await client.listPendingSecrets();
+          }}
         />
       {/if}
     </main>
@@ -2670,6 +2748,14 @@
         <span class="status-harness">Board</span>
         <span class="status-sep" aria-hidden="true">·</span>
         <span class="status-path truncate" title={activeTab.repoPath}>{activeTab.repoPath}</span>
+      {:else if activeTab?.kind === 'leases'}
+        <span class="status-harness">Leases &amp; Reaper</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="status-path truncate" title={activeTab.repoPath}>{activeTab.repoPath}</span>
+      {:else if activeTab?.kind === 'html-preview'}
+        <span class="status-harness">HTML Preview</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="truncate">{activeTab.label ?? activeTab.title ?? activeTab.previewId}</span>
       {:else if activeTab?.kind === 'ledger'}
         <span class="status-harness">Ledger</span>
         <span class="status-sep" aria-hidden="true">·</span>

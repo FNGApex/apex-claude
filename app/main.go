@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"io/fs"
 	"log"
@@ -158,6 +159,12 @@ func main() {
 	sessions.SetHarnessManager(harnesses)
 	sessions.SetMCPStore(mcpStore)
 	sessions.SetApexMCP(true, "")
+	parityService := shell.NewParityService(stateDir, host, workspaces)
+	if err := parityService.Start(context.Background()); err != nil {
+		log.Printf("apexcode: parity service start: %v", err)
+	}
+	defer parityService.Shutdown()
+	sessions.SetParityService(parityService)
 	sessions.SetVaultManager(vaultManager)
 	sessions.SetBrowserManager(browserManager)
 	sessions.SetEnvManager(envMgr)
@@ -209,6 +216,7 @@ func main() {
 		{"apex/app/internal/shell.HarnessService", harnessService},
 		{"apex/app/internal/shell.EnvService", envService},
 		{"apex/app/internal/shell.VoiceService", voiceService},
+		{"apex/app/internal/shell.ParityService", parityService},
 	}
 	for _, entry := range services {
 		if err := rpcSrv.RegisterService(entry.fqn, entry.svc); err != nil {
