@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"apex/internal/globalstore"
 	"apex/internal/layout"
 	"apex/internal/repo"
 )
@@ -18,6 +19,8 @@ type WorkspaceInfo struct {
 	Live           string `json:"live"`
 	Git            string `json:"git"`
 	Tiers          string `json:"tiers"`
+	GlobalStore    string `json:"global_store,omitempty"`
+	GlobalNotes    string `json:"global_notes,omitempty"`
 	Config         string `json:"config,omitempty"`
 	Offloaded      bool   `json:"offloaded,omitempty"`
 	Environment    string `json:"environment,omitempty"`
@@ -44,6 +47,12 @@ func Workspace(dir string) (WorkspaceInfo, error) {
 		Tiers:     lay.Shared(root, "tiers.md"),
 		Config:    cfgPath,
 		Offloaded: lay.Offloaded,
+	}
+	if gDir, err := globalstore.Dir(); err == nil && gDir != "" {
+		info.GlobalStore = gDir
+		if gNotes, err := globalstore.NotesPath(""); err == nil && gNotes != "" {
+			info.GlobalNotes = gNotes
+		}
 	}
 	if cfg != nil {
 		info.Environment = cfg.Environment.Target
