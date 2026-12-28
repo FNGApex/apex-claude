@@ -1025,3 +1025,232 @@ func TestMatchSwarmConfigOptionValue(t *testing.T) {
 		t.Fatalf("expected base fallback MODEL_HELIUM_LOW, got %q", got)
 	}
 }
+
+func TestLazyMembersDefaultMentionsOnly(t *testing.T) {
+	repoDir := initTestGitRepo(t)
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":     "Lazy MentionsOnly Test",
+		"repoPaths": []string{repoDir},
+	}, &snap); err != nil {
+		t.Fatalf("swarm.create: %v", err)
+	}
+
+	var resolverName string
+	foundOrch, foundWD := false, false
+	for _, m := range snap.Members {
+		switch m.Role {
+		case swarm.RoleSwarmOrchestrator:
+			foundOrch = true
+			if !m.MentionsOnly {
+				t.Fatalf("seeded %s must default to MentionsOnly=true, got %+v", m.Name, m)
+			}
+		case swarm.RoleHardwareWatchdog:
+			foundWD = true
+			if !m.MentionsOnly {
+				t.Fatalf("seeded %s must default to MentionsOnly=true, got %+v", m.Name, m)
+			}
+		case swarm.RoleMergeResolver:
+			resolverName = m.Name
+			if !m.MentionsOnly {
+				t.Fatalf("seeded %s must default to MentionsOnly=true, got %+v", m.Name, m)
+			}
+		}
+	}
+	if !foundOrch || !foundWD || resolverName == "" {
+		t.Fatalf("expected swarm-orch, hw-watchdog, and merge-* members; got %+v", snap.Members)
+	}
+
+	// Verify RegisterLazyMember directly creates new lazy member with MentionsOnly=true
+	// and returns existing non-killed members untouched.
+	extra, created, err := d.Runner().RegisterLazyMember(snap.SwarmID, "merge-extra", swarm.RoleMergeResolver, repoDir, "")
+	if err != nil {
+		t.Fatalf("RegisterLazyMember(merge-extra): %v", err)
+	}
+	if !created || !extra.MentionsOnly {
+		t.Fatalf("expected newly seeded merge-extra with created=true and MentionsOnly=true, got created=%v member=%+v", created, extra)
+	}
+	if _, err := d.Store().SetMemberWait(snap.SwarmID, "merge-extra", 2, false); err != nil {
+		t.Fatalf("SetMemberWait(merge-extra): %v", err)
+	}
+	existing, created, err := d.Runner().RegisterLazyMember(snap.SwarmID, "merge-extra", swarm.RoleMergeResolver, repoDir, "")
+	if err != nil {
+		t.Fatalf("RegisterLazyMember existing: %v", err)
+	}
+	if created || existing.MentionsOnly || existing.WaitSince != 2 {
+		t.Fatalf("expected existing merge-extra returned as-is (created=false, MentionsOnly=false, WaitSince=2), got created=%v member=%+v", created, existing)
+	}
+
+	// A non-mentioned board post must NOT wake idle hw-watchdog or merge-*.
+	var postRes swarm.PostResult
+	if err := client.Call(context.Background(), "swarm.post", map[string]any{
+		"swarmId": snap.SwarmID,
+		"agent":   "hitl",
+		"text":    "general progress update without mentions",
+	}, &postRes); err != nil {
+		t.Fatalf("swarm.post non-mentioned: %v", err)
+	}
+	for _, idleName := range []string{"swarm-orch", "hw-watchdog", resolverName} {
+		if slices.Contains(postRes.WakeTargets, idleName) {
+			t.Fatalf("non-mentioned post must not wake %s, got wakeTargets=%v", idleName, postRes.WakeTargets)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	for _, idleName := range []string{"swarm-orch", "hw-watchdog", resolverName} {
+		if slices.Contains(ff.startedNames(), idleName) {
+			t.Fatalf("non-mentioned post must not start idle %s, started=%v", idleName, ff.startedNames())
+		}
+	}
+
+	// An explicit @hw-watchdog mention MUST still wake hw-watchdog.
+	var mentionRes swarm.PostResult
+	if err := client.Call(context.Background(), "swarm.post", map[string]any{
+		"swarmId": snap.SwarmID,
+		"agent":   "hitl",
+		"text":    "@hw-watchdog please check status",
+	}, &mentionRes); err != nil {
+		t.Fatalf("swarm.post mentioned: %v", err)
+	}
+	if !slices.Contains(mentionRes.WakeTargets, "hw-watchdog") {
+		t.Fatalf("expected @hw-watchdog in wakeTargets, got %v", mentionRes.WakeTargets)
+	}
+	waitFor(t, 2*time.Second, "hw-watchdog woken by explicit mention", func() bool {
+		fs := ff.get("hw-watchdog")
+		return fs != nil && len(fs.receivedPrompts()) > 0
+	})
+}
+
+func TestSwarmWaitMidTurnPreservesWorkingState(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseMu sync.Mutex
+
+	ff := newFakeFactory()
+	ff.onPrompt = func(spec MemberSpec, _ string, _ SessionCallbacks) (string, error) {
+		if spec.Name == "w-busy" {
+			entered <- struct{}{}
+			releaseMu.Lock()
+			ch := release
+			releaseMu.Unlock()
+			<-ch
+		}
+		return "end_turn", nil
+	}
+	d, client, _ := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title": "Mid-Turn Wait Test",
+	}, &snap); err != nil {
+		t.Fatalf("swarm.create: %v", err)
+	}
+
+	if d.Runner().IsMemberBusy(snap.SwarmID, "no-such-member") {
+		t.Fatal("expected IsMemberBusy=false for unknown member")
+	}
+
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-busy",
+		"role":    swarm.RoleSwarmWorker,
+		"brief":   "hold turn open",
+	}, nil); err != nil {
+		t.Fatalf("swarm.member.add: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for w-busy to enter prompt")
+	}
+	waitFor(t, 2*time.Second, "w-busy marked busy and working", func() bool {
+		if !d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") {
+			return false
+		}
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return m != nil && m.State == swarm.MemberStateWorking
+	})
+
+	tok, ok := d.Runner().MemberToken(snap.SwarmID, "w-busy")
+	if !ok {
+		t.Fatal("missing w-busy token")
+	}
+
+	// Mid-turn swarm_wait (mentionsOnly omitted -> default true) must record WaitSince/MentionsOnly/LastReadSeq
+	// while keeping State == working.
+	res := mcpCallTool(t, d.MCPURL(), tok, "swarm_wait", map[string]any{
+		"since": 5,
+	})
+	if res.IsError {
+		t.Fatalf("mid-turn swarm_wait failed: %+v", res)
+	}
+	var midResp swarm.Member
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &midResp); err != nil {
+		t.Fatalf("decode swarm_wait response: %v", err)
+	}
+	if midResp.State != swarm.MemberStateWorking || midResp.WaitSince != 5 || !midResp.MentionsOnly || midResp.LastReadSeq != 5 {
+		t.Fatalf("unexpected mid-turn swarm_wait member: %+v", midResp)
+	}
+	storedMid := d.lookupMember(snap.SwarmID, "w-busy")
+	if storedMid == nil || storedMid.State != swarm.MemberStateWorking || storedMid.WaitSince != 5 || !storedMid.MentionsOnly || storedMid.LastReadSeq != 5 {
+		t.Fatalf("unexpected stored mid-turn member: %+v", storedMid)
+	}
+
+	// Release the first turn -> runDeliveryLoop transitions working -> waiting while keeping WaitSince/MentionsOnly intact.
+	close(release)
+	waitFor(t, 2*time.Second, "w-busy transitions to waiting after turn end", func() bool {
+		if d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") {
+			return false
+		}
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return m != nil && m.State == swarm.MemberStateWaiting
+	})
+	afterTurn1 := d.lookupMember(snap.SwarmID, "w-busy")
+	if afterTurn1 == nil || afterTurn1.State != swarm.MemberStateWaiting || afterTurn1.WaitSince != 5 || !afterTurn1.MentionsOnly || afterTurn1.LastReadSeq != 5 {
+		t.Fatalf("expected WaitSince=5, MentionsOnly=true, LastReadSeq=5 preserved after turn completion, got %+v", afterTurn1)
+	}
+
+	// Second turn: verify negative since clamping and explicit mentionsOnly=false while busy.
+	releaseMu.Lock()
+	release = make(chan struct{})
+	release2 := release
+	releaseMu.Unlock()
+
+	if err := d.Runner().WakeMember(snap.SwarmID, "w-busy", "second turn"); err != nil {
+		t.Fatalf("WakeMember: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for w-busy second turn")
+	}
+	waitFor(t, 2*time.Second, "w-busy working on second turn", func() bool {
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") && m != nil && m.State == swarm.MemberStateWorking
+	})
+
+	res2 := mcpCallTool(t, d.MCPURL(), tok, "swarm_wait", map[string]any{
+		"since":        -3,
+		"mentionsOnly": false,
+	})
+	if res2.IsError {
+		t.Fatalf("second mid-turn swarm_wait failed: %+v", res2)
+	}
+	storedMid2 := d.lookupMember(snap.SwarmID, "w-busy")
+	if storedMid2 == nil || storedMid2.State != swarm.MemberStateWorking || storedMid2.WaitSince != 0 || storedMid2.MentionsOnly || storedMid2.LastReadSeq != 5 {
+		t.Fatalf("unexpected second stored mid-turn member: %+v", storedMid2)
+	}
+
+	close(release2)
+	waitFor(t, 2*time.Second, "w-busy waiting after second turn", func() bool {
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return !d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") && m != nil && m.State == swarm.MemberStateWaiting
+	})
+	afterTurn2 := d.lookupMember(snap.SwarmID, "w-busy")
+	if afterTurn2 == nil || afterTurn2.State != swarm.MemberStateWaiting || afterTurn2.WaitSince != 0 || afterTurn2.MentionsOnly || afterTurn2.LastReadSeq != 5 {
+		t.Fatalf("expected WaitSince=0, MentionsOnly=false, LastReadSeq=5 preserved after second turn, got %+v", afterTurn2)
+	}
+}

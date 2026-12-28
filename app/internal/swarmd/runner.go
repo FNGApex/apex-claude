@@ -538,6 +538,20 @@ func (r *Runner) GetMemberLog(swarmID, name string, limit int) []MemberLogEntry 
 	return mr.getLogs(limit)
 }
 
+// IsMemberBusy reports whether (swarmID, name) is currently executing a prompt turn.
+func (r *Runner) IsMemberBusy(swarmID, name string) bool {
+	r.mu.RLock()
+	mr, ok := r.members[memberKey(swarmID, name)]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	mr.mu.Lock()
+	busy := mr.busy
+	mr.mu.Unlock()
+	return busy
+}
+
 // resolveRouting chooses concrete harness/account/model/effort using quota.Store.SelectForTier
 // whenever tier is specified or harness+model are empty.
 func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, model, effort string) (quota.TierCandidate, error) {
@@ -631,6 +645,7 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 		WorktreePath: wtPath,
 		Branch:       branch,
 		State:        state,
+		MentionsOnly: opts.Lazy,
 		Task:         strings.TrimSpace(opts.Brief),
 	}
 

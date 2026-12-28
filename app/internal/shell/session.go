@@ -652,10 +652,31 @@ func (m *SessionManager) swarmService() *SwarmService {
 	return s
 }
 
-func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITLMessage) {
+func formatSwarmHITLPrompt(msg swarm.HITLMessage) string {
+	var b strings.Builder
+	b.WriteString("[Swarm HITL Message]\n")
+	fmt.Fprintf(&b, "Swarm: %s\n", msg.SwarmID)
+	fmt.Fprintf(&b, "Kind: %s\n", msg.Kind)
+	fmt.Fprintf(&b, "From: %s\n", msg.From)
+	if fid := strings.TrimSpace(msg.FeatureID); fid != "" {
+		fmt.Fprintf(&b, "Feature: %s\n", fid)
+	}
+	if msg.Seq > 0 {
+		fmt.Fprintf(&b, "Seq: %d\n", msg.Seq)
+	}
+	if summary := strings.TrimSpace(msg.Summary); summary != "" {
+		fmt.Fprintf(&b, "Summary: %s\n", summary)
+	}
+	if body := strings.TrimSpace(msg.Body); body != "" {
+		fmt.Fprintf(&b, "\n%s", body)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITLMessage) bool {
 	t, err := m.get(rootThreadID)
 	if err != nil {
-		return
+		return false
 	}
 	label := msg.Summary
 	if label == "" {
@@ -669,21 +690,86 @@ func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITL
 	if summary == "" {
 		summary = label
 	}
+	ev := SessionEvent{
+		Kind:           EvSystem,
+		Message:        text,
+		SwarmID:        msg.SwarmID,
+		SwarmFrom:      msg.From,
+		SwarmKind:      msg.Kind,
+		SwarmFeatureID: msg.FeatureID,
+		SwarmSummary:   summary,
+		SwarmBody:      msg.Body,
+	}
+	qt := queuedTurn{prompt: formatSwarmHITLPrompt(msg), autoReport: false}
+
+	_, _, dErr := t.deliverIncoming(ev, qt)
+	if dErr == nil {
+		return true
+	}
+	if errors.Is(dErr, ErrThreadClosed) {
+		return false
+	}
+	if errors.Is(dErr, ErrNoSession) {
+		t.mu.Lock()
+		resumable := !t.closed && !t.archived && t.harness != "" && t.lastSessionID != "" && t.cwd != ""
+		wsID := t.workspaceID
+		t.mu.Unlock()
+
+		if resumable {
+			canResume := false
+			m.regMu.RLock()
+			if !m.closed && (wsID == "" || !m.relocating[wsID]) {
+				m.starts.Add(1)
+				canResume = true
+			}
+			m.regMu.RUnlock()
+
+			if canResume {
+				p, rErr := t.beginResume()
+				if rErr == nil {
+					_, _, qErr := t.deliverIncoming(ev, qt)
+					recorded := qErr == nil
+					if qErr != nil && !errors.Is(qErr, ErrThreadClosed) {
+						t.update(func() []SessionEvent {
+							if t.closed {
+								return nil
+							}
+							recorded = true
+							return []SessionEvent{ev}
+						})
+					}
+					go func() {
+						defer m.starts.Done()
+						_, _ = t.finish(p)
+					}()
+					return recorded
+				}
+				m.starts.Done()
+				if errors.Is(rErr, ErrThreadClosed) {
+					return false
+				}
+				if errors.Is(rErr, ErrSessionActive) {
+					_, _, retryErr := t.deliverIncoming(ev, qt)
+					if retryErr == nil {
+						return true
+					}
+					if errors.Is(retryErr, ErrThreadClosed) {
+						return false
+					}
+				}
+			}
+		}
+	}
+
+	recorded := false
 	t.update(func() []SessionEvent {
 		if t.closed {
 			return nil
 		}
-		return []SessionEvent{{
-			Kind:           EvSystem,
-			Message:        text,
-			SwarmID:        msg.SwarmID,
-			SwarmFrom:      msg.From,
-			SwarmKind:      msg.Kind,
-			SwarmFeatureID: msg.FeatureID,
-			SwarmSummary:   summary,
-			SwarmBody:      msg.Body,
-		}}
+		recorded = true
+		return []SessionEvent{ev}
 	})
+	return recorded
 }
 
 func (m *SessionManager) envManager() *envexec.Manager {

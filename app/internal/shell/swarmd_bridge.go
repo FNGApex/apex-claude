@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -64,8 +65,9 @@ type SwarmService struct {
 	stateDir string
 	emitter  Emitter
 	sessions *SessionManager
-	client   *swarm.Client
-	roots    map[string]string // swarmID -> rootThreadID cache
+	client        *swarm.Client
+	roots         map[string]string           // swarmID -> rootThreadID cache
+	deliveredHITL map[string]map[int]struct{} // swarmID -> delivered HITL seqs
 
 	findBin  func() string
 	ensureFn func(ctx context.Context, stateDir, binaryPath string) (*swarm.Client, swarm.DaemonInfo, error)
@@ -75,6 +77,7 @@ type SwarmService struct {
 	sseCancel context.CancelFunc
 	sseWake   chan struct{}
 	sseDone   chan struct{}
+	bgWG      sync.WaitGroup
 }
 
 // NewSwarmService initializes a SwarmService rooted at stateDir and starts a background
@@ -82,15 +85,16 @@ type SwarmService struct {
 func NewSwarmService(stateDir string, emitter Emitter) *SwarmService {
 	ctx, cancel := context.WithCancel(context.Background())
 	svc := &SwarmService{
-		stateDir:  filepath.Clean(stateDir),
-		emitter:   emitter,
-		roots:     make(map[string]string),
-		findBin:   findDaemonBinary,
-		ensureFn:  swarm.EnsureDaemon,
-		sseCtx:    ctx,
-		sseCancel: cancel,
-		sseWake:   make(chan struct{}, 1),
-		sseDone:   make(chan struct{}),
+		stateDir:      filepath.Clean(stateDir),
+		emitter:       emitter,
+		roots:         make(map[string]string),
+		deliveredHITL: make(map[string]map[int]struct{}),
+		findBin:       findDaemonBinary,
+		ensureFn:      swarm.EnsureDaemon,
+		sseCtx:        ctx,
+		sseCancel:     cancel,
+		sseWake:       make(chan struct{}, 1),
+		sseDone:       make(chan struct{}),
 	}
 	go svc.runSSELoop()
 	return svc
@@ -125,6 +129,7 @@ func (s *SwarmService) ServiceShutdown() error {
 		if s.sseDone != nil {
 			<-s.sseDone
 		}
+		s.bgWG.Wait()
 	})
 	return nil
 }
@@ -151,6 +156,11 @@ func (s *SwarmService) runSSELoop() {
 		}
 
 		started := time.Now()
+		s.bgWG.Add(1)
+		go func(c *swarm.Client) {
+			defer s.bgWG.Done()
+			s.flushUnackedHITL(c)
+		}(client)
 		_ = client.StreamEvents(s.sseCtx, s.handleDaemonEvent)
 		if s.sseCtx.Err() != nil {
 			return
@@ -205,19 +215,61 @@ func (s *SwarmService) handleDaemonEvent(ev swarm.DaemonEvent) {
 		if err := json.Unmarshal(ev.Data, &msg); err != nil {
 			return
 		}
-		s.forwardHITLToThread(msg)
-		if s.emitter != nil {
-			s.emitter.Emit(EventSwarmHITL, msg)
-		}
+		s.deliverHITL(msg)
 	}
 }
 
-func (s *SwarmService) forwardHITLToThread(msg swarm.HITLMessage) {
+func (s *SwarmService) claimHITL(swarmID string, seq int) bool {
+	if swarmID == "" || seq <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deliveredHITL == nil {
+		s.deliveredHITL = make(map[string]map[int]struct{})
+	}
+	seen := s.deliveredHITL[swarmID]
+	if seen == nil {
+		seen = make(map[int]struct{})
+		s.deliveredHITL[swarmID] = seen
+	}
+	if _, exists := seen[seq]; exists {
+		return false
+	}
+	seen[seq] = struct{}{}
+	return true
+}
+
+func (s *SwarmService) unclaimHITL(swarmID string, seq int) {
+	if swarmID == "" || seq <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if seen := s.deliveredHITL[swarmID]; seen != nil {
+		delete(seen, seq)
+	}
+	s.mu.Unlock()
+}
+
+func (s *SwarmService) deliverHITL(msg swarm.HITLMessage) {
+	s.deliverHITLWithClient(nil, msg)
+}
+
+func (s *SwarmService) deliverHITLWithClient(client *swarm.Client, msg swarm.HITLMessage) {
+	if !s.claimHITL(msg.SwarmID, msg.Seq) {
+		return
+	}
 	s.mu.RLock()
 	sessions := s.sessions
 	rootThreadID := s.roots[msg.SwarmID]
+	emitter := s.emitter
+	if client == nil {
+		client = s.client
+	}
 	s.mu.RUnlock()
+
 	if sessions == nil {
+		s.unclaimHITL(msg.SwarmID, msg.Seq)
 		return
 	}
 	if rootThreadID == "" && msg.SwarmID != "" {
@@ -229,9 +281,81 @@ func (s *SwarmService) forwardHITLToThread(msg swarm.HITLMessage) {
 		}
 	}
 	if rootThreadID == "" {
+		s.unclaimHITL(msg.SwarmID, msg.Seq)
 		return
 	}
-	sessions.postSwarmHITLNotice(rootThreadID, msg)
+	if !sessions.postSwarmHITLNotice(rootThreadID, msg) {
+		s.unclaimHITL(msg.SwarmID, msg.Seq)
+		return
+	}
+	if emitter != nil {
+		emitter.Emit(EventSwarmHITL, msg)
+	}
+	if msg.Seq > 0 && msg.SwarmID != "" {
+		s.bgWG.Add(1)
+		go func(c *swarm.Client, swarmID string, seq int) {
+			defer s.bgWG.Done()
+			s.ackHITLAsync(c, swarmID, seq)
+		}(client, msg.SwarmID, msg.Seq)
+	}
+}
+
+func (s *SwarmService) ackHITLAsync(client *swarm.Client, swarmID string, seq int) {
+	if s.sseCtx.Err() != nil {
+		return
+	}
+	if client == nil {
+		_ = s.AckHITL(swarmID, seq)
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+	defer cancel()
+	params := map[string]any{"swarmId": swarmID, "upToSeq": seq}
+	_ = client.Call(ctx, "swarm.hitl.ack", params, nil)
+}
+
+func (s *SwarmService) flushUnackedHITL(client *swarm.Client) {
+	if client == nil || s.sseCtx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+	var swarms []swarm.SwarmSnapshot
+	err := client.Call(ctx, "swarm.list", nil, &swarms)
+	cancel()
+	if err != nil {
+		return
+	}
+	for _, snap := range swarms {
+		if s.sseCtx.Err() != nil {
+			return
+		}
+		if !snap.Live || snap.SwarmID == "" || snap.RootThreadID == "" {
+			continue
+		}
+		s.mu.Lock()
+		s.roots[snap.SwarmID] = snap.RootThreadID
+		s.mu.Unlock()
+
+		hctx, hcancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		var msgs []swarm.HITLMessage
+		hErr := client.Call(hctx, "swarm.hitl", map[string]any{"swarmId": snap.SwarmID, "all": false}, &msgs)
+		hcancel()
+		if hErr != nil || len(msgs) == 0 {
+			continue
+		}
+		sort.Slice(msgs, func(i, j int) bool {
+			return msgs[i].Seq < msgs[j].Seq
+		})
+		for _, msg := range msgs {
+			if s.sseCtx.Err() != nil {
+				return
+			}
+			if msg.SwarmID == "" {
+				msg.SwarmID = snap.SwarmID
+			}
+			s.deliverHITLWithClient(client, msg)
+		}
+	}
 }
 
 func (s *SwarmService) tryConnect() *swarm.Client {
