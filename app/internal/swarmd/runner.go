@@ -95,7 +95,11 @@ type SessionFactory interface {
 }
 
 // ACPSessionFactory spawns real ACP subprocesses using apex/app/internal/acp.
-type ACPSessionFactory struct{}
+// When ResolveLaunch is provided (e.g., from shell.HarnessManager), managed harness
+// binaries and active account profiles are resolved before falling back to acp.Lookup.
+type ACPSessionFactory struct {
+	ResolveLaunch func(harnessID, accountID string) (acp.AgentConfig, error)
+}
 
 // NewACPSessionFactory returns the default production SessionFactory.
 func NewACPSessionFactory() SessionFactory {
@@ -105,10 +109,27 @@ func NewACPSessionFactory() SessionFactory {
 // Start resolves the harness CLI, launches the ACP child, performs initialize +
 // session/new with the member's role-bound MCP Bearer token, and configures
 // optional model/effort overrides.
-func (ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
-	cfg, err := acp.Lookup(spec.Harness)
-	if err != nil {
-		return nil, fmt.Errorf("lookup harness %q: %w", spec.Harness, err)
+func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
+	var (
+		cfg acp.AgentConfig
+		err error
+	)
+	if f.ResolveLaunch != nil {
+		acc := strings.TrimSpace(spec.AccountID)
+		if strings.EqualFold(acc, quota.DefaultAccountID) {
+			acc = ""
+		}
+		cfg, err = f.ResolveLaunch(spec.Harness, acc)
+	}
+	if f.ResolveLaunch == nil || err != nil {
+		var lookupErr error
+		cfg, lookupErr = acp.Lookup(spec.Harness)
+		if lookupErr != nil {
+			if err != nil {
+				return nil, fmt.Errorf("resolve harness %q: %w (fallback lookup: %v)", spec.Harness, err, lookupErr)
+			}
+			return nil, fmt.Errorf("lookup harness %q: %w", spec.Harness, lookupErr)
+		}
 	}
 	cwd := strings.TrimSpace(spec.Cwd)
 	if cwd == "" {
@@ -154,14 +175,7 @@ func (ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionC
 		return nil, err
 	}
 
-	if spec.Model != "" {
-		if _, err := client.SetConfigOption(initCtx, newResp.SessionID, "model", spec.Model); err != nil {
-			_ = client.SetModel(initCtx, newResp.SessionID, spec.Model)
-		}
-	}
-	if spec.Effort != "" {
-		_, _ = client.SetConfigOption(initCtx, newResp.SessionID, "thought_level", spec.Effort)
-	}
+	applySwarmSessionConfig(initCtx, client, &newResp, spec.Model, spec.Effort)
 
 	sess := &acpSession{
 		client:    client,
@@ -348,6 +362,7 @@ type memberRuntime struct {
 	spec     MemberSpec
 	session  MemberSession
 	started  bool
+	primed   bool
 	stopped  bool
 	busy     bool
 	pending  []string
@@ -1015,6 +1030,11 @@ func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
 			return
 		}
 		sess := mr.session
+		firstTurn := !mr.primed
+		if firstTurn {
+			mr.primed = true
+		}
+		spec := mr.spec
 		turnCtx, cancel := context.WithTimeout(context.Background(), defaultPromptWait)
 		mr.cancelFn = cancel
 		mr.busy = true
@@ -1030,7 +1050,11 @@ func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
 			Status:  "running",
 		})
 
-		stopReason, err := sess.Prompt(turnCtx, prompt)
+		turnPrompt := prompt
+		if firstTurn {
+			turnPrompt = formatRolePreamble(spec) + "\n\n" + prompt
+		}
+		stopReason, err := sess.Prompt(turnCtx, turnPrompt)
 		cancel()
 
 		mr.mu.Lock()
@@ -1274,4 +1298,145 @@ func truncateLog(s string, maxRunes int) string {
 		return s
 	}
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+// applySwarmSessionConfig resolves display names and model/effort aliases against
+// the session's advertised ACP ConfigOptions and legacy Models list.
+func applySwarmSessionConfig(ctx context.Context, client *acp.Client, resp *acp.NewSessionResponse, requestedModel, requestedEffort string) {
+	if client == nil || resp == nil {
+		return
+	}
+	opts := resp.ConfigOptions
+	reqModel := strings.TrimSpace(requestedModel)
+	reqEffort := strings.ToLower(strings.TrimSpace(requestedEffort))
+
+	if reqModel != "" {
+		if opt := findSwarmConfigOption(opts, "model"); opt != nil {
+			target := matchSwarmConfigOptionValue(opt, reqModel)
+			if target == "" {
+				target = reqModel
+			}
+			if !strings.EqualFold(opt.CurrentValue, target) {
+				if next, err := client.SetConfigOption(ctx, resp.SessionID, opt.ID, target); err == nil && len(next) > 0 {
+					opts = next
+				}
+			}
+		} else {
+			target := matchSwarmLegacyModelID(resp.Models, reqModel)
+			if target != "" && (resp.Models == nil || !strings.EqualFold(resp.Models.CurrentModelID, target)) {
+				_ = client.SetModel(ctx, resp.SessionID, target)
+			}
+		}
+	}
+
+	if reqEffort != "" {
+		if opt := findSwarmConfigOption(opts, "thought_level", "effort"); opt != nil {
+			target := matchSwarmConfigOptionValue(opt, reqEffort)
+			if target == "" {
+				target = reqEffort
+			}
+			if !strings.EqualFold(opt.CurrentValue, target) {
+				_, _ = client.SetConfigOption(ctx, resp.SessionID, opt.ID, target)
+			}
+		}
+	}
+}
+
+func findSwarmConfigOption(opts []acp.ConfigOption, names ...string) *acp.ConfigOption {
+	for _, want := range names {
+		for i := range opts {
+			if strings.EqualFold(opts[i].Category, want) || strings.EqualFold(opts[i].ID, want) {
+				return &opts[i]
+			}
+		}
+	}
+	return nil
+}
+
+func matchSwarmConfigOptionValue(opt *acp.ConfigOption, requested string) string {
+	if opt == nil || strings.TrimSpace(requested) == "" {
+		return ""
+	}
+	req := strings.TrimSpace(requested)
+	for _, v := range opt.Options {
+		if strings.EqualFold(v.Value, req) || strings.EqualFold(v.Name, req) {
+			return v.Value
+		}
+	}
+	// Strip parenthesized effort suffix (e.g. "Gemini Neon (High)" -> "Gemini Neon").
+	base := req
+	if open := strings.LastIndex(base, "("); open > 0 && strings.HasSuffix(base, ")") {
+		base = strings.TrimSpace(base[:open])
+	}
+	if base != "" && !strings.EqualFold(base, req) {
+		for _, v := range opt.Options {
+			vBase := v.Name
+			if open := strings.LastIndex(vBase, "("); open > 0 && strings.HasSuffix(vBase, ")") {
+				vBase = strings.TrimSpace(vBase[:open])
+			}
+			if strings.EqualFold(v.Value, base) || strings.EqualFold(v.Name, base) || strings.EqualFold(vBase, base) {
+				return v.Value
+			}
+		}
+	}
+	return ""
+}
+
+func matchSwarmLegacyModelID(models *acp.SessionModelState, requested string) string {
+	req := strings.TrimSpace(requested)
+	if models == nil || req == "" {
+		return req
+	}
+	for _, m := range models.AvailableModels {
+		if strings.EqualFold(m.ModelID, req) || strings.EqualFold(m.Name, req) {
+			return m.ModelID
+		}
+	}
+	return req
+}
+
+func formatRolePreamble(spec MemberSpec) string {
+	var b strings.Builder
+	b.WriteString("<apex_swarm_role>\n")
+	fmt.Fprintf(&b, "You are swarm member %q with role %q in ApexCode swarm %q.\n", spec.Name, spec.Role, spec.SwarmID)
+	if spec.RepoPath != "" {
+		fmt.Fprintf(&b, "Repository: %s\n", spec.RepoPath)
+	}
+	if spec.WorktreePath != "" {
+		fmt.Fprintf(&b, "Worktree: %s\n", spec.WorktreePath)
+	}
+	if spec.Branch != "" {
+		fmt.Fprintf(&b, "Branch: %s\n", spec.Branch)
+	}
+	if spec.FeatureID != "" {
+		fmt.Fprintf(&b, "Feature ID: %s\n", spec.FeatureID)
+	}
+	fmt.Fprintf(&b, "Connected MCP server: apex-swarmd. Allowed tools for your role: %s.\n", strings.Join(roleAllowedTools(spec.Role), ", "))
+
+	switch spec.Role {
+	case swarm.RoleSwarmOrchestrator:
+		b.WriteString("Role protocol (High-Availability Swarm Orchestrator):\n")
+		b.WriteString("- Never edit project source files directly. Orchestrate via apex-swarmd MCP tools.\n")
+		b.WriteString("- On a new HITL feature request: inspect swarm_status, spawn a feature-orchestrator via swarm_member_add(name, role:\"feature-orchestrator\", featureId, repoPath, brief) with clear goal, scope, target base branch, and verification criteria, then post a brief status via swarm_post and park with swarm_wait(since, mentionsOnly:true).\n")
+		b.WriteString("- When a feature completes after merge approval: verify its summary & reflection ID, retire the feature-orchestrator via swarm_member_retire, and report concisely to the operator via swarm_report_hitl(title, body, featureId). Never auto-conclude the swarm.\n")
+	case swarm.RoleFeatureOrchestrator:
+		b.WriteString("Role protocol (Medium-Availability Feature Orchestrator):\n")
+		b.WriteString("- You own mainline comb branch " + spec.Branch + " in your worktree. Never merge directly into the repository's base branch.\n")
+		b.WriteString("- Inspect the repo read-only, partition work into disjoint file scopes, and spawn 1-3 swarm-worker members via swarm_member_add(name, role:\"swarm-worker\", featureId, repoPath, brief) with exact goal, owned files, and verification commands. Then park with swarm_wait(since, mentionsOnly:true).\n")
+		b.WriteString("- When workers report completion via @" + spec.Name + ", integrate their commits onto your comb branch (" + spec.Branch + "), run verification checks on the combined branch, retire finished workers via swarm_member_retire, and submit to the repo's Merge Resolver via swarm_merge_submit(featureId, repoPath, branch, baseBranch, summary).\n")
+		b.WriteString("- On reject: dispatch a scoped fix and re-submit. On approve: write a sign-off reflection via swarm_reflect, call swarm_feature_complete(featureId, summary, reflectionId), notify @swarm-orch via swarm_post, and finish.\n")
+	case swarm.RoleMergeResolver:
+		b.WriteString("Role protocol (Sequential DevOps Repo Merge Resolver):\n")
+		b.WriteString("- Act strictly as a DevOps gatekeeper, never as a feature SWE. Process one merge request at a time.\n")
+		b.WriteString("- Verify clean mergeability, scope boundaries, and tests/build (use swarm_spawn_subagent for read-only diagnostics if needed). If clean and verified, perform a --no-ff merge into baseBranch in the main repository, then record your decision via swarm_merge_verdict(mrId, status:\"approve\"|\"reject\", reason, mergeCommit).\n")
+	case swarm.RoleSwarmWorker:
+		b.WriteString("Role protocol (Implementation Swarm Worker):\n")
+		b.WriteString("- Work strictly inside your assigned git worktree on branch " + spec.Branch + ". Never use subagents, never touch .apex/ state, and stay strictly within your assigned file scope.\n")
+		b.WriteString("- Implement your slice cleanly, run the requested verification checks, commit by explicit path on " + spec.Branch + ", record a sign-off reflection via swarm_reflect, and report completion (commit SHA, verification summary, reflection ID) tagging your Feature Orchestrator via swarm_post.\n")
+	case swarm.RoleHardwareWatchdog:
+		b.WriteString("Role protocol (High-Availability Hardware Watchdog):\n")
+		b.WriteString("- Monitor host resources via swarm_watchdog_status and approve/deny hardware-intensive tool requests via swarm_watchdog_decide. Never perform feature development.\n")
+	}
+	b.WriteString("</apex_swarm_role>")
+	return b.String()
 }

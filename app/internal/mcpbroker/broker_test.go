@@ -383,7 +383,7 @@ func TestStreamableHTTPProtocolAndToolDispatch(t *testing.T) {
 		body string
 		want string
 	}{
-		{"Bearer " + tokA, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{"workspaceId":"w1"}}}`, `"callerThreadId":"t1"`},
+		{"Bearer " + tokA, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{"workspaceId":"w1"},"_meta":{"progressToken":"p1"}}}`, `"callerThreadId":"t1"`},
 		{"Bearer " + tokB, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"t1","body":"hi"}}}`, `"fromThreadId":"t9"`},
 		{"Bearer " + tokA, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"delegate_worker","arguments":{"slug":"auth","brief":"do it"}}}`, `"parentThreadId":"t1"`},
 		{"Bearer " + tokA, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"worker_status"}}`, `"workerId":"001"`},

@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"apex/app/internal/acp"
+	"apex/app/internal/shell"
 	"apex/app/internal/swarmd"
 	"apex/internal/swarm"
 )
@@ -44,10 +45,16 @@ func main() {
 		return
 	}
 
+	harnesses := shell.NewHarnessManager(*stateDir, nil)
+	factory := swarmd.ACPSessionFactory{
+		ResolveLaunch: harnesses.ResolveLaunch,
+	}
+
 	d, err := swarmd.New(swarmd.Config{
-		StateDir:   *stateDir,
-		ListenAddr: *listen,
-		Version:    version,
+		StateDir:       *stateDir,
+		ListenAddr:     *listen,
+		Version:        version,
+		SessionFactory: factory,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "apex-swarmd: %v\n", err)

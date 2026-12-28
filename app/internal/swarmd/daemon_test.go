@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"apex/app/internal/acp"
 	"apex/internal/quota"
 	"apex/internal/reflection"
 	"apex/internal/swarm"
@@ -948,5 +949,79 @@ func TestExplicitConcludeStopsSessionsPreservesHistory(t *testing.T) {
 	}
 	if len(refls) != 1 || refls[0].ID != reflEntry.ID {
 		t.Fatalf("expected reflection preserved in %s, got %+v", reflDir, refls)
+	}
+}
+
+func TestMCPToolsCallAcceptsMetaAndRolePreambleInjectedOnce(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title": "Meta & Preamble Test",
+	}, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-meta",
+		"role":    swarm.RoleSwarmWorker,
+		"brief":   "first turn task",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 2*time.Second, "worker receives first prompt", func() bool {
+		fs := ff.get("w-meta")
+		return fs != nil && len(fs.receivedPrompts()) >= 1
+	})
+
+	// Second wake should NOT repeat the <apex_swarm_role> preamble.
+	if err := d.Runner().WakeMember(snap.SwarmID, "w-meta", "follow-up ping"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "worker receives second prompt", func() bool {
+		fs := ff.get("w-meta")
+		return fs != nil && len(fs.receivedPrompts()) >= 2
+	})
+
+	prompts := ff.get("w-meta").receivedPrompts()
+	if !strings.Contains(prompts[0], "<apex_swarm_role>") || !strings.Contains(prompts[0], "first turn task") {
+		t.Fatalf("expected first prompt to contain role preamble and brief, got: %q", prompts[0])
+	}
+	if strings.Contains(prompts[1], "<apex_swarm_role>") || prompts[1] != "follow-up ping" {
+		t.Fatalf("expected second prompt to omit role preamble, got: %q", prompts[1])
+	}
+
+	// MCP tools/call with standard MCP 2025 _meta field must succeed.
+	tok, ok := d.Runner().MemberToken(snap.SwarmID, "w-meta")
+	if !ok {
+		t.Fatal("missing worker token")
+	}
+	res, rpcErr, code := mcpCall(t, d.MCPURL(), tok, "tools/call", map[string]any{
+		"name":      "swarm_status",
+		"arguments": map[string]any{},
+		"_meta":     map[string]any{"progressToken": "p-swarm-1"},
+	})
+	if code != http.StatusOK || rpcErr != nil {
+		t.Fatalf("expected tools/call with _meta to succeed, got code=%d err=%+v res=%s", code, rpcErr, string(res))
+	}
+}
+
+func TestMatchSwarmConfigOptionValue(t *testing.T) {
+	opt := &acp.ConfigOption{
+		ID:       "model",
+		Category: "model",
+		Options: []acp.ConfigOptionValue{
+			{Value: "MODEL_NEON_HIGH", Name: "Gemini Neon (High)"},
+			{Value: "MODEL_HELIUM_LOW", Name: "Gemini Helium (Low)"},
+		},
+	}
+	if got := matchSwarmConfigOptionValue(opt, "Gemini Neon (High)"); got != "MODEL_NEON_HIGH" {
+		t.Fatalf("expected MODEL_NEON_HIGH, got %q", got)
+	}
+	if got := matchSwarmConfigOptionValue(opt, "Gemini Helium (Medium)"); got != "MODEL_HELIUM_LOW" {
+		t.Fatalf("expected base fallback MODEL_HELIUM_LOW, got %q", got)
 	}
 }

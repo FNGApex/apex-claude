@@ -581,6 +581,7 @@ func (d *Daemon) dispatchMCP(ctx context.Context, id MemberIdentity, method stri
 		var call struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      json.RawMessage `json:"_meta,omitempty"`
 		}
 		if err := decodeStrictJSON(params, &call); err != nil {
 			return nil, &mcpRPCError{Code: codeMCPInvalidParams, Message: "tools/call params: " + err.Error()}
