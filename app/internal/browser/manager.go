@@ -68,6 +68,7 @@ type Manager struct {
 	tabs        map[string]*managedTab
 	tabOrder    []string
 	lastErr     string
+	diag        *DiagnosticsStore
 	closed      atomic.Bool
 }
 
@@ -83,12 +84,154 @@ func NewManager(cfg ManagerConfig) *Manager {
 		onEvent: cfg.OnEvent,
 		tabs:    make(map[string]*managedTab),
 	}
+	m.diag = NewDiagnosticsStore(cfg.StateDir, func(snap TelemetrySnapshot) {
+		snapCopy := snap
+		m.emitEvent(BrowserEvent{
+			Type:      "diagnostics_changed",
+			Telemetry: &snapCopy,
+		})
+	})
 	if cfg.Driver != nil {
 		m.driver = cfg.Driver
 		m.driverOwn = false
 		m.startEventPump(cfg.Driver)
 	}
 	return m
+}
+
+// GetTelemetry returns the current aggregate and per-tab browser telemetry snapshot.
+func (m *Manager) GetTelemetry() TelemetrySnapshot {
+	if m == nil || m.diag == nil {
+		return TelemetrySnapshot{
+			Version:   diagnosticsSchemaVersion,
+			Aggregate: newTelemetryStats(),
+			Tabs:      make(map[string]TabTelemetry),
+		}
+	}
+	return m.diag.Snapshot()
+}
+
+// GetErrorLogs returns recent secret-scrubbed browser error log entries.
+func (m *Manager) GetErrorLogs(tabID string, limit int) []ErrorLogEntry {
+	if m == nil || m.diag == nil {
+		return []ErrorLogEntry{}
+	}
+	return m.diag.Errors(tabID, limit)
+}
+
+// ResetTelemetry resets telemetry counters while keeping open tabs tracked.
+func (m *Manager) ResetTelemetry() error {
+	if m == nil || m.diag == nil {
+		return nil
+	}
+	m.mu.RLock()
+	openTabs := make(map[string]TelemetryMode, len(m.tabs))
+	for id, mt := range m.tabs {
+		mt.mu.RLock()
+		openTabs[id] = telemetryModeFromInputMode(mt.info.InputMode)
+		mt.mu.RUnlock()
+	}
+	m.mu.RUnlock()
+	return m.diag.ResetTelemetry(openTabs)
+}
+
+// ClearErrorLogs clears the in-memory error log ring buffer and truncates errors.jsonl.
+func (m *Manager) ClearErrorLogs() error {
+	if m == nil || m.diag == nil {
+		return nil
+	}
+	return m.diag.ClearErrors()
+}
+
+// ExportDiagnostics returns a full snapshot of telemetry and scrubbed error logs.
+func (m *Manager) ExportDiagnostics() (DiagnosticsExport, error) {
+	if m == nil || m.diag == nil {
+		return DiagnosticsExport{
+			ExportedAt: time.Now().UTC(),
+			Telemetry: TelemetrySnapshot{
+				Version:   diagnosticsSchemaVersion,
+				Aggregate: newTelemetryStats(),
+				Tabs:      make(map[string]TabTelemetry),
+			},
+			Errors: []ErrorLogEntry{},
+		}, nil
+	}
+	return m.diag.Export(), nil
+}
+
+// RecordToolCall records telemetry (and scrubbed error entry on failure) for an external tool/UI call.
+func (m *Manager) RecordToolCall(tabID, action string, mode TelemetryMode, duration time.Duration, err error, errCat ErrorCategory, code, rawURL string) {
+	if m == nil || m.diag == nil {
+		return
+	}
+	var taint *TabTaintSet
+	if mt, ok := m.lookupTab(tabID); ok {
+		taint = mt.taint
+	}
+	if err != nil && errCat == "" {
+		var autoCode string
+		errCat, autoCode = ClassifyError(err, ErrCatToolError)
+		if code == "" {
+			code = autoCode
+		}
+	}
+	m.diag.RecordAction(tabID, action, mode, duration, err, errCat, code, rawURL, taint)
+}
+
+// RecordError records a secret-scrubbed structured error entry.
+func (m *Manager) RecordError(entry ErrorLogEntry) {
+	if m == nil || m.diag == nil {
+		return
+	}
+	var taint *TabTaintSet
+	if entry.TabID != "" {
+		if mt, ok := m.lookupTab(entry.TabID); ok {
+			taint = mt.taint
+		}
+	}
+	m.diag.RecordError(entry, taint)
+}
+
+// DispatchHumanInput forwards direct human pointer/wheel/key input to the engine,
+// recording human telemetry and logging input_error on failure.
+// Never logs typed text or secret values.
+func (m *Manager) DispatchHumanInput(ctx context.Context, tabID string, ev TrustedInputEvent) (retErr error) {
+	start := time.Now()
+	action := strings.ToLower(strings.TrimSpace(ev.Kind))
+	if action == "" {
+		action = "input"
+	}
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatInputError)
+		m.RecordToolCall(tabID, action, TelemetryModeHuman, time.Since(start), retErr, cat, code, "")
+	}()
+
+	mt, ok := m.lookupTab(tabID)
+	if !ok {
+		return ErrTabNotFound
+	}
+	drv, err := m.ensureDriver()
+	if err != nil {
+		return err
+	}
+	return drv.DispatchInput(ctx, mt.handle, ev)
+}
+
+func (m *Manager) resolveActionMode(ctx context.Context, fallback TelemetryMode) TelemetryMode {
+	if mode, ok := ActionModeFromContext(ctx); ok {
+		return mode
+	}
+	if fallback == TelemetryModeHuman {
+		return TelemetryModeHuman
+	}
+	return TelemetryModeAgentic
+}
+
+func telemetryModeFromInputMode(im InputMode) TelemetryMode {
+	if im == InputModeHuman {
+		return TelemetryModeHuman
+	}
+	return TelemetryModeAgentic
 }
 
 // SetVault updates the VaultProvider used for origin-verified autofill and domain badges.
@@ -244,18 +387,97 @@ func (m *Manager) handleEngineEvent(ev EngineEvent) {
 	switch ev.Kind {
 	case "console":
 		text, _ := mt.taint.Scrub(ev.Text)
+		level := normalizeConsoleLevel(ev.Level)
+		ts := nonZeroTime(ev.Timestamp)
 		mt.mu.Lock()
 		mt.consoleSeq++
 		mt.console = append(mt.console, ConsoleEntry{
 			Seq:       mt.consoleSeq,
-			Level:     normalizeConsoleLevel(ev.Level),
+			Level:     level,
 			Text:      text,
-			Timestamp: nonZeroTime(ev.Timestamp),
+			Timestamp: ts,
 		})
 		if len(mt.console) > maxConsoleRing {
 			mt.console = mt.console[len(mt.console)-maxConsoleRing:]
 		}
+		curURL := mt.info.CommittedURL
+		curMode := telemetryModeFromInputMode(mt.info.InputMode)
 		mt.mu.Unlock()
+		if level == "error" && m.diag != nil {
+			m.diag.RecordError(ErrorLogEntry{
+				Timestamp: ts,
+				Category:  ErrCatConsole,
+				Severity:  "error",
+				Source:    "page",
+				TabID:     ev.TabID,
+				Mode:      string(curMode),
+				URL:       curURL,
+				Message:   text,
+			}, mt.taint)
+		}
+
+	case "load_error":
+		if m.diag != nil {
+			code := ""
+			if ev.Status != 0 {
+				code = fmt.Sprintf("http_%d", ev.Status)
+				if ev.Status < 0 {
+					code = fmt.Sprintf("net_%d", ev.Status)
+				}
+			}
+			msg := ev.Reason
+			if msg == "" {
+				msg = ev.Text
+			}
+			if msg == "" && ev.Status != 0 {
+				msg = fmt.Sprintf("load failed with status %d", ev.Status)
+			}
+			if msg == "" {
+				msg = "page load failed"
+			}
+			mt.mu.RLock()
+			curMode := telemetryModeFromInputMode(mt.info.InputMode)
+			curURL := ev.URL
+			if curURL == "" {
+				curURL = mt.info.CommittedURL
+			}
+			mt.mu.RUnlock()
+			m.diag.RecordError(ErrorLogEntry{
+				Timestamp: nonZeroTime(ev.Timestamp),
+				Category:  ErrCatLoad,
+				Severity:  "error",
+				Source:    "engine",
+				TabID:     ev.TabID,
+				Mode:      string(curMode),
+				Code:      code,
+				URL:       curURL,
+				Message:   msg,
+			}, mt.taint)
+		}
+
+	case "cdp_error":
+		if m.diag != nil {
+			msg := ev.Text
+			if msg == "" {
+				msg = ev.Reason
+			}
+			if msg == "" {
+				msg = "CDP protocol error"
+			}
+			mt.mu.RLock()
+			curMode := telemetryModeFromInputMode(mt.info.InputMode)
+			mt.mu.RUnlock()
+			m.diag.RecordError(ErrorLogEntry{
+				Timestamp: nonZeroTime(ev.Timestamp),
+				Category:  ErrCatCDP,
+				Severity:  "error",
+				Source:    "cdp",
+				TabID:     ev.TabID,
+				Mode:      string(curMode),
+				Code:      ev.Reason,
+				Message:   msg,
+			}, mt.taint)
+		}
 
 	case "network_request":
 		scrubURL, _ := mt.taint.Scrub(ev.URL)
@@ -293,7 +515,21 @@ func (m *Manager) handleEngineEvent(ev EngineEvent) {
 			mt.netByID[ev.RequestID] = len(mt.network)
 			mt.network = append(mt.network, entry)
 		}
+		curMode := telemetryModeFromInputMode(mt.info.InputMode)
 		mt.mu.Unlock()
+		if ev.Blocked && m.diag != nil {
+			m.diag.RecordError(ErrorLogEntry{
+				Timestamp: nonZeroTime(ev.Timestamp),
+				Category:  ErrCatPolicyBlocked,
+				Severity:  "warn",
+				Source:    "policy",
+				TabID:     ev.TabID,
+				Mode:      string(curMode),
+				Code:      ev.BlockReason,
+				URL:       ev.URL,
+				Message:   fmt.Sprintf("%s %s blocked: %s", ev.Method, ScrubURL(ev.URL, mt.taint), ev.BlockReason),
+			}, mt.taint)
+		}
 
 	case "network_response":
 		scrubHdrs, _ := mt.taint.ScrubMap(ev.Headers)
@@ -377,6 +613,8 @@ func (m *Manager) handleWorkerCrash(tabID, reason string) {
 	if reason == "" {
 		reason = "renderer crashed"
 	}
+	var taint *TabTaintSet
+	var curURL string
 	m.mu.Lock()
 	m.lastErr = reason
 	for _, mt := range m.tabs {
@@ -387,7 +625,13 @@ func (m *Manager) handleWorkerCrash(tabID, reason string) {
 		mt.info.State = StateCrashed
 		mt.info.Error = "[Renderer crashed — click or call browser_navigate(reload) to recover]"
 		mt.info.UpdatedAt = time.Now().UTC()
+		if curURL == "" {
+			curURL = mt.info.CommittedURL
+		}
 		mt.mu.Unlock()
+		if tabID != "" && taint == nil {
+			taint = mt.taint
+		}
 	}
 	if m.driverOwn {
 		old := m.driver
@@ -401,6 +645,18 @@ func (m *Manager) handleWorkerCrash(tabID, reason string) {
 		}
 	}
 	m.mu.Unlock()
+	if m.diag != nil {
+		m.diag.RecordError(ErrorLogEntry{
+			Timestamp: time.Now().UTC(),
+			Category:  ErrCatCrash,
+			Severity:  "fatal",
+			Source:    "engine",
+			TabID:     tabID,
+			Code:      "renderer_crash",
+			URL:       curURL,
+			Message:   reason,
+		}, taint)
+	}
 	m.emitChanged()
 }
 
@@ -466,7 +722,15 @@ func (m *Manager) GetTab(tabID string) (TabInfo, error) {
 
 // Open lazily starts the engine worker if needed, creates a tab, optionally emits
 // an OpenPaneEvent, and navigates if opts.URL is set.
-func (m *Manager) Open(ctx context.Context, opts OpenTabOptions) (TabInfo, error) {
+func (m *Manager) Open(ctx context.Context, opts OpenTabOptions) (retInfo TabInfo, retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	var createdTabID string
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(createdTabID, "open", mode, time.Since(start), retErr, cat, code, opts.URL)
+	}()
+
 	if opts.URL != "" {
 		if err := ValidateNavigationURL(opts.URL); err != nil {
 			return TabInfo{}, err
@@ -532,6 +796,10 @@ func (m *Manager) Open(ctx context.Context, opts OpenTabOptions) (TabInfo, error
 	m.tabs[tabID] = mt
 	m.tabOrder = append(m.tabOrder, tabID)
 	m.mu.Unlock()
+	createdTabID = tabID
+	if m.diag != nil {
+		m.diag.RegisterTab(tabID, TelemetryModeAgentic)
+	}
 
 	if opts.URL != "" {
 		if _, err := m.Navigate(ctx, NavigateOptions{
@@ -567,7 +835,14 @@ func (m *Manager) Open(ctx context.Context, opts OpenTabOptions) (TabInfo, error
 }
 
 // CloseTab closes a tab and cleans up its in-memory state.
-func (m *Manager) CloseTab(ctx context.Context, tabID string) error {
+func (m *Manager) CloseTab(ctx context.Context, tabID string) (retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(tabID, "close_tab", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	m.mu.Lock()
 	mt, ok := m.tabs[tabID]
 	if ok {
@@ -585,6 +860,9 @@ func (m *Manager) CloseTab(ctx context.Context, tabID string) error {
 	if !ok {
 		return ErrTabNotFound
 	}
+	if m.diag != nil {
+		m.diag.CloseTab(tabID)
+	}
 	if drv != nil {
 		_ = drv.CloseTab(ctx, mt.handle)
 	}
@@ -594,7 +872,18 @@ func (m *Manager) CloseTab(ctx context.Context, tabID string) error {
 
 // Navigate navigates a tab (goto/back/forward/reload), enforces URL SSRF policy,
 // increments snapshotEpoch, refreshes Vault domain matches, and checks for human challenges.
-func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (NavigateResult, error) {
+func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (retRes NavigateResult, retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	action := string(opts.Action)
+	if action == "" {
+		action = "navigate"
+	}
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatLoad)
+		m.RecordToolCall(opts.TabID, action, mode, time.Since(start), retErr, cat, code, opts.URL)
+	}()
+
 	mt, ok := m.lookupTab(opts.TabID)
 	if !ok {
 		return NavigateResult{}, ErrTabNotFound
@@ -718,7 +1007,14 @@ func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (NavigateR
 
 // Snapshot captures DOM+AX from the engine, builds @e1..@eN refs with Vault taint masking
 // and multi-encoding scrubbing, and transitions to StateAwaitingHuman if a CAPTCHA/SSO gate appears.
-func (m *Manager) Snapshot(ctx context.Context, opts SnapshotOptions) (SnapshotResult, error) {
+func (m *Manager) Snapshot(ctx context.Context, opts SnapshotOptions) (retSnap SnapshotResult, retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(opts.TabID, "snapshot", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	mt, ok := m.lookupTab(opts.TabID)
 	if !ok {
 		return SnapshotResult{}, ErrTabNotFound
@@ -781,12 +1077,19 @@ func (m *Manager) Snapshot(ctx context.Context, opts SnapshotOptions) (SnapshotR
 }
 
 // Click verifies snapshotEpoch and dispatches a native trusted pointer click on ref.
-func (m *Manager) Click(ctx context.Context, opts ClickOptions) error {
+func (m *Manager) Click(ctx context.Context, opts ClickOptions) (retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatInputError)
+		m.RecordToolCall(opts.TabID, "click", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	mt, dr, err := m.resolveRefWithEpoch(opts.TabID, opts.Ref, opts.SnapshotEpoch)
 	if err != nil {
 		return err
 	}
-	if err := m.requireAgentInteractive(mt); err != nil {
+	if err := m.requireAgentInteractive(ctx, mt); err != nil {
 		return err
 	}
 	drv, err := m.ensureDriver()
@@ -818,12 +1121,19 @@ func (m *Manager) Click(ctx context.Context, opts ClickOptions) error {
 }
 
 // Type verifies snapshotEpoch, focuses ref, optionally clears it, types text, and optionally presses Enter.
-func (m *Manager) Type(ctx context.Context, opts TypeOptions) error {
+func (m *Manager) Type(ctx context.Context, opts TypeOptions) (retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatInputError)
+		m.RecordToolCall(opts.TabID, "type", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	mt, dr, err := m.resolveRefWithEpoch(opts.TabID, opts.Ref, opts.SnapshotEpoch)
 	if err != nil {
 		return err
 	}
-	if err := m.requireAgentInteractive(mt); err != nil {
+	if err := m.requireAgentInteractive(ctx, mt); err != nil {
 		return err
 	}
 	drv, err := m.ensureDriver()
@@ -851,12 +1161,19 @@ func (m *Manager) Type(ctx context.Context, opts TypeOptions) error {
 }
 
 // Scroll scrolls the viewport or target ref element using a native wheel event.
-func (m *Manager) Scroll(ctx context.Context, opts ScrollOptions) (ScrollResult, error) {
+func (m *Manager) Scroll(ctx context.Context, opts ScrollOptions) (retRes ScrollResult, retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatInputError)
+		m.RecordToolCall(opts.TabID, "scroll", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	mt, ok := m.lookupTab(opts.TabID)
 	if !ok {
 		return ScrollResult{}, ErrTabNotFound
 	}
-	if err := m.requireAgentInteractive(mt); err != nil {
+	if err := m.requireAgentInteractive(ctx, mt); err != nil {
 		return ScrollResult{}, err
 	}
 	drv, err := m.ensureDriver()
@@ -917,7 +1234,18 @@ func (m *Manager) Scroll(ctx context.Context, opts ScrollOptions) (ScrollResult,
 // Screenshot captures a PNG frame from the engine. When opts.ForAgent is true (all MCP calls)
 // OR opts.MaskSecrets is true, opaque #111318 boxes with #e05d5d borders are ALWAYS painted
 // over every password and vault-tainted element rect.
-func (m *Manager) Screenshot(ctx context.Context, opts ScreenshotOptions) (ScreenshotResult, error) {
+func (m *Manager) Screenshot(ctx context.Context, opts ScreenshotOptions) (retRes ScreenshotResult, retErr error) {
+	start := time.Now()
+	fallback := TelemetryModeAgentic
+	if !opts.ForAgent {
+		fallback = TelemetryModeHuman
+	}
+	mode := m.resolveActionMode(ctx, fallback)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(opts.TabID, "screenshot", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	mt, ok := m.lookupTab(opts.TabID)
 	if !ok {
 		return ScreenshotResult{}, ErrTabNotFound
@@ -1105,7 +1433,14 @@ func (m *Manager) Network(ctx context.Context, opts NetworkOptions) (NetworkResu
 
 // Eval evaluates JS (isolated SpiderMonkey compartment by default) and scrubs all output
 // through the tab's Vault taint set.
-func (m *Manager) Eval(ctx context.Context, tabID, expression string, isolatedWorld bool) (EvalOutcome, error) {
+func (m *Manager) Eval(ctx context.Context, tabID, expression string, isolatedWorld bool) (retOut EvalOutcome, retErr error) {
+	start := time.Now()
+	mode := m.resolveActionMode(ctx, TelemetryModeAgentic)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(tabID, "eval", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	mt, ok := m.lookupTab(tabID)
 	if !ok {
 		return EvalOutcome{}, ErrTabNotFound
@@ -1140,7 +1475,18 @@ func (m *Manager) Eval(ctx context.Context, tabID, expression string, isolatedWo
 // FillLogin performs blind origin-verified Vault login autofill.
 // Never accepts a caller-supplied URL; queries engine-authoritative CommittedState.
 // Never returns the password.
-func (m *Manager) FillLogin(ctx context.Context, caller string, opts FillLoginOptions) (FillLoginResult, error) {
+func (m *Manager) FillLogin(ctx context.Context, caller string, opts FillLoginOptions) (retRes FillLoginResult, retErr error) {
+	start := time.Now()
+	fallback := TelemetryModeAgentic
+	if caller == "ui" {
+		fallback = TelemetryModeHuman
+	}
+	mode := m.resolveActionMode(ctx, fallback)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(opts.TabID, "fill_login", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	m.mu.RLock()
 	v := m.vault
 	m.mu.RUnlock()
@@ -1153,7 +1499,7 @@ func (m *Manager) FillLogin(ctx context.Context, caller string, opts FillLoginOp
 		return FillLoginResult{}, err
 	}
 	if caller != "ui" {
-		if err := m.requireAgentInteractive(mt); err != nil {
+		if err := m.requireAgentInteractive(ctx, mt); err != nil {
 			return FillLoginResult{}, err
 		}
 	}
@@ -1272,7 +1618,18 @@ func (m *Manager) FillLogin(ctx context.Context, caller string, opts FillLoginOp
 
 // FillAuthCode performs blind origin-verified Vault TOTP autofill.
 // Never accepts a caller-supplied URL and NEVER returns the TOTP seed or generated code.
-func (m *Manager) FillAuthCode(ctx context.Context, caller string, opts FillAuthCodeOptions) (FillAuthCodeResult, error) {
+func (m *Manager) FillAuthCode(ctx context.Context, caller string, opts FillAuthCodeOptions) (retRes FillAuthCodeResult, retErr error) {
+	start := time.Now()
+	fallback := TelemetryModeAgentic
+	if caller == "ui" {
+		fallback = TelemetryModeHuman
+	}
+	mode := m.resolveActionMode(ctx, fallback)
+	defer func() {
+		cat, code := ClassifyError(retErr, ErrCatToolError)
+		m.RecordToolCall(opts.TabID, "fill_auth_code", mode, time.Since(start), retErr, cat, code, "")
+	}()
+
 	m.mu.RLock()
 	v := m.vault
 	m.mu.RUnlock()
@@ -1285,7 +1642,7 @@ func (m *Manager) FillAuthCode(ctx context.Context, caller string, opts FillAuth
 		return FillAuthCodeResult{}, err
 	}
 	if caller != "ui" {
-		if err := m.requireAgentInteractive(mt); err != nil {
+		if err := m.requireAgentInteractive(ctx, mt); err != nil {
 			return FillAuthCodeResult{}, err
 		}
 	}
@@ -1472,6 +1829,9 @@ func (m *Manager) SetInputMode(tabID string, mode InputMode) (TabInfo, error) {
 	mt.info.InputMode = mode
 	mt.info.UpdatedAt = time.Now().UTC()
 	mt.mu.Unlock()
+	if m.diag != nil {
+		m.diag.SetMode(tabID, telemetryModeFromInputMode(mode))
+	}
 	m.emitChanged()
 	return m.snapshotTabInfo(mt), nil
 }
@@ -1491,6 +1851,9 @@ func (m *Manager) ResumeAgent(tabID string) (TabInfo, error) {
 	mt.info.SnapshotEpoch++
 	mt.info.UpdatedAt = time.Now().UTC()
 	mt.mu.Unlock()
+	if m.diag != nil {
+		m.diag.SetMode(tabID, TelemetryModeAgentic)
+	}
 	m.emitChanged()
 	return m.snapshotTabInfo(mt), nil
 }
@@ -1582,6 +1945,9 @@ func (m *Manager) Close() error {
 	if drv != nil && own {
 		_ = drv.Close()
 	}
+	if m.diag != nil {
+		_ = m.diag.Close()
+	}
 	return nil
 }
 
@@ -1625,16 +1991,23 @@ func (m *Manager) resolveRefWithEpoch(tabID, ref string, epoch uint64) (*managed
 	return mt, dr, nil
 }
 
-func (m *Manager) requireAgentInteractive(mt *managedTab) error {
+func (m *Manager) requireAgentInteractive(ctx context.Context, mt *managedTab) error {
 	mt.mu.RLock()
 	state := mt.info.State
+	inputMode := mt.info.InputMode
 	reason := mt.info.HumanReason
 	mt.mu.RUnlock()
+	if state == StateCrashed {
+		return fmt.Errorf("%w: renderer crashed; call browser_navigate(reload)", ErrEngineUnavailable)
+	}
 	if state == StateAwaitingHuman {
 		return fmt.Errorf("%w: %s", ErrHumanRequired, reason)
 	}
-	if state == StateCrashed {
-		return fmt.Errorf("%w: renderer crashed; call browser_navigate(reload)", ErrEngineUnavailable)
+	if mode, ok := ActionModeFromContext(ctx); ok && mode == TelemetryModeHuman {
+		return nil
+	}
+	if inputMode == InputModeHuman {
+		return fmt.Errorf("%w: human_mode_active", ErrHumanRequired)
 	}
 	return nil
 }
@@ -1654,6 +2027,10 @@ func (m *Manager) markHumanRequired(mt *managedTab, reason string) {
 	mt.mu.Unlock()
 
 	if !already {
+		if m.diag != nil {
+			m.diag.RecordAwaitingHuman(tabID)
+			m.diag.SetMode(tabID, TelemetryModeHuman)
+		}
 		m.emitEvent(BrowserEvent{
 			Type: "human_required",
 			HumanRequired: &HumanRequiredEvent{

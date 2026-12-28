@@ -35,25 +35,29 @@ func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost 
 		zoom:          shell.DefaultUIScale,
 	}
 	h.cef = cefhost.New(cefhost.Callbacks{
-		OnWindowClosing:       h.onWindowClosing,
-		OnWindowBoundsChanged: h.onWindowBoundsChanged,
-		OnDevToolsMessage:     h.onDevToolsMessage,
-		OnNavigation:          h.onNavigation,
-		OnTabClosed:           h.onTabClosed,
-		OnBeforeResourceLoad:  h.onBeforeResourceLoad,
+		OnWindowClosing:           h.onWindowClosing,
+		OnWindowBoundsChanged:     h.onWindowBoundsChanged,
+		OnDevToolsMessage:         h.onDevToolsMessage,
+		OnNavigation:              h.onNavigation,
+		OnTabClosed:               h.onTabClosed,
+		OnBeforeResourceLoad:      h.onBeforeResourceLoad,
+		OnLoadError:               h.onLoadError,
+		OnRenderProcessTerminated: h.onRenderProcessTerminated,
 	})
 	return h
 }
 
 func (h *cefShellHost) SetOnStarted(fn func()) {
 	cb := cefhost.Callbacks{
-		OnStarted:             fn,
-		OnWindowClosing:       h.onWindowClosing,
-		OnWindowBoundsChanged: h.onWindowBoundsChanged,
-		OnDevToolsMessage:     h.onDevToolsMessage,
-		OnNavigation:          h.onNavigation,
-		OnTabClosed:           h.onTabClosed,
-		OnBeforeResourceLoad:  h.onBeforeResourceLoad,
+		OnStarted:                 fn,
+		OnWindowClosing:           h.onWindowClosing,
+		OnWindowBoundsChanged:     h.onWindowBoundsChanged,
+		OnDevToolsMessage:         h.onDevToolsMessage,
+		OnNavigation:              h.onNavigation,
+		OnTabClosed:               h.onTabClosed,
+		OnBeforeResourceLoad:      h.onBeforeResourceLoad,
+		OnLoadError:               h.onLoadError,
+		OnRenderProcessTerminated: h.onRenderProcessTerminated,
 	}
 	h.cef.SetCallbacks(cb)
 }
@@ -305,4 +309,22 @@ func (h *cefShellHost) onBeforeResourceLoad(tabID, rawURL, method string, isNavi
 	}
 	blocked, _ := fn(tabID, rawURL, method, isNavigation)
 	return blocked
+}
+
+func (h *cefShellHost) onLoadError(tabID string, errorCode int, errorText, failedURL string) {
+	h.cbMu.RLock()
+	fn := h.browser.OnLoadError
+	h.cbMu.RUnlock()
+	if fn != nil {
+		fn(tabID, errorCode, errorText, failedURL)
+	}
+}
+
+func (h *cefShellHost) onRenderProcessTerminated(tabID string, status int, reason string) {
+	h.cbMu.RLock()
+	fn := h.browser.OnRenderProcessTerminated
+	h.cbMu.RUnlock()
+	if fn != nil {
+		fn(tabID, status, reason)
+	}
 }

@@ -456,6 +456,29 @@ func goCEFLog(msg *C.char) {
 	log.Printf("apexcode: %s", text)
 }
 
+//export goCEFOnLoadError
+func goCEFOnLoadError(tabID *C.char, errorCode C.int, errorText, failedURL *C.char) {
+	id := C.GoString(tabID)
+	code := int(errorCode)
+	errStr := C.GoString(errorText)
+	urlStr := C.GoString(failedURL)
+	cb := currentCallbacks()
+	if cb.OnLoadError != nil {
+		go cb.OnLoadError(id, code, errStr, urlStr)
+	}
+}
+
+//export goCEFOnRenderProcessTerminated
+func goCEFOnRenderProcessTerminated(tabID *C.char, status C.int, reason *C.char) {
+	id := C.GoString(tabID)
+	st := int(status)
+	r := C.GoString(reason)
+	cb := currentCallbacks()
+	if cb.OnRenderProcessTerminated != nil {
+		go cb.OnRenderProcessTerminated(id, st, r)
+	}
+}
+
 func resetChildLaunchTrackerForTest() {
 	C.cefhost_reset_child_launch_tracker()
 }

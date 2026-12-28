@@ -31,7 +31,10 @@ func TestStubHostSafeDefaults(t *testing.T) {
 	if IsAvailable() {
 		t.Skip("running with -tags cef; skipping stub-only check")
 	}
-	h := New(Callbacks{})
+	h := New(Callbacks{
+		OnLoadError:               func(tabID string, errorCode int, errorText, failedURL string) {},
+		OnRenderProcessTerminated: func(tabID string, status int, reason string) {},
+	})
 	if err := h.Run(Config{}); err == nil {
 		t.Fatal("expected stub Run to return error")
 	}

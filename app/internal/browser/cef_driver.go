@@ -42,10 +42,12 @@ type CEFBackend interface {
 // CEFCallbacks carries asynchronous events and synchronous pre-flight
 // network-layer policy hooks from the CEF backend back into ChromiumCEFDriver.
 type CEFCallbacks struct {
-	OnDevToolsMessage    func(tabID string, rawJSON []byte)
-	OnNavigation         func(tabID, rawURL, title string)
-	OnTabClosed          func(tabID string)
-	OnBeforeResourceLoad func(tabID, rawURL, method string, isNavigation bool) (blocked bool, reason string)
+	OnDevToolsMessage         func(tabID string, rawJSON []byte)
+	OnNavigation              func(tabID, rawURL, title string)
+	OnTabClosed               func(tabID string)
+	OnBeforeResourceLoad      func(tabID, rawURL, method string, isNavigation bool) (blocked bool, reason string)
+	OnLoadError               func(tabID string, errorCode int, errorText, failedURL string)
+	OnRenderProcessTerminated func(tabID string, status int, reason string)
 }
 
 // CEFDriverConfig configures a ChromiumCEFDriver instance.
@@ -128,10 +130,12 @@ func NewChromiumCEFDriver(cfg CEFDriverConfig) (*ChromiumCEFDriver, error) {
 	}
 
 	cfg.Backend.SetCallbacks(CEFCallbacks{
-		OnDevToolsMessage:    d.handleDevToolsMessage,
-		OnNavigation:         d.handleNavigation,
-		OnTabClosed:          d.handleTabClosed,
-		OnBeforeResourceLoad: d.handleBeforeResourceLoad,
+		OnDevToolsMessage:         d.handleDevToolsMessage,
+		OnNavigation:              d.handleNavigation,
+		OnTabClosed:               d.handleTabClosed,
+		OnBeforeResourceLoad:      d.handleBeforeResourceLoad,
+		OnLoadError:               d.handleLoadError,
+		OnRenderProcessTerminated: d.handleRenderProcessTerminated,
 	})
 	return d, nil
 }
@@ -438,6 +442,12 @@ func (d *ChromiumCEFDriver) send(ctx context.Context, ct *chromiumTab, sessionID
 			return ErrEngineUnavailable
 		}
 		if resp.Error != nil {
+			d.emit(EngineEvent{
+				Kind:   "cdp_error",
+				TabID:  ct.tabID,
+				Reason: fmt.Sprintf("cdp_%d", resp.Error.Code),
+				Text:   fmt.Sprintf("%s: %s", method, resp.Error.Error()),
+			})
 			return resp.Error
 		}
 		if out != nil && len(resp.Result) > 0 && string(resp.Result) != "null" {
@@ -550,6 +560,31 @@ func (d *ChromiumCEFDriver) handleNavigation(tabID, rawURL, title string) {
 			Title:  curTitle,
 		})
 	}
+}
+
+func (d *ChromiumCEFDriver) handleLoadError(tabID string, errorCode int, errorText, failedURL string) {
+	if d.closed.Load() {
+		return
+	}
+	d.emit(EngineEvent{
+		Kind:   "load_error",
+		TabID:  tabID,
+		Status: errorCode,
+		URL:    failedURL,
+		Reason: errorText,
+	})
+}
+
+func (d *ChromiumCEFDriver) handleRenderProcessTerminated(tabID string, status int, reason string) {
+	if d.closed.Load() {
+		return
+	}
+	d.emit(EngineEvent{
+		Kind:   "crash",
+		TabID:  tabID,
+		Status: status,
+		Reason: reason,
+	})
 }
 
 func (d *ChromiumCEFDriver) handleTabClosed(tabID string) {
@@ -810,6 +845,8 @@ func (d *ChromiumCEFDriver) handleCDPEvent(ct *chromiumTab, sessionID, method st
 	case "Network.responseReceived":
 		var p struct {
 			RequestID string `json:"requestId"`
+			FrameID   string `json:"frameId"`
+			Type      string `json:"type"`
 			Response  struct {
 				URL      string            `json:"url"`
 				Status   int               `json:"status"`
@@ -823,6 +860,11 @@ func (d *ChromiumCEFDriver) handleCDPEvent(ct *chromiumTab, sessionID, method st
 		ct.mu.Lock()
 		meta := ct.reqMeta[p.RequestID]
 		delete(ct.reqMeta, p.RequestID)
+		if strings.EqualFold(p.Type, "Document") && sessionID == "" {
+			if p.FrameID == "" || ct.mainFrameID == "" || p.FrameID == ct.mainFrameID {
+				ct.lastHTTPStatus = p.Response.Status
+			}
+		}
 		ct.mu.Unlock()
 		d.emit(EngineEvent{
 			Kind:        "network_response",
@@ -1182,6 +1224,10 @@ func (d *ChromiumCEFDriver) Navigate(ctx context.Context, tab TabHandle, act Nav
 		}
 	}
 
+	ct.mu.Lock()
+	ct.lastHTTPStatus = 0
+	ct.mu.Unlock()
+
 	switch act {
 	case NavBack:
 		if err := d.navigateHistory(ctx, ct, -1); err != nil {
@@ -1214,7 +1260,17 @@ func (d *ChromiumCEFDriver) Navigate(ctx context.Context, tab TabHandle, act Nav
 			return CommittedNav{}, err
 		}
 		if navRes.ErrorText != "" {
-			return CommittedNav{}, fmt.Errorf("%w: %s", ErrBlockedURL, navRes.ErrorText)
+			upper := strings.ToUpper(navRes.ErrorText)
+			if strings.Contains(upper, "ERR_BLOCKED_BY_CLIENT") || strings.Contains(upper, "BLOCKED") {
+				return CommittedNav{}, fmt.Errorf("%w: %s", ErrBlockedURL, navRes.ErrorText)
+			}
+			d.emit(EngineEvent{
+				Kind:   "load_error",
+				TabID:  ct.tabID,
+				URL:    rawURL,
+				Reason: navRes.ErrorText,
+			})
+			return CommittedNav{}, fmt.Errorf("browser: navigation failed: %s", navRes.ErrorText)
 		}
 		if navRes.FrameID != "" {
 			ct.mu.Lock()
@@ -1241,13 +1297,27 @@ func (d *ChromiumCEFDriver) Navigate(ctx context.Context, tab TabHandle, act Nav
 	if state.Title != "" {
 		ct.title = state.Title
 	}
+	httpStatus := ct.lastHTTPStatus
 	ct.mu.Unlock()
+
+	if httpStatus == 0 {
+		httpStatus = 200
+	}
+	if httpStatus >= 400 {
+		d.emit(EngineEvent{
+			Kind:   "load_error",
+			TabID:  ct.tabID,
+			Status: httpStatus,
+			URL:    state.TopURL,
+			Reason: fmt.Sprintf("HTTP %d", httpStatus),
+		})
+	}
 
 	return CommittedNav{
 		URL:    state.TopURL,
 		Origin: state.TopOrigin,
 		Title:  state.Title,
-		Status: 200,
+		Status: httpStatus,
 	}, nil
 }
 
@@ -1623,6 +1693,14 @@ func (d *ChromiumCEFDriver) DispatchInput(ctx context.Context, tab TabHandle, ev
 		}
 		x := math.Round(ev.X)
 		y := math.Round(ev.Y)
+		if ev.NodeID != 0 {
+			if val, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.focusAndRect(%d)`, ev.NodeID)); err == nil {
+				if fx, fy, ok := extractFocusRect(val); ok {
+					x = math.Round(fx)
+					y = math.Round(fy)
+				}
+			}
+		}
 		if err := d.send(ctx, ct, "", "Input.dispatchMouseEvent", map[string]any{
 			"type":      "mouseMoved",
 			"x":         x,
