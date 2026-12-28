@@ -1782,8 +1782,41 @@ const chromiumIsolatedInitJS = `(() => {
 				x: r.x + r.width / 2,
 				y: r.y + r.height / 2,
 				width: r.width,
-				height: r.height
+				height: r.height,
+				pageVisible: document.visibilityState === 'visible'
 			};
+		},
+		clickNode(nodeId) {
+			const el = mapGet(nodeId);
+			if (!el) return false;
+			el.scrollIntoView({ block: 'center', inline: 'center' });
+			el.focus();
+			if (typeof el.click === 'function') {
+				el.click();
+				return true;
+			}
+			el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+			return true;
+		},
+		clickAt(x, y) {
+			const el = document.elementFromPoint(x, y);
+			if (!el) return false;
+			if (typeof el.focus === 'function') el.focus();
+			if (typeof el.click === 'function') {
+				el.click();
+				return true;
+			}
+			el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+			return true;
+		},
+		scrollBy(nodeId, dx, dy) {
+			const el = nodeId ? mapGet(nodeId) : null;
+			if (el && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+				el.scrollBy(dx, dy);
+				return true;
+			}
+			window.scrollBy(dx, dy);
+			return true;
 		},
 		clearNode(nodeId) {
 			const el = mapGet(nodeId);
@@ -2127,6 +2160,15 @@ func extractFocusRect(val any) (x, y float64, ok bool) {
 		return 0, 0, false
 	}
 	return fx, fy, true
+}
+
+func extractPageVisible(val any) (visible bool, known bool) {
+	m, isMap := val.(map[string]any)
+	if !isMap || m == nil {
+		return false, false
+	}
+	v, ok := m["pageVisible"].(bool)
+	return v, ok
 }
 
 func (d *ChromiumCDPDriver) DispatchInput(ctx context.Context, tab TabHandle, ev TrustedInputEvent) error {

@@ -24,8 +24,10 @@ type cefShellHost struct {
 	zoomMu sync.Mutex
 	zoom   float64
 
-	cbMu    sync.RWMutex
-	browser browser.CEFCallbacks
+	cbMu        sync.RWMutex
+	browser     browser.CEFCallbacks
+	startedOnce sync.Once
+	startedCh   chan struct{}
 }
 
 func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost {
@@ -33,8 +35,10 @@ func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost 
 		rpc:           rpc,
 		rootCachePath: rootCachePath,
 		zoom:          shell.DefaultUIScale,
+		startedCh:     make(chan struct{}),
 	}
 	h.cef = cefhost.New(cefhost.Callbacks{
+		OnStarted:                 h.markStarted,
 		OnWindowClosing:           h.onWindowClosing,
 		OnWindowBoundsChanged:     h.onWindowBoundsChanged,
 		OnDevToolsMessage:         h.onDevToolsMessage,
@@ -47,9 +51,20 @@ func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost 
 	return h
 }
 
+func (h *cefShellHost) markStarted() {
+	h.startedOnce.Do(func() {
+		close(h.startedCh)
+	})
+}
+
 func (h *cefShellHost) SetOnStarted(fn func()) {
 	cb := cefhost.Callbacks{
-		OnStarted:                 fn,
+		OnStarted: func() {
+			h.markStarted()
+			if fn != nil {
+				fn()
+			}
+		},
 		OnWindowClosing:           h.onWindowClosing,
 		OnWindowBoundsChanged:     h.onWindowBoundsChanged,
 		OnDevToolsMessage:         h.onDevToolsMessage,
@@ -227,9 +242,21 @@ func (h *cefShellHost) SetCallbacks(cb browser.CEFCallbacks) {
 	h.cbMu.Unlock()
 }
 
-func (h *cefShellHost) CreateEmbeddedTab(_ context.Context, tabID, windowID, profile, initialURL string, bounds browser.EmbeddedBounds) error {
+func (h *cefShellHost) CreateEmbeddedTab(ctx context.Context, tabID, windowID, profile, initialURL string, bounds browser.EmbeddedBounds) error {
 	if st := shell.DefaultRuntimeBundleMonitor().Check(); !st.Ready {
 		return fmt.Errorf("%s", st.Error)
+	}
+	// Wait for CEF's UI thread and initial shell window to finish booting so early
+	// browser_open calls right after launch never race g_initialized.
+	if h.startedCh != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		select {
+		case <-h.startedCh:
+		case <-ctx.Done():
+			return fmt.Errorf("cef host not ready before context deadline: %w", ctx.Err())
+		}
 	}
 	if windowID == "" {
 		windowID = shell.MainID

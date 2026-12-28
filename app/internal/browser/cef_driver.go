@@ -1693,13 +1693,46 @@ func (d *ChromiumCEFDriver) DispatchInput(ctx context.Context, tab TabHandle, ev
 		}
 		x := math.Round(ev.X)
 		y := math.Round(ev.Y)
+		pageVisible := true
+		visKnown := false
 		if ev.NodeID != 0 {
 			if val, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.focusAndRect(%d)`, ev.NodeID)); err == nil {
 				if fx, fy, ok := extractFocusRect(val); ok {
 					x = math.Round(fx)
 					y = math.Round(fy)
 				}
+				if pv, ok := extractPageVisible(val); ok {
+					pageVisible = pv
+					visKnown = true
+				}
 			}
+		}
+		if !visKnown {
+			if v, err := d.evalInIsolatedWorld(ctx, ct, `document.visibilityState === 'visible'`); err == nil {
+				if pv, ok := v.(bool); ok {
+					pageVisible = pv
+				}
+			}
+		}
+		// When an embedded CEF overlay is hidden (e.g. background tab or openPane=false),
+		// Chromium's hidden RenderWidgetHost drops CDP Input.dispatchMouseEvent. Fall back
+		// cleanly to the isolated bridge click so background-tab automation remains reliable,
+		// while visible tabs always use native trusted Input.dispatchMouseEvent (isTrusted=true).
+		if !pageVisible {
+			if ev.NodeID != 0 {
+				for i := 0; i < count; i++ {
+					if _, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.clickNode(%d)`, ev.NodeID)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			for i := 0; i < count; i++ {
+				if _, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.clickAt(%g, %g)`, x, y)); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		if err := d.send(ctx, ct, "", "Input.dispatchMouseEvent", map[string]any{
 			"type":      "mouseMoved",
@@ -1768,13 +1801,42 @@ func (d *ChromiumCEFDriver) DispatchInput(ctx context.Context, tab TabHandle, ev
 		}, nil)
 
 	case "wheel":
-		return d.send(ctx, ct, "", "Input.dispatchMouseEvent", map[string]any{
+		pageVisible := true
+		if v, err := d.evalInIsolatedWorld(ctx, ct, `document.visibilityState === 'visible'`); err == nil {
+			if pv, ok := v.(bool); ok {
+				pageVisible = pv
+			}
+		}
+		if !pageVisible {
+			_, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.scrollBy(%d, %g, %g)`, ev.NodeID, ev.DeltaX, ev.DeltaY))
+			return err
+		}
+		beforePos, _ := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`(() => {
+			const el = %d ? (globalThis.__apexBridge && document.activeElement) : null;
+			return (window.scrollX || 0) + ',' + (window.scrollY || 0) + ',' + (el ? (el.scrollLeft||0) + ',' + (el.scrollTop||0) : '0,0');
+		})()`, ev.NodeID))
+		if err := d.send(ctx, ct, "", "Input.dispatchMouseEvent", map[string]any{
 			"type":   "mouseWheel",
 			"x":      math.Round(ev.X),
 			"y":      math.Round(ev.Y),
 			"deltaX": ev.DeltaX,
 			"deltaY": ev.DeltaY,
-		}, nil)
+		}, nil); err != nil {
+			return err
+		}
+		// Give Chromium's compositor 1-2 animation frames to commit native wheel scroll;
+		// if an unfocused macOS overlay dropped the wheel gesture, fall back to scrollBy.
+		if ev.DeltaX != 0 || ev.DeltaY != 0 {
+			time.Sleep(60 * time.Millisecond)
+			afterPos, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`(() => {
+				const el = %d ? (globalThis.__apexBridge && document.activeElement) : null;
+				return (window.scrollX || 0) + ',' + (window.scrollY || 0) + ',' + (el ? (el.scrollLeft||0) + ',' + (el.scrollTop||0) : '0,0');
+			})()`, ev.NodeID))
+			if err == nil && beforePos == afterPos {
+				_, _ = d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.scrollBy(%d, %g, %g)`, ev.NodeID, ev.DeltaX, ev.DeltaY))
+			}
+		}
+		return nil
 
 	case "type":
 		if ev.NodeID != 0 {

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,8 +37,15 @@ type mcpCallResp struct {
 		Data     string `json:"data,omitempty"`
 		MimeType string `json:"mimeType,omitempty"`
 	} `json:"content"`
-	StructuredContent map[string]any `json:"structuredContent,omitempty"`
-	IsError           bool           `json:"isError,omitempty"`
+	StructuredContent any  `json:"structuredContent,omitempty"`
+	IsError           bool `json:"isError,omitempty"`
+}
+
+func (r mcpCallResp) structMap() map[string]any {
+	if m, ok := r.StructuredContent.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
 }
 
 type mcpRPCResp struct {
@@ -154,13 +162,16 @@ func newCanaryFixtureServer() *httptest.Server {
 
   <script>
     let count = 0;
+    let lastTrusted = false;
     document.getElementById('test-form').addEventListener('submit', (e) => {
       e.preventDefault();
       document.getElementById('form-out').textContent = 'submitted:' + document.getElementById('name-input').value;
     });
-    document.getElementById('counter-btn').addEventListener('click', () => {
+    document.getElementById('counter-btn').addEventListener('click', (e) => {
       count += 1;
+      lastTrusted = !!e.isTrusted;
       document.getElementById('counter-val').textContent = String(count);
+      document.getElementById('counter-val').dataset.trusted = String(lastTrusted);
     });
     document.getElementById('err-btn').addEventListener('click', () => {
       console.error('fixture-console-error');
@@ -206,6 +217,23 @@ func newCanaryFixtureServer() *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
+type lockedBuf struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (b *lockedBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func findDOMRef(snap browser.SnapshotResult, wants ...string) string {
 	for _, r := range snap.Refs {
 		hay := strings.ToLower(strings.Join([]string{r.Name, r.Label, r.Placeholder}, " "))
@@ -242,6 +270,7 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	challengeURL := fixtureSrv.URL + "/challenge"
 
 	stateDir := t.TempDir()
+	wsDir := t.TempDir()
 	extPort := freeLocalPort(t)
 	extToken, err := browsermcp.GenerateToken()
 	if err != nil {
@@ -277,15 +306,18 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	}
 	env = append(env,
 		"APEXCODE_STATE_DIR="+stateDir,
+		"APEXCODE_WORKSPACE="+wsDir,
 		"APEXCODE_VAULT_EPHEMERAL=1",
 		"APEXCODE_CANARY_HOOKS=1",
 	)
 
 	cmd := exec.Command(canaryBin)
 	cmd.Env = env
+	var outMu sync.Mutex
 	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
+	safeOut := &lockedBuf{mu: &outMu, buf: &outBuf}
+	cmd.Stdout = safeOut
+	cmd.Stderr = safeOut
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start canary: %v", err)
 	}
@@ -338,6 +370,9 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 		if !slices.Equal(prodPIDsBefore, prodPIDsAfter) {
 			t.Errorf("production /Applications/ApexCode.app PIDs changed! before=%v after=%v", prodPIDsBefore, prodPIDsAfter)
 		}
+		if t.Failed() {
+			t.Logf("canary stdout/stderr:\n%s", safeOut.String())
+		}
 	}
 	t.Cleanup(shutdownCanary)
 
@@ -363,7 +398,7 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 	}
 	if mf.URL == "" || mf.Token == "" {
-		t.Fatalf("canary-hooks.json not ready in time; output:\n%s", outBuf.String())
+		t.Fatalf("canary-hooks.json not ready in time; output:\n%s", safeOut.String())
 	}
 
 	httpClient := &http.Client{Timeout: 30 * time.Second}
@@ -449,7 +484,7 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 		if res.IsError {
 			t.Fatalf("eval %q error: %+v", expr, res)
 		}
-		if v, ok := res.StructuredContent["value"]; ok && v != nil {
+		if v, ok := res.structMap()["value"]; ok && v != nil {
 			return fmt.Sprint(v)
 		}
 		return ""
@@ -467,6 +502,9 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 		}
 		return snap
 	}
+
+	// Wait briefly for the shell WebView (MainShell.svelte) to mount & subscribe to browser:* events.
+	time.Sleep(1500 * time.Millisecond)
 
 	// ============================================================
 	// PHASE 1: Agentic Mode E2E via external browsermcp listener
@@ -510,14 +548,22 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	if openRes.IsError {
 		t.Fatalf("browser_open error: %+v", openRes)
 	}
-	tabID, _ := openRes.StructuredContent["tabId"].(string)
+	tabID, _ := openRes.structMap()["tabId"].(string)
 	if tabID == "" {
 		t.Fatalf("browser_open missing tabId: %+v", openRes.StructuredContent)
 	}
-	if openRes.StructuredContent["embedded"] != true || openRes.StructuredContent["engine"] != "chromium-cef" {
+	if openRes.structMap()["embedded"] != true || openRes.structMap()["engine"] != "chromium-cef" {
 		t.Fatalf("expected embedded chromium-cef tab, got %+v", openRes.StructuredContent)
 	}
 
+	// Wait for BrowserPane.svelte to mount and sync the native embedded CEF overlay visible.
+	visDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(visDeadline) {
+		if evalString(tabID, `document.visibilityState`) == "visible" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	snap := snapshotOf(tabID)
 	nameRef := findDOMRef(snap, "name input")
 	counterRef := findDOMRef(snap, "increment counter")
@@ -539,6 +585,7 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	}
 
 	// browser_click #counter-btn.
+	visBeforeClick := evalString(tabID, `document.visibilityState`)
 	clickRes := callTool(browsermcp.ToolBrowserClick, map[string]any{
 		"tabId": tabID, "ref": counterRef, "snapshotEpoch": snap.SnapshotEpoch,
 	})
@@ -546,8 +593,9 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 		t.Fatalf("browser_click counter error: %+v", clickRes)
 	}
 	if got := evalString(tabID, `document.getElementById('counter-val').textContent`); got != "1" {
-		t.Fatalf("counter-val = %q, want 1", got)
+		t.Fatalf("counter-val = %q, want 1 (visibility=%s)", got, visBeforeClick)
 	}
+	t.Logf("phase1 click succeeded (visibility=%s, isTrusted=%s)", visBeforeClick, evalString(tabID, `document.getElementById('counter-val').dataset.trusted`))
 
 	// browser_click off-screen #far-btn (verifies post-scroll coordinate fix!).
 	farClick := callTool(browsermcp.ToolBrowserClick, map[string]any{
@@ -566,7 +614,7 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	if scrollRes.IsError {
 		t.Fatalf("browser_scroll error: %+v", scrollRes)
 	}
-	if sy, _ := scrollRes.StructuredContent["scrollY"].(float64); sy <= 0 {
+	if sy, _ := scrollRes.structMap()["scrollY"].(float64); sy <= 0 {
 		t.Fatalf("expected scrollY > 0 after browser_scroll, got %+v", scrollRes.StructuredContent)
 	}
 
@@ -583,7 +631,7 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	if _, err := png.Decode(bytes.NewReader(pngBytes)); err != nil {
 		t.Fatalf("invalid screenshot PNG: %v", err)
 	}
-	if mr, _ := shotRes.StructuredContent["maskedRects"].(float64); mr < 1 {
+	if mr, _ := shotRes.structMap()["maskedRects"].(float64); mr < 1 {
 		t.Fatalf("expected maskedRects >= 1 for password input, got %+v", shotRes.StructuredContent)
 	}
 
@@ -603,19 +651,19 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 
 	// Navigation history: /page2.html -> back -> forward -> reload.
 	navP2 := callTool(browsermcp.ToolBrowserNavigate, map[string]any{"tabId": tabID, "action": "goto", "url": page2URL})
-	if navP2.IsError || navP2.StructuredContent["title"] != "Fixture Page 2" {
+	if navP2.IsError || navP2.structMap()["title"] != "Fixture Page 2" {
 		t.Fatalf("navigate page2 failed: %+v", navP2)
 	}
 	navBack := callTool(browsermcp.ToolBrowserNavigate, map[string]any{"tabId": tabID, "action": "back"})
-	if navBack.IsError || !strings.Contains(fmt.Sprint(navBack.StructuredContent["committedUrl"]), "/index.html") {
+	if navBack.IsError || !strings.Contains(fmt.Sprint(navBack.structMap()["committedUrl"]), "/index.html") {
 		t.Fatalf("navigate back failed: %+v", navBack)
 	}
 	navFwd := callTool(browsermcp.ToolBrowserNavigate, map[string]any{"tabId": tabID, "action": "forward"})
-	if navFwd.IsError || !strings.Contains(fmt.Sprint(navFwd.StructuredContent["committedUrl"]), "/page2.html") {
+	if navFwd.IsError || !strings.Contains(fmt.Sprint(navFwd.structMap()["committedUrl"]), "/page2.html") {
 		t.Fatalf("navigate forward failed: %+v", navFwd)
 	}
 	navReload := callTool(browsermcp.ToolBrowserNavigate, map[string]any{"tabId": tabID, "action": "reload"})
-	if navReload.IsError || navReload.StructuredContent["title"] != "Fixture Page 2" {
+	if navReload.IsError || navReload.structMap()["title"] != "Fixture Page 2" {
 		t.Fatalf("navigate reload failed: %+v", navReload)
 	}
 
@@ -624,11 +672,11 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	if nav500.IsError {
 		t.Fatalf("navigate error500 unexpected tool error: %+v", nav500)
 	}
-	if status, _ := nav500.StructuredContent["httpStatus"].(float64); int(status) != 500 {
+	if status, _ := nav500.structMap()["httpStatus"].(float64); int(status) != 500 {
 		t.Fatalf("expected httpStatus=500, got %+v", nav500.StructuredContent)
 	}
 	navRecover := callTool(browsermcp.ToolBrowserNavigate, map[string]any{"tabId": tabID, "action": "goto", "url": indexURL})
-	if navRecover.IsError || navRecover.StructuredContent["title"] != "Fixture Index" {
+	if navRecover.IsError || navRecover.structMap()["title"] != "Fixture Index" {
 		t.Fatalf("recovery navigate failed: %+v", navRecover)
 	}
 
@@ -713,7 +761,14 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 
 	// Focus & direct CEF human input forwarding on /index.html.
 	postHook("browser_focus", map[string]any{"tabId": tabA, "visible": true})
+	time.Sleep(250 * time.Millisecond)
+	visHuman := evalString(tabA, `document.visibilityState`)
 	postHook("browser_human_input", map[string]any{"tabId": tabA, "kind": "click", "x": rects.CX, "y": rects.CY, "button": "left", "clickCount": 1})
+	t.Logf("phase2 human click (visibility=%s, isTrusted=%s, val=%s)",
+		visHuman,
+		evalString(tabA, `document.getElementById('counter-val').dataset.trusted`),
+		evalString(tabA, `document.getElementById('counter-val').textContent`),
+	)
 	postHook("browser_human_input", map[string]any{"tabId": tabA, "kind": "click", "x": rects.NX, "y": rects.NY, "button": "left", "clickCount": 1})
 	postHook("browser_human_input", map[string]any{"tabId": tabA, "kind": "type", "text": "HumanTyped"})
 	postHook("browser_human_input", map[string]any{"tabId": tabA, "kind": "wheel", "x": 100, "y": 100, "deltaY": 350})
@@ -767,6 +822,16 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 	if expHook["result"].(map[string]any)["telemetry"] == nil {
 		t.Fatalf("browser_export_diagnostics missing telemetry: %+v", expHook)
 	}
+
+	// Toggle the BrowserPane Diagnostics drawer in the live Canary shell UI to verify zero UI/CEF crashes.
+	postHook("eval_js", map[string]any{
+		"windowId": MainID,
+		"script": `(() => {
+			const btn = document.querySelector('[data-slot="browser-diag-toggle"]');
+			if (btn) btn.click();
+		})()`,
+	})
+	time.Sleep(250 * time.Millisecond)
 
 	// Close both tabs and shut down Canary to flush telemetry.json & errors.jsonl.
 	postHook("browser_close", map[string]any{"tabId": tabA})
@@ -851,4 +916,17 @@ func TestLiveCanaryAgenticBrowserE2E(t *testing.T) {
 			t.Fatalf("expected error category %q in errors.jsonl; seen=%v", wantCat, seenCats)
 		}
 	}
+	t.Logf("LIVE CANARY E2E PASSED: totalActions=%d agenticActions=%d humanActions=%d modeSwitches=%d awaitingHuman=%d latency(count=%d p50=%dms avg=%.1fms last=%dms) errorsByCat=%v prodPIDsUnchanged=%v",
+		tel.Aggregate.TotalActions,
+		tel.Aggregate.ByMode[string(browser.TelemetryModeAgentic)].Actions.Total,
+		tel.Aggregate.ByMode[string(browser.TelemetryModeHuman)].Actions.Total,
+		tel.Aggregate.ModeSwitches,
+		tel.Aggregate.AwaitingHumanCount,
+		tel.Aggregate.Latency.Count,
+		tel.Aggregate.Latency.P50Ms,
+		tel.Aggregate.Latency.AvgMs,
+		tel.Aggregate.Latency.LastMs,
+		seenCats,
+		prodPIDsBefore,
+	)
 }
