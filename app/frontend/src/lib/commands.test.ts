@@ -197,12 +197,10 @@ describe('resolveLayoutShortcut', () => {
     ).toEqual({
       kind: 'toggle_zoom',
     });
-    expect(resolveLayoutShortcut({ ...base, metaKey: true, key: ']' })).toEqual({
-      kind: 'toggle_right_sidebar',
-    });
-    expect(resolveLayoutShortcut({ ...base, ctrlKey: true, key: '[' })).toEqual({
-      kind: 'toggle_left_sidebar',
-    });
+    expect(resolveLayoutShortcut({ ...base, metaKey: true, key: ']' })).toBeNull();
+    expect(resolveLayoutShortcut({ ...base, ctrlKey: true, key: '[' })).toBeNull();
+    expect(resolveLayoutShortcut({ ...base, metaKey: true, key: 'b' })).toBeNull();
+    expect(resolveLayoutShortcut({ ...base, metaKey: true, shiftKey: true, key: 'B' })).toBeNull();
     expect(resolveLayoutShortcut({ ...base, ctrlKey: true, key: 'Tab' })).toEqual({
       kind: 'cycle_tab',
       delta: 1,

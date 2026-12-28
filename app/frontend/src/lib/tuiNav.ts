@@ -394,6 +394,22 @@ function hasNonEmptyTextSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
 }
 
+/**
+ * Returns true when `target` is inside the In-TUI chat canvas (`[data-slot="chat-canvas"]`),
+ * where clicking whitespace should NOT force-focus a random interactive control or collapsible block.
+ */
+export function isInsideChatCanvas(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const node = target as ElementLike & { parentElement?: unknown };
+  if (typeof node.closest === 'function') {
+    return Boolean(node.closest('[data-slot="chat-canvas"]'));
+  }
+  if (node.parentElement) {
+    return isInsideChatCanvas(node.parentElement);
+  }
+  return false;
+}
+
 function resolveModalRoot(): HTMLElement | null {
   if (typeof document === 'undefined') return null;
   const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"], [role="dialog"]');
@@ -430,7 +446,7 @@ export function installGlobalTuiNavigation(opts: GlobalTuiNavOptions = {}): () =
     const modal = resolveModalRoot();
     if (modal) return modal;
 
-    if (target instanceof HTMLElement) {
+    if (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement) {
       const nearestScope = target.closest<HTMLElement>(
         '[data-pane-id], [role="dialog"], [aria-modal="true"], aside, main, .shell',
       );
@@ -488,6 +504,7 @@ export function installGlobalTuiNavigation(opts: GlobalTuiNavOptions = {}): () =
 
   let recoveryQueued = false;
   const scheduleFocusRecovery = (target: EventTarget | null): void => {
+    if (!resolveModalRoot() && isInsideChatCanvas(target)) return;
     if (recoveryQueued) return;
     recoveryQueued = true;
     queueMicrotask(() => {

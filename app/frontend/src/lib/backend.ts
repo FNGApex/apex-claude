@@ -73,6 +73,7 @@ import type {
   HostKeyPolicy,
   LaunchBrowserExportResult,
   ManagedHarnessStatus,
+  MainPaneRequest,
   MCPTransport,
   ModelRepositorySnapshot,
   OpenFileEvent,
@@ -145,8 +146,8 @@ import type {
   VaultMCPStatus,
   VaultOTPAuthParams,
   VaultStatus,
-  VoiceConfig,
   VoiceCaptureReadyResult,
+  VoiceConfig,
   VoiceModelInfo,
   VoiceStatus,
   WindowInfo,
@@ -178,8 +179,8 @@ export const VOICE_SERVICE_FQN = 'apex/app/internal/shell.VoiceService';
 
 export const VOICE_METHODS = {
   status: `${VOICE_SERVICE_FQN}.Status`,
-  updateConfig: `${VOICE_SERVICE_FQN}.UpdateConfig`,
   checkCaptureReady: `${VOICE_SERVICE_FQN}.CheckCaptureReady`,
+  updateConfig: `${VOICE_SERVICE_FQN}.UpdateConfig`,
   installEngine: `${VOICE_SERVICE_FQN}.InstallEngine`,
   downloadModel: `${VOICE_SERVICE_FQN}.DownloadModel`,
   warmUp: `${VOICE_SERVICE_FQN}.WarmUp`,
@@ -271,6 +272,7 @@ export const METHODS = {
   listWindows: `${APP_SERVICE_FQN}.ListWindows`,
   spawnSecondaryWindow: `${APP_SERVICE_FQN}.SpawnSecondaryWindow`,
   openSettingsWindow: `${APP_SERVICE_FQN}.OpenSettingsWindow`,
+  openMainPane: `${APP_SERVICE_FQN}.OpenMainPane`,
   focusWindow: `${APP_SERVICE_FQN}.FocusWindow`,
   closeWindow: `${APP_SERVICE_FQN}.CloseWindow`,
   minimizeWindow: `${APP_SERVICE_FQN}.MinimizeWindow`,
@@ -381,11 +383,13 @@ export const EVENT_BROWSER_CONFIG_CHANGED = 'browser:config-changed';
 export const EVENT_ENVIRONMENT_CHANGED = 'env:changed';
 export const EVENT_VOICE_STATUS = 'voice:status';
 export const EVENT_SETTINGS_NAVIGATE = 'settings:navigate';
+export const EVENT_MAIN_OPEN_PANE = 'main:open-pane';
 
 export const EVENTS = {
   windowsChanged: 'windows:changed',
   windowRedocked: 'window:redocked',
   settingsNavigate: EVENT_SETTINGS_NAVIGATE,
+  mainOpenPane: EVENT_MAIN_OPEN_PANE,
   sessionEvent: 'session:event',
   threadsChanged: 'threads:changed',
   workspacesChanged: 'workspaces:changed',
@@ -437,6 +441,7 @@ export interface BackendClient {
   listWindows(): Promise<WindowInfo[]>;
   spawnSecondaryWindow(title: string): Promise<WindowInfo>;
   openSettingsWindow(tab?: string): Promise<WindowInfo>;
+  openMainPane(req: MainPaneRequest): Promise<void>;
   focusWindow(id: string): Promise<void>;
   closeWindow(id: string): Promise<void>;
   minimizeWindow(id: string): Promise<void>;
@@ -456,6 +461,7 @@ export interface BackendClient {
   onWindowsChanged(handler: (windows: WindowInfo[]) => void): () => void;
   onWindowRedocked(handler: (event: RedockEvent) => void): () => void;
   onSettingsNavigate(handler: (event: SettingsNavigateEvent) => void): () => void;
+  onMainOpenPane(handler: (event: MainPaneRequest) => void): () => void;
   onUIPrefsChanged(handler: (prefs: UIPrefs) => void): () => void;
   onOpenFile(handler: (event: OpenFileEvent) => void): () => void;
   onMCPServersChanged(handler: (servers: GlobalMCPServer[]) => void): () => void;
@@ -641,13 +647,13 @@ export interface BackendClient {
 
   // VoiceService (100% Local Open-Source whisper.cpp Voice Mode)
   getVoiceStatus(): Promise<VoiceStatus>;
+  checkVoiceCaptureReady(): Promise<VoiceCaptureReadyResult>;
   updateVoiceConfig(cfg: VoiceConfig): Promise<VoiceStatus>;
   installVoiceEngine(): Promise<VoiceStatus>;
   downloadVoiceModel(modelId: string): Promise<VoiceStatus>;
   warmUpVoice(): Promise<VoiceStatus>;
   transcribeAudio(req: TranscribeAudioRequest): Promise<TranscriptResult>;
   onVoiceStatus(handler: (status: VoiceStatus) => void): () => void;
-  checkVoiceCaptureReady(): Promise<VoiceCaptureReadyResult>;
 
   // BrowserService (Phase 2: Chromium Agentic Browser & Built-in MCP)
   getBrowserStatus(): Promise<BrowserStatus>;
@@ -2803,12 +2809,6 @@ export function normalizeVoiceStatus(raw: unknown): VoiceStatus {
   return st;
 }
 
-export function normalizeTranscriptResult(raw: unknown): TranscriptResult {
-  const src = unwrapEventData(raw);
-  const rec = isRecord(src) ? src : {};
-  const res: TranscriptResult = {
-    text: asString(rec.text),
-    durationMs: asNumber(rec.durationMs, 0),
 export function normalizeVoiceCaptureReady(raw: unknown): VoiceCaptureReadyResult {
   const src = unwrapEventData(raw);
   const rec = isRecord(src) ? src : {};
@@ -2820,6 +2820,12 @@ export function normalizeVoiceCaptureReady(raw: unknown): VoiceCaptureReadyResul
   return res;
 }
 
+export function normalizeTranscriptResult(raw: unknown): TranscriptResult {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const res: TranscriptResult = {
+    text: asString(rec.text),
+    durationMs: asNumber(rec.durationMs, 0),
     modelId: asString(rec.modelId),
     engineKind: asString(rec.engineKind),
     isPreview: Boolean(rec.isPreview),
@@ -3812,6 +3818,10 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeWindowInfo(result) ?? (result as WindowInfo);
     },
 
+    async openMainPane(req: MainPaneRequest): Promise<void> {
+      await adapter.callByName(METHODS.openMainPane, req);
+    },
+
     async focusWindow(id: string): Promise<void> {
       await adapter.callByName(METHODS.focusWindow, id);
     },
@@ -3906,6 +3916,27 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
         if (tab) {
           handler({ tab });
         }
+      });
+    },
+
+    onMainOpenPane(handler: (event: MainPaneRequest) => void): () => void {
+      return adapter.onEvent(EVENTS.mainOpenPane, (event) => {
+        const raw = unwrapEventData(event.data);
+        if (!isRecord(raw)) return;
+        const kind = asString(raw.kind).trim();
+        const repoPath = asString(raw.repoPath).trim();
+        if ((kind !== 'ledger' && kind !== 'worker-diff') || !repoPath) return;
+        const modeRaw = asString(raw.mode).trim();
+        const itemIdRaw = Number(raw.itemId ?? 0);
+        handler({
+          kind,
+          repoPath,
+          agent: asString(raw.agent).trim() || undefined,
+          itemId: Number.isFinite(itemIdRaw) && itemIdRaw > 0 ? Math.floor(itemIdRaw) : undefined,
+          workerId: asString(raw.workerId).trim() || undefined,
+          mode: modeRaw === 'split' ? 'split' : 'active',
+          label: asString(raw.label).trim() || undefined,
+        });
       });
     },
 
@@ -4800,6 +4831,11 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeVoiceStatus(result);
     },
 
+    async checkVoiceCaptureReady(): Promise<VoiceCaptureReadyResult> {
+      const result = await adapter.callByName(VOICE_METHODS.checkCaptureReady);
+      return normalizeVoiceCaptureReady(result);
+    },
+
     async updateVoiceConfig(cfg: VoiceConfig): Promise<VoiceStatus> {
       const result = await adapter.callByName(VOICE_METHODS.updateConfig, cfg);
       return normalizeVoiceStatus(result);
@@ -4829,11 +4865,6 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return adapter.onEvent(EVENT_VOICE_STATUS, (event) => {
         handler(normalizeVoiceStatus(event.data));
       });
-    },
-
-    async checkVoiceCaptureReady(): Promise<VoiceCaptureReadyResult> {
-      const result = await adapter.callByName(VOICE_METHODS.checkCaptureReady);
-      return normalizeVoiceCaptureReady(result);
     },
 
     // --- BrowserService ---
@@ -5330,6 +5361,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             envScope: scope,
           } satisfies FilePreview;
         }
+        case VOICE_METHODS.checkCaptureReady:
+          return { ready: true } satisfies VoiceCaptureReadyResult;
         case METHODS.openSettingsWindow: {
           const tab = String(args[0] ?? '').trim();
           const win: WindowInfo = {
@@ -5341,6 +5374,13 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             emit(EVENT_SETTINGS_NAVIGATE, { tab });
           }
           return win;
+        }
+        case METHODS.openMainPane: {
+          const req = args[0] as MainPaneRequest | undefined;
+          if (req && (req.kind === 'ledger' || req.kind === 'worker-diff') && req.repoPath) {
+            emit(EVENT_MAIN_OPEN_PANE, req);
+          }
+          return undefined;
         }
         default:
           throw new Error(`Mock adapter: unhandled method ${methodName}`);
@@ -5361,7 +5401,5 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
 }
 
 export const createBackend = createWailsBackend;
-        case VOICE_METHODS.checkCaptureReady:
-          return { ready: true } satisfies VoiceCaptureReadyResult;
 
 export const backend: BackendClient = createWailsBackend();

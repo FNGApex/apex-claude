@@ -11,6 +11,16 @@ export interface SettingsNavigateEvent {
   tab: string;
 }
 
+export interface MainPaneRequest {
+  kind: 'ledger' | 'worker-diff';
+  repoPath: string;
+  agent?: string;
+  itemId?: number;
+  workerId?: string;
+  mode?: 'active' | 'split';
+  label?: string;
+}
+
 export type RedockReason = 'redock' | 'closed' | 'terminated' | 'archived';
 
 export interface RedockEvent {
@@ -1087,6 +1097,7 @@ export interface UIPrefs {
   defaultHarness?: string;
   defaultProjectsDir?: string;
   defaultOffloadRoot?: string;
+  leftSidebarWidth?: number;
   leftSidebarCollapsed?: boolean;
   rightSidebarCollapsed?: boolean;
   sidebarPlacement?: SidebarPlacement;

@@ -56,6 +56,10 @@ export const MAX_FONT_SIZE = 18;
 export const DEFAULT_UI_SCALE = 1;
 export const MIN_UI_SCALE = 0.75;
 export const MAX_UI_SCALE = 2.5;
+
+export const DEFAULT_LEFT_SIDEBAR_WIDTH = 240;
+export const MIN_LEFT_SIDEBAR_WIDTH = 180;
+export const MAX_LEFT_SIDEBAR_WIDTH = 480;
 export const UI_SCALE_STEPS: readonly number[] = [
   0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.25, 2.5,
 ] as const;
@@ -147,6 +151,14 @@ export function clampUIScale(value: unknown): number {
   return Math.max(MIN_UI_SCALE, Math.min(MAX_UI_SCALE, rounded));
 }
 
+export function clampLeftSidebarWidth(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_LEFT_SIDEBAR_WIDTH;
+  }
+  const rounded = Math.round(value);
+  return Math.max(MIN_LEFT_SIDEBAR_WIDTH, Math.min(MAX_LEFT_SIDEBAR_WIDTH, rounded));
+}
+
 export function stepUIScale(current: number, direction: 1 | -1): number {
   const cur = clampUIScale(current);
   if (direction > 0) {
@@ -172,6 +184,7 @@ export function defaultUIPrefs(): UIPrefs {
     uiScale: DEFAULT_UI_SCALE,
     showSystemLogs: false,
     defaultHarness: '',
+    leftSidebarWidth: DEFAULT_LEFT_SIDEBAR_WIDTH,
     leftSidebarCollapsed: false,
     rightSidebarCollapsed: false,
     sidebarPlacement: defaultSidebarPlacement(),
@@ -225,6 +238,7 @@ export function normalizeUIPrefsValue(raw: unknown): UIPrefs {
     uiScale: clampUIScale(src.uiScale),
     showSystemLogs: Boolean(src.showSystemLogs),
     defaultHarness: typeof src.defaultHarness === 'string' ? src.defaultHarness.trim() : '',
+    leftSidebarWidth: clampLeftSidebarWidth(src.leftSidebarWidth),
     leftSidebarCollapsed: Boolean(src.leftSidebarCollapsed),
     rightSidebarCollapsed: Boolean(src.rightSidebarCollapsed),
     sidebarPlacement: normalizeSidebarPlacement(src.sidebarPlacement),

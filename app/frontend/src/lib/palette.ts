@@ -126,6 +126,12 @@ const SETTINGS_SUBTABS: ReadonlyArray<{
     keywords: 'settings general appearance theme font scale default harness preferences',
   },
   {
+    tab: 'apex',
+    label: 'Settings: Apex',
+    subtitle: 'Ledger items, worktrees, skills & workspaces',
+    keywords: 'settings apex ledger workers worktrees skills workspaces projects',
+  },
+  {
     tab: 'voice',
     label: 'Settings: Voice',
     subtitle: 'Voice dictation, Ctrl+Space push-to-talk & microphone setup',
@@ -340,8 +346,8 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     category: 'nav',
     badge: 'SET',
     title: 'Settings',
-    subtitle: 'Open Settings window (General, Voice, Vault, Harnesses, Models, MCP, Browser)',
-    keywords: 'open settings preferences config options window',
+    subtitle: 'Open Settings window (General, Apex, Voice, Vault, Harnesses, Models, MCP, Browser)',
+    keywords: 'open settings preferences config options window apex',
     action: { kind: 'open-settings' },
   });
   items.push({

@@ -38,8 +38,6 @@ export type LayoutShortcut =
   | { kind: 'detach_active' }
   | { kind: 'open_palette' }
   | { kind: 'open_settings' }
-  | { kind: 'toggle_left_sidebar' }
-  | { kind: 'toggle_right_sidebar' }
   | { kind: 'zoom_in' }
   | { kind: 'zoom_out' }
   | { kind: 'zoom_reset' };
@@ -321,24 +319,12 @@ export function resolveLayoutShortcut(
     return { kind: 'toggle_zoom' };
   }
 
-  if (!event.shiftKey && event.key === '[') {
-    return { kind: 'toggle_left_sidebar' };
-  }
-
-  if (!event.shiftKey && event.key === ']') {
-    return { kind: 'toggle_right_sidebar' };
-  }
-
   if (!event.shiftKey && lower === 'w') {
     return tabWindowMod ? { kind: 'close_tab' } : null;
   }
 
   if (lower === 't') {
     return tabWindowMod ? { kind: event.shiftKey ? 'new_window' : 'new_tab' } : null;
-  }
-
-  if (lower === 'b') {
-    return { kind: event.shiftKey ? 'toggle_right_sidebar' : 'toggle_left_sidebar' };
   }
 
   if (!event.shiftKey && event.key === ',') {
@@ -418,7 +404,7 @@ export const HELP_TEXT = [
   'commands: /mode <id> · /model <id> · /effort <level> · /ultracode [on|off] · /swarm [task|board] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
   'prompt: Enter send (mid-run uses Per-ACP Queue or Steer) · Ctrl/Cmd+Enter interrupt & clear backlog · Shift+Enter newline · / command & skill menu · Esc/Ctrl+C cancel turn',
   'screens & windows: Cmd/Ctrl+T new screen · Cmd/Ctrl+Shift+T new window · Cmd/Ctrl+W close subtab/pane/screen · Cmd/Ctrl+Shift+O pop out / re-dock',
-  'sidebars & settings: Cmd/Ctrl+[ or B left sidebar · Cmd/Ctrl+] or Shift+B right sidebar · Cmd/Ctrl+, settings window · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',
+  'settings & view: Cmd/Ctrl+, settings window (incl. Apex) · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',
   'voice: Ctrl+Space push-to-talk dictation',
   'panes: Shift+Tab next split pane · Ctrl+Tab / Ctrl+Shift+Tab cycle screens · Alt/Cmd+Opt+Arrow focus · Cmd/Ctrl+D split right · Cmd/Ctrl+Shift+D split down · Cmd/Ctrl+Shift+Enter zoom · Cmd/Ctrl+Shift+S swap',
   'stream: j/k or ↑/↓ focus block · Space/Enter toggle block · i or / focus prompt',

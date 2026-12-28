@@ -35,7 +35,20 @@ const (
 	EventWindowRedocked = "window:redocked"
 	// EventSettingsNavigate asks the already-open Settings window to switch to a specific tab (payload {"tab": ...}).
 	EventSettingsNavigate = "settings:navigate"
+	// EventMainOpenPane asks the main window to open an inspector tab (ledger or worker-diff) from Settings.
+	EventMainOpenPane = "main:open-pane"
 )
+
+// MainPaneRequest asks the main window to open a Ledger item or Worker Diff tab.
+type MainPaneRequest struct {
+	Kind     string `json:"kind"` // "ledger" | "worker-diff"
+	RepoPath string `json:"repoPath"`
+	Agent    string `json:"agent,omitempty"`
+	ItemID   int    `json:"itemId,omitempty"`
+	WorkerID string `json:"workerId,omitempty"`
+	Mode     string `json:"mode,omitempty"` // "active" | "split"
+	Label    string `json:"label,omitempty"`
+}
 
 // Detached window geometry, in DIP.
 const (
@@ -505,6 +518,39 @@ func (m *WindowManager) OpenSettingsWindow(tab string) (WindowInfo, error) {
 	return info, nil
 }
 
+// OpenMainPane focuses the main window and emits EventMainOpenPane so inspector views triggered from the
+// dedicated Settings window (e.g., Ledger items or Worker Diffs) open cleanly in the main workbench.
+func (m *WindowManager) OpenMainPane(req MainPaneRequest) error {
+	switch req.Kind {
+	case "ledger":
+		if req.RepoPath == "" || req.Agent == "" || req.ItemID <= 0 {
+			return fmt.Errorf("invalid ledger request")
+		}
+	case "worker-diff":
+		if req.RepoPath == "" || req.WorkerID == "" {
+			return fmt.Errorf("invalid worker-diff request")
+		}
+	default:
+		return fmt.Errorf("unsupported main pane kind %q", req.Kind)
+	}
+	if req.Mode != "split" {
+		req.Mode = "active"
+	}
+
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return ErrShuttingDown
+	}
+	m.mu.Unlock()
+
+	if err := m.host.FocusWindow(MainID); err != nil {
+		return fmt.Errorf("focus window %s: %w", MainID, err)
+	}
+	m.emitMainOpenPane(req)
+	return nil
+}
+
 // DetachThread opens a window bound to a thread and returns it. It is idempotent: when the thread already has a
 // window (or one is still opening) it focuses that window and returns it, never opening a second. The window
 // restores the bounds the thread's window had last this run, else the bounds last used on any screen.
@@ -905,4 +951,10 @@ func (m *WindowManager) emitSettingsNavigate(tab string) {
 	m.emitMu.Lock()
 	defer m.emitMu.Unlock()
 	m.host.Emit(EventSettingsNavigate, map[string]string{"tab": tab})
+}
+
+func (m *WindowManager) emitMainOpenPane(req MainPaneRequest) {
+	m.emitMu.Lock()
+	defer m.emitMu.Unlock()
+	m.host.Emit(EventMainOpenPane, req)
 }

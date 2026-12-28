@@ -1,6 +1,8 @@
 <script lang="ts">
+  import ApexDrawers from './ApexDrawers.svelte';
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect from './ApexSelect.svelte';
+  import ProjectOnboardingModal from './ProjectOnboardingModal.svelte';
   import VaultPane from './VaultPane.svelte';
   import { formatError, type BackendClient } from './backend';
   import { copyTextToClipboard } from './clipboard';
@@ -15,20 +17,21 @@
     effortsForModel,
     modelsForHarness,
   } from './models';
+  import type { ProjectModalMode, ProjectModalTab } from './onboarding';
   import {
     clampFontSize,
+    clampLeftSidebarWidth,
     clampUIScale,
     DEFAULT_FONT_SIZE,
+    DEFAULT_LEFT_SIDEBAR_WIDTH,
     DEFAULT_UI_SCALE,
-    defaultSidebarPlacement,
     formatUIScalePercent,
     MAX_FONT_SIZE,
+    MAX_LEFT_SIDEBAR_WIDTH,
     MAX_UI_SCALE,
     MIN_FONT_SIZE,
+    MIN_LEFT_SIDEBAR_WIDTH,
     MIN_UI_SCALE,
-    normalizeSidebarPlacement,
-    SIDEBAR_SECTION_LABELS,
-    SIDEBAR_SECTIONS,
     stepUIScale,
     UI_SCALE_PRESETS,
     UI_THEME_LABELS,
@@ -44,15 +47,15 @@
   import type {
     ACPUIPrefs,
     AgentInfo,
+    ApexChangedEvent,
     BrowserMCPConfig,
     BrowserMCPStatus,
     GlobalMCPServer,
     ManagedHarnessStatus,
     MCPTransport,
     ModelRepositorySnapshot,
+    OnboardProjectResult,
     ProviderModelCatalog,
-    SidebarSectionId,
-    SidebarSide,
     UIPrefs,
     UITheme,
     VaultMCPConfig,
@@ -74,6 +77,22 @@
     tabRequest?: { tab: SettingsTab; seq: number } | null;
     onUpdatePrefs: (next: UIPrefs) => void;
     onClose: () => void;
+    onSelectWorkspace?: (id: string) => void;
+    onOpenLedger?: (
+      repoRoot: string,
+      agent: string,
+      itemId: number,
+      mode: 'active' | 'split',
+      label?: string,
+    ) => void;
+    onOpenWorkerDiff?: (
+      repoRoot: string,
+      workerId: string,
+      mode: 'active' | 'split',
+      label?: string,
+    ) => void;
+    onOpenOnboarding?: () => void;
+    onManageProject?: (ws: Workspace, tab?: ProjectModalTab) => void;
   }
 
   let {
@@ -88,6 +107,11 @@
     tabRequest = null,
     onUpdatePrefs,
     onClose,
+    onSelectWorkspace,
+    onOpenLedger,
+    onOpenWorkerDiff,
+    onOpenOnboarding,
+    onManageProject,
   }: Props = $props();
 
   type TuiSubTab = 'basic' | 'per-acp';
@@ -371,9 +395,278 @@
     }
   }
 
-  let placement = $derived(
-    normalizeSidebarPlacement(prefs.sidebarPlacement ?? defaultSidebarPlacement()),
+  // Apex tab & workspace management state
+  let localWorkspaces = $state<Workspace[] | null>(null);
+  let effectiveWorkspaces = $derived(localWorkspaces ?? workspaces);
+  let selectedApexWorkspaceId = $state('');
+  let lastSyncedPropWsId = '';
+  let apexRevision = $state(0);
+  let lastApexEvent = $state<ApexChangedEvent | null>(null);
+  let focusRefreshTick = $state(0);
+  let apexWorkspaceBusy = $state(false);
+  let apexWorkspaceError = $state<string | null>(null);
+
+  // Local ProjectOnboardingModal state (used when running standalone inside SettingsShell)
+  let localProjectModalOpen = $state(false);
+  let localProjectModalMode = $state<ProjectModalMode>('onboard');
+  let localProjectModalTab = $state<ProjectModalTab>('config');
+  let localProjectModalOpenSeq = $state(0);
+  let localProjectModalWorkspaceId = $state('');
+
+  let selectedApexWorkspace = $derived(
+    effectiveWorkspaces.find((w) => w.id === selectedApexWorkspaceId) ?? null,
   );
+  let localProjectModalWorkspace = $derived(
+    effectiveWorkspaces.find((w) => w.id === localProjectModalWorkspaceId) ?? null,
+  );
+
+  // Reset local workspace override when parent prop updates.
+  $effect(() => {
+    void workspaces;
+    localWorkspaces = null;
+  });
+
+  // Keep selectedApexWorkspaceId synced with activeWorkspaceId and valid workspaces.
+  $effect(() => {
+    const list = effectiveWorkspaces;
+    if (activeWorkspaceId && activeWorkspaceId !== lastSyncedPropWsId) {
+      lastSyncedPropWsId = activeWorkspaceId;
+      if (list.some((w) => w.id === activeWorkspaceId)) {
+        selectedApexWorkspaceId = activeWorkspaceId;
+        return;
+      }
+    }
+    if (selectedApexWorkspaceId && list.some((w) => w.id === selectedApexWorkspaceId)) {
+      return;
+    }
+    if (activeWorkspaceId && list.some((w) => w.id === activeWorkspaceId)) {
+      selectedApexWorkspaceId = activeWorkspaceId;
+    } else {
+      selectedApexWorkspaceId = list[0]?.id ?? '';
+    }
+  });
+
+  function workspaceKindLabel(ws: Workspace): string {
+    if (ws.kind === 'multi-repo') {
+      const count = ws.repos.length;
+      return count > 0 ? `multi-repo · ${count}` : 'multi-repo';
+    }
+    if (ws.kind === 'single-repo') return 'repo';
+    return 'folder';
+  }
+
+  async function refreshWorkspaces(): Promise<Workspace[]> {
+    try {
+      const list = await client.listWorkspaces();
+      localWorkspaces = list;
+      return list;
+    } catch {
+      return effectiveWorkspaces;
+    }
+  }
+
+  function handleSelectApexWorkspace(id: string): void {
+    if (!id) return;
+    selectedApexWorkspaceId = id;
+    apexWorkspaceError = null;
+    if (onSelectWorkspace) {
+      onSelectWorkspace(id);
+    } else {
+      void client.setActiveWorkspace(id).catch((err) => {
+        apexWorkspaceError = formatError(err);
+      });
+    }
+  }
+
+  async function handleAddWorkspaceFolder(): Promise<void> {
+    if (apexWorkspaceBusy) return;
+    apexWorkspaceBusy = true;
+    apexWorkspaceError = null;
+    try {
+      const picked = (await client.pickFolder('Select Workspace Folder')).trim();
+      if (!picked) return;
+      const created = await client.addWorkspace({ roots: [picked] });
+      await refreshWorkspaces();
+      handleSelectApexWorkspace(created.id);
+      const root = created.repos[0]?.path ?? created.roots[0] ?? '';
+      if (root) {
+        lastApexEvent = { repoPath: root, scope: 'all' };
+        apexRevision += 1;
+      }
+    } catch (err) {
+      apexWorkspaceError = formatError(err);
+    } finally {
+      apexWorkspaceBusy = false;
+    }
+  }
+
+  async function handleTogglePinWorkspace(): Promise<void> {
+    const ws = selectedApexWorkspace;
+    if (!ws || apexWorkspaceBusy) return;
+    apexWorkspaceBusy = true;
+    apexWorkspaceError = null;
+    try {
+      await client.pinWorkspace(ws.id, !ws.pinned);
+      await refreshWorkspaces();
+    } catch (err) {
+      apexWorkspaceError = formatError(err);
+    } finally {
+      apexWorkspaceBusy = false;
+    }
+  }
+
+  async function handleRemoveWorkspace(): Promise<void> {
+    const ws = selectedApexWorkspace;
+    if (!ws || apexWorkspaceBusy) return;
+    apexWorkspaceBusy = true;
+    apexWorkspaceError = null;
+    try {
+      await client.removeWorkspace(ws.id);
+      const remaining = await refreshWorkspaces();
+      const nextId = remaining[0]?.id ?? '';
+      if (nextId) {
+        handleSelectApexWorkspace(nextId);
+      } else {
+        selectedApexWorkspaceId = '';
+      }
+    } catch (err) {
+      apexWorkspaceError = formatError(err);
+    } finally {
+      apexWorkspaceBusy = false;
+    }
+  }
+
+  function ensureModelRepoLoaded(): void {
+    if (modelRepo !== null) return;
+    void client
+      .listModels()
+      .then((repo) => {
+        modelRepo = repo;
+      })
+      .catch(() => {});
+  }
+
+  function handleOpenOnboarding(): void {
+    if (onOpenOnboarding) {
+      onOpenOnboarding();
+      return;
+    }
+    apexWorkspaceError = null;
+    ensureModelRepoLoaded();
+    localProjectModalMode = 'onboard';
+    localProjectModalTab = 'config';
+    localProjectModalWorkspaceId = '';
+    localProjectModalOpenSeq += 1;
+    localProjectModalOpen = true;
+  }
+
+  function handleManageProject(ws: Workspace, tab: ProjectModalTab = 'config'): void {
+    if (onManageProject) {
+      onManageProject(ws, tab);
+      return;
+    }
+    apexWorkspaceError = null;
+    ensureModelRepoLoaded();
+    localProjectModalMode = 'manage';
+    localProjectModalTab = tab;
+    localProjectModalWorkspaceId = ws.id;
+    localProjectModalOpenSeq += 1;
+    localProjectModalOpen = true;
+  }
+
+  async function handleLocalOnboardingComplete(
+    result: OnboardProjectResult,
+    options?: { runInit: boolean; harness?: string; model?: string; effort?: string },
+  ): Promise<void> {
+    const ws = result.workspace;
+    await refreshWorkspaces();
+    handleSelectApexWorkspace(ws.id);
+    const root = result.root || ws.repos[0]?.path || ws.roots[0] || '';
+    if (root) {
+      lastApexEvent = { repoPath: root, scope: 'all' };
+      apexRevision += 1;
+    }
+    if (options?.runInit) {
+      const harness = options.harness || prefs.defaultHarness || agents[0]?.id || 'agy';
+      const resolvedModel =
+        options.model || defaultModelForHarness(harness, prefs.acpPrefs, modelRepo);
+      const resolvedEffort =
+        options.effort || defaultEffortForHarness(harness, prefs.acpPrefs, resolvedModel, modelRepo);
+      try {
+        const info = await client.createThread({
+          workspaceId: ws.id,
+          harness,
+          model: resolvedModel || undefined,
+          effort: resolvedEffort || undefined,
+        });
+        const prompt = result.apexInitPrompt || '/apex-init';
+        await client.submitPrompt(info.threadId, prompt, [], 'soft');
+        void client.focusWindow('main').catch(() => {});
+      } catch (err) {
+        apexWorkspaceError = formatError(err);
+      }
+    }
+  }
+
+  function handleLocalProjectUpdated(updatedWs?: Workspace): void {
+    void refreshWorkspaces();
+    const target = updatedWs ?? localProjectModalWorkspace ?? selectedApexWorkspace;
+    const root = target?.repos[0]?.path ?? target?.roots[0] ?? '';
+    if (root) {
+      lastApexEvent = { repoPath: root, scope: 'all' };
+      apexRevision += 1;
+    }
+  }
+
+  function handleApexOpenLedger(
+    repoRoot: string,
+    agent: string,
+    itemId: number,
+    mode: 'active' | 'split',
+    label?: string,
+  ): void {
+    if (onOpenLedger) {
+      onOpenLedger(repoRoot, agent, itemId, mode, label);
+      return;
+    }
+    error = null;
+    void client
+      .openMainPane({
+        kind: 'ledger',
+        repoPath: repoRoot,
+        agent,
+        itemId,
+        mode,
+        label,
+      })
+      .catch((err) => {
+        error = formatError(err);
+      });
+  }
+
+  function handleApexOpenWorkerDiff(
+    repoRoot: string,
+    workerId: string,
+    mode: 'active' | 'split',
+    label?: string,
+  ): void {
+    if (onOpenWorkerDiff) {
+      onOpenWorkerDiff(repoRoot, workerId, mode, label);
+      return;
+    }
+    error = null;
+    void client
+      .openMainPane({
+        kind: 'worker-diff',
+        repoPath: repoRoot,
+        workerId,
+        mode,
+        label,
+      })
+      .catch((err) => {
+        error = formatError(err);
+      });
+  }
 
   let catalogByHarness = $derived.by(() => {
     const map: Record<string, ProviderModelCatalog> = {};
@@ -899,6 +1192,13 @@
     const offVoice = client.onVoiceStatus((st) => {
       syncVoiceDrafts(st);
     });
+    const offApex = client.onApexChanged((ev) => {
+      lastApexEvent = ev;
+      apexRevision += 1;
+    });
+    const offWorkspaces = client.onWorkspacesChanged((list) => {
+      localWorkspaces = list;
+    });
     return () => {
       offH();
       offM();
@@ -906,6 +1206,8 @@
       offVaultCfg();
       offBrowserCfg();
       offVoice();
+      offApex();
+      offWorkspaces();
       if (vaultCopyTimer) {
         clearTimeout(vaultCopyTimer);
         vaultCopyTimer = null;
@@ -917,11 +1219,12 @@
     };
   });
 
-  // Re-probe auth status automatically when returning from Terminal after interactive sign-in.
+  // Refresh live Apex drawers & re-probe auth status when returning focus to the Settings window.
   $effect(() => {
-    if (!open || activeTab !== 'models') return;
+    if (!open) return;
     const onFocus = (): void => {
-      if (!loading && !busyHarnessId) {
+      focusRefreshTick += 1;
+      if (activeTab === 'models' && !loading && !busyHarnessId) {
         void refreshHarnesses(true);
       }
     };
@@ -1033,7 +1336,8 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (!open) return;
+    if (!open || localProjectModalOpen) return;
+    if (event.defaultPrevented) return;
     if (embedded) {
       const activeEl = document.activeElement as HTMLElement | null;
       const insidePane = Boolean(modalEl && activeEl && modalEl.contains(activeEl));
@@ -1101,6 +1405,9 @@
       if (active?.closest('.filter-bar') && activeTab === 'vault') {
         return;
       }
+      if (activeTab === 'apex' && active?.closest('[data-slot="apex-drawers"]')) {
+        return;
+      }
       event.preventDefault();
       const idx = SETTINGS_TABS.indexOf(activeTab);
       const next = SETTINGS_TABS[(idx + dir + SETTINGS_TABS.length) % SETTINGS_TABS.length];
@@ -1111,12 +1418,7 @@
     }
 
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      if (
-        active === cmdInputEl ||
-        tag === 'SELECT' ||
-        tag === 'TEXTAREA' ||
-        (tag === 'INPUT' && (active as HTMLInputElement).type === 'range')
-      ) {
+      if (isTextOrNative || active === cmdInputEl) {
         return;
       }
       if (!modalEl) return;
@@ -1149,15 +1451,6 @@
 
   function setUIScale(scale: number): void {
     onUpdatePrefs({ ...prefs, uiScale: clampUIScale(scale) });
-  }
-
-  function moveSection(section: SidebarSectionId, side: SidebarSide): void {
-    onUpdatePrefs({
-      ...prefs,
-      sidebarPlacement: { ...placement, [section]: side },
-      leftSidebarCollapsed: side === 'left' ? false : prefs.leftSidebarCollapsed,
-      rightSidebarCollapsed: side === 'right' ? false : prefs.rightSidebarCollapsed,
-    });
   }
 
   function getAcpPref(harnessId: string): ACPUIPrefs {
@@ -1368,7 +1661,7 @@
   const SETTINGS_TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
     general: { title: 'General', subtitle: 'Display scale, default harness, and project paths' },
     tui: { title: 'Appearance & TUI', subtitle: 'Color themes, typography, and per-ACP defaults' },
-    sidebars: { title: 'Sidebars', subtitle: 'Rail visibility and section placement' },
+    apex: { title: 'Apex', subtitle: 'Ledger, worktrees, skills, and project workspaces' },
     models: {
       title: 'Models & Providers',
       subtitle: 'Managed harnesses, accounts, and discovered models',
@@ -1477,25 +1770,16 @@
             <button
               type="button"
               role="tab"
-              data-tab="sidebars"
-              data-state={activeTab === 'sidebars' ? 'active' : 'inactive'}
-              aria-selected={activeTab === 'sidebars'}
-              class:selected={activeTab === 'sidebars'}
-              onclick={() => (activeTab = 'sidebars')}
+              data-tab="apex"
+              data-state={activeTab === 'apex' ? 'active' : 'inactive'}
+              aria-selected={activeTab === 'apex'}
+              class:selected={activeTab === 'apex'}
+              onclick={() => (activeTab = 'apex')}
             >
-              <svg class="nav-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <rect
-                  x="2"
-                  y="2.5"
-                  width="12"
-                  height="11"
-                  rx="2"
-                  stroke="currentColor"
-                  stroke-width="1.4"
-                />
-                <path d="M5.75 2.5v11M10.25 2.5v11" stroke="currentColor" stroke-width="1.4" />
-              </svg>
-              <span>Sidebars</span>
+              <span class="nav-icon" aria-hidden="true">
+                <ApexLogo variant="mark" accentCore={true} size={14} />
+              </span>
+              <span>Apex</span>
             </button>
 
             <button
@@ -1780,6 +2064,27 @@
                           onclick={() => setUIScale(DEFAULT_UI_SCALE)}
                         >
                           Reset
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="pref-row">
+                      <div class="pref-meta">
+                        <span class="pref-label">Left Sidebar Width</span>
+                        <span class="pref-desc">
+                          Drag the sidebar divider to resize ({MIN_LEFT_SIDEBAR_WIDTH}–{MAX_LEFT_SIDEBAR_WIDTH}px)
+                        </span>
+                      </div>
+                      <div class="control-row">
+                        <span class="mono-readout">{clampLeftSidebarWidth(prefs.leftSidebarWidth)}px</span>
+                        <button
+                          type="button"
+                          class="btn-ghost"
+                          disabled={clampLeftSidebarWidth(prefs.leftSidebarWidth) === DEFAULT_LEFT_SIDEBAR_WIDTH}
+                          onclick={() =>
+                            onUpdatePrefs({ ...prefs, leftSidebarWidth: DEFAULT_LEFT_SIDEBAR_WIDTH })}
+                        >
+                          Reset ({DEFAULT_LEFT_SIDEBAR_WIDTH}px)
                         </button>
                       </div>
                     </div>
@@ -2201,81 +2506,118 @@
                   </section>
                 {/if}
               </div>
-            {:else if activeTab === 'sidebars'}
+            {:else if activeTab === 'apex'}
               <div class="body-inner">
                 <section class="section">
                   <div class="section-header">
-                    <h3 class="section-title">Sidebar Visibility</h3>
+                    <h3 class="section-title">Workspaces</h3>
                   </div>
 
-                  <div class="settings-card">
-                    <div class="pref-row">
-                      <div class="pref-meta">
-                        <span class="pref-label">Left Sidebar</span>
-                        <span class="pref-desc">Pin or collapse the primary left rail (⌘B / ⌘[)</span>
+                  <div class="settings-card apex-workspace-card" data-slot="apex-workspaces">
+                    <div class="apex-ws-row">
+                      <div class="apex-ws-select-wrap">
+                        <ApexSelect
+                          value={selectedApexWorkspaceId}
+                          ariaLabel="Active workspace"
+                          compact={true}
+                          fullWidth={true}
+                          disabled={effectiveWorkspaces.length === 0 || apexWorkspaceBusy}
+                          placeholder="No workspaces added yet"
+                          options={effectiveWorkspaces.map((ws) => ({
+                            value: ws.id,
+                            label: ws.pinned ? `★ ${ws.name}` : ws.name,
+                            detail: workspaceKindLabel(ws),
+                          }))}
+                          onChange={handleSelectApexWorkspace}
+                        />
                       </div>
-                      <button
-                        type="button"
-                        class="pill-toggle"
-                        class:selected={!prefs.leftSidebarCollapsed}
-                        onclick={() =>
-                          onUpdatePrefs({ ...prefs, leftSidebarCollapsed: !prefs.leftSidebarCollapsed })}
-                      >
-                        <span class="toggle-dot" aria-hidden="true"></span>
-                        <span>{prefs.leftSidebarCollapsed ? 'Hidden' : 'Visible'}</span>
-                      </button>
+
+                      <div class="apex-ws-actions">
+                        <button
+                          type="button"
+                          class="btn-secondary btn-sm"
+                          disabled={apexWorkspaceBusy}
+                          onclick={() => void handleAddWorkspaceFolder()}
+                        >
+                          + Add Folder
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-primary btn-sm"
+                          disabled={apexWorkspaceBusy}
+                          onclick={handleOpenOnboarding}
+                        >
+                          Guided Setup…
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-secondary btn-sm"
+                          disabled={!selectedApexWorkspace || apexWorkspaceBusy}
+                          onclick={() => {
+                            if (selectedApexWorkspace) {
+                              handleManageProject(selectedApexWorkspace, 'config');
+                            }
+                          }}
+                        >
+                          Manage…
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-sm"
+                          disabled={!selectedApexWorkspace || apexWorkspaceBusy}
+                          onclick={() => void handleTogglePinWorkspace()}
+                        >
+                          {selectedApexWorkspace?.pinned ? 'Unpin' : 'Pin'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-danger btn-sm"
+                          disabled={!selectedApexWorkspace || apexWorkspaceBusy}
+                          onclick={() => void handleRemoveWorkspace()}
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
 
-                    <div class="pref-row">
-                      <div class="pref-meta">
-                        <span class="pref-label">Right Sidebar</span>
-                        <span class="pref-desc">Pin or collapse the secondary right rail (⌘⇧B / ⌘])</span>
+                    {#if selectedApexWorkspace?.roots[0]}
+                      <div class="apex-ws-meta">
+                        <code class="apex-ws-path truncate" title={selectedApexWorkspace.roots[0]} translate="no">
+                          {selectedApexWorkspace.roots[0]}
+                        </code>
+                        <span class="meta-chip">{workspaceKindLabel(selectedApexWorkspace)}</span>
+                        {#if selectedApexWorkspace.pinned}
+                          <span class="meta-chip">Pinned</span>
+                        {/if}
                       </div>
-                      <button
-                        type="button"
-                        class="pill-toggle"
-                        class:selected={!prefs.rightSidebarCollapsed}
-                        onclick={() =>
-                          onUpdatePrefs({ ...prefs, rightSidebarCollapsed: !prefs.rightSidebarCollapsed })}
-                      >
-                        <span class="toggle-dot" aria-hidden="true"></span>
-                        <span>{prefs.rightSidebarCollapsed ? 'Hidden' : 'Visible'}</span>
-                      </button>
-                    </div>
+                    {/if}
+
+                    {#if apexWorkspaceError}
+                      <div class="apex-ws-error" role="alert">
+                        <span>{apexWorkspaceError}</span>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-sm"
+                          onclick={() => (apexWorkspaceError = null)}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                 </section>
 
-                <section class="section">
-                  <div class="section-header">
-                    <h3 class="section-title">Section Placement</h3>
-                    <p class="hint">Dock each workbench section on either the left or right rail.</p>
-                  </div>
-
-                  <div class="settings-card">
-                    {#each SIDEBAR_SECTIONS as sec (sec)}
-                      <div class="pref-row">
-                        <span class="pref-label">{SIDEBAR_SECTION_LABELS[sec]}</span>
-                        <div class="seg-track" role="group" aria-label={`${SIDEBAR_SECTION_LABELS[sec]} side`}>
-                          <button
-                            type="button"
-                            class="seg-item"
-                            class:selected={placement[sec] === 'left'}
-                            onclick={() => moveSection(sec, 'left')}
-                          >
-                            ← Left
-                          </button>
-                          <button
-                            type="button"
-                            class="seg-item"
-                            class:selected={placement[sec] === 'right'}
-                            onclick={() => moveSection(sec, 'right')}
-                          >
-                            Right →
-                          </button>
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
+                <section class="section apex-drawers-wrap">
+                  <ApexDrawers
+                    {client}
+                    activeWorkspace={selectedApexWorkspace}
+                    {apexRevision}
+                    {lastApexEvent}
+                    {focusRefreshTick}
+                    onOpenLedger={handleApexOpenLedger}
+                    onOpenWorkerDiff={handleApexOpenWorkerDiff}
+                    onManageProject={handleManageProject}
+                  />
                 </section>
               </div>
             {:else if activeTab === 'models'}
@@ -2960,8 +3302,8 @@
               <VaultPane
                 bind:this={vaultPaneRef}
                 {client}
-                {workspaces}
-                {activeWorkspaceId}
+                workspaces={effectiveWorkspaces}
+                activeWorkspaceId={selectedApexWorkspaceId || activeWorkspaceId}
                 embedded={true}
                 onOpenSettings={() => (activeTab = 'mcp')}
               />
@@ -3603,13 +3945,11 @@
                     <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + D / ⇧D</kbd><span>Split pane right / down inside current Screen</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Shift + Tab</kbd><span>Cycle split panes in order (1 → 2 → 3)</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Ctrl + Tab / ⇧Tab</kbd><span>Next / previous Screen</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + [ / ]</kbd><span>Pin/unpin left / right sidebar</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + B / ⇧B</kbd><span>Pin/unpin left / right sidebar</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Ctrl + ~ / `</kbd><span>Open Quick Jump Console (windows, screens, panes, settings, threads)</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + K</kbd><span>Open Quick Jump Console</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + ,</kbd><span>Open Settings window</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + Space</kbd><span>Push-to-talk local Voice Mode (hold to speak, release to transcribe)</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + Shift + Space</kbd><span>Push-to-talk local Voice Mode (alternate shortcut)</span></div>
+                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + ,</kbd><span>Open Settings window (incl. Apex)</span></div>
+                    <div class="shortcut-row"><kbd class="kbd-key">Ctrl + Space</kbd><span>Push-to-talk local Voice Mode (hold to speak, release to transcribe)</span></div>
+                    <div class="shortcut-row"><kbd class="kbd-key">Ctrl + Shift + Space</kbd><span>Push-to-talk local Voice Mode (alternate shortcut)</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Arrow keys / Tab</kbd><span>Spatial TUI element focus navigation across the shell</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Alt + ← / →</kbd><span>Files browser Back / Forward history</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + Shift + O</kbd><span>Pop out / re-dock thread window</span></div>
@@ -3670,6 +4010,24 @@
       </div>
     </div>
   </div>
+  {#if !onOpenOnboarding || !onManageProject}
+    <div class:local-onboarding-layer={localProjectModalOpen}>
+      <ProjectOnboardingModal
+        open={localProjectModalOpen}
+        mode={localProjectModalMode}
+        initialTab={localProjectModalTab}
+        openSeq={localProjectModalOpenSeq}
+        workspace={localProjectModalWorkspace}
+        {client}
+        {prefs}
+        {agents}
+        {modelRepo}
+        onClose={() => (localProjectModalOpen = false)}
+        onCompleteOnboarding={(res, opts) => void handleLocalOnboardingComplete(res, opts)}
+        onProjectUpdated={handleLocalProjectUpdated}
+      />
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -3828,9 +4186,87 @@
   }
 
   .nav-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
     flex-shrink: 0;
     color: var(--fg-dim);
     transition: color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  /* Apex Tab Workspace Control Bar */
+  .apex-workspace-card {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .apex-ws-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+  }
+
+  .apex-ws-select-wrap {
+    flex: 1 1 220px;
+    min-width: 180px;
+  }
+
+  .apex-ws-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .apex-ws-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    min-width: 0;
+  }
+
+  .apex-ws-meta:last-child {
+    border-radius: 0 0 var(--radius-lg, 12px) var(--radius-lg, 12px);
+  }
+
+  .apex-ws-path {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .apex-ws-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    border-top: 1px solid color-mix(in srgb, var(--err) 28%, transparent);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    color: var(--err);
+    font-size: 12px;
+    border-radius: 0 0 var(--radius-lg, 12px) var(--radius-lg, 12px);
+  }
+
+  .apex-drawers-wrap {
+    gap: 0;
+  }
+
+  .local-onboarding-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 950;
   }
 
   /* Right Main Pane */

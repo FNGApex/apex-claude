@@ -515,6 +515,9 @@ func (h *CanaryHooks) applySettingsPatch(args mcpbroker.ConfigureSettingsArgs) (
 	if args.DefaultHarness != nil {
 		next.DefaultHarness = strings.TrimSpace(*args.DefaultHarness)
 	}
+	if args.LeftSidebarWidth != nil {
+		next.LeftSidebarWidth = *args.LeftSidebarWidth
+	}
 	if args.LeftSidebarCollapsed != nil {
 		next.LeftSidebarCollapsed = *args.LeftSidebarCollapsed
 	}
@@ -745,7 +748,7 @@ func canaryMCPTools() []map[string]any {
 	return []map[string]any{
 		{"name": "canary_health", "description": "Check live ApexCode Canary health, PID, uptime, window and thread counts.", "inputSchema": obj(map[string]any{})},
 		{"name": "canary_get_state", "description": "Read full live ApexCode Canary state (prefs, workspaces, windows, threads, MCP servers, harnesses).", "inputSchema": obj(map[string]any{})},
-		{"name": "canary_configure_settings", "description": "Patch ApexCode Canary UI preferences live.", "inputSchema": obj(map[string]any{"theme": map[string]any{"type": "string"}, "fontSize": map[string]any{"type": "integer"}, "uiScale": map[string]any{"type": "number"}, "leftSidebarCollapsed": map[string]any{"type": "boolean"}, "rightSidebarCollapsed": map[string]any{"type": "boolean"}})},
+		{"name": "canary_configure_settings", "description": "Patch ApexCode Canary UI preferences live.", "inputSchema": obj(map[string]any{"theme": map[string]any{"type": "string"}, "fontSize": map[string]any{"type": "integer"}, "uiScale": map[string]any{"type": "number"}, "leftSidebarWidth": map[string]any{"type": "integer"}, "leftSidebarCollapsed": map[string]any{"type": "boolean"}, "rightSidebarCollapsed": map[string]any{"type": "boolean"}})},
 		{"name": "canary_manage_window", "description": "Control Canary windows or active workspace (spawn_secondary, focus_window, close_window, detach_thread, redock_thread, set_active_workspace).", "inputSchema": obj(map[string]any{"action": map[string]any{"type": "string"}, "windowId": map[string]any{"type": "string"}, "threadId": map[string]any{"type": "string"}, "workspaceId": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}}, "action")},
 		{"name": "canary_manage_mcp_servers", "description": "List, save, toggle, or delete global MCP servers in Canary.", "inputSchema": obj(map[string]any{"action": map[string]any{"type": "string"}, "id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "transport": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}, "command": map[string]any{"type": "string"}, "url": map[string]any{"type": "string"}}, "action")},
 		{"name": "canary_open_file", "description": "Open a local file or directory in an ApexCode Canary File Browser tab (mode: tab | split).", "inputSchema": obj(map[string]any{"path": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}}, "path")},

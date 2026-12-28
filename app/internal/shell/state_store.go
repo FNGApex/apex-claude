@@ -40,6 +40,10 @@ const (
 	DefaultUIScale = 1.0
 	MinUIScale     = 0.75
 	MaxUIScale     = 2.5
+
+	DefaultLeftSidebarWidth = 240
+	MinLeftSidebarWidth     = 180
+	MaxLeftSidebarWidth     = 480
 )
 
 // ValidThemes returns the ordered list of supported UI themes.
@@ -80,6 +84,7 @@ var (
 	ErrInvalidTheme              = errors.New("invalid theme: must be dark-tui, midnight-black, high-contrast, tokyo-night, gruvbox-dark, nord, catppuccin-mocha, light-tui, or solarized-light")
 	ErrInvalidFontSize           = errors.New("invalid fontSize: must be between 11 and 18")
 	ErrInvalidUIScale            = errors.New("invalid uiScale: must be between 0.75 and 2.5")
+	ErrInvalidLeftSidebarWidth   = errors.New("invalid leftSidebarWidth: must be between 180 and 480")
 	ErrInvalidDefaultProjectsDir = errors.New("invalid defaultProjectsDir: must be empty or an absolute path without control chars and not a filesystem root")
 	ErrInvalidDefaultOffloadRoot = errors.New("invalid defaultOffloadRoot: must be empty or an absolute path without control chars and not a filesystem root")
 	ErrInvalidLayoutJSON         = errors.New("invalid layoutJson: must be empty or a valid JSON object")
@@ -194,6 +199,7 @@ type UIPrefs struct {
 	UIScale               float64               `json:"uiScale,omitempty"`
 	ShowSystemLogs        bool                  `json:"showSystemLogs,omitempty"`
 	DefaultHarness        string                `json:"defaultHarness,omitempty"`
+	LeftSidebarWidth      int                   `json:"leftSidebarWidth,omitempty"`
 	LeftSidebarCollapsed  bool                  `json:"leftSidebarCollapsed,omitempty"`
 	RightSidebarCollapsed bool                  `json:"rightSidebarCollapsed,omitempty"`
 	SidebarPlacement      SidebarPlacement      `json:"sidebarPlacement,omitempty"`
@@ -208,6 +214,7 @@ func DefaultUIPrefs() UIPrefs {
 		Theme:            ThemeDarkTUI,
 		FontSize:         DefaultFontSize,
 		UIScale:          DefaultUIScale,
+		LeftSidebarWidth: DefaultLeftSidebarWidth,
 		SidebarPlacement: DefaultSidebarPlacement(),
 	}
 }
@@ -243,6 +250,9 @@ func ValidateUIPrefs(p UIPrefs) error {
 	if p.UIScale != 0 && (math.IsNaN(p.UIScale) || math.IsInf(p.UIScale, 0) || p.UIScale < MinUIScale || p.UIScale > MaxUIScale) {
 		return fmt.Errorf("%w: %v", ErrInvalidUIScale, p.UIScale)
 	}
+	if p.LeftSidebarWidth != 0 && (p.LeftSidebarWidth < MinLeftSidebarWidth || p.LeftSidebarWidth > MaxLeftSidebarWidth) {
+		return fmt.Errorf("%w: %d", ErrInvalidLeftSidebarWidth, p.LeftSidebarWidth)
+	}
 	if _, ok := normalizeOptionalDirPref(p.DefaultProjectsDir); !ok {
 		return fmt.Errorf("%w: %q", ErrInvalidDefaultProjectsDir, p.DefaultProjectsDir)
 	}
@@ -265,6 +275,9 @@ func normalizeUIPrefs(p UIPrefs) UIPrefs {
 	}
 	out.ShowSystemLogs = p.ShowSystemLogs
 	out.DefaultHarness = strings.TrimSpace(p.DefaultHarness)
+	if p.LeftSidebarWidth >= MinLeftSidebarWidth && p.LeftSidebarWidth <= MaxLeftSidebarWidth {
+		out.LeftSidebarWidth = p.LeftSidebarWidth
+	}
 	out.LeftSidebarCollapsed = p.LeftSidebarCollapsed
 	out.RightSidebarCollapsed = p.RightSidebarCollapsed
 	out.SidebarPlacement = normalizeSidebarPlacement(p.SidebarPlacement)

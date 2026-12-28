@@ -89,6 +89,7 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `embeddedContext` is unsupported).
 - **Per-ACP TUI Defaults, Directory Defaults & Themes (`UIPrefs`):** Persists theme (`dark-tui`, `midnight-black`, `high-contrast`,
   `tokyo-night`, `gruvbox-dark`, `nord`, `catppuccin-mocha`, `light-tui`, `solarized-light`), font size, UI scale,
+  `leftSidebarWidth` (`180`–`480` px, default `240` px for the persistent drag-resizable thread-selection sidebar),
   `defaultProjectsDir` (used by `CloneWorkspace` and onboarding when no parent dir is supplied), `defaultOffloadRoot`
   (used to suggest per-project offload targets during onboarding), and per-harness default model, default effort, thought
   visibility, tool-call auto-expand toggles, and per-ACP `midRunDelivery` (`queue` 1-by-1 FIFO vs `steer` immediate
@@ -96,8 +97,10 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   refcounted by `inFlightPrompts` with permission-wait safety and queue fallback, or MCP `<user_steer_nudge>` on
   non-steering harnesses, with persisted `steer_read` receipt events showing sent/read timestamps on steered user
   turns; plus keybind-only `Ctrl/Cmd+Enter` Interrupt clearing the full thread backlog) in
-  `ui_state.json` (`Settings → General` / `Settings → TUI`). Chat panes use a full-width left-aligned inline TUI
-  composer (`ChatCanvas.svelte`) with empty prompt box, persistent 100-command history (`drafts.ts`), `↑`-arrow editing
+  `ui_state.json` (`Settings → General` / `Settings → TUI`). Chat panes use minimal chrome (`minimalChrome={true}` in
+  `Pane.svelte`), flat separator-separated TUI message/tool rows without card chrome or distracting focus highlights
+  (`ChatCanvas.svelte`, `CollapsibleBlock.svelte`, `tuiNav.ts`), and a full-width left-aligned inline TUI
+  composer with empty prompt box, persistent 100-command history (`drafts.ts`), `↑`-arrow editing
   of queued prompts, and red-highlighted `!` shell mode (`shell_cmd.go` / `SessionService.RunShellCommand`) executing
   commands in the thread's
   current working directory into auto-expanded inline stream blocks without mutating ACP turn state. Both
@@ -151,7 +154,7 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `openFileInRightPane`), the built-in `open_file` MCP tool (`ui:open-file`), `Ctrl+Space` local voice PTT
   (`voice.ts`, guarded by `VoiceService.CheckCaptureReady` / `RuntimeBundleMonitor` in `runtime_integrity.go` so moved
   or deleted bundles show an error instead of launching `audio.mojom.AudioService`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
-  `settings:navigate`, `SettingsShell.svelte`) alongside the Screen / Pane / Subtab model (`layout.ts`, `tabs.ts`),
+  `settings:navigate`, `SettingsShell.svelte`, merging the **Apex** Ledger/Workers/Skills + Workspace controls and opening Ledger/Worker Diff tabs back in the main window via `AppService.OpenMainPane` / `main:open-pane`) alongside the single persistent drag-resizable thread sidebar and Screen / Pane / Subtab model (`layout.ts`, `tabs.ts`),
   persistent per-session projectless threads (`CreateThreadRequest.Scratch`, stored under `<stateDir>/projectless/<threadId>`), and macOS `.app` `os.Getwd() == "/"` workspace pruning
   on `AttachStore`.
 

@@ -38,10 +38,13 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), and per-ACP TUI
   defaults (**Settings → TUI → Per-ACP Settings**).
 - **Screen, pane & media UX:** Ghostty-style topbar **Screen** strip (`Cmd+1`–`9`), per-screen **Pane** splitting (`Cmd+D` /
-  `Cmd+Shift+D`) where each Pane hosts a TUI thread and its child **subtabs** (Files, Browser, Swarm, Subagent, Diff,
-  Ledger), a dedicated singleton native **Settings** window (`Cmd+,`, with arrow-key-navigable **General**, **TUI**
-  Basic/Per-ACP, **Sidebars**, **Models**, **Vault**, **MCP**, **Shortcuts & /**), fluid collapsible sidebars with movable
-  sections, 9 built-in themes (including **Midnight Black**
+  `Cmd+Shift+D`) where each Pane hosts a streamlined, separator-based In-TUI thread (minimal inner chrome, flat
+  cardless turns/tool rows, zero distracting focus rings) and its child **subtabs** (Files, Browser, Swarm, Subagent,
+  Diff, Ledger), a single persistent drag-resizable left sidebar focused exclusively on project-grouped **Thread
+  Selection** (leaving **New Thread** setup for new panes), a dedicated singleton native **Settings** window (`Cmd+,`,
+  with arrow-key-navigable **General**, **TUI** Basic/Per-ACP, **Apex** [merged Ledger/Workers/Skills + Workspace
+  management bridged back to main panes via `OpenMainPane`], **Models**, **Voice**, **Vault**, **MCP**, **Shortcuts &
+  /**), 9 built-in themes (including **Midnight Black**
   monochrome UI with color reserved for syntax highlighting, plus Dark TUI, High Contrast, Tokyo Night, Gruvbox Dark,
   Nord, Catppuccin, Light TUI, and Solarized Light), client-side code syntax highlighting, native **chat file links &
   inline media** (clickable `file://` / path / `#L10-L20` links opening in a companion right-side pane, plus inline

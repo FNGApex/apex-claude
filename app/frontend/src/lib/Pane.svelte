@@ -907,6 +907,7 @@
         workspaceEnvSummary={threadWs?.envSummary ?? ''}
         {agents}
         focused={isActive && hotkeysEnabled}
+        minimalChrome={true}
         {voiceStatus}
         {pendingVaultRequests}
         {showSystemLogs}
@@ -1057,17 +1058,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    background: var(--bg);
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     padding: 0 8px;
-    height: 32px;
+    height: 30px;
     flex-shrink: 0;
     min-width: 0;
-    transition: background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .pane.active .pane-bar {
-    background: var(--bg);
   }
 
   .tabs {
@@ -1125,7 +1121,7 @@
   }
 
   .pane:not(.active) .tab {
-    opacity: 0.72;
+    opacity: 0.84;
   }
 
   .tab:hover {
@@ -1135,26 +1131,10 @@
   }
 
   .tab.selected {
-    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    background: var(--bg-hover, color-mix(in srgb, var(--fg) 6%, transparent));
     color: var(--fg);
     font-weight: 500;
     opacity: 1;
-  }
-
-  .tab.selected::after {
-    content: '';
-    position: absolute;
-    left: 10px;
-    right: 10px;
-    bottom: -3px;
-    height: 1.5px;
-    border-radius: var(--radius-pill, 999px);
-    background: var(--border-strong);
-    pointer-events: none;
-  }
-
-  .pane.active .tab.selected::after {
-    background: var(--accent);
   }
 
   .tab-badge {
@@ -1362,10 +1342,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 4px 10px;
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    padding: 3px 12px;
+    background: transparent;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    font-size: 11.5px;
+    font-size: 11px;
     flex-shrink: 0;
     min-width: 0;
   }
@@ -1374,7 +1354,7 @@
   .context-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     min-width: 0;
   }
 
@@ -1388,33 +1368,33 @@
   }
 
   .ctx-pill {
+    font-family: var(--font-mono);
     font-size: 10.5px;
     font-weight: 500;
-    padding: 1px 8px;
-    border-radius: var(--radius-pill, 999px);
-    border: 1px solid transparent;
+    padding: 0;
+    border-radius: 0;
+    border: none;
+    background: transparent;
     flex-shrink: 0;
   }
 
   .ctx-pill.worker {
     color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
   }
 
   .ctx-pill.orch {
-    color: var(--ok);
-    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
+    color: var(--fg-muted);
     font-variant-numeric: tabular-nums;
   }
 
   .ctx-btn {
     font-size: 11px;
     font-weight: 500;
-    padding: 2px 8px;
-    border-radius: var(--radius-sm, 6px);
+    padding: 1px 5px;
+    border-radius: var(--radius-xs, 4px);
     color: var(--fg-muted);
     background: transparent;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border: none;
     max-width: 200px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1423,25 +1403,22 @@
     touch-action: manipulation;
     transition:
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
   .ctx-btn:hover {
     background: var(--bg-hover);
-    border-color: var(--border);
     color: var(--fg);
   }
 
   .ctx-btn.diff {
     color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
-    border-color: transparent;
+    background: transparent;
+    border: none;
   }
 
   .ctx-btn.diff:hover {
-    background: color-mix(in srgb, var(--warn) 20%, transparent);
-    border-color: transparent;
+    background: var(--bg-hover);
     color: var(--fg);
   }
 
@@ -1523,7 +1500,6 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pane-bar,
     .tab,
     .pane-actions,
     .pane-btn,

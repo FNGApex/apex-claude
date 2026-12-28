@@ -3,6 +3,7 @@ import {
   ensureVisibleActiveFocus,
   findSpatialNeighbor,
   installGlobalTuiNavigation,
+  isInsideChatCanvas,
   isTextEntryElement,
   listFocusableElements,
   stepLinearFocus,
@@ -359,5 +360,98 @@ describe('listFocusableElements & ensureVisibleActiveFocus', () => {
     const cleanup = installGlobalTuiNavigation();
     expect(typeof cleanup).toBe('function');
     expect(() => cleanup()).not.toThrow();
+  });
+
+  it('detects targets inside [data-slot="chat-canvas"] including text nodes via parentElement', () => {
+    const r = makeRect(0, 0, 200, 100);
+    const inCanvas = makeEl('stream', r, {
+      tagName: 'div',
+      closestMatches: ['[data-slot="chat-canvas"]'],
+    });
+    const textNode = { parentElement: inCanvas };
+    const outside = makeEl('sidebar', r, { tagName: 'aside' });
+
+    expect(isInsideChatCanvas(inCanvas)).toBe(true);
+    expect(isInsideChatCanvas(textNode)).toBe(true);
+    expect(isInsideChatCanvas(outside)).toBe(false);
+    expect(isInsideChatCanvas(null)).toBe(false);
+  });
+
+  it('does not force-focus stream controls on chat-canvas whitespace clicks, while preserving recovery outside chat canvas', async () => {
+    const collapsibleBtn = makeEl('collapsible', makeRect(20, 40, 220, 24), { tagName: 'button' });
+    const streamWhitespace = makeEl('stream', makeRect(0, 0, 500, 400), {
+      tagName: 'div',
+      closestMatches: ['[data-slot="chat-canvas"]'],
+      children: [collapsibleBtn],
+    });
+    const sidebarBtn = makeEl('sidebarBtn', makeRect(10, 10, 180, 28), { tagName: 'button' });
+    const sidebarWhitespace = makeEl('sidebar', makeRect(0, 0, 220, 400), {
+      tagName: 'aside',
+      children: [sidebarBtn],
+    });
+    const body = makeEl('body', makeRect(0, 0, 1000, 800), {
+      tagName: 'body',
+      children: [collapsibleBtn, sidebarBtn],
+    });
+
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    const docAttrs: Record<string, string> = {};
+    const mockDoc = {
+      documentElement: {
+        setAttribute(k: string, v: string) {
+          docAttrs[k] = v;
+        },
+        removeAttribute(k: string) {
+          delete docAttrs[k];
+        },
+      },
+      body,
+      activeElement: body as unknown,
+      querySelectorAll() {
+        return [];
+      },
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: (event: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+
+    vi.stubGlobal('document', mockDoc);
+    try {
+      const cleanup = installGlobalTuiNavigation({
+        root: body as unknown as HTMLElement,
+      });
+
+      // Flush initial mount focus microtask and reset focus state to body.
+      await Promise.resolve();
+      collapsibleBtn.focusCount = 0;
+      sidebarBtn.focusCount = 0;
+      mockDoc.activeElement = body;
+
+      // Whitespace click inside chat canvas must NOT force-focus collapsible button.
+      for (const fn of listeners.get('pointerup') ?? []) {
+        fn({ button: 0, target: streamWhitespace });
+      }
+      for (const fn of listeners.get('click') ?? []) {
+        fn({ button: 0, target: streamWhitespace });
+      }
+      await Promise.resolve();
+      expect(collapsibleBtn.focusCount).toBe(0);
+      expect(sidebarBtn.focusCount).toBe(0);
+
+      // Whitespace click outside chat canvas still triggers focus recovery.
+      for (const fn of listeners.get('click') ?? []) {
+        fn({ button: 0, target: sidebarWhitespace });
+      }
+      await Promise.resolve();
+      expect(collapsibleBtn.focusCount).toBe(1);
+
+      cleanup();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

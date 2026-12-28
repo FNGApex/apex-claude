@@ -18,10 +18,11 @@ type fakeHost struct {
 	closed   []string
 	focused  []string
 	titles   []string // "id=title" per SetWindowTitle
-	events    [][]WindowInfo
-	redocks   []RedockEvent
-	navEvents []map[string]string
-	openErr   error
+	events     [][]WindowInfo
+	redocks    []RedockEvent
+	navEvents  []map[string]string
+	paneEvents []MainPaneRequest
+	openErr    error
 	reenter  *WindowManager
 	openHook func(spec WindowSpec)
 }
@@ -77,6 +78,8 @@ func (h *fakeHost) Emit(event string, data any) {
 		h.redocks = append(h.redocks, data.(RedockEvent))
 	case EventSettingsNavigate:
 		h.navEvents = append(h.navEvents, data.(map[string]string))
+	case EventMainOpenPane:
+		h.paneEvents = append(h.paneEvents, data.(MainPaneRequest))
 	default:
 		panic("unexpected event " + event)
 	}
@@ -568,5 +571,45 @@ func TestAppServiceOpenSettingsWindowDelegate(t *testing.T) {
 	}
 	if len(h.opened) != 1 || h.opened[0].URL != "/?window=settings&id=settings&tab=appearance" {
 		t.Fatalf("opened = %+v", h.opened)
+	}
+}
+
+func TestOpenMainPaneEmitsAndFocusesMain(t *testing.T) {
+	h := &fakeHost{}
+	m := NewWindowManager(h, "ApexCode")
+	s := NewAppService(m, t.TempDir())
+
+	if err := s.OpenMainPane(MainPaneRequest{
+		Kind:     "ledger",
+		RepoPath: "/repo",
+		Agent:    "main",
+		ItemID:   42,
+		Mode:     "split",
+		Label:    "#042 Fix",
+	}); err != nil {
+		t.Fatalf("OpenMainPane ledger: %v", err)
+	}
+	if err := s.OpenMainPane(MainPaneRequest{
+		Kind:     "worker-diff",
+		RepoPath: "/repo",
+		WorkerID: "w1",
+	}); err != nil {
+		t.Fatalf("OpenMainPane worker-diff: %v", err)
+	}
+	if err := s.OpenMainPane(MainPaneRequest{Kind: "bogus"}); err == nil {
+		t.Fatalf("expected error for unsupported kind")
+	}
+	if err := s.OpenMainPane(MainPaneRequest{Kind: "ledger", RepoPath: "/repo"}); err == nil {
+		t.Fatalf("expected error for incomplete ledger request")
+	}
+
+	if len(h.focused) != 2 || h.focused[0] != MainID || h.focused[1] != MainID {
+		t.Fatalf("focused = %v, want [%s %s]", h.focused, MainID, MainID)
+	}
+	if len(h.paneEvents) != 2 {
+		t.Fatalf("paneEvents = %+v, want 2", h.paneEvents)
+	}
+	if h.paneEvents[0].Mode != "split" || h.paneEvents[1].Mode != "active" {
+		t.Fatalf("paneEvents modes = %q, %q; want split, active", h.paneEvents[0].Mode, h.paneEvents[1].Mode)
 	}
 }

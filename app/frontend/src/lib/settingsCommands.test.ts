@@ -76,7 +76,7 @@ describe('buildSettingsCommandCompletions', () => {
     expect(allTabs.map((i) => i.command)).toEqual([
       '/tab general',
       '/tab tui',
-      '/tab sidebars',
+      '/tab apex',
       '/tab models',
       '/tab voice',
       '/tab vault',

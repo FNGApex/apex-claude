@@ -21,7 +21,7 @@ ApexCode stores persistent app state under `<stateDir>` (`~/Library/Application 
 | File | Purpose |
 |---|---|
 | `workspaces.json` | Registered workspaces, root directories, pinned state, and `activeWorkspaceId`. |
-| `ui_state.json` | Main window **Screens**/**Panes**/**Subtabs** (`layout`), per-window popout layouts (`windowLayouts`), and `prefs` (theme, font size, UI scale, sidebars, per-ACP defaults). |
+| `ui_state.json` | Main window **Screens**/**Panes**/**Subtabs** (`layout`), per-window popout layouts (`windowLayouts`), and `prefs` (theme, font size, UI scale, left sidebar width, per-ACP defaults). |
 | `windows.json` | Saved main window bounds (`mainBounds`), per-screen detached bounds, and open secondary/detached windows restored on restart (the singleton **Settings** window is never persisted). |
 | `threads.json` + `transcripts/` | Active/archived thread metadata and bounded event transcripts for `session/load` resume. |
 | `mcp_servers.json` | Global MCP server definitions (`stdio`, `http`, `sse`) injected into every ACP session. |
@@ -46,14 +46,12 @@ Inspect live settings with `get_app_state` and update any subset with `configure
 | `uiScale` | `0.75`–`2.5` (float) | Native WebView zoom factor (e.g. `1.0` = 100%, `1.25` = 125%). |
 | `showSystemLogs` | `true` / `false` | Show or hide internal system notices in chat scrollback. |
 | `defaultHarness` | `agy`, `claude`, `codex` | Default ACP harness for new launcher tabs. |
-| `leftSidebarCollapsed` | `true` / `false` | `false` = pinned open; `true` = auto-collapse hover-peek. |
-| `rightSidebarCollapsed` | `true` / `false` | `false` = pinned open; `true` = auto-collapse hover-peek. |
+| `leftSidebarWidth` | `180`–`480` (integer px, default `240`) | Width of the persistent drag-resizable left thread-selection sidebar. |
 | `defaultProjectsDir` | absolute path or `""` | Default parent directory for cloning or creating projects during onboarding (**Settings → General**). |
 | `defaultOffloadRoot` | absolute path or `""` | Default root directory used to suggest per-project offloaded Apex state locations (**Settings → General**). |
-| `sidebarPlacement` | `{ workspaces, threads, apex, windows }` → `"left"` \| `"right"` | Moves sidebar sections between left and right rails. |
 | `acpPrefs` | Map of harnessId → `{ defaultModel, defaultEffort, showThoughts, autoExpandTools }` | Merged per harness; omitted harnesses stay unchanged. |
 
-In the UI, **Settings** opens in its own dedicated singleton native window (never as a pane subtab) and has a command bar (`/` outside inputs) with autocomplete supporting `/tab`, `/theme`, `/scale`, `/font`, `/harness`, `/discover`, `/refresh`, `/install`, and `/close`.
+In the UI, the left sidebar is persistent, drag-resizable, and dedicated to project-grouped **Thread Selection** (with **New Thread** handled in new panes). **Settings** opens in its own dedicated singleton native window (never as a pane subtab), hosts the merged **Apex** tab (Ledger, Workers, Skills & Workspace management; Ledger items and Worker Diffs open back in the main window via `OpenMainPane`), and has a command bar (`/` outside inputs) with autocomplete supporting `/tab`, `/theme`, `/scale`, `/font`, `/harness`, `/discover`, `/refresh`, `/install`, and `/close`.
 
 ### Screens, Panes & Subtabs
 
@@ -191,9 +189,8 @@ Never ask the user to paste API keys, passwords, or 2FA seeds into chat. Direct 
 - `Cmd/Ctrl + D` / `Shift+D` — Split pane right / down
 - `Shift + Tab` — Cycle split panes in order
 - `Ctrl + Tab` / `Ctrl + Shift + Tab` — Next / previous Screen
-- `Cmd/Ctrl + [` — Pin/unpin left sidebar (`Cmd/Ctrl + B` also works)
-- `Cmd/Ctrl + ]` — Pin/unpin right sidebar (`Cmd/Ctrl + Shift + B` also works)
-- `Cmd/Ctrl + K` or `Cmd/Ctrl + ,` — Open dedicated Settings window
+- `Cmd/Ctrl + ,` — Open dedicated Settings window (incl. Apex)
+- `Ctrl + ~` / `Cmd/Ctrl + K` — Open Quick Jump Console
 - `Cmd/Ctrl + Shift + O` — Pop out / re-dock active thread
 - `Cmd/Ctrl + =` / `-` / `0` — UI scale in / out / reset
-- `Cmd + Space` (macOS) / `Ctrl + Space` (other platforms) — Push-to-talk voice recording (plain Spacebar never triggers voice recording)
+- `Ctrl + Space` / `Ctrl + Shift + Space` — Push-to-talk voice recording (plain Spacebar never triggers voice recording)

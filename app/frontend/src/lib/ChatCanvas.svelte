@@ -2622,61 +2622,71 @@
             {/if}
             {#each visibleBlocks as block, offsetIdx (block.id)}
               {@const blockIndex = virtualWindow.startIndex + offsetIdx}
+              {@const prevBlock = blockIndex > 0 ? displayBlocks[blockIndex - 1] : null}
+              {@const isCollapsible = block.kind !== 'user' && block.kind !== 'assistant' && block.kind !== 'plan' && block.kind !== 'system'}
+              {@const prevIsCollapsible = Boolean(prevBlock && prevBlock.kind !== 'user' && prevBlock.kind !== 'assistant' && prevBlock.kind !== 'plan' && prevBlock.kind !== 'system')}
+              {@const showSeparator = blockIndex > 0 && !(isCollapsible && prevIsCollapsible) && !(block.kind === 'system' && prevBlock?.kind === 'system')}
               {@const blockOffset = searchResult.blockOffsets[block.id] ?? 0}
               {@const blockCount = searchResult.blockMatchCounts[block.id] ?? 0}
               <div
                 class="virtual-row"
                 class:is-user={block.kind === 'user'}
-                class:is-collapsible={block.kind !== 'user' && block.kind !== 'assistant' && block.kind !== 'plan' && block.kind !== 'system'}
+                class:is-collapsible={isCollapsible}
+                class:has-sep={showSeparator}
                 data-block-index={blockIndex}
                 use:measureBlock={{ key: blockMeasureKey(block), index: blockIndex, block }}
               >
                 {#if block.kind === 'user'}
                   <div class="user-bubble" class:is-steer={block.delivery === 'hard'} data-slot="user-turn">
-                    {#if activeSearchQuery}
-                      <div class="text-body user-text"><HighlightedText
-                          text={block.text}
-                          query={activeSearchQuery}
-                          baseMatchIndex={blockOffset}
-                          activeMatchIndex={activeMatchIdx}
-                        /></div>
-                    {:else}
-                      <div class="user-text">
-                        <ChatMarkdown
-                          text={block.text}
-                          {client}
-                          cwd={effectiveCwd}
-                          mode="inline"
-                          {onOpenFileLink}
-                        />
-                      </div>
-                    {/if}
-                    {#if block.delivery === 'hard'}
-                      {@const readLabel = formatSteerTime(block.steerReadAt)}
-                      {@const sentLabel = formatSteerTime(block.timestamp)}
-                      {@const delayLabel = formatSteerDelay(block.timestamp, block.steerReadAt)}
-                      <div
-                        class="steer-receipt"
-                        class:is-read={Boolean(block.steerReadAt)}
-                        data-slot="steer-receipt"
-                        title={formatSteerReceiptTooltip(block.timestamp, block.steerReadAt)}
-                      >
-                        {#if block.steerReadAt}
-                          <svg class="steer-receipt-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <polyline points="20 6 9 17 4 12"></polyline>
-                          </svg>
-                          <span>Steer · Read{readLabel ? ` ${readLabel}` : ''}</span>
-                          {#if delayLabel}
-                            <span class="steer-receipt-delay">({delayLabel})</span>
-                          {/if}
-                        {:else if isTurnActive}
-                          <span class="steer-receipt-dot" aria-hidden="true"></span>
-                          <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''} · waiting</span>
+                    <div class="user-row">
+                      <span class="user-prompt-mark" aria-hidden="true">›</span>
+                      <div class="user-content">
+                        {#if activeSearchQuery}
+                          <div class="text-body user-text"><HighlightedText
+                              text={block.text}
+                              query={activeSearchQuery}
+                              baseMatchIndex={blockOffset}
+                              activeMatchIndex={activeMatchIdx}
+                            /></div>
                         {:else}
-                          <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''}</span>
+                          <div class="user-text">
+                            <ChatMarkdown
+                              text={block.text}
+                              {client}
+                              cwd={effectiveCwd}
+                              mode="inline"
+                              {onOpenFileLink}
+                            />
+                          </div>
+                        {/if}
+                        {#if block.delivery === 'hard'}
+                          {@const readLabel = formatSteerTime(block.steerReadAt)}
+                          {@const sentLabel = formatSteerTime(block.timestamp)}
+                          {@const delayLabel = formatSteerDelay(block.timestamp, block.steerReadAt)}
+                          <div
+                            class="steer-receipt"
+                            class:is-read={Boolean(block.steerReadAt)}
+                            data-slot="steer-receipt"
+                            title={formatSteerReceiptTooltip(block.timestamp, block.steerReadAt)}
+                          >
+                            {#if block.steerReadAt}
+                              <svg class="steer-receipt-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="20 6 9 17 4 12"></polyline>
+                              </svg>
+                              <span>Steer · Read{readLabel ? ` ${readLabel}` : ''}</span>
+                              {#if delayLabel}
+                                <span class="steer-receipt-delay">({delayLabel})</span>
+                              {/if}
+                            {:else if isTurnActive}
+                              <span class="steer-receipt-dot" aria-hidden="true"></span>
+                              <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''} · waiting</span>
+                            {:else}
+                              <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''}</span>
+                            {/if}
+                          </div>
                         {/if}
                       </div>
-                    {/if}
+                    </div>
                   </div>
                 {:else if block.kind === 'assistant'}
                   {@const segments = parseMessageSegments(block.text)}
@@ -3748,7 +3758,7 @@
   }
 
   .notice-bar.minimal {
-    top: 10px;
+    top: 8px;
   }
 
   .notice-inner {
@@ -3805,8 +3815,8 @@
 
   .search-input:focus-visible {
     outline: none;
-    border-color: var(--accent);
-    box-shadow: var(--ring, 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent));
+    border-color: var(--border-strong);
+    box-shadow: none;
   }
 
   .search-count {
@@ -3880,10 +3890,10 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 14px 14px 20px;
+    padding: 8px 14px 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 0;
   }
 
   .virtual-list {
@@ -3901,17 +3911,25 @@
 
   .virtual-row {
     box-sizing: border-box;
-    padding-bottom: 14px;
+    padding: 5px 0;
     flex-shrink: 0;
   }
 
+  .virtual-row.has-sep {
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .virtual-row[data-block-index='0'] {
+    border-top: none;
+    padding-top: 0;
+  }
+
   .virtual-row.is-collapsible {
-    padding-bottom: 8px;
+    padding: 2px 0;
   }
 
   .virtual-row.is-user {
-    padding-top: 8px;
-    padding-bottom: 14px;
+    padding: 5px 0;
   }
 
   .virtual-row[data-block-index='0'].is-user {
@@ -3962,11 +3980,11 @@
 
   .stream-cap-notice {
     width: 100%;
-    padding: 7px 12px;
-    border-radius: var(--radius-md, 8px);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+    padding: 4px 0;
+    border-radius: 0;
+    background: transparent;
     color: var(--warn);
-    font-size: 12px;
+    font-size: 11.5px;
   }
 
   .empty {
@@ -4030,17 +4048,40 @@
     border-radius: var(--radius-xs, 4px);
   }
 
-  /* User prompt card */
+  /* Flat TUI user prompt row */
   .user-bubble {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    padding: 11px 15px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 2px 0;
+  }
+
+  .user-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .user-prompt-mark {
+    font-family: var(--font-mono);
+    font-size: calc(var(--tui-font-size, 13px) * 1.1);
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--accent);
+    opacity: 0.85;
+    flex-shrink: 0;
+    user-select: none;
+  }
+
+  .user-content {
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .user-text {
     color: var(--fg);
-    font-weight: 450;
+    font-weight: 500;
     line-height: 1.55;
   }
 
@@ -4048,7 +4089,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    margin-top: 6px;
+    margin-top: 3px;
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.2;
@@ -4076,10 +4117,10 @@
 
   /* Open editorial assistant turn */
   .assistant-block {
-    padding: 2px 2px;
+    padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 6px;
   }
 
   .text-body {
@@ -4095,7 +4136,7 @@
   /* Code blocks */
   .code-block {
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
+    border-radius: var(--radius-sm, 6px);
     background: var(--bg-code);
     overflow: hidden;
   }
@@ -4105,9 +4146,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 5px 10px 5px 13px;
+    padding: 4px 10px;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    background: transparent;
   }
 
   .code-lang {
@@ -4149,12 +4190,12 @@
 
   .code-pre {
     margin: 0;
-    padding: 12px 14px;
+    padding: 8px 10px;
     overflow-x: auto;
     white-space: pre;
     font-family: var(--font-mono);
     font-size: calc(var(--tui-font-size, 13px) * 0.94);
-    line-height: 1.55;
+    line-height: 1.52;
   }
 
   .code-pre code {
@@ -4164,20 +4205,21 @@
 
   /* Plan block */
   .plan-block {
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
-    padding: 10px 14px;
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border: none;
+    border-left: 2px solid var(--border);
+    border-radius: 0;
+    padding: 2px 0 2px 10px;
+    background: transparent;
     font-size: 12.5px;
   }
 
   .plan-head {
-    color: var(--fg-muted);
-    font-size: 11px;
+    color: var(--fg-dim);
+    font-size: 10.5px;
     font-weight: 600;
     letter-spacing: 0.03em;
     text-transform: uppercase;
-    margin-bottom: 8px;
+    margin-bottom: 4px;
   }
 
   .plan-list {
@@ -4186,7 +4228,7 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
   }
 
   .plan-item {
@@ -4238,26 +4280,26 @@
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    padding: 6px 11px;
-    border-radius: var(--radius-md, 8px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    padding: 2px 0;
+    border-radius: 0;
+    background: transparent;
     font-size: 12px;
     color: var(--fg-muted);
   }
 
   .sys-line.warn {
     color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+    background: transparent;
   }
 
   .sys-line.error {
     color: var(--err);
-    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    background: transparent;
   }
 
   .sys-dot {
-    width: 6px;
-    height: 6px;
+    width: 5px;
+    height: 5px;
     border-radius: 50%;
     background: currentColor;
     opacity: 0.7;
@@ -4269,23 +4311,25 @@
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.5;
+    line-height: 1.48;
     min-width: 0;
   }
 
   /* Resume bar */
   .resume-bar {
     width: 100%;
-    margin: 8px 0 0;
+    margin: 6px 0 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    background: var(--bg-elevated);
-    font-size: 12.5px;
+    gap: 10px;
+    padding: 6px 0;
+    border: none;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 0;
+    background: transparent;
+    font-size: 12px;
     flex-wrap: wrap;
   }
 
@@ -4326,7 +4370,8 @@
 
   /* ── Full-width composer dock ───────────────────────────────────────── */
   .composer-dock {
-    padding: 8px 14px 22px;
+    padding: 4px 14px 10px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     background: var(--bg);
     flex-shrink: 0;
   }
@@ -4336,7 +4381,7 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
   }
 
   /* Floating non-shifting @file and / command popover */
@@ -4411,16 +4456,17 @@
     font-size: 11px;
   }
 
-  /* Swarm live status card */
+  /* Swarm live status strip */
   .swarm-status-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 6px 10px 6px 12px;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    padding: 5px 0;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 0;
+    background: transparent;
     font-size: 12px;
     color: var(--fg);
     min-width: 0;
@@ -4513,13 +4559,14 @@
 
   /* Queued prompts strip */
   .queue-tray {
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
-    padding: 8px 10px;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 0;
+    background: transparent;
+    padding: 5px 0 6px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     font-size: 12px;
   }
 
@@ -4589,7 +4636,7 @@
   .queue-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     max-height: 136px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -4599,19 +4646,21 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 5px 8px;
-    background: var(--bg-surface, var(--bg-elevated));
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-sm, 6px);
+    padding: 3px 2px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
     min-width: 0;
   }
 
   .queue-row.mode-hard {
-    border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+    border-left: 2px solid color-mix(in srgb, var(--warn) 55%, transparent);
+    padding-left: 6px;
   }
 
   .queue-row.mode-interrupt {
-    border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    border-left: 2px solid color-mix(in srgb, var(--err) 55%, transparent);
+    padding-left: 6px;
   }
 
   .queue-idx {
@@ -4703,23 +4752,22 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 12px;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    padding: 5px 0;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 0;
+    background: transparent;
     font-size: 12px;
     color: var(--fg);
     min-width: 0;
   }
 
   .voice-bar.recording {
-    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border-bottom-color: color-mix(in srgb, var(--accent) 45%, transparent);
   }
 
   .voice-bar.has-error {
-    border-color: color-mix(in srgb, var(--err) 40%, transparent);
-    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    border-bottom-color: color-mix(in srgb, var(--err) 45%, transparent);
   }
 
   .voice-rec-dot {
@@ -4776,27 +4824,25 @@
     color: var(--err);
   }
 
-  /* Elevated modern composer card — borders stay neutral on the outer box;
-     focus highlights belong on individual interactive elements inside. */
+  /* Flat cardless TUI composer — keeps red tint/border ONLY in shell (`!`) mode */
   .composer-card {
     display: flex;
     flex-direction: column;
-    background: var(--bg-surface, var(--bg-elevated));
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 65%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    box-shadow: var(--shadow-xs, 0 1px 3px rgba(0, 0, 0, 0.14));
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 4px 0;
     transition:
       border-color var(--dur-fast, 120ms) var(--ease-out, ease),
       background-color var(--dur-fast, 120ms) var(--ease-out, ease);
   }
 
-  .composer-card:focus-within {
-    border-color: var(--border);
-  }
-
   .composer-card.shell-mode,
   .composer-card.shell-mode:focus-within {
-    border-color: color-mix(in srgb, var(--syn-del, var(--err)) 72%, var(--border));
+    border: 1px solid color-mix(in srgb, var(--syn-del, var(--err)) 72%, var(--border));
+    border-radius: var(--radius-sm, 6px);
+    padding: 4px 8px;
     background: color-mix(in srgb, var(--syn-del, var(--err)) 11%, var(--bg-surface, var(--bg-elevated)));
   }
 
@@ -4804,7 +4850,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 12px 0;
+    padding: 2px 0 4px;
     flex-wrap: wrap;
   }
 
@@ -4852,7 +4898,7 @@
     flex-wrap: nowrap;
     align-items: flex-end;
     gap: 8px;
-    padding: 7px 8px 7px 12px;
+    padding: 2px 0;
   }
 
   .composer-input-main {
@@ -5252,7 +5298,7 @@
     border-color: transparent;
   }
 
-  /* Focus-visible rings */
+  /* Quiet focus-visible styling inside chat canvas (no distracting glowing focus rings) */
   .env-pill:focus-visible,
   .sbx-pill:focus-visible,
   .head-icon-btn:focus-visible,
@@ -5271,7 +5317,15 @@
   .shell-mode-bang:focus-visible,
   .file-chip-rm:focus-visible {
     outline: none;
-    box-shadow: var(--ring, 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent));
+    box-shadow: none;
+  }
+
+  .head-icon-btn:focus-visible,
+  .ghost-icon-btn:focus-visible,
+  .copy-btn:focus-visible,
+  .queue-btn:focus-visible,
+  .voice-mic-btn:focus-visible {
+    color: var(--fg);
   }
 
   .truncate {

@@ -3002,4 +3002,52 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     const dotEnvRes = await client.importDotEnv({ filePath: '/repo/.env.local', secretsOnly: true });
     expect(dotEnvRes.imported).toBe(1);
   });
+
+  it('round-trips openMainPane / onMainOpenPane and normalizes leftSidebarWidth', async () => {
+    const adapter = createMockEnvAdapter();
+    const client = createWailsBackend(adapter);
+    const received: import('./types').MainPaneRequest[] = [];
+    const off = client.onMainOpenPane((req) => received.push(req));
+
+    await client.openMainPane({
+      kind: 'ledger',
+      repoPath: '/repo',
+      agent: 'main',
+      itemId: 42,
+      mode: 'split',
+      label: '#042 Fix',
+    });
+    await client.openMainPane({
+      kind: 'worker-diff',
+      repoPath: '/repo',
+      workerId: 'w1',
+    });
+    off();
+
+    expect(received).toEqual([
+      {
+        kind: 'ledger',
+        repoPath: '/repo',
+        agent: 'main',
+        itemId: 42,
+        workerId: undefined,
+        mode: 'split',
+        label: '#042 Fix',
+      },
+      {
+        kind: 'worker-diff',
+        repoPath: '/repo',
+        agent: undefined,
+        itemId: undefined,
+        workerId: 'w1',
+        mode: 'active',
+        label: undefined,
+      },
+    ]);
+
+    expect(normalizeUIPrefs({}).leftSidebarWidth).toBe(240);
+    expect(normalizeUIPrefs({ leftSidebarWidth: 100 }).leftSidebarWidth).toBe(180);
+    expect(normalizeUIPrefs({ leftSidebarWidth: 900 }).leftSidebarWidth).toBe(480);
+    expect(normalizeUIPrefs({ leftSidebarWidth: 312.4 }).leftSidebarWidth).toBe(312);
+  });
 });

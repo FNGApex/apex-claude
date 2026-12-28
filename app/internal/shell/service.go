@@ -48,6 +48,11 @@ func (s *AppService) OpenSettingsWindow(tab string) (WindowInfo, error) {
 	return s.windows.OpenSettingsWindow(tab)
 }
 
+// OpenMainPane focuses the main window and asks it to open a Ledger item or Worker Diff tab.
+func (s *AppService) OpenMainPane(req MainPaneRequest) error {
+	return s.windows.OpenMainPane(req)
+}
+
 // FocusWindow brings a window to the front.
 func (s *AppService) FocusWindow(id string) error { return s.windows.Focus(id) }
 

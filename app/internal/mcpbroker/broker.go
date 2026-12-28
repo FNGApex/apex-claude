@@ -252,6 +252,7 @@ type ConfigureSettingsArgs struct {
 	UIScale               *float64                      `json:"uiScale,omitempty"`
 	ShowSystemLogs        *bool                         `json:"showSystemLogs,omitempty"`
 	DefaultHarness        *string                       `json:"defaultHarness,omitempty"`
+	LeftSidebarWidth      *int                          `json:"leftSidebarWidth,omitempty"`
 	LeftSidebarCollapsed  *bool                         `json:"leftSidebarCollapsed,omitempty"`
 	RightSidebarCollapsed *bool                         `json:"rightSidebarCollapsed,omitempty"`
 	SidebarPlacement      *ConfigureSidebarPlacement    `json:"sidebarPlacement,omitempty"`

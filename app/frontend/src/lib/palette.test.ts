@@ -197,6 +197,14 @@ describe('buildPaletteItems & filterPaletteItems', () => {
     expect(filterPaletteItems(items, 'settings')[0]?.item.action).toEqual({
       kind: 'open-settings',
     });
+    expect(filterPaletteItems(items, 'settings apex')[0]?.item.action).toEqual({
+      kind: 'open-settings',
+      tab: 'apex',
+    });
+    expect(filterPaletteItems(items, 'worktrees')[0]?.item.action).toEqual({
+      kind: 'open-settings',
+      tab: 'apex',
+    });
     expect(filterPaletteItems(items, 'settings voice')[0]?.item.action).toEqual({
       kind: 'open-settings',
       tab: 'voice',

@@ -131,10 +131,18 @@
     const rev = apexRevision;
     const ev = lastApexEvent;
     const root = untrack(() => overview?.root ?? '');
-    if (rev > 0 && rev !== lastHandledApexRev && ev && root && ev.repoPath === root) {
+    const selected = untrack(() => selectedRepoPath);
+    const target = root || selected;
+    if (
+      rev > 0 &&
+      rev !== lastHandledApexRev &&
+      ev &&
+      target &&
+      (ev.repoPath === root || ev.repoPath === selected)
+    ) {
       lastHandledApexRev = rev;
       untrack(() => {
-        void loadOverview(root);
+        void loadOverview(target);
       });
     }
   });
@@ -488,6 +496,8 @@
     gap: 8px;
     font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif);
     min-width: 0;
+    container-type: inline-size;
+    container-name: apex-drawers;
   }
 
   .repo-card {
@@ -817,6 +827,65 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* Settings-panel width enhancements (no narrow-sidebar assumptions) */
+  @container apex-drawers (min-width: 440px) {
+    .apex-section {
+      gap: 12px;
+    }
+
+    .repo-card {
+      padding: 10px 14px;
+      gap: 8px;
+      background: var(--bg-elevated);
+      border-radius: var(--radius-lg, 12px);
+    }
+
+    .repo-name {
+      font-size: 13px;
+    }
+
+    .branch-pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      max-width: min(260px, 45%);
+    }
+
+    .meta-pill {
+      font-size: 11px;
+      padding: 2px 8px;
+    }
+
+    .cfg-btn {
+      font-size: 12px;
+      padding: 4px 10px;
+    }
+
+    .drawer-switcher {
+      gap: 4px;
+      padding: 3px;
+      border-radius: var(--radius-md, 8px);
+    }
+
+    .seg-btn {
+      gap: 6px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+    }
+
+    .seg-count {
+      font-size: 11px;
+      padding: 0 6px;
+    }
+
+    .notice-card,
+    .empty-card,
+    .alert-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-lg, 12px);
+      font-size: 12.5px;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

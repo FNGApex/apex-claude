@@ -90,11 +90,11 @@
   import {
     applyUIPrefsToDocument,
     clampFontSize,
+    clampLeftSidebarWidth,
     DEFAULT_FONT_SIZE,
+    DEFAULT_LEFT_SIDEBAR_WIDTH,
     DEFAULT_UI_SCALE,
-    defaultSidebarPlacement,
     defaultUIPrefs,
-    normalizeSidebarPlacement,
     normalizeUIPrefsValue,
     stepUIScale,
   } from './prefs';
@@ -129,8 +129,6 @@
     QuickLaunchOptions,
     SessionEvent,
     SessionSnapshot,
-    SidebarSectionId,
-    SidebarSide,
     UIPrefs,
     UIState,
     VaultEntryRequest,
@@ -152,10 +150,10 @@
   let currentWindowId = $derived(popout?.windowId ?? 'main');
 
   // Native CEF browser overlay suppression: true whenever ANY modal backdrop, context menu,
-  // command palette, floating select/command dropdown, sidebar hover-peek overlay, split-pane
+  // command palette, floating select/command dropdown, sidebar resize drag, split-pane
   // drag, thread drag-and-drop, or hidden document could overlap or obscure a pane.
   const BROWSER_OVERLAY_SELECTOR =
-    '.backdrop, [aria-modal="true"], .ctx-menu, .sidebar-shell.peeking, .split.dragging, .apex-select-menu, .cmd-menu, .ws-dropdown-menu, .slash-menu, .vault-popover';
+    '.backdrop, [aria-modal="true"], .ctx-menu, .sidebar-shell.resizing, .split.dragging, .apex-select-menu, .cmd-menu, .ws-dropdown-menu, .slash-menu, .vault-popover';
   let contextMenuOpen = $state(false);
   let domOverlayOpen = $state(false);
   let dragOverlayActive = $state(false);
@@ -169,7 +167,6 @@
 
   let workspaces = $state<Workspace[]>([]);
   let activeWorkspaceId = $state('');
-  let workspaceError = $state<string | null>(null);
   let envStatusByWorkspace = $state<Record<string, EnvironmentStatus>>({});
   let filesTabPrefs = $state<
     Record<string, { workspaceId?: string; initialScope?: 'host' | 'guest' }>
@@ -193,7 +190,6 @@
   let globalError = $state<string | null>(null);
   let apexRevision = $state(0);
   let lastApexEvent = $state<ApexChangedEvent | null>(null);
-  let focusRefreshTick = $state(0);
 
   // Persistence state
   let uiPrefs = $state<UIPrefs>(defaultUIPrefs());
@@ -267,50 +263,6 @@
       return;
     }
     handleManageProject(ws, 'environment');
-  }
-
-  async function handleStartEnvironment(ws: Workspace): Promise<void> {
-    globalError = null;
-    try {
-      const status = await client.startEnvironment(ws.id);
-      envStatusByWorkspace = { ...envStatusByWorkspace, [ws.id]: status };
-    } catch (err) {
-      globalError = formatError(err);
-    }
-  }
-
-  async function handleStopEnvironment(ws: Workspace): Promise<void> {
-    globalError = null;
-    try {
-      const status = await client.stopEnvironment(ws.id, false);
-      envStatusByWorkspace = { ...envStatusByWorkspace, [ws.id]: status };
-    } catch (err) {
-      const msg = formatError(err);
-      if (/active thread/i.test(msg)) {
-        globalError = null;
-        handleManageProject(ws, 'environment', true);
-      } else {
-        globalError = msg;
-      }
-    }
-  }
-
-  async function handleAttachEnvironment(ws: Workspace): Promise<void> {
-    globalError = null;
-    try {
-      await client.attachEnvironmentShell(ws.id);
-    } catch (err) {
-      globalError = formatError(err);
-    }
-  }
-
-  function handleBrowseGuestFiles(ws: Workspace): void {
-    const tab = filesTab(ws.roots[0] || '', `Files: ${ws.name} (guest)`);
-    filesTabPrefs = {
-      ...filesTabPrefs,
-      [tab.id]: { workspaceId: ws.id, initialScope: 'guest' },
-    };
-    updateLayout((l) => openTabInPane(l, l.activePaneId, tab));
   }
 
   async function handleCompleteOnboarding(
@@ -402,7 +354,7 @@
     },
   });
 
-  // Track floating overlays (context menu, modals, sidebar hover-peek, split-pane drag,
+  // Track floating overlays (context menu, modals, sidebar resize drag, split-pane drag,
   // thread drag-and-drop, and page visibility) so native CEF browser views hide immediately
   // whenever any shell overlay could paint over a pane.
   $effect(() => {
@@ -749,7 +701,6 @@
   let activeWorkspace = $derived(
     workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null,
   );
-  let paneCount = $derived(listLeaves(layout.root).length);
 
   function getSuppressedUnreadIds(): Set<string> {
     const ids = getVisibleThreadIds(layout);
@@ -1180,14 +1131,18 @@
     const offVaultRequests = client.onVaultRequestsChanged((reqs) => {
       pendingVaultRequests = reqs;
     });
+    const offMainOpenPane = client.onMainOpenPane((req) => {
+      if (isPopout || !req.repoPath) return;
+      if (req.kind === 'ledger' && req.agent && typeof req.itemId === 'number') {
+        handleOpenLedger(req.repoPath, req.agent, req.itemId, req.mode ?? 'active', req.label);
+      } else if (req.kind === 'worker-diff' && req.workerId) {
+        handleOpenWorkerDiff(req.repoPath, req.workerId, req.mode ?? 'active', req.label);
+      }
+    });
 
-    const onWindowFocus = (): void => {
-      focusRefreshTick += 1;
-    };
     const onPageHide = (): void => {
       flushPendingLayoutSave();
     };
-    window.addEventListener('focus', onWindowFocus);
     window.addEventListener('beforeunload', onPageHide);
     window.addEventListener('pagehide', onPageHide);
 
@@ -1216,7 +1171,7 @@
       offBrowserHuman();
       offVoiceStatus();
       offVaultRequests();
-      window.removeEventListener('focus', onWindowFocus);
+      offMainOpenPane();
       window.removeEventListener('beforeunload', onPageHide);
       window.removeEventListener('pagehide', onPageHide);
     };
@@ -1271,7 +1226,7 @@
   // --- Workspace handlers ---
 
   async function handleAddWorkspace(req: AddWorkspaceRequest): Promise<boolean> {
-    workspaceError = null;
+    globalError = null;
     try {
       const created = await client.addWorkspace(req);
       activeWorkspaceId = created.id;
@@ -1281,26 +1236,8 @@
       }
       return true;
     } catch (err) {
-      workspaceError = formatError(err);
+      globalError = formatError(err);
       return false;
-    }
-  }
-
-  async function handleRemoveWorkspace(id: string): Promise<void> {
-    workspaceError = null;
-    try {
-      await client.removeWorkspace(id);
-    } catch (err) {
-      workspaceError = formatError(err);
-    }
-  }
-
-  async function handlePinWorkspace(id: string, pinned: boolean): Promise<void> {
-    workspaceError = null;
-    try {
-      await client.pinWorkspace(id, pinned);
-    } catch (err) {
-      workspaceError = formatError(err);
     }
   }
 
@@ -1613,28 +1550,22 @@
     }
   }
 
-  let sidebarPlacement = $derived(
-    normalizeSidebarPlacement(uiPrefs.sidebarPlacement ?? defaultSidebarPlacement()),
-  );
-  let leftSidebarOpen = $derived(!uiPrefs.leftSidebarCollapsed);
-  let rightSidebarOpen = $derived(!uiPrefs.rightSidebarCollapsed);
+  let leftSidebarWidth = $state(DEFAULT_LEFT_SIDEBAR_WIDTH);
 
-  function handleToggleSidebar(side: SidebarSide): void {
-    if (side === 'left') {
-      handleUpdateUIPrefs({ ...uiPrefs, leftSidebarCollapsed: !uiPrefs.leftSidebarCollapsed });
-    } else {
-      handleUpdateUIPrefs({ ...uiPrefs, rightSidebarCollapsed: !uiPrefs.rightSidebarCollapsed });
-    }
+  $effect(() => {
+    leftSidebarWidth = clampLeftSidebarWidth(uiPrefs.leftSidebarWidth);
+  });
+
+  function handleResizeLeftSidebar(nextWidth: number): void {
+    leftSidebarWidth = clampLeftSidebarWidth(nextWidth);
   }
 
-  function handleMoveSidebarSection(section: SidebarSectionId, target: SidebarSide): void {
-    const nextPlacement = { ...sidebarPlacement, [section]: target };
-    handleUpdateUIPrefs({
-      ...uiPrefs,
-      sidebarPlacement: nextPlacement,
-      leftSidebarCollapsed: target === 'left' ? false : uiPrefs.leftSidebarCollapsed,
-      rightSidebarCollapsed: target === 'right' ? false : uiPrefs.rightSidebarCollapsed,
-    });
+  function handleCommitLeftSidebarWidth(nextWidth: number): void {
+    const clamped = clampLeftSidebarWidth(nextWidth);
+    leftSidebarWidth = clamped;
+    if (clampLeftSidebarWidth(uiPrefs.leftSidebarWidth) !== clamped) {
+      handleUpdateUIPrefs({ ...uiPrefs, leftSidebarWidth: clamped });
+    }
   }
 
   async function handleFocusWindow(id: string): Promise<void> {
@@ -1825,6 +1756,16 @@
 
   function mapPaletteSettingsTab(raw?: string): SettingsTab {
     const key = (raw ?? '').trim().toLowerCase();
+    if (
+      key === 'apex' ||
+      key === 'ledger' ||
+      key === 'workers' ||
+      key === 'skills' ||
+      key === 'workspaces'
+    ) {
+      return 'apex';
+    }
+    if (key === 'sidebars') return 'general';
     if (key === 'harnesses') return 'models';
     if (key === 'browser') return 'mcp';
     if ((SETTINGS_TABS as readonly string[]).includes(key)) {
@@ -1968,20 +1909,6 @@
       event.preventDefault();
       paletteOpen = false;
       handleOpenSettings();
-      return;
-    }
-
-    if (shortcut.kind === 'toggle_left_sidebar') {
-      if (isPopout) return;
-      event.preventDefault();
-      handleToggleSidebar('left');
-      return;
-    }
-
-    if (shortcut.kind === 'toggle_right_sidebar') {
-      if (isPopout) return;
-      event.preventDefault();
-      handleToggleSidebar('right');
       return;
     }
 
@@ -2153,17 +2080,6 @@
       },
       { kind: 'separator' },
       {
-        label: leftSidebarOpen ? 'Hide Left Sidebar' : 'Show Left Sidebar',
-        shortcut: `${mod}B`,
-        action: () => handleToggleSidebar('left'),
-      },
-      {
-        label: rightSidebarOpen ? 'Hide Right Sidebar' : 'Show Right Sidebar',
-        shortcut: `⇧${mod}B`,
-        action: () => handleToggleSidebar('right'),
-      },
-      { kind: 'separator' },
-      {
         label: 'Settings',
         shortcut: `${mod},`,
         action: () => {
@@ -2176,17 +2092,6 @@
   function handleStatuslineContextMenu(event: MouseEvent): void {
     const mod = isMac ? '⌘' : 'Ctrl+';
     openContextMenu(event, [
-      {
-        label: leftSidebarOpen ? 'Hide Left Sidebar' : 'Show Left Sidebar',
-        shortcut: `${mod}B`,
-        action: () => handleToggleSidebar('left'),
-      },
-      {
-        label: rightSidebarOpen ? 'Hide Right Sidebar' : 'Show Right Sidebar',
-        shortcut: `⇧${mod}B`,
-        action: () => handleToggleSidebar('right'),
-      },
-      { kind: 'separator' },
       {
         label: 'Zoom In',
         shortcut: `${mod}+`,
@@ -2377,26 +2282,15 @@
     </div>
   </header>
 
-  <div
-    class="body"
-    class:has-left={!isPopout && leftSidebarOpen}
-    class:has-right={!isPopout && rightSidebarOpen}
-  >
+  <div class="body">
     {#if !isPopout}
     <Sidebar
-      side="left"
-      collapsed={!leftSidebarOpen}
-      placement={sidebarPlacement}
-      defaultHarness={uiPrefs.defaultHarness}
-      onToggleCollapse={() => handleToggleSidebar('left')}
-      onMoveSection={handleMoveSidebarSection}
-      onSpawnWindow={() => void handleSpawnExternalWindow()}
+      width={leftSidebarWidth}
+      onResizeWidth={handleResizeLeftSidebar}
+      onResizeWidthCommit={handleCommitLeftSidebarWidth}
       onOpenSettings={handleOpenSettings}
-      {client}
       {workspaces}
       {activeWorkspaceId}
-      {workspaceError}
-      {envStatusByWorkspace}
       {threads}
       {visibleThreadIds}
       {detachedWindows}
@@ -2404,16 +2298,6 @@
       activeTabId={activeTab?.id ?? null}
       agySwarms={agySwarmsByThread}
       {agents}
-      {windows}
-      {apexRevision}
-      {lastApexEvent}
-      {focusRefreshTick}
-      onSelectWorkspace={handleSelectWorkspace}
-      onAddWorkspace={handleAddWorkspace}
-      onRemoveWorkspace={handleRemoveWorkspace}
-      onPinWorkspace={handlePinWorkspace}
-      onDismissWorkspaceError={() => (workspaceError = null)}
-      onLaunchThread={handleLaunchThread}
       onFocusThread={handleFocusThread}
       onOpenNativeSubagent={handleOpenNativeSubagent}
       onSplitOpenThread={handleSplitOpenThread}
@@ -2423,16 +2307,7 @@
       onArchiveThread={handleArchiveThread}
       onUnarchiveThread={handleUnarchiveThread}
       onCloseThread={handleCloseThread}
-      onFocusWindow={handleFocusWindow}
-      onCloseWindow={handleCloseWindow}
-      onOpenLedger={handleOpenLedger}
       onOpenWorkerDiff={handleOpenWorkerDiff}
-      onOpenOnboarding={handleOpenOnboarding}
-      onManageProject={handleManageProject}
-      onStartEnvironment={handleStartEnvironment}
-      onStopEnvironment={handleStopEnvironment}
-      onAttachEnvironment={handleAttachEnvironment}
-      onBrowseGuestFiles={handleBrowseGuestFiles}
     />
     {/if}
 
@@ -2535,60 +2410,6 @@
         />
       {/if}
     </main>
-
-    {#if !isPopout}
-    <Sidebar
-      side="right"
-      collapsed={!rightSidebarOpen}
-      placement={sidebarPlacement}
-      defaultHarness={uiPrefs.defaultHarness}
-      onToggleCollapse={() => handleToggleSidebar('right')}
-      onMoveSection={handleMoveSidebarSection}
-      onSpawnWindow={() => void handleSpawnExternalWindow()}
-      onOpenSettings={handleOpenSettings}
-      {client}
-      {workspaces}
-      {activeWorkspaceId}
-      {workspaceError}
-      {envStatusByWorkspace}
-      {threads}
-      {visibleThreadIds}
-      {detachedWindows}
-      {activeThreadId}
-      activeTabId={activeTab?.id ?? null}
-      agySwarms={agySwarmsByThread}
-      {agents}
-      {windows}
-      {apexRevision}
-      {lastApexEvent}
-      {focusRefreshTick}
-      onSelectWorkspace={handleSelectWorkspace}
-      onAddWorkspace={handleAddWorkspace}
-      onRemoveWorkspace={handleRemoveWorkspace}
-      onPinWorkspace={handlePinWorkspace}
-      onDismissWorkspaceError={() => (workspaceError = null)}
-      onLaunchThread={handleLaunchThread}
-      onFocusThread={handleFocusThread}
-      onOpenNativeSubagent={handleOpenNativeSubagent}
-      onSplitOpenThread={handleSplitOpenThread}
-      onDetachThread={handleDetachThread}
-      onRedockThread={handleRedockThread}
-      onFocusDetachedThread={handleFocusDetachedThread}
-      onArchiveThread={handleArchiveThread}
-      onUnarchiveThread={handleUnarchiveThread}
-      onCloseThread={handleCloseThread}
-      onFocusWindow={handleFocusWindow}
-      onCloseWindow={handleCloseWindow}
-      onOpenLedger={handleOpenLedger}
-      onOpenWorkerDiff={handleOpenWorkerDiff}
-      onOpenOnboarding={handleOpenOnboarding}
-      onManageProject={handleManageProject}
-      onStartEnvironment={handleStartEnvironment}
-      onStopEnvironment={handleStopEnvironment}
-      onAttachEnvironment={handleAttachEnvironment}
-      onBrowseGuestFiles={handleBrowseGuestFiles}
-    />
-    {/if}
   </div>
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -2684,13 +2505,7 @@
       {/if}
     </div>
     <div class="status-right">
-      <span class="status-count">{paneCount} {paneCount === 1 ? 'pane' : 'panes'}</span>
-      <span class="status-sep" aria-hidden="true">·</span>
-      <span class="status-count">{threads.order.length} {threads.order.length === 1 ? 'thread' : 'threads'}</span>
-      <span class="status-sep" aria-hidden="true">·</span>
-      <span class="status-count">{windows.length} {windows.length === 1 ? 'window' : 'windows'}</span>
       {#if detachedWindows.size > 0}
-        <span class="status-sep" aria-hidden="true">·</span>
         <span class="status-detached status-count">↗ {detachedWindows.size} detached</span>
       {/if}
       {#if pendingVaultRequests.length > 0}
@@ -2729,7 +2544,6 @@
       >
         Ctrl+~
       </button>
-      <span class="status-count status-dim">{uiPrefs.fontSize}px</span>
     </div>
   </footer>
 </div>
@@ -2769,6 +2583,23 @@
     {activeWorkspaceId}
     tabRequest={fallbackSettingsTabRequest}
     onUpdatePrefs={handleUpdateUIPrefs}
+    onSelectWorkspace={handleSelectWorkspace}
+    onOpenLedger={(repoRoot, agent, itemId, mode, label) => {
+      fallbackSettingsOpen = false;
+      handleOpenLedger(repoRoot, agent, itemId, mode, label);
+    }}
+    onOpenWorkerDiff={(repoRoot, workerId, mode, label) => {
+      fallbackSettingsOpen = false;
+      handleOpenWorkerDiff(repoRoot, workerId, mode, label);
+    }}
+    onOpenOnboarding={() => {
+      fallbackSettingsOpen = false;
+      handleOpenOnboarding();
+    }}
+    onManageProject={(ws, tab) => {
+      fallbackSettingsOpen = false;
+      handleManageProject(ws, tab);
+    }}
     onClose={() => (fallbackSettingsOpen = false)}
   />
 {/if}
@@ -3288,10 +3119,6 @@
     font-size: 10.5px;
     color: var(--fg-muted);
     flex-shrink: 0;
-  }
-
-  .status-dim {
-    color: var(--fg-dim);
   }
 
   .status-empty {
