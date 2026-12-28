@@ -7,6 +7,7 @@ import {
   getPromptHistory,
   getThreadDraft,
   pushPromptHistory,
+  removePromptHistoryEntry,
   resetDraftStoreForTests,
   setThreadDraft,
   stepPromptHistory,
@@ -161,5 +162,55 @@ describe('prompt command history', () => {
     expect(down3.changed).toBe(true);
     expect(down3.text).toBe('unsent draft');
     expect(down3.cursor).toEqual({ index: null, draft: '' });
+  });
+
+  it('removes the most recent matching trimmed history entry and persists across reload', () => {
+    const store = new Map<string, string>();
+    const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    try {
+      resetDraftStoreForTests();
+      pushPromptHistory('alpha');
+      pushPromptHistory('beta');
+      pushPromptHistory('alpha');
+
+      // Blank and non-matching calls leave history untouched.
+      expect(removePromptHistoryEntry('   ')).toEqual(['alpha', 'beta', 'alpha']);
+      expect(removePromptHistoryEntry('gamma')).toEqual(['alpha', 'beta', 'alpha']);
+
+      // Removes only the most recent matching trimmed entry.
+      const afterRemove = removePromptHistoryEntry('  alpha  ');
+      expect(afterRemove).toEqual(['alpha', 'beta']);
+      // Returned array is a defensive copy.
+      afterRemove.push('mutated');
+      expect(getPromptHistory()).toEqual(['alpha', 'beta']);
+
+      // Verify persistence in storage.
+      const persisted = store.get('apexcode:prompt-history:v1');
+      expect(persisted ? JSON.parse(persisted) : null).toEqual(['alpha', 'beta']);
+
+      // Removing remaining entries clears storage key.
+      removePromptHistoryEntry('beta');
+      expect(removePromptHistoryEntry('alpha')).toEqual([]);
+      expect(store.has('apexcode:prompt-history:v1')).toBe(false);
+    } finally {
+      if (prevStorage) {
+        Object.defineProperty(globalThis, 'localStorage', prevStorage);
+      } else {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      }
+      resetDraftStoreForTests();
+    }
   });
 });

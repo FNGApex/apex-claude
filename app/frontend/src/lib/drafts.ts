@@ -273,6 +273,26 @@ export function pushPromptHistory(command: string): string[] {
 }
 
 /**
+ * Removes the most recent matching trimmed entry from persistent prompt history
+ * (e.g. when unsending a queued prompt back into the composer for editing).
+ */
+export function removePromptHistoryEntry(command: string): string[] {
+  const clean = command.trim();
+  const entries = ensureHistoryLoaded();
+  if (!clean) {
+    return [...entries];
+  }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i] === clean) {
+      entries.splice(i, 1);
+      persistHistory(entries);
+      break;
+    }
+  }
+  return [...entries];
+}
+
+/**
  * Pure readline-style Up/Down history stepper that preserves the live unsent composer draft
  * ("current box") at the tip of history and restores it when stepping back down.
  */

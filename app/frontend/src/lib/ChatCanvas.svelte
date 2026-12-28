@@ -9,6 +9,7 @@
     HELP_TEXT,
     parseSlashCommand,
     pickQueuedPromptForUpArrow,
+    resolveComposerUpArrowAction,
     resolvePermissionKey,
     resolvePromptSubmitDelivery,
     shouldSubmitPrompt,
@@ -20,6 +21,7 @@
     getPromptHistory,
     getThreadDraft,
     pushPromptHistory,
+    removePromptHistoryEntry,
     setThreadDraft,
     stepPromptHistory,
     type PromptHistoryCursor,
@@ -173,6 +175,7 @@
   let promptText = $state(initialDraft.text);
   let shellMode = $state(false);
   let historyCursor = $state<PromptHistoryCursor>({ index: null, draft: '' });
+  let pulledQueuedText = $state<string | null>(null);
   let loadingHistory = $state(false);
   let actionBusy = $state(false);
   let respondingPermissionId = $state<string | null>(null);
@@ -205,6 +208,7 @@
   function insertVoiceTranscript(text: string): void {
     const clean = text.trim();
     if (!clean) return;
+    pulledQueuedText = null;
     if (promptEl && typeof promptEl.selectionStart === 'number' && promptText.length > 0) {
       const start = promptEl.selectionStart;
       const end = promptEl.selectionEnd ?? start;
@@ -539,6 +543,7 @@
       if (agentMatch) {
         addAgentSkill(agentMatch.name);
         promptText = '';
+        pulledQueuedText = null;
         slashMenuDismissed = false;
         void tick().then(() => {
           resizePrompt();
@@ -561,6 +566,7 @@
       return;
     }
     promptText = `${item.cmd} `;
+    pulledQueuedText = null;
     slashMenuDismissed = true;
     void tick().then(() => {
       resizePrompt();
@@ -856,6 +862,7 @@
     } else {
       promptText = `${promptText}${promptText.endsWith(' ') || promptText.length === 0 ? '' : ' '}@${item.path} `;
     }
+    pulledQueuedText = null;
     if (!attachedFiles.includes(item.path)) {
       attachedFiles = [...attachedFiles, item.path];
     }
@@ -1131,6 +1138,7 @@
       shellMode = false;
       loadingHistory = false;
       historyCursor = { index: null, draft: '' };
+      pulledQueuedText = null;
       localError = null;
       pinnedToBottom = true;
       searchOpen = false;
@@ -1601,6 +1609,7 @@
       if (!shellCmd) return;
       pushPromptHistory(`!${shellCmd}`);
       historyCursor = { index: null, draft: '' };
+      pulledQueuedText = null;
       promptText = '';
       shellMode = false;
       clearThreadDraft(threadId);
@@ -1627,6 +1636,7 @@
     if (cmd && cmd.kind !== 'unknown') {
       pushPromptHistory(trimmed);
       historyCursor = { index: null, draft: '' };
+      pulledQueuedText = null;
       promptText = '';
       slashMenuDismissed = false;
       localNotice = null;
@@ -1879,6 +1889,7 @@
     const fullPrompt = [skillPrefix, trimmed].filter(Boolean).join('\n').trim();
     pushPromptHistory(fullPrompt);
     historyCursor = { index: null, draft: '' };
+    pulledQueuedText = null;
     promptText = '';
     selectedSkills = [];
     attachedFiles = [];
@@ -1905,18 +1916,26 @@
     if (queueBusy) return;
     queueBusy = true;
     localError = null;
+    const targetThreadId = threadId;
     try {
-      const removed = await client.removeQueuedPrompt(threadId, queueId);
+      const removed = await client.removeQueuedPrompt(targetThreadId, queueId);
       // Immediately clear the unsent item from the steer/queue bar without waiting for the next state event.
-      onUpdateSession(threadId, (s) => ({
+      onUpdateSession(targetThreadId, (s) => ({
         ...s,
         queuedPrompts: s.queuedPrompts.filter((q) => q.id !== queueId),
       }));
+      if (removed.text) {
+        removePromptHistoryEntry(removed.text);
+      }
+      if (threadId !== targetThreadId) {
+        return;
+      }
       if (removed.text) {
         promptText = promptText.trim()
           ? `${removed.text}\n${promptText}`
           : removed.text;
       }
+      pulledQueuedText = promptText.trim() || null;
       historyCursor = { index: null, draft: '' };
       if (removed.files && removed.files.length > 0) {
         const merged = new Set([...attachedFiles, ...removed.files]);
@@ -1941,8 +1960,13 @@
     if (queueBusy) return;
     queueBusy = true;
     localError = null;
+    const targetThreadId = threadId;
     try {
-      await client.removeQueuedPrompt(threadId, queueId);
+      await client.removeQueuedPrompt(targetThreadId, queueId);
+      onUpdateSession(targetThreadId, (s) => ({
+        ...s,
+        queuedPrompts: s.queuedPrompts.filter((q) => q.id !== queueId),
+      }));
     } catch (err) {
       localError = formatError(err);
     } finally {
@@ -1993,6 +2017,7 @@
   }
 
   function applyHistoryEntry(nextText: string): void {
+    pulledQueuedText = null;
     if (nextText.startsWith('!')) {
       shellMode = true;
       promptText = nextText.slice(1);
@@ -2129,27 +2154,32 @@
       const selEnd = promptEl?.selectionEnd ?? selStart;
       if (selStart === selEnd) {
         if (event.key === 'ArrowUp') {
-          // Pressing Up while a steer/queued message is waiting in the steer bar unsends it for editing.
-          const waitingItem = pickQueuedPromptForUpArrow(session.queuedPrompts);
-          if (
-            !shellMode &&
-            waitingItem !== null &&
-            promptText.trim().length === 0 &&
-            selectedSkills.length === 0 &&
-            historyCursor.index === null &&
-            !queueBusy
-          ) {
-            event.preventDefault();
-            event.stopPropagation();
-            void handleEditQueuedPrompt(waitingItem.id);
-            return;
-          }
           const atTop =
             promptText.length === 0 ||
             selStart === 0 ||
             isPromptSingleLine() ||
             (historyCursor.index !== null && !promptText.slice(0, selStart).includes('\n'));
-          if (atTop) {
+          const upAction = resolveComposerUpArrowAction({
+            queuedPrompts: session.queuedPrompts,
+            promptText,
+            pulledQueuedText,
+            shellMode,
+            hasSelectedSkills: selectedSkills.length > 0,
+            queueBusy,
+            atTop,
+          });
+          if (upAction.kind === 'edit_queued') {
+            event.preventDefault();
+            event.stopPropagation();
+            void handleEditQueuedPrompt(upAction.queueId);
+            return;
+          }
+          if (upAction.kind === 'wait_queue') {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (upAction.kind === 'history') {
             const stepped = stepPromptHistory(
               'up',
               getPromptHistory(),
@@ -2294,11 +2324,27 @@
 
     if (event.key === 'ArrowUp') {
       const waitingItem = pickQueuedPromptForUpArrow(session.queuedPrompts);
-      if (waitingItem && waitingItem.mode === 'hard' && promptText.trim().length === 0 && !queueBusy) {
-        event.preventDefault();
-        event.stopPropagation();
-        void handleEditQueuedPrompt(waitingItem.id);
-        return;
+      if (waitingItem && !shellMode) {
+        const upAction = resolveComposerUpArrowAction({
+          queuedPrompts: session.queuedPrompts,
+          promptText,
+          pulledQueuedText,
+          shellMode,
+          hasSelectedSkills: selectedSkills.length > 0,
+          queueBusy,
+          atTop: false,
+        });
+        if (upAction.kind === 'edit_queued') {
+          event.preventDefault();
+          event.stopPropagation();
+          void handleEditQueuedPrompt(upAction.queueId);
+          return;
+        }
+        if (upAction.kind === 'wait_queue') {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
       }
     }
 
@@ -2324,6 +2370,7 @@
       event.preventDefault();
       if (promptText.length === 0) {
         promptText = '/';
+        pulledQueuedText = null;
       }
       promptEl?.focus();
       return;
@@ -3377,6 +3424,7 @@
               onfocus={() => onFocusPane?.()}
               oninput={() => {
                 historyCursor = { index: null, draft: '' };
+                pulledQueuedText = null;
                 if (!shellMode && selectedSkills.length === 0 && promptText.startsWith('!')) {
                   shellMode = true;
                   promptText = promptText.slice(1);
