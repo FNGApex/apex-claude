@@ -121,7 +121,11 @@
     type SessionEventBatcher,
     type ThreadsState,
   } from './threads';
-  import { nonHealthyQuotaAccounts, worstQuotaStatus } from './swarm';
+  import {
+    nonHealthyQuotaAccounts,
+    resolveSwarmTabWorkingCount,
+    worstQuotaStatus,
+  } from './swarm';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
@@ -979,23 +983,27 @@
           state = mergeTabWorkState(state, 'error');
         }
       } else if (meta.kind === 'swarm') {
-        const agySnap = meta.rootThreadId ? agySwarmsByThread[meta.rootThreadId] : null;
-        if (agySnap?.exists && agySnap.live && agySnap.workingCount > 0) {
+        if (resolveSwarmTabWorkingCount(meta.rootThreadId, apexSwarmsById, agySwarmsByThread) > 0) {
           state = mergeTabWorkState(state, 'working');
-        } else {
-          const apexWorking = Object.values(apexSwarmsById).some(
-            (s) =>
-              s.live &&
-              s.workingCount > 0 &&
-              (!meta.rootThreadId || s.rootThreadId === meta.rootThreadId || s.swarmId === meta.rootThreadId),
-          );
-          if (apexWorking) {
-            state = mergeTabWorkState(state, 'working');
-          }
         }
       }
     }
     return state;
+  }
+
+  function tabWorkStateLabel(state: TabWorkState): string {
+    switch (state) {
+      case 'working':
+        return 'Working…';
+      case 'waiting-permission':
+        return 'Waiting for approval…';
+      case 'recovering':
+        return 'Recovering…';
+      case 'error':
+        return 'Error';
+      default:
+        return '';
+    }
   }
 
   function screenWorkState(wsTab: { layout: LayoutState }): TabWorkState {
@@ -2682,6 +2690,7 @@
           role="tab"
           aria-selected={pageSelected}
           tabindex={pageSelected ? 0 : -1}
+          title={tabWork ? tabWorkStateLabel(tabWork) : undefined}
           onclick={() => (tabStrip = selectWorkspaceTab(tabStrip, tab.id))}
           oncontextmenu={(e) => handleTabContextMenu(e, tab.id)}
           onkeydown={(e) => {
@@ -2725,14 +2734,13 @@
                   type="button"
                   class="ghostty-split-seg"
                   class:pane-selected={paneSelected}
+                  title={segWork ? tabWorkStateLabel(segWork) : undefined}
                   onclick={(e) => {
                     e.stopPropagation();
                     handleSelectPagePane(tab.id, leaf.id);
                   }}
                 >
-                  {#if segWork === 'working'}
-                    <span class="screen-spinner" title="Agent working" aria-hidden="true"></span>
-                  {:else if segWork}
+                  {#if segWork}
                     <span class="screen-state-dot state-{segWork}" aria-hidden="true"></span>
                   {/if}
                   <span class="truncate">{leafTabLabel(tab.layout, leaf)}</span>
@@ -2741,9 +2749,7 @@
             </div>
           {:else}
             <span class="ghostty-tab-label-wrap">
-              {#if tabWork === 'working'}
-                <span class="screen-spinner" title="Agent working" aria-hidden="true"></span>
-              {:else if tabWork}
+              {#if tabWork}
                 <span class="screen-state-dot state-{tabWork}" aria-hidden="true"></span>
               {/if}
               <span class="ghostty-tab-label truncate">{singleLabel}</span>
@@ -3295,6 +3301,43 @@
       inset 0 0 0 1px var(--border);
   }
 
+  .ghostty-tab.working {
+    color: var(--fg);
+  }
+
+  .ghostty-tab.working::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 8px;
+    right: 8px;
+    height: 2px;
+    border-radius: 999px;
+    background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 30%,
+      var(--accent) 50%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 70%,
+      transparent 100%
+    );
+    background-size: 36% 100%;
+    background-repeat: no-repeat;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 45%, transparent);
+    animation: screen-tab-bounce 1.2s ease-in-out infinite alternate;
+    pointer-events: none;
+  }
+
+  @keyframes screen-tab-bounce {
+    0% {
+      background-position: 0% 0;
+    }
+    100% {
+      background-position: 100% 0;
+    }
+  }
+
   .ghostty-tab.has-divider::after {
     content: '';
     position: absolute;
@@ -3355,27 +3398,15 @@
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .screen-spinner {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 1.5px solid color-mix(in srgb, var(--accent) 28%, transparent);
-    border-top-color: var(--accent);
-    flex-shrink: 0;
-    animation: screen-tab-spin 0.8s linear infinite;
-  }
-
-  @keyframes screen-tab-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
   .screen-state-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
+  }
+
+  .screen-state-dot.state-working {
+    background: var(--accent);
   }
 
   .screen-state-dot.state-waiting-permission,
@@ -3399,7 +3430,13 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .screen-spinner,
+    .ghostty-tab.working::before {
+      animation: none;
+      background-size: 100% 100%;
+      background-position: 50% 0;
+      opacity: 0.8;
+    }
+
     .screen-state-dot.state-waiting-permission,
     .screen-state-dot.state-recovering {
       animation: none;
