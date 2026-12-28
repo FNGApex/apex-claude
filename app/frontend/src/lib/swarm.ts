@@ -629,3 +629,208 @@ export function latestPostSnippet(
     snippet,
   };
 }
+
+export interface ResolveThreadSwarmOptions {
+  harness?: string;
+  liveOnlyAgy?: boolean;
+}
+
+function apexSwarmCreatedAtMs(snap: ApexSwarmSnapshot): number {
+  return snap.createdAt ? Date.parse(snap.createdAt) || 0 : 0;
+}
+
+/**
+ * Resolves the swarm snapshot associated with a thread, preferring persistent
+ * `apex-swarmd` swarms over native Antigravity swarms.
+ */
+export function resolveThreadSwarm(
+  threadId: string,
+  apexSwarms: Record<string, ApexSwarmSnapshot>,
+  agySwarms: Record<string, AgySwarmSnapshot>,
+  opts: ResolveThreadSwarmOptions = {},
+): ApexSwarmSnapshot | AgySwarmSnapshot | null {
+  if (!threadId) return null;
+
+  let bestApex: ApexSwarmSnapshot | null = null;
+  let bestApexMs = -Infinity;
+  for (const s of Object.values(apexSwarms)) {
+    if (!s.swarmId) continue;
+    if (s.rootThreadId !== threadId && s.swarmId !== threadId) continue;
+    if (!s.live && !(s.postCount > 0) && !((s.members?.length ?? 0) > 0)) continue;
+    const ms = apexSwarmCreatedAtMs(s);
+    if (!bestApex) {
+      bestApex = s;
+      bestApexMs = ms;
+      continue;
+    }
+    if (s.live !== bestApex.live) {
+      if (s.live) {
+        bestApex = s;
+        bestApexMs = ms;
+      }
+      continue;
+    }
+    if (ms > bestApexMs) {
+      bestApex = s;
+      bestApexMs = ms;
+    }
+  }
+  if (bestApex) return bestApex;
+
+  if (opts.harness && opts.harness !== 'agy') return null;
+  const agy = agySwarms[threadId];
+  if (!agy || !agy.exists) return null;
+  if (opts.liveOnlyAgy !== false && !agy.live) return null;
+  return agy;
+}
+
+/**
+ * Returns true when a swarm snapshot is live and currently has at least one working member.
+ */
+export function isSwarmWorking(snap: UnifiedSwarmSnapshot | null | undefined): boolean {
+  if (!snap) return false;
+  if (!isApexSwarmSnapshot(snap) && !snap.exists) return false;
+  return Boolean(snap.live && snap.workingCount > 0);
+}
+
+/**
+ * Computes the working member count for the Swarm tab.
+ * When `rootThreadId` is set, scopes to that thread's live apex swarm (falling back to a live
+ * AGY swarm on that thread). Otherwise sums live apex and AGY swarms without double-counting
+ * a thread already counted from a live apex swarm.
+ */
+export function resolveSwarmTabWorkingCount(
+  rootThreadId: string | undefined,
+  apexSwarms: Record<string, ApexSwarmSnapshot>,
+  agySwarms: Record<string, AgySwarmSnapshot>,
+): number {
+  if (rootThreadId) {
+    let bestApex: ApexSwarmSnapshot | null = null;
+    let bestApexMs = -Infinity;
+    for (const s of Object.values(apexSwarms)) {
+      if (!s.swarmId || !s.live) continue;
+      if (s.rootThreadId !== rootThreadId && s.swarmId !== rootThreadId) continue;
+      const ms = apexSwarmCreatedAtMs(s);
+      if (
+        !bestApex ||
+        s.workingCount > bestApex.workingCount ||
+        (s.workingCount === bestApex.workingCount && ms > bestApexMs)
+      ) {
+        bestApex = s;
+        bestApexMs = ms;
+      }
+    }
+    if (bestApex) {
+      return Math.max(0, bestApex.workingCount);
+    }
+    const agy = agySwarms[rootThreadId];
+    if (agy && agy.exists && agy.live && agy.workingCount > 0) {
+      return agy.workingCount;
+    }
+    return 0;
+  }
+
+  let total = 0;
+  const countedThreadIds = new Set<string>();
+  for (const s of Object.values(apexSwarms)) {
+    if (!s.swarmId || !s.live || !(s.workingCount > 0)) continue;
+    total += s.workingCount;
+    countedThreadIds.add(s.rootThreadId || s.swarmId);
+  }
+  for (const [key, s] of Object.entries(agySwarms)) {
+    if (!s.exists || !s.live || !(s.workingCount > 0)) continue;
+    const tid = s.threadId || key;
+    if (countedThreadIds.has(tid)) continue;
+    total += s.workingCount;
+  }
+  return total;
+}
+
+/**
+ * Formats the concise status string shown in the top-bar Swarm indicator.
+ */
+export function formatSwarmIndicatorStatus(snap: UnifiedSwarmSnapshot): string {
+  if (snap.live && snap.workingCount > 0) {
+    return `${snap.workingCount} working`;
+  }
+  if (snap.live && snap.waitingCount > 0) {
+    return `${snap.waitingCount} waiting`;
+  }
+  if (snap.live) {
+    return 'waiting';
+  }
+  const memberCount = (snap.members ?? []).length;
+  if (memberCount > 0) {
+    return `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`;
+  }
+  return 'idle';
+}
+
+/**
+ * Returns true when the top context bar should be displayed for a thread view.
+ */
+export function shouldShowContextBar(opts: {
+  isWorker: boolean;
+  subagentCount: number;
+  hasSwarm: boolean;
+}): boolean {
+  return Boolean(opts.isWorker || opts.subagentCount > 0 || opts.hasSwarm);
+}
+
+/**
+ * Returns true when a thread should display as actively working (excluding recovery states).
+ */
+export function isThreadWorkingState(runState?: string, recovering?: boolean): boolean {
+  return Boolean(!recovering && (runState === 'running' || runState === 'starting'));
+}
+
+/**
+ * Formats an elapsed turn duration in seconds (`42s` or `1:05`).
+ */
+export function formatElapsedTurn(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0s';
+  const whole = Math.floor(sec);
+  if (whole < 60) return `${whole}s`;
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+
+export interface WorkingTabTooltipOptions {
+  runState?: string;
+  recovering?: boolean;
+  activeToolCount?: number;
+  activeToolTitle?: string;
+  elapsedSec?: number;
+}
+
+/**
+ * Formats the tooltip title for a working tab indicator, optionally appending elapsed time.
+ */
+export function formatWorkingTabTitle(opts: WorkingTabTooltipOptions): string {
+  let base: string;
+  if (opts.recovering) {
+    base = opts.runState === 'starting' ? 'Reconnecting…' : 'Recovering…';
+  } else if (opts.runState === 'starting') {
+    base = 'Starting session…';
+  } else if (opts.runState === 'waiting-permission') {
+    base = 'Waiting for approval…';
+  } else if (opts.runState === 'running') {
+    const count = opts.activeToolCount ?? 0;
+    const rawTitle = (opts.activeToolTitle ?? '').trim();
+    const truncated = rawTitle.length > 44;
+    const title = truncated ? `${rawTitle.slice(0, 43)}…` : rawTitle;
+    if (count > 1) {
+      base = title ? `Running ${count} tools · ${title}` : `Running ${count} tools…`;
+    } else if (count === 1) {
+      base = title ? (truncated ? `Running ${title}` : `Running ${title}…`) : 'Running 1 tool…';
+    } else {
+      base = 'Working…';
+    }
+  } else {
+    return '';
+  }
+
+  if (opts.elapsedSec && opts.elapsedSec > 0) {
+    return `${base} · ${formatElapsedTurn(opts.elapsedSec)}`;
+  }
+  return base;
+}
