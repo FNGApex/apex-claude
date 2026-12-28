@@ -11,7 +11,7 @@ INSTALL_ARGS = $(COMMON) $(call flag,INTEGRATION,--integration) \
   $(if $(YES),--yes) $(call flag,BIN,--bin)
 
 .PHONY: build test install install-t3 install-apexcode install-custom uninstall check
-.PHONY: cef-sdk cef-helper remote-helpers
+.PHONY: cef-sdk cef-helper remote-helpers app-swarmd
 .PHONY: app-frontend app-test app-soak app-build app-dev app-package-darwin app-package-linux app-package-windows
 .PHONY: app-canary-build app-canary-install app-active-install
 
@@ -103,6 +103,18 @@ remote-helpers:
 	fi; \
 	$(call write_helpers_checksums,bin/helpers)
 
+# Standalone persistent cross-ACP swarm daemon bundled with ApexCode.
+app-swarmd:
+	@set -e; \
+	mkdir -p bin/helpers; \
+	(cd app && CGO_ENABLED=0 go build -trimpath -ldflags="-w -s" -o ../bin/apex-swarmd ./cmd/apex-swarmd); \
+	cp bin/apex-swarmd bin/helpers/apex-swarmd; \
+	chmod +x bin/apex-swarmd bin/helpers/apex-swarmd; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
+		codesign --force --sign - bin/apex-swarmd; \
+		codesign --force --sign - bin/helpers/apex-swarmd; \
+	fi
+
 # Reusable macOS CEF bundle assembler: $(1)=app_dir $(2)=bundle_name $(3)=bundle_id $(4)=main_bin $(5)=plist_src $(6)=marker(0|1)
 define bundle_cef_darwin
 	mkdir -p "$(1)/Contents/MacOS" "$(1)/Contents/Resources" "$(1)/Contents/Frameworks"; \
@@ -143,12 +155,18 @@ define bundle_cef_darwin
 			[ -f "$$hf" ] || continue; \
 			case "$$hf" in *.exe) ;; *) chmod +x "$$hf" ;; esac; \
 		done; \
+		if [ -f "$(1)/Contents/Resources/helpers/apex-swarmd" ]; then \
+			chmod +x "$(1)/Contents/Resources/helpers/apex-swarmd"; \
+		fi; \
 	fi; \
 	xattr -cr "$(1)"; \
 	codesign --force --sign - "$$FW_DEST"; \
 	for spec in "" " (Alerts)" " (GPU)" " (Plugin)" " (Renderer)"; do \
 		codesign --force --sign - "$(1)/Contents/Frameworks/$(2) Helper$${spec}.app"; \
 	done; \
+	if [ -f "$(1)/Contents/Resources/helpers/apex-swarmd" ]; then \
+		codesign --force --sign - "$(1)/Contents/Resources/helpers/apex-swarmd"; \
+	fi; \
 	if [ -f "$(1)/Contents/Resources/helpers/apex-remote-darwin-arm64" ]; then \
 		codesign --force --sign - "$(1)/Contents/Resources/helpers/apex-remote-darwin-arm64"; \
 		$(call write_helpers_checksums,$(1)/Contents/Resources/helpers); \
@@ -183,13 +201,13 @@ app-test:
 	cd app && $(APP_DARWIN_ENV) go vet $(APP_GO_TAGS) ./... && $(APP_DARWIN_ENV) go test -race $(APP_GO_TAGS) ./...
 	@if [ -f app/frontend/package.json ]; then cd app/frontend && npm run check && npm test; else echo "skipped frontend checks: app/frontend/package.json missing"; fi
 
-app-build: app-frontend cef-helper remote-helpers
+app-build: app-frontend cef-helper remote-helpers app-swarmd
 	@if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" != "arm64" ]; then \
 		echo "ApexCode on macOS requires Apple Silicon (M-series, arm64); Intel Macs are not supported" >&2; exit 1; \
 	fi
 	cd app && $(APP_CEF_ENV) go build -trimpath $(APP_CEF_GO_TAGS) -o ../bin/apexcode .
 
-app-canary-build: app-frontend cef-helper remote-helpers
+app-canary-build: app-frontend cef-helper remote-helpers app-swarmd
 	@if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" != "arm64" ]; then \
 		echo "ApexCode Canary on macOS requires Apple Silicon (M-series, arm64); Intel Macs are not supported" >&2; exit 1; \
 	fi
@@ -250,7 +268,7 @@ app-canary-install: app-canary-build
 		open "/Applications/ApexCode Canary.app"; \
 	fi
 
-app-active-install: app-frontend cef-helper remote-helpers
+app-active-install: app-frontend cef-helper remote-helpers app-swarmd
 	@set -e; \
 	if [ "$$(uname -s)" != "Darwin" ]; then echo "app-active-install requires macOS" >&2; exit 1; fi; \
 	CEF_DIR="$$(sh scripts/fetch-cef.sh)"; \
@@ -269,7 +287,7 @@ app-dev: app-build
 	APEXCODE_CEF_DIR="$$(sh scripts/fetch-cef.sh)" ./bin/apexcode
 
 # Platform installer packaging targets (Go + CEF C-API).
-app-package-darwin: app-frontend cef-helper remote-helpers
+app-package-darwin: app-frontend cef-helper remote-helpers app-swarmd
 	@set -e; \
 	if [ "$$(uname -s)" != "Darwin" ]; then \
 		echo "app-package-darwin requires a macOS Apple Silicon (arm64) host (codesign, hdiutil)" >&2; exit 1; \
@@ -286,7 +304,7 @@ app-package-darwin: app-frontend cef-helper remote-helpers
 	cp -R app/bin/ApexCode.app "$$STAGE/ApexCode.app" && ln -s /Applications "$$STAGE/Applications"; \
 	hdiutil create -volname "ApexCode" -srcfolder "$$STAGE" -ov -format UDZO app/bin/ApexCode-darwin-arm64.dmg
 
-app-package-linux: app-frontend cef-helper remote-helpers
+app-package-linux: app-frontend cef-helper remote-helpers app-swarmd
 	@set -e; \
 	SDK="$$(sh scripts/fetch-cef.sh)"; \
 	mkdir -p dist/linux; \

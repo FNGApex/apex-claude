@@ -15,6 +15,30 @@ skill says otherwise.
 
 Load `state-protocol`, `git-discipline`, and `reply-style`. Replies follow `reply-style`.
 
+## Swarm Mode (opt-in)
+
+Swarm Mode is a permanent opt-in option enabled either by `metadata.swarm: true` on an orchestrator skill or by
+`"orchestration": { "mode": "swarm" }` in `.apex/config.json`:
+
+- **Disabled (default, `"direct"`):** this orchestrator uses direct subagents (`spawn_subagent`,
+  `spawn_internal_subagent`), A2A (`send_message`, `launch_thread`), and `delegate_worker` as documented below.
+- **Enabled (`"swarm"`):** this active conversation thread acts as the **HITL Thread** parenting a persistent,
+  TUI-agnostic `apex-swarmd` swarm. Forward parallel major requests to the swarm instead of managing every slice inside
+  one conversation context; detach and reconnect cleanly across restarts while `apex-swarmd` keeps running and buffers
+  updates in `hitl_inbox.jsonl`.
+
+| Swarm Mode action | Primitive |
+|---|---|
+| Start or attach to the persistent swarm | `swarm_start` |
+| Forward a major request to the Swarm Orchestrator | `swarm_request` |
+| Inspect live topology, features, merge queue, and watchdog health | `swarm_status` |
+| Post or read swarm board messages | `swarm_post`, `swarm_read` |
+| Route capability tiers across healthy accounts/harnesses | `quota_select` |
+| Review tucked-away sign-off reflections (for `/improve`) | `reflection_list` |
+
+Install and follow the accompanying role skills (`swarm-orchestrator`, `feature-orchestrator`, `merge-resolver`,
+`hardware-watchdog`, `swarm-worker`) when running in Swarm Mode.
+
 ## Startup
 
 1. `apex where --agent <agent>`: note `root`, `state`, `workers`, `tiers`, `config`.

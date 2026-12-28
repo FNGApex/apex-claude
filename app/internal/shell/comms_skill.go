@@ -39,6 +39,12 @@ Every ACP session running inside ApexCode is connected to the in-process ` + "`a
 - ` + "`list_sessions`" + `: list active threads across workspaces (` + "`callerThreadId`" + `, ` + "`threadId`" + `, ` + "`title`" + `, ` + "`harness`" + `, ` + "`role`" + `, ` + "`parentThreadId`" + `).
 - ` + "`send_message`" + `: send a direct message to any thread by ` + "`threadId`" + ` or unique title (wakes idle sessions immediately or queues FIFO if busy).
 - ` + "`worker_status`" + `: inspect live status and latest output of your delegated workers.
+
+## Persistent cross-ACP swarms, quota & reflections
+
+- ` + "`swarm_start`" + ` / ` + "`swarm_request`" + ` / ` + "`swarm_status`" + ` / ` + "`swarm_post`" + ` / ` + "`swarm_read`" + ` / ` + "`swarm_conclude`" + `: manage persistent elastic cross-ACP swarms hosted by ` + "`apex-swarmd`" + ` (delegated workers may read/post/status but cannot start, request, or conclude swarms).
+- ` + "`quota_status`" + ` / ` + "`quota_select`" + `: inspect provider usage headroom/cooldowns and select the best equivalent harness/model for a tier (` + "`fast`" + `, ` + "`standard`" + `, ` + "`deep`" + `, ` + "`audit`" + `, ` + "`security`" + `).
+- ` + "`reflection_list`" + ` / ` + "`reflection_digest`" + `: list sign-off reflections or build a Markdown digest for improvement cycles.
 `
 
 // CommsSessionPreamble returns the compact instruction block injected into the first turn of every ACP session
@@ -52,6 +58,7 @@ Cross-ACP communication primitives available to you:
 3. Internal Subagent: call MCP tool "spawn_internal_subagent" (brief, optional: title, role, model, effort, cwd, skills) to spawn a same-harness child subagent locked to your current ACP harness. It auto-reports its final result back to you.
 4. Peer messaging & workers: use "list_sessions" and "send_message" to coordinate across threads (self-prompting is blocked), and "delegate_worker" / "worker_status" for git-worktree-isolated Apex workers.
 5. App control & guide: use "get_app_state", "configure_settings", "manage_app_window", and "manage_mcp_servers" to inspect or configure ApexCode; call the passive "read_apexcode_guide" tool whenever you need to understand how ApexCode works.
+6. Persistent swarms, quota & reflections: use "swarm_start", "swarm_request", "swarm_status", "swarm_post", "swarm_read", "swarm_conclude" for apex-swarmd cross-ACP swarms; "quota_status" / "quota_select" for cross-provider headroom routing; and "reflection_list" / "reflection_digest" for sign-off reflections.
 </apexcode_comms>`
 }
 

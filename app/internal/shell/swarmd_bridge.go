@@ -1,0 +1,819 @@
+package shell
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"apex/internal/layout"
+	"apex/internal/reflection"
+	"apex/internal/repo"
+	"apex/internal/swarm"
+)
+
+const (
+	swarmdPingTimeout    = 750 * time.Millisecond
+	swarmdRPCTimeout     = 15 * time.Second
+	swarmdEnsureTimeout  = 15 * time.Second
+	swarmdSSEBaseBackoff = 250 * time.Millisecond
+	swarmdSSEMaxBackoff  = 5 * time.Second
+)
+
+// SwarmDaemonStatus describes the connectivity state of the persistent apex-swarmd daemon.
+type SwarmDaemonStatus struct {
+	Running  bool   `json:"running"`
+	URL      string `json:"url"`
+	PID      int    `json:"pid"`
+	Version  string `json:"version"`
+	StateDir string `json:"stateDir"`
+	Error    string `json:"error,omitempty"`
+}
+
+// CreateSwarmRequest creates a new persistent elastic cross-ACP swarm in apex-swarmd.
+type CreateSwarmRequest struct {
+	Title            string   `json:"title"`
+	RootThreadID     string   `json:"rootThreadId,omitempty"`
+	RepoPaths        []string `json:"repoPaths,omitempty"`
+	PreferredHarness string   `json:"preferredHarness,omitempty"`
+}
+
+// SwarmFeatureRequest submits a feature request to an existing persistent swarm.
+type SwarmFeatureRequest struct {
+	SwarmID          string `json:"swarmId"`
+	Prompt           string `json:"prompt"`
+	Title            string `json:"title,omitempty"`
+	RepoPath         string `json:"repoPath,omitempty"`
+	Tier             string `json:"tier,omitempty"`
+	PreferredHarness string `json:"preferredHarness,omitempty"`
+}
+
+// SwarmService bridges ApexCode's RPC server and SessionManager to the standalone
+// persistent apex-swarmd daemon strictly over HTTP JSON-RPC 2.0 + SSE via swarm.Client.
+//
+// Invariant: ServiceShutdown cancels ONLY the local SSE listener goroutine and NEVER
+// kills or signals apex-swarmd, so swarms survive TUI closes and restarts.
+type SwarmService struct {
+	mu       sync.RWMutex
+	stateDir string
+	emitter  Emitter
+	sessions *SessionManager
+	client   *swarm.Client
+	roots    map[string]string // swarmID -> rootThreadID cache
+
+	findBin  func() string
+	ensureFn func(ctx context.Context, stateDir, binaryPath string) (*swarm.Client, swarm.DaemonInfo, error)
+
+	stopOnce  sync.Once
+	sseCtx    context.Context
+	sseCancel context.CancelFunc
+	sseWake   chan struct{}
+	sseDone   chan struct{}
+}
+
+// NewSwarmService initializes a SwarmService rooted at stateDir and starts a background
+// SSE listener that reconnects to apex-swarmd with exponential backoff.
+func NewSwarmService(stateDir string, emitter Emitter) *SwarmService {
+	ctx, cancel := context.WithCancel(context.Background())
+	svc := &SwarmService{
+		stateDir:  filepath.Clean(stateDir),
+		emitter:   emitter,
+		roots:     make(map[string]string),
+		findBin:   findDaemonBinary,
+		ensureFn:  swarm.EnsureDaemon,
+		sseCtx:    ctx,
+		sseCancel: cancel,
+		sseWake:   make(chan struct{}, 1),
+		sseDone:   make(chan struct{}),
+	}
+	go svc.runSSELoop()
+	return svc
+}
+
+// SetSessionManager attaches SessionManager so HITL events can be surfaced to matching root threads.
+func (s *SwarmService) SetSessionManager(m *SessionManager) {
+	s.mu.Lock()
+	s.sessions = m
+	s.mu.Unlock()
+}
+
+// StateDir returns the configured state directory.
+func (s *SwarmService) StateDir() string {
+	return s.stateDir
+}
+
+func (s *SwarmService) wakeSSE() {
+	select {
+	case s.sseWake <- struct{}{}:
+	default:
+	}
+}
+
+// ServiceShutdown cancels ONLY the local SSE listener goroutine.
+// It NEVER kills, signals, or stops apex-swarmd so swarms keep running across TUI restarts.
+func (s *SwarmService) ServiceShutdown() error {
+	s.stopOnce.Do(func() {
+		if s.sseCancel != nil {
+			s.sseCancel()
+		}
+		if s.sseDone != nil {
+			<-s.sseDone
+		}
+	})
+	return nil
+}
+
+func (s *SwarmService) runSSELoop() {
+	defer close(s.sseDone)
+	backoff := swarmdSSEBaseBackoff
+
+	for {
+		if s.sseCtx.Err() != nil {
+			return
+		}
+		client := s.tryConnect()
+		if client == nil {
+			select {
+			case <-s.sseCtx.Done():
+				return
+			case <-s.sseWake:
+				backoff = swarmdSSEBaseBackoff
+			case <-time.After(backoff):
+				backoff = nextBackoff(backoff, swarmdSSEMaxBackoff)
+			}
+			continue
+		}
+
+		started := time.Now()
+		_ = client.StreamEvents(s.sseCtx, s.handleDaemonEvent)
+		if s.sseCtx.Err() != nil {
+			return
+		}
+		if time.Since(started) > 2*time.Second {
+			backoff = swarmdSSEBaseBackoff
+		}
+		select {
+		case <-s.sseCtx.Done():
+			return
+		case <-s.sseWake:
+			backoff = swarmdSSEBaseBackoff
+		case <-time.After(backoff):
+			backoff = nextBackoff(backoff, swarmdSSEMaxBackoff)
+		}
+	}
+}
+
+func nextBackoff(cur, max time.Duration) time.Duration {
+	next := cur * 2
+	if next > max {
+		return max
+	}
+	return next
+}
+
+func (s *SwarmService) handleDaemonEvent(ev swarm.DaemonEvent) {
+	switch ev.Type {
+	case "swarm.updated":
+		var snap swarm.SwarmSnapshot
+		if err := json.Unmarshal(ev.Data, &snap); err != nil {
+			return
+		}
+		if snap.SwarmID != "" && snap.RootThreadID != "" {
+			s.mu.Lock()
+			s.roots[snap.SwarmID] = snap.RootThreadID
+			s.mu.Unlock()
+		}
+		if s.emitter != nil {
+			s.emitter.Emit(EventSwarmChanged, snap)
+		}
+	case "watchdog.updated":
+		var wd swarm.HardwareSnapshot
+		if err := json.Unmarshal(ev.Data, &wd); err != nil {
+			return
+		}
+		if s.emitter != nil {
+			s.emitter.Emit(EventSwarmWatchdog, wd)
+		}
+	case "swarm.hitl":
+		var msg swarm.HITLMessage
+		if err := json.Unmarshal(ev.Data, &msg); err != nil {
+			return
+		}
+		s.forwardHITLToThread(msg)
+		if s.emitter != nil {
+			s.emitter.Emit(EventSwarmHITL, msg)
+		}
+	}
+}
+
+func (s *SwarmService) forwardHITLToThread(msg swarm.HITLMessage) {
+	s.mu.RLock()
+	sessions := s.sessions
+	rootThreadID := s.roots[msg.SwarmID]
+	s.mu.RUnlock()
+	if sessions == nil {
+		return
+	}
+	if rootThreadID == "" && msg.SwarmID != "" {
+		if snap, err := swarm.NewStore(s.stateDir).LoadSwarm(msg.SwarmID); err == nil && snap.RootThreadID != "" {
+			rootThreadID = snap.RootThreadID
+			s.mu.Lock()
+			s.roots[msg.SwarmID] = rootThreadID
+			s.mu.Unlock()
+		}
+	}
+	if rootThreadID == "" {
+		return
+	}
+	sessions.postSwarmHITLNotice(rootThreadID, msg)
+}
+
+func (s *SwarmService) tryConnect() *swarm.Client {
+	info, err := swarm.ReadDaemonInfo(s.stateDir)
+	if err != nil {
+		s.mu.Lock()
+		cached := s.client
+		s.mu.Unlock()
+		if cached == nil {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdPingTimeout)
+		pErr := cached.Ping(ctx)
+		cancel()
+		if pErr != nil {
+			s.mu.Lock()
+			if s.client == cached {
+				s.client = nil
+			}
+			s.mu.Unlock()
+			return nil
+		}
+		return cached
+	}
+
+	s.mu.RLock()
+	cached := s.client
+	s.mu.RUnlock()
+	if cached != nil && cached.Info().URL == info.URL && cached.Info().Token == info.Token {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdPingTimeout)
+		pErr := cached.Ping(ctx)
+		cancel()
+		if pErr == nil {
+			return cached
+		}
+	}
+
+	c := swarm.NewClient(info)
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdPingTimeout)
+	pErr := c.Ping(ctx)
+	cancel()
+	if pErr != nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.client = c
+	s.mu.Unlock()
+	return c
+}
+
+func (s *SwarmService) ensureClient() (*swarm.Client, swarm.DaemonInfo, error) {
+	if c := s.tryConnect(); c != nil {
+		return c, c.Info(), nil
+	}
+	s.mu.RLock()
+	findBin := s.findBin
+	ensureFn := s.ensureFn
+	s.mu.RUnlock()
+
+	bin := ""
+	if findBin != nil {
+		bin = findBin()
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdEnsureTimeout)
+	defer cancel()
+	c, info, err := ensureFn(ctx, s.stateDir, bin)
+	if err != nil {
+		return nil, swarm.DaemonInfo{}, err
+	}
+	s.mu.Lock()
+	s.client = c
+	s.mu.Unlock()
+	s.wakeSSE()
+	return c, info, nil
+}
+
+// DaemonStatus checks whether apex-swarmd is currently reachable without launching it.
+func (s *SwarmService) DaemonStatus() SwarmDaemonStatus {
+	st := SwarmDaemonStatus{StateDir: s.stateDir}
+	info, err := swarm.ReadDaemonInfo(s.stateDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			st.Error = err.Error()
+		}
+		return st
+	}
+	st.URL = info.URL
+	st.PID = info.PID
+	st.Version = info.Version
+
+	c := s.tryConnect()
+	if c == nil {
+		st.Error = "daemon unreachable"
+		return st
+	}
+	ci := c.Info()
+	st.Running = true
+	st.URL = ci.URL
+	st.PID = ci.PID
+	st.Version = ci.Version
+	return st
+}
+
+// EnsureDaemon reuses a live apex-swarmd or launches one detached so it survives TUI exit.
+func (s *SwarmService) EnsureDaemon() (SwarmDaemonStatus, error) {
+	_, info, err := s.ensureClient()
+	if err != nil {
+		return SwarmDaemonStatus{
+			Running:  false,
+			StateDir: s.stateDir,
+			Error:    err.Error(),
+		}, err
+	}
+	return SwarmDaemonStatus{
+		Running:  true,
+		URL:      info.URL,
+		PID:      info.PID,
+		Version:  info.Version,
+		StateDir: s.stateDir,
+	}, nil
+}
+
+// ListSwarms returns all persistent swarms from apex-swarmd or falls back to the local store.
+func (s *SwarmService) ListSwarms() ([]swarm.SwarmSnapshot, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var out []swarm.SwarmSnapshot
+		if err := c.Call(ctx, "swarm.list", nil, &out); err == nil {
+			if out == nil {
+				out = []swarm.SwarmSnapshot{}
+			}
+			s.cacheRoots(out)
+			return out, nil
+		}
+	}
+	out, err := swarm.NewStore(s.stateDir).ListSwarms()
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []swarm.SwarmSnapshot{}
+	}
+	s.cacheRoots(out)
+	return out, nil
+}
+
+func (s *SwarmService) cacheRoots(snaps []swarm.SwarmSnapshot) {
+	s.mu.Lock()
+	for _, snap := range snaps {
+		if snap.SwarmID != "" && snap.RootThreadID != "" {
+			s.roots[snap.SwarmID] = snap.RootThreadID
+		}
+	}
+	s.mu.Unlock()
+}
+
+// GetSwarm returns one swarm snapshot from apex-swarmd or falls back to the local store.
+func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var snap swarm.SwarmSnapshot
+		if err := c.Call(ctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap); err == nil {
+			if snap.SwarmID != "" && snap.RootThreadID != "" {
+				s.mu.Lock()
+				s.roots[snap.SwarmID] = snap.RootThreadID
+				s.mu.Unlock()
+			}
+			return snap, nil
+		}
+	}
+	snap, err := swarm.NewStore(s.stateDir).LoadSwarm(swarmID)
+	if err != nil {
+		return swarm.SwarmSnapshot{}, err
+	}
+	if snap.SwarmID != "" && snap.RootThreadID != "" {
+		s.mu.Lock()
+		s.roots[snap.SwarmID] = snap.RootThreadID
+		s.mu.Unlock()
+	}
+	return snap, nil
+}
+
+// CreateSwarm ensures apex-swarmd is running and creates a new elastic cross-ACP swarm.
+func (s *SwarmService) CreateSwarm(req CreateSwarmRequest) (swarm.SwarmSnapshot, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return swarm.SwarmSnapshot{}, errors.New("swarm title is required")
+	}
+	c, _, err := s.ensureClient()
+	if err != nil {
+		return swarm.SwarmSnapshot{}, err
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+	defer cancel()
+
+	params := map[string]any{
+		"title": strings.TrimSpace(req.Title),
+	}
+	if rt := strings.TrimSpace(req.RootThreadID); rt != "" {
+		params["rootThreadId"] = rt
+	}
+	if len(req.RepoPaths) > 0 {
+		params["repoPaths"] = req.RepoPaths
+	}
+	if ph := strings.TrimSpace(req.PreferredHarness); ph != "" {
+		params["preferredHarness"] = ph
+	}
+
+	var snap swarm.SwarmSnapshot
+	if err := c.Call(ctx, "swarm.create", params, &snap); err != nil {
+		return swarm.SwarmSnapshot{}, err
+	}
+	if snap.SwarmID != "" && snap.RootThreadID != "" {
+		s.mu.Lock()
+		s.roots[snap.SwarmID] = snap.RootThreadID
+		s.mu.Unlock()
+	}
+	if s.emitter != nil && snap.SwarmID != "" {
+		s.emitter.Emit(EventSwarmChanged, snap)
+	}
+	return snap, nil
+}
+
+// SubmitRequest ensures apex-swarmd is running and submits a feature request to a swarm.
+func (s *SwarmService) SubmitRequest(req SwarmFeatureRequest) (swarm.FeatureTask, error) {
+	if strings.TrimSpace(req.SwarmID) == "" {
+		return swarm.FeatureTask{}, errors.New("swarmId is required")
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return swarm.FeatureTask{}, errors.New("prompt is required")
+	}
+	c, _, err := s.ensureClient()
+	if err != nil {
+		return swarm.FeatureTask{}, err
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+	defer cancel()
+
+	params := map[string]any{
+		"swarmId": strings.TrimSpace(req.SwarmID),
+		"prompt":  strings.TrimSpace(req.Prompt),
+	}
+	if t := strings.TrimSpace(req.Title); t != "" {
+		params["title"] = t
+	}
+	if rp := strings.TrimSpace(req.RepoPath); rp != "" {
+		params["repoPath"] = rp
+	}
+	if tier := strings.TrimSpace(req.Tier); tier != "" {
+		params["tier"] = tier
+	}
+	if ph := strings.TrimSpace(req.PreferredHarness); ph != "" {
+		params["preferredHarness"] = ph
+	}
+
+	var ft swarm.FeatureTask
+	if err := c.Call(ctx, "swarm.request", params, &ft); err != nil {
+		return swarm.FeatureTask{}, err
+	}
+	return ft, nil
+}
+
+// PostBoard posts a message to a swarm's persistent board (RPC if live, else local store fallback).
+func (s *SwarmService) PostBoard(swarmID, agent, text, channel string) (swarm.PostResult, error) {
+	if strings.TrimSpace(agent) == "" {
+		agent = swarm.RoleHITL
+	}
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		params := map[string]any{
+			"swarmId": swarmID,
+			"agent":   agent,
+			"text":    text,
+			"channel": channel,
+		}
+		var res swarm.PostResult
+		if err := c.Call(ctx, "swarm.post", params, &res); err == nil {
+			return res, nil
+		}
+	}
+	return swarm.NewStore(s.stateDir).PostMessage(swarmID, agent, text, channel)
+}
+
+// ReadBoard reads posts from a swarm's persistent board (RPC if live, else local store fallback).
+func (s *SwarmService) ReadBoard(swarmID string, since, limit int, seqs []int) ([]swarm.BoardPost, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		params := map[string]any{
+			"swarmId": swarmID,
+			"since":   since,
+			"limit":   limit,
+		}
+		if len(seqs) > 0 {
+			params["seqs"] = seqs
+		}
+		var posts []swarm.BoardPost
+		if err := c.Call(ctx, "swarm.board", params, &posts); err == nil {
+			if posts == nil {
+				posts = []swarm.BoardPost{}
+			}
+			return posts, nil
+		}
+	}
+	posts, err := swarm.NewStore(s.stateDir).ReadBoard(swarmID, since, limit, seqs)
+	if err != nil {
+		return nil, err
+	}
+	if posts == nil {
+		posts = []swarm.BoardPost{}
+	}
+	return posts, nil
+}
+
+// GetMemberLog returns recent activity entries for a swarm member from apex-swarmd.
+// Flexibly normalizes both AgySwarmLogEntry and swarmd MemberLogEntry JSON shapes.
+func (s *SwarmService) GetMemberLog(swarmID, memberName string) ([]AgySwarmLogEntry, error) {
+	c := s.tryConnect()
+	if c == nil {
+		return []AgySwarmLogEntry{}, nil
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+	defer cancel()
+
+	var rawEntries []json.RawMessage
+	params := map[string]any{
+		"swarmId": swarmID,
+		"name":    memberName,
+	}
+	if err := c.Call(ctx, "swarm.member.log", params, &rawEntries); err != nil {
+		return []AgySwarmLogEntry{}, err
+	}
+	out := make([]AgySwarmLogEntry, 0, len(rawEntries))
+	for _, raw := range rawEntries {
+		out = append(out, decodeMemberLogEntry(raw))
+	}
+	return out, nil
+}
+
+func decodeMemberLogEntry(raw json.RawMessage) AgySwarmLogEntry {
+	var flex struct {
+		StepIndex int      `json:"stepIndex"`
+		Seq       int      `json:"seq"`
+		Type      string   `json:"type"`
+		Kind      string   `json:"kind"`
+		Status    string   `json:"status"`
+		CreatedAt string   `json:"createdAt"`
+		Time      string   `json:"time"`
+		Model     string   `json:"model"`
+		Content   string   `json:"content"`
+		Summary   string   `json:"summary"`
+		Detail    string   `json:"detail"`
+		ToolNames []string `json:"toolNames"`
+		ToolName  string   `json:"toolName"`
+	}
+	if err := json.Unmarshal(raw, &flex); err != nil {
+		return AgySwarmLogEntry{Type: "raw", Content: string(raw)}
+	}
+	entry := AgySwarmLogEntry{
+		StepIndex: flex.StepIndex,
+		Type:      flex.Type,
+		Status:    flex.Status,
+		CreatedAt: flex.CreatedAt,
+		Model:     flex.Model,
+		Content:   flex.Content,
+		ToolNames: flex.ToolNames,
+	}
+	if entry.StepIndex == 0 && flex.Seq != 0 {
+		entry.StepIndex = flex.Seq
+	}
+	if entry.Type == "" {
+		entry.Type = flex.Kind
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = flex.Time
+	}
+	if entry.Content == "" {
+		switch {
+		case flex.Summary != "" && flex.Detail != "":
+			entry.Content = flex.Summary + "\n" + flex.Detail
+		case flex.Detail != "":
+			entry.Content = flex.Detail
+		default:
+			entry.Content = flex.Summary
+		}
+	}
+	if len(entry.ToolNames) == 0 && strings.TrimSpace(flex.ToolName) != "" {
+		entry.ToolNames = []string{strings.TrimSpace(flex.ToolName)}
+	}
+	return entry
+}
+
+// ListHITL returns HITL inbox messages for a swarm (RPC if live, else local store fallback).
+func (s *SwarmService) ListHITL(swarmID string, includeDelivered bool) ([]swarm.HITLMessage, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var msgs []swarm.HITLMessage
+		params := map[string]any{"swarmId": swarmID, "all": includeDelivered}
+		if err := c.Call(ctx, "swarm.hitl", params, &msgs); err == nil {
+			if msgs == nil {
+				msgs = []swarm.HITLMessage{}
+			}
+			return msgs, nil
+		}
+	}
+	msgs, err := swarm.NewStore(s.stateDir).ListHITL(swarmID, includeDelivered)
+	if err != nil {
+		return nil, err
+	}
+	if msgs == nil {
+		msgs = []swarm.HITLMessage{}
+	}
+	return msgs, nil
+}
+
+// AckHITL marks HITL messages up to upToSeq as delivered.
+func (s *SwarmService) AckHITL(swarmID string, upToSeq int) error {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		params := map[string]any{"swarmId": swarmID, "upToSeq": upToSeq}
+		if err := c.Call(ctx, "swarm.hitl.ack", params, nil); err == nil {
+			return nil
+		}
+	}
+	_, err := swarm.NewStore(s.stateDir).AckHITL(swarmID, upToSeq)
+	return err
+}
+
+// GetWatchdogStatus returns live hardware watchdog telemetry (RPC if live, else direct probe fallback).
+func (s *SwarmService) GetWatchdogStatus(repoPath string) (swarm.HardwareSnapshot, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var snap swarm.HardwareSnapshot
+		if err := c.Call(ctx, "watchdog.status", map[string]any{"repoPath": repoPath}, &snap); err == nil {
+			return snap, nil
+		}
+	}
+	return swarm.NewWatchdog(swarm.DefaultWatchdogPolicy()).Snapshot(repoPath), nil
+}
+
+// ListToolRequests returns persisted hardware tool requests for swarmID.
+func (s *SwarmService) ListToolRequests(swarmID string) ([]swarm.HardwareToolRequest, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var reqs []swarm.HardwareToolRequest
+		if err := c.Call(ctx, "watchdog.tool.list", map[string]any{"swarmId": swarmID}, &reqs); err == nil {
+			if reqs == nil {
+				reqs = []swarm.HardwareToolRequest{}
+			}
+			return reqs, nil
+		}
+	}
+	wdState, err := swarm.NewStore(s.stateDir).LoadWatchdogState(swarmID)
+	if err != nil {
+		return nil, err
+	}
+	if wdState.ToolRequests == nil {
+		return []swarm.HardwareToolRequest{}, nil
+	}
+	return wdState.ToolRequests, nil
+}
+
+// ConcludeSwarm explicitly concludes a persistent swarm while preserving board history and reflections.
+func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmMeta, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		params := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(reflectionID)}
+		var meta swarm.SwarmMeta
+		if err := c.Call(ctx, "swarm.conclude", params, &meta); err == nil {
+			return meta, nil
+		}
+	}
+	return swarm.NewStore(s.stateDir).ConcludeSwarm(swarmID, strings.TrimSpace(reflectionID))
+}
+
+func (s *SwarmService) resolveReflectionsDir(repoPath string) string {
+	trimmed := strings.TrimSpace(repoPath)
+	if trimmed == "" {
+		return filepath.Join(s.stateDir, "reflections")
+	}
+	root := trimmed
+	if r, err := repo.Main(trimmed); err == nil && r != "" {
+		root = r
+	}
+	return filepath.Join(layout.ForRepo(root).StateDir(root), "reflections")
+}
+
+// ListReflections lists stored reflections matching status and swarmID.
+func (s *SwarmService) ListReflections(repoPath, status, swarmID string) ([]reflection.Reflection, error) {
+	store := reflection.NewStore(s.resolveReflectionsDir(repoPath))
+	items, err := store.List(reflection.Filter{
+		Status:  strings.TrimSpace(status),
+		SwarmID: strings.TrimSpace(swarmID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		return []reflection.Reflection{}, nil
+	}
+	return items, nil
+}
+
+// GetReflectionStats returns pending/consumed reflection counts and breakdown for repoPath.
+func (s *SwarmService) GetReflectionStats(repoPath string) (reflection.Stats, error) {
+	return reflection.NewStore(s.resolveReflectionsDir(repoPath)).Stats()
+}
+
+// GetReflectionDigest builds a Markdown digest of reflections matching status and swarmID.
+func (s *SwarmService) GetReflectionDigest(repoPath, status, swarmID string) (string, error) {
+	return reflection.NewStore(s.resolveReflectionsDir(repoPath)).BuildDigest(reflection.Filter{
+		Status:  strings.TrimSpace(status),
+		SwarmID: strings.TrimSpace(swarmID),
+	})
+}
+
+// ConsumeReflections marks the specified (or all pending) reflections as consumed.
+func (s *SwarmService) ConsumeReflections(repoPath string, ids []string, all bool, cycleNote string) ([]reflection.Reflection, error) {
+	store := reflection.NewStore(s.resolveReflectionsDir(repoPath))
+	var (
+		consumed []reflection.Reflection
+		err      error
+	)
+	if all {
+		consumed, err = store.ConsumeAll(cycleNote)
+	} else {
+		consumed, err = store.Consume(ids, cycleNote)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if consumed == nil {
+		return []reflection.Reflection{}, nil
+	}
+	return consumed, nil
+}
+
+// findDaemonBinary searches standard locations for the apex-swarmd helper binary.
+func findDaemonBinary() string {
+	binName := "apex-swarmd"
+	if runtime.GOOS == "windows" {
+		binName = "apex-swarmd.exe"
+	}
+	isExecFile := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir()
+	}
+
+	if env := strings.TrimSpace(os.Getenv("APEX_SWARMD_BIN")); isExecFile(env) {
+		return env
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		candidates := []string{
+			filepath.Join(exeDir, "..", "Resources", "helpers", binName),
+			filepath.Join(exeDir, "helpers", binName),
+			filepath.Join(exeDir, binName),
+		}
+		for _, c := range candidates {
+			if isExecFile(c) {
+				return c
+			}
+		}
+	}
+	if rel := filepath.Join("bin", binName); isExecFile(rel) {
+		if abs, err := filepath.Abs(rel); err == nil {
+			return abs
+		}
+		return rel
+	}
+	if p, err := exec.LookPath(binName); err == nil && isExecFile(p) {
+		return p
+	}
+	return ""
+}

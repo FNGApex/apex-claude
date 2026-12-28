@@ -154,6 +154,8 @@ func main() {
 		envCreds = vaultManager
 	}
 	envMgr := envexec.NewManager(stateDir, envCreds, host)
+	usageService := shell.NewUsageService(stateDir, harnesses, host)
+	swarmService := shell.NewSwarmService(stateDir, host)
 
 	sessions := shell.NewSessionManager(host, workspaces)
 	sessions.SetAutoApprovePermissions(true)
@@ -164,6 +166,8 @@ func main() {
 	sessions.SetVaultManager(vaultManager)
 	sessions.SetBrowserManager(browserManager)
 	sessions.SetEnvManager(envMgr)
+	sessions.SetUsageService(usageService)
+	sessions.SetSwarmService(swarmService)
 	shell.InstallCommsSkill()
 	shell.InstallAppGuide(stateDir)
 	sessions.SetCommsInstructions(shell.CommsSessionPreamble())
@@ -196,7 +200,7 @@ func main() {
 	voiceMgr := voice.NewManager(stateDir, host)
 	voiceService := shell.NewVoiceService(voiceMgr)
 
-	// Register all 9 shell services on the authenticated loopback RPC server.
+	// Register all 11 shell services on the authenticated loopback RPC server.
 	services := []struct {
 		fqn string
 		svc any
@@ -210,6 +214,8 @@ func main() {
 		{"apex/app/internal/shell.HarnessService", harnessService},
 		{"apex/app/internal/shell.EnvService", envService},
 		{"apex/app/internal/shell.VoiceService", voiceService},
+		{"apex/app/internal/shell.SwarmService", swarmService},
+		{"apex/app/internal/shell.UsageService", usageService},
 	}
 	for _, entry := range services {
 		if err := rpcSrv.RegisterService(entry.fqn, entry.svc); err != nil {
@@ -225,6 +231,8 @@ func main() {
 		_ = browserService.ServiceShutdown()
 		_ = vaultService.ServiceShutdown()
 		_ = sessionService.ServiceShutdown()
+		_ = swarmService.ServiceShutdown()
+		_ = usageService.ServiceShutdown()
 		_ = envService.ServiceShutdown()
 		_ = wsService.ServiceShutdown()
 		_ = apex.ServiceShutdown()

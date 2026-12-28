@@ -97,7 +97,6 @@
   let selectedAccountId = $state('');
   let selectedModel = $state('');
   let selectedEffort = $state<EffortLevel>('');
-  let ultracodeEnabled = $state(false);
   let swarmEnabled = $state(false);
   let launching = $state(false);
   let launchError = $state<string | null>(null);
@@ -432,17 +431,15 @@
     const defEffort =
       ((!userOverrodeEffort && repoDefaultsMatchHarness && repoConfigDefaults?.effort?.trim()) as EffortLevel) ||
       defaultEffortForHarness(selectedHarness, acpPrefs, defModel, modelRepo);
-    const defUltra = selectedHarness === 'claude' && Boolean(acpPrefs?.claude?.ultracode);
     if (selectedHarness !== 'agy' && swarmEnabled) {
       swarmEnabled = false;
     }
-    const sig = `${selectedHarness}:${selectedAccountId}:${defModel}:${defEffort}:${defUltra}`;
+    const sig = `${selectedHarness}:${selectedAccountId}:${defModel}:${defEffort}`;
     if (selectedHarness !== lastAppliedHarness || sig !== lastAppliedPrefSig) {
       lastAppliedHarness = selectedHarness;
       lastAppliedPrefSig = sig;
       selectedModel = defModel;
       selectedEffort = defEffort;
-      ultracodeEnabled = defUltra;
       return;
     }
     if (modelOptions.length > 0 && !modelOptions.some((m) => m.value === selectedModel)) {
@@ -686,28 +683,6 @@
             },
           }));
       }
-      if (cmd === '/ultracode') {
-        const opts: Array<{ value: 'on' | 'off'; detail: string }> = [
-          { value: 'on', detail: 'Enable Claude Ultracode mode' },
-          { value: 'off', detail: 'Disable Claude Ultracode mode' },
-        ];
-        return opts
-          .filter((o) => !arg || o.value.includes(arg))
-          .map((o) => ({
-            id: `ultracode:${o.value}`,
-            label: `/ultracode ${o.value}`,
-            detail: o.detail,
-            completion: `/ultracode ${o.value}`,
-            execute: () => {
-              if (selectedHarness !== 'claude') {
-                selectedHarness = 'claude';
-              }
-              ultracodeEnabled = o.value === 'on';
-              promptText = '';
-              launchError = null;
-            },
-          }));
-      }
       if (cmd === '/swarm') {
         const opts: Array<{
           value: 'on' | 'off';
@@ -790,15 +765,6 @@
         completion: '/effort ',
         execute: () => {
           promptText = '/effort ';
-        },
-      },
-      {
-        id: 'cmd:ultracode',
-        label: '/ultracode [on|off]',
-        detail: 'Toggle Claude Ultracode mode',
-        completion: '/ultracode ',
-        execute: () => {
-          promptText = '/ultracode ';
         },
       },
       {
@@ -963,20 +929,6 @@
     }
     if (cmd === '/projectless' || cmd === '/scratch') {
       launchMode = 'scratch';
-      promptText = '';
-      launchError = null;
-      return true;
-    }
-    if (cmd === '/ultracode') {
-      if (selectedHarness !== 'claude') {
-        selectedHarness = 'claude';
-      }
-      ultracodeEnabled =
-        argLower === 'off' || argLower === 'false'
-          ? false
-          : argLower === 'on' || argLower === 'true'
-            ? true
-            : !ultracodeEnabled;
       promptText = '';
       launchError = null;
       return true;
@@ -1323,7 +1275,6 @@
         scratch: isScratch,
         model: model || undefined,
         effort: effort || undefined,
-        ultracode: selectedHarness === 'claude' && ultracodeEnabled ? true : undefined,
         initialPrompt: combinedPrompt || undefined,
       });
       promptText = '';
@@ -1936,20 +1887,6 @@
             >
               Repo config
             </span>
-          {/if}
-
-          {#if selectedHarness === 'claude'}
-            <button
-              type="button"
-              class="scope-btn"
-              class:selected={ultracodeEnabled}
-              disabled={launching}
-              aria-pressed={ultracodeEnabled}
-              title="Toggle Claude Ultracode (standing dynamic-workflow orchestration alongside any effort level)"
-              onclick={() => (ultracodeEnabled = !ultracodeEnabled)}
-            >
-              Ultracode
-            </button>
           {/if}
 
           {#if selectedHarness === 'agy'}

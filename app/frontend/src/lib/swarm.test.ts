@@ -3,10 +3,20 @@ import {
   buildAgySwarmCommand,
   buildSwarmGraph,
   filterSwarmPosts,
+  isApexSwarmSnapshot,
+  isCrossAcpSwarmIntent,
   isSwarmBoardCommand,
   latestPostSnippet,
+  nonHealthyQuotaAccounts,
+  normalizeApexSwarm,
+  normalizeUnifiedSwarm,
+  swarmHarnessBadge,
+  swarmRoleGroupTitle,
+  swarmRoleLabel,
+  swarmRoleTone,
+  worstQuotaStatus,
 } from './swarm';
-import type { AgySwarmPost, AgySwarmSnapshot } from './types';
+import type { AgySwarmPost, AgySwarmSnapshot, ApexSwarmSnapshot } from './types';
 
 function makeSnapshot(overrides: Partial<AgySwarmSnapshot> = {}): AgySwarmSnapshot {
   return {
@@ -221,5 +231,235 @@ describe('latestPostSnippet', () => {
     expect(res!.snippet.includes('\n')).toBe(false);
     expect(res!.snippet.length).toBe(96);
     expect(res!.snippet.endsWith('…')).toBe(true);
+  });
+});
+
+describe('cross-ACP apex-swarmd helpers', () => {
+  const apexSnap: ApexSwarmSnapshot = {
+    swarmId: 'sw-apex-1',
+    title: 'Cross-ACP Build',
+    backend: 'apex-swarmd',
+    rootThreadId: 't-hitl-1',
+    repoPaths: ['/repo/a'],
+    createdAt: '2026-12-28T10:00:00Z',
+    live: true,
+    elastic: true,
+    workingCount: 2,
+    waitingCount: 1,
+    stoppedCount: 0,
+    killedCount: 0,
+    postCount: 2,
+    members: [
+      {
+        name: 'swarm-orch',
+        role: 'swarm-orchestrator',
+        availability: 'high',
+        harness: 'claude',
+        model: 'opus',
+        tier: 'deep',
+        state: 'waiting',
+        killed: false,
+      },
+      {
+        name: 'feat-auth',
+        role: 'feature-orchestrator',
+        availability: 'medium',
+        harness: 'agy',
+        model: 'Gemini Helium (High)',
+        tier: 'standard',
+        branch: 'swarm/feat-auth',
+        state: 'working',
+        killed: false,
+      },
+      {
+        name: 'merge-repo-a',
+        role: 'merge-resolver',
+        availability: 'high',
+        harness: 'codex',
+        model: 'default',
+        state: 'working',
+        killed: false,
+      },
+    ],
+    posts: [
+      {
+        seq: 1,
+        agent: 'swarm-orch',
+        text: 'Launch auth feature',
+        kind: 'brief',
+        mentions: ['feat-auth'],
+      },
+      {
+        seq: 2,
+        agent: 'feat-auth',
+        text: 'Submitted PR to merge queue',
+        mentions: ['merge-repo-a', 'swarm-orch'],
+      },
+    ],
+    features: [
+      {
+        id: 'feat-1',
+        title: 'Auth refactor',
+        prompt: 'Implement OAuth PKCE',
+        repoPath: '/repo/a',
+        branch: 'swarm/feat-1',
+        orchestratorName: 'feat-auth',
+        workerNames: ['w1'],
+        status: 'in_merge_review',
+        mergeRequestId: 'mr-1',
+        createdAt: '2026-12-28T10:01:00Z',
+        updatedAt: '2026-12-28T10:05:00Z',
+      },
+    ],
+    mergeQueue: [
+      {
+        id: 'mr-1',
+        featureId: 'feat-1',
+        repoPath: '/repo/a',
+        branch: 'swarm/feat-1',
+        baseBranch: 'main',
+        submittedBy: 'feat-auth',
+        resolverName: 'merge-repo-a',
+        status: 'reviewing',
+        createdAt: '2026-12-28T10:05:00Z',
+        updatedAt: '2026-12-28T10:05:00Z',
+      },
+    ],
+    pendingHitlCount: 1,
+    reflectionCount: 2,
+  };
+
+  it('distinguishes and normalizes ApexSwarmSnapshot vs AgySwarmSnapshot', () => {
+    expect(isApexSwarmSnapshot(apexSnap)).toBe(true);
+    expect(isApexSwarmSnapshot(makeSnapshot())).toBe(false);
+
+    const norm = normalizeApexSwarm(apexSnap);
+    expect(norm.key).toBe('apex:sw-apex-1');
+    expect(norm.kind).toBe('apex');
+    expect(norm.elastic).toBe(true);
+    expect(norm.features).toHaveLength(1);
+    expect(norm.mergeQueue).toHaveLength(1);
+    expect(norm.members[1]?.branch).toBe('swarm/feat-auth');
+
+    const normAgy = normalizeUnifiedSwarm(makeSnapshot());
+    expect(normAgy.kind).toBe('agy');
+    expect(normAgy.key).toBe('agy:t-coord');
+  });
+
+  it('builds graph and extracts latest snippet cleanly for ApexSwarmSnapshot', () => {
+    const graph = buildSwarmGraph(apexSnap);
+    expect(graph.maxSeq).toBe(2);
+    expect(graph.nodes).toHaveLength(3);
+    expect(graph.edges).toHaveLength(3);
+    expect(latestPostSnippet(apexSnap)).toEqual({
+      seq: 2,
+      agent: 'feat-auth',
+      snippet: 'Submitted PR to merge queue',
+    });
+
+    // When swarm-orch appears in posts without an explicit members entry, role is inferred as swarm-orchestrator.
+    const inferred = buildSwarmGraph({ ...apexSnap, members: [] });
+    expect(inferred.nodes.find((n) => n.name === 'swarm-orch')?.role).toBe('swarm-orchestrator');
+  });
+
+  it('routes cross-ACP swarm intents across harnesses and --apex flag', () => {
+    expect(isCrossAcpSwarmIntent('build api', 'agy', false)).toEqual({
+      useApex: false,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+    expect(isCrossAcpSwarmIntent('--apex build api', 'agy', false)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: true,
+    });
+    expect(isCrossAcpSwarmIntent('build api', 'agy', true)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+    expect(isCrossAcpSwarmIntent('build api', 'claude', false)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+    expect(isCrossAcpSwarmIntent('build api', 'codex', false)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+  });
+
+  it('formats swarm role pills, group titles, tones, and harness badges', () => {
+    expect(swarmRoleLabel('swarm-orchestrator')).toBe('Swarm Orch');
+    expect(swarmRoleLabel('feature-orchestrator')).toBe('Feature');
+    expect(swarmRoleLabel('merge-resolver')).toBe('Merge');
+    expect(swarmRoleLabel('hardware-watchdog')).toBe('Watchdog');
+    expect(swarmRoleLabel('swarm-worker')).toBe('Worker');
+    expect(swarmRoleLabel('hitl')).toBe('HITL');
+
+    expect(swarmRoleGroupTitle('swarm-orchestrator')).toBe('Swarm Orchestrator');
+    expect(swarmRoleGroupTitle('feature-orchestrator')).toBe('Feature Orchestrators');
+    expect(swarmRoleGroupTitle('merge-resolver')).toBe('Merge Resolvers');
+    expect(swarmRoleGroupTitle('hardware-watchdog')).toBe('Hardware Watchdog');
+    expect(swarmRoleGroupTitle('swarm-worker')).toBe('Workers');
+
+    expect(swarmRoleTone('swarm-orchestrator')).toBe('accent');
+    expect(swarmRoleTone('merge-resolver')).toBe('ok');
+    expect(swarmRoleTone('hardware-watchdog')).toBe('warn');
+    expect(swarmRoleTone('swarm-worker')).toBe('muted');
+
+    expect(swarmHarnessBadge('agy')).toBe('[AGY]');
+    expect(swarmHarnessBadge('claude')).toBe('[CLD]');
+    expect(swarmHarnessBadge('codex')).toBe('[CDX]');
+    expect(swarmHarnessBadge('')).toBe('');
+  });
+
+  it('identifies non-healthy quota accounts and worst status', () => {
+    expect(nonHealthyQuotaAccounts(null)).toEqual([]);
+    const nonHealthy = nonHealthyQuotaAccounts({
+      updatedAt: '2026-12-28T10:00:00Z',
+      accounts: [
+        {
+          harness: 'claude',
+          accountId: 'default',
+          modelFamily: 'sonnet',
+          inputTokens: 100,
+          outputTokens: 50,
+          totalTokens: 150,
+          costUsd: 0.01,
+          turnCount: 1,
+          headroom: 0.9,
+          status: 'healthy',
+        },
+        {
+          harness: 'agy',
+          accountId: 'default',
+          modelFamily: 'neon',
+          inputTokens: 500,
+          outputTokens: 100,
+          totalTokens: 600,
+          costUsd: 0.05,
+          turnCount: 2,
+          headroom: 0.2,
+          status: 'constrained',
+        },
+        {
+          harness: 'claude',
+          accountId: 'work',
+          modelFamily: 'opus',
+          inputTokens: 1000,
+          outputTokens: 200,
+          totalTokens: 1200,
+          costUsd: 0.2,
+          turnCount: 3,
+          headroom: 0,
+          status: 'cooldown',
+        },
+      ],
+    });
+    expect(nonHealthy).toHaveLength(2);
+    expect(worstQuotaStatus(nonHealthy)).toBe('cooldown');
+    expect(worstQuotaStatus([nonHealthy[0]])).toBe('constrained');
   });
 });

@@ -126,16 +126,39 @@ func TestSearchScoring(t *testing.T) {
 func TestCheck(t *testing.T) {
 	root := t.TempDir()
 	put(t, root, "good", "---\nname: good\ndescription: Fine.\nmetadata:\n  kind: protocol\n  tier: fast\n---\n")
+	put(t, root, "swarm-orch", "---\nname: swarm-orch\ndescription: Swarm orchestrator.\nmetadata:\n  kind: orchestrator\n  tier: deep\n  swarm: true\n---\n")
+	put(t, root, "swarm-off", "---\nname: swarm-off\ndescription: Direct orchestrator.\nmetadata:\n  kind: orchestrator\n  swarm: false\n---\n")
+	put(t, root, "swarm-non-orch", "---\nname: swarm-non-orch\ndescription: Bad swarm flag.\nmetadata:\n  kind: skill\n  swarm: true\n---\n")
+	put(t, root, "swarm-bad-val", "---\nname: swarm-bad-val\ndescription: Bad swarm value.\nmetadata:\n  kind: orchestrator\n  swarm: yes\n---\n")
+	put(t, root, "swarm-list", "---\nname: swarm-list\ndescription: Bad swarm list.\nmetadata:\n  kind: orchestrator\n  swarm: [true]\n---\n")
 	put(t, root, "none", "# no frontmatter\n")
 	put(t, root, "wrong", "---\nname: other\ndescription: |\n  two\n  lines\nkind: wizard\ntier: ultra\n---\n")
 	put(t, root, "nodesc", "---\nname: nodesc\n---\nbody line\n")
 	found, _ := Walk(layout.Root{Path: root, Source: "repo"}, 0)
+	byDir := map[string]*Skill{}
 	problems := map[string][]string{}
 	for _, s := range found {
-		problems[filepath.Base(s.dir)] = Check(s)
+		base := filepath.Base(s.dir)
+		byDir[base] = s
+		problems[base] = Check(s)
 	}
 	if len(problems["good"]) != 0 {
 		t.Errorf("good: %v", problems["good"])
+	}
+	if len(problems["swarm-orch"]) != 0 || !byDir["swarm-orch"].Swarm {
+		t.Errorf("swarm-orch: swarm=%v, problems=%v", byDir["swarm-orch"].Swarm, problems["swarm-orch"])
+	}
+	if len(problems["swarm-off"]) != 0 || byDir["swarm-off"].Swarm {
+		t.Errorf("swarm-off: swarm=%v, problems=%v", byDir["swarm-off"].Swarm, problems["swarm-off"])
+	}
+	if p := problems["swarm-non-orch"]; len(p) != 1 || !strings.Contains(p[0], "orchestrator") {
+		t.Errorf("swarm-non-orch: %v", p)
+	}
+	if p := problems["swarm-bad-val"]; len(p) != 1 || !strings.Contains(p[0], "true or false") {
+		t.Errorf("swarm-bad-val: %v", p)
+	}
+	if p := problems["swarm-list"]; len(p) != 1 || !strings.Contains(p[0], "true or false") {
+		t.Errorf("swarm-list: %v", p)
 	}
 	if len(problems["none"]) != 1 {
 		t.Errorf("none: %v", problems["none"])
@@ -157,6 +180,34 @@ func TestRepoSkillsPass(t *testing.T) {
 	for _, s := range found {
 		if bad := Check(s); len(bad) != 0 {
 			t.Errorf("%s: %v", s.Path, bad)
+		}
+	}
+}
+
+func TestApexCodeSwarmTemplateSkillsPass(t *testing.T) {
+	found, warnings := Walk(layout.Root{Path: filepath.Join("..", "..", "skills", "apex-init", "templates", "apexcode"), Source: "template"}, 0)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings %v", warnings)
+	}
+	byName := map[string]*Skill{}
+	for _, s := range found {
+		byName[s.Name] = s
+		if bad := Check(s); len(bad) != 0 {
+			t.Errorf("%s: %v", s.Path, bad)
+		}
+	}
+	wantRoles := []string{"swarm-orchestrator", "feature-orchestrator", "merge-resolver", "hardware-watchdog", "swarm-worker"}
+	for _, role := range wantRoles {
+		s, ok := byName[role]
+		if !ok {
+			t.Errorf("missing template skill %q", role)
+			continue
+		}
+		if role == "swarm-orchestrator" && (!s.Swarm || s.Kind != "orchestrator") {
+			t.Errorf("swarm-orchestrator: want kind=orchestrator swarm=true, got kind=%q swarm=%v", s.Kind, s.Swarm)
+		}
+		if role != "swarm-orchestrator" && s.Swarm {
+			t.Errorf("%s: non-root role must not set swarm: true", role)
 		}
 	}
 }

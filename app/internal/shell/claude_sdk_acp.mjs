@@ -86,17 +86,6 @@ function buildConfigOptions(sess, discovered) {
         description: m.description,
       })),
     },
-    {
-      id: 'ultracode',
-      name: 'Ultracode',
-      category: 'ultracode',
-      type: 'select',
-      currentValue: sess.ultracode ? 'on' : 'off',
-      options: [
-        { value: 'off', name: 'Off' },
-        { value: 'on', name: 'On' },
-      ],
-    },
   ];
 }
 
@@ -183,7 +172,7 @@ async function discoverSupportedModels(cwd) {
   }
 }
 
-/** @type {Map<string, { id: string, sdkSessionId: string | null, cwd: string, mcpServers: Record<string, any>, permissionMode: string, model: string, effort: string, ultracode: boolean, ultracodeExplicit: boolean, discovered: { currentModelId: string, availableModels: { modelId: string, name: string, description?: string }[] } | null, abort: AbortController | null }>} */
+/** @type {Map<string, { id: string, sdkSessionId: string | null, cwd: string, mcpServers: Record<string, any>, permissionMode: string, model: string, effort: string, discovered: { currentModelId: string, availableModels: { modelId: string, name: string, description?: string }[] } | null, abort: AbortController | null }>} */
 const sessions = new Map();
 
 function writeMsg(msg) {
@@ -360,11 +349,6 @@ async function handlePrompt(id, params) {
   }
   if (sess.effort) {
     options.effort = sess.effort;
-  }
-  if (sess.ultracode) {
-    options.settings = { ...(options.settings ?? {}), ultracode: true };
-  } else if (sess.ultracodeExplicit) {
-    options.settings = { ...(options.settings ?? {}), ultracode: false };
   }
   if (Object.keys(sess.mcpServers).length > 0) {
     options.mcpServers = sess.mcpServers;
@@ -699,7 +683,6 @@ async function handleMessage(line) {
       const mcpServers = convertMcpServers(params?.mcpServers);
       const model = String(process.env.ANTHROPIC_MODEL ?? '');
       const effort = String(process.env.CLAUDE_CODE_EFFORT_LEVEL ?? '');
-      const ultracode = process.env.APEXCODE_CLAUDE_ULTRACODE === '1';
       const sess = {
         id: sessionId,
         sdkSessionId: null,
@@ -708,8 +691,6 @@ async function handleMessage(line) {
         permissionMode: 'bypassPermissions',
         model,
         effort,
-        ultracode,
-        ultracodeExplicit: false,
         discovered: null,
         abort: null,
       };
@@ -741,7 +722,6 @@ async function handleMessage(line) {
       const mcpServers = convertMcpServers(params?.mcpServers);
       const model = String(process.env.ANTHROPIC_MODEL ?? '');
       const effort = String(process.env.CLAUDE_CODE_EFFORT_LEVEL ?? '');
-      const ultracode = process.env.APEXCODE_CLAUDE_ULTRACODE === '1';
       const sess = {
         id: sessionId,
         sdkSessionId: sessionId,
@@ -750,8 +730,6 @@ async function handleMessage(line) {
         permissionMode: 'bypassPermissions',
         model,
         effort,
-        ultracode,
-        ultracodeExplicit: false,
         discovered: null,
         abort: null,
       };
@@ -819,9 +797,6 @@ async function handleMessage(line) {
         if (value) sess.effort = value;
       } else if (configId === 'mode') {
         if (value) sess.permissionMode = value;
-      } else if (configId === 'ultracode') {
-        sess.ultracode = ['on', 'true', '1', 'yes'].includes(value.toLowerCase());
-        sess.ultracodeExplicit = true;
       }
       const discovered = cachedModels || sess.discovered || { currentModelId: '', availableModels: [] };
       sendResult(id, { configOptions: buildConfigOptions(sess, discovered) });

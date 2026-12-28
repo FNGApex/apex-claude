@@ -15,7 +15,7 @@ repository `README.md` and Apex ledger.
 ## Architecture Overview
 
 ApexCode embeds the Svelte 5 TUI frontend (`app/frontend/dist`) inside a custom Go + CEF C-API binary (`app/main.go`,
-`app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c`) and exposes all 8 typed Go services over
+`app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c`) and exposes all 11 typed Go services over
 an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 
 | Service / Package | Path | Responsibility |
@@ -34,6 +34,8 @@ an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 | Apex Integration & MCP | `app/internal/shell/apex.go`, `apex_config.go`, `apexwatch.go`, `mcp.go` | Live `.apex/` (or offloaded) ledger/worker/skill inspection, static config RPCs, watcher fingerprinting, and local MCP broker |
 | Credential Vault & Dual MCP | `app/internal/vault/`, `app/internal/vaultmcp/`, `app/internal/shell/vault_service.go` | AES-256-GCM + OS Keychain 4-type vault (`secret`, `password`, `auth_code` TOTP, host-only `ssh_key`), echo scrubbing, scoped internal `ResolveEnvCredential`, audit log, and togglable internal/external `apexcode-vault` MCP |
 | Chromium Agentic Browser & MCP | `app/internal/browser/`, `app/internal/browsermcp/`, `app/internal/shell/browser_service.go` | Pure-Go browser control plane (`ChromiumCEFDriver` in-pane via CEF Views + in-process CDP, plus optional `ChromiumCDPDriver`/`GeckoBiDiDriver` fallbacks), 5-layer zero-leak Vault autofill, CAPTCHA handoff, DevTools, and 12-tool `apexcode-browser` MCP |
+| Persistent Cross-ACP Swarm Daemon & Bridge | `internal/swarm/`, `internal/reflection/`, `app/cmd/apex-swarmd/`, `app/internal/swarmd/`, `app/internal/shell/swarmd_bridge.go` | TUI-agnostic standalone daemon (`apex-swarmd`, zero CEF/GUI deps), 5-tier worktree topology with strict server-side MCP RBAC, deterministic + on-demand Hardware Watchdog, sequential per-repo DevOps Merge Resolver, buffered HITL inbox across reconnects, `SwarmService` RPC/SSE bridge, and sign-off reflection ledger |
+| Cross-Provider Usage Limits & Tier Routing | `internal/quota/`, `cmd/apex/quota.go`, `app/internal/shell/usage_service.go` | Live per-`(harness, accountId, modelFamily)` headroom tracking (`usage_limits.json`), Claude OAuth 5h/7d probes, ACP `usage_update`/429 cooldown ingestion, soft token/cost limits, equivalence-group failover (`SelectForTier`), and `UsageService` RPC |
 
 ---
 
@@ -48,11 +50,11 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `--gemini-dir`), passes the same flags to `agy acp --stdio` (injecting `GEMINI_API_KEY` alongside
   `ANTIGRAVITY_API_KEY` for BYOK accounts), and probes `<accDir>/antigravity-cli/cache/acp-auth-state.json` (`methodId`).
 - **Claude Code (`claude`):** Managed `@anthropic-ai/claude-agent-sdk` install paired with the embedded
-  `claude_sdk_acp.mjs` ACP bridge (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, `APEXCODE_CLAUDE_ULTRACODE`, live SDK
-  model discovery, live `configOptions` for `model`/`thought_level`/`mode`/`ultracode` via `session/set_config_option`
-  and `session/set_model`, and SDK subagent streaming); isolates via `CLAUDE_CONFIG_DIR`, signs in with `claude auth
-  login` (or `npx -y @anthropic-ai/claude-code auth login`), and probes `claude auth status` JSON (detecting macOS
-  Keychain-backed OAuth logins) with `.credentials.json` fallback.
+  `claude_sdk_acp.mjs` ACP bridge (live SDK model discovery, live `configOptions` for `model`/`thought_level`/`mode`
+  via `session/set_config_option` and `session/set_model`, and SDK subagent streaming; native Claude Ultracode and
+  experimental Agent Teams flags removed in favor of ApexCode's persistent cross-ACP swarm daemon); isolates via
+  `CLAUDE_CONFIG_DIR`, signs in with `claude auth login` (or `npx -y @anthropic-ai/claude-code auth login`), and probes
+  `claude auth status` JSON (detecting macOS Keychain-backed OAuth logins) with `.credentials.json` fallback.
 - **Codex (`codex`):** Managed `@agentclientprotocol/codex-acp` npm install; isolates via `CODEX_HOME`, signs in with
   `codex login` (or `npx -y @openai/codex login`), and probes `$CODEX_HOME/auth.json` plus `codex login status`.
 - **Ambient API key & session env isolation (`acp/env.go`, `main.go`, `acp/client.go`, `acp/health.go`, `harnesses.go`, `claude_sdk_acp.mjs`):**
@@ -75,16 +77,15 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   fold effort-level variants (e.g. `gemini-helium-high`, `Gemini 4 Neon (Medium)`) into one base model entry with its
   discovered `efforts: []string` list, track ACP drift automatically, and emit `models:changed`. Designed so
   `/apex-init` can later consume it for `tiers.md` while accepting ACP drift.
-- **Live ACP Config, Slash Commands, Ultracode, Antigravity `/swarm` & `@file` Attachments (`session_config.go`, `agy_swarm.go`, `prompt_files.go`, `SwarmPane.svelte`):**
-  Applies requested model/effort/ultracode via ACP `session/set_config_option` (with `session/set_model` fallback) on
-  session start while keeping auto-approve bypass mode (`session/set_mode`) in sync; exposes live
-  `SetMode`/`SetModel`/`SetConfigOption`/`SetUltracode` controls, `/mode`/`/model`/`/effort`/`/ultracode`/`/swarm` and
-  `available_commands_update` forwarding; reads and watches native Google Antigravity `/swarm` state under
-  `<appData>/brain/<sessionId>/.system_generated/swarm/` (`swarm.json`, `members.json`, `plan.json`, `board.jsonl`,
-  worker `transcript.jsonl`, and validated `Screenshot:` files) via `GetAgySwarm`/`ListAgySwarms`/`GetAgySwarmMemberLog`,
-  instant `agy` ACP tool-call watcher nudges (`NotifySwarmHint`), and `swarm:changed` to auto-open a per-thread
-  `[SWARM]` in-TUI tab (`SwarmPane`: **Overview**, **Board**, **Members**, **Graph**) beside the owning thread tab and
-  update the `ChatCanvas` live status row; tracks `usage_update` cost, permission-prompt diffs, and workspace-scoped
+- **Live ACP Config, Slash Commands, Unified Swarms & `@file` Attachments (`session_config.go`, `agy_swarm.go`, `swarmd_bridge.go`, `prompt_files.go`, `SwarmPane.svelte`):**
+  Applies requested model/effort via ACP `session/set_config_option` (with `session/set_model` fallback) on session
+  start while keeping auto-approve bypass mode (`session/set_mode`) in sync; exposes live
+  `SetMode`/`SetModel`/`SetConfigOption` controls, `/mode`/`/model`/`/effort`/`/swarm`/`/improve` and
+  `available_commands_update` forwarding; serves both persistent cross-ACP swarms (`apex-swarmd` via `SwarmService`)
+  and native Google Antigravity `/swarm` state under `<appData>/brain/<sessionId>/.system_generated/swarm/`
+  (`GetAgySwarm`/`ListAgySwarms`/`GetAgySwarmMemberLog`, instant `agy` ACP tool-call watcher nudges, `swarm:changed`)
+  inside one unified `SwarmPane` (**Overview**, **Board**, **Members**, **Graph**); feeds `usage_update` deltas and 429
+  rate-limit errors into `UsageService` (`usage_limits.json`); and supports permission-prompt diffs and workspace-scoped
   `ListThreadFiles` / `SendPromptWithFiles` (`resource` / `resource_link` blocks with inline text fallback when
   `embeddedContext` is unsupported).
 - **Per-ACP TUI Defaults, Directory Defaults & Themes (`UIPrefs`):** Persists theme (`dark-tui`, `midnight-black`, `high-contrast`,
@@ -267,7 +268,32 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   confines `launch_thread`/`send_message`/`open_file` to the caller's workspace, refuses non-local `delegate_worker`,
   and confines projectless `cwd`).
 
-### 9. Packaging & Platform Support
+### 9. Persistent Cross-ACP Swarms, Quota Routing & Reflections (`internal/{swarm,quota,reflection}/`, `app/cmd/apex-swarmd/`, `app/internal/swarmd/`, `app/internal/shell/{swarmd_bridge.go,usage_service.go}`)
+- **Standalone Persistent Daemon (`apex-swarmd`):** Pure-Go (`CGO_ENABLED=0`), TUI-agnostic helper bundled in
+  `Contents/Resources/helpers/apex-swarmd` (`make app-swarmd`). Writes `0600` loopback discovery metadata at
+  `<stateDir>/swarmd.json`, serves Bearer-authenticated JSON-RPC 2.0 (`POST /rpc`), SSE (`GET /events`), and a
+  per-member-authenticated Streamable HTTP MCP server (`POST /mcp`). `SwarmService.ServiceShutdown()` cancels only the
+  local SSE bridge and never kills `apex-swarmd`, so swarms continue running across TUI restarts and buffer HITL updates
+  in `<stateDir>/swarms/<swarmId>/hitl_inbox.jsonl`.
+- **5-Tier Worktree Topology & Server-Side RBAC:** Enforces `RoleCapabilities` on both `tools/list` and `tools/call`:
+  HITL Thread ↔ HA Swarm Orchestrator (`swarm-orch`) ↔ MA Feature Orchestrator combs (`swarm/<featureId>`) + sequential
+  per-repo DevOps Merge Resolver (subagents permitted, exclusive `swarm_merge_verdict`) + deterministic/on-demand
+  Hardware Watchdog (zero-cgo CPU/RAM/disk/lease admission control + exclusive `swarm_watchdog_decide`) + Swarm Workers
+  (`swarm/<featureId>--<worker>` worktrees, strictly forbidden from subagents or swarm management). Elastic swarms never
+  auto-conclude when workers finish; opt-in per orchestrator via `metadata.swarm: true` or `.apex/config.json`
+  `orchestration.mode: "swarm"`. Native Antigravity (`agy`) swarms remain intact; Claude Ultracode / Agent Teams and
+  Codex native swarm hooks are removed.
+- **Usage-Limit Tracking & Cross-Provider Equivalence (`internal/quota`, `UsageService`, `apex quota`):** Tracks live
+  headroom per `(harness, accountId, modelFamily)` from Claude OAuth 5h/7d probes, ACP `usage_update` deltas, 429
+  cooldown windows, and optional soft token/cost budgets; routes requests across equivalent families (`standard`: Sonnet
+  ↔ Helium ↔ Codex; `deep`: Opus ↔ Neon; `audit`/`security`: Fable/Mythos ↔ Carbon; `fast`: Haiku ↔ Helium Low) in both
+  `apex-swarmd` and ApexCode Settings → Models + constrained-only statusline pill.
+- **Sign-Off Self-Reflections & Improvement Cycles (`internal/reflection`, `apex reflect`, `/improve`, `skills/improve-cycle`):**
+  Stores structured LF-only Markdown+YAML reflections under `<state>/reflections/` (isolated from `.apex/ledger/`) when
+  workers finish, features close, or swarms conclude, staying tucked away (`pending`) until the operator triggers an
+  Improvement Cycle (`/improve` or `apex reflect digest|consume`).
+
+### 10. Packaging & Platform Support
 - macOS builds target **Apple Silicon (`darwin/arm64`) only** (`Makefile`, `app/build/darwin/Taskfile.yml`,
   `.github/workflows/release-apexcode.yml`, `scripts/install.sh --with-app`).
 - Ad-hoc code-signed `.app` bundle and `.dmg` produced via `make app-package-darwin`.

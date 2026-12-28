@@ -1,0 +1,1272 @@
+// Package swarmd implements the persistent, TUI-agnostic helper daemon
+// (apex-swarmd) that hosts cross-ACP swarms, enforces server-side MCP RBAC,
+// manages git worktrees under Hardware Watchdog admission control, and routes
+// models across providers using live quota headroom.
+package swarmd
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"apex/app/internal/acp"
+	"apex/internal/quota"
+	"apex/internal/swarm"
+)
+
+const (
+	maxMemberLogEntries = 100
+	tokenEntropyBytes   = 32 // 256-bit random bearer token
+	defaultPromptWait   = 15 * time.Minute
+	defaultCooldownDur  = 60 * time.Second
+)
+
+// MemberLogEntry is one ring-buffered activity entry for a swarm member.
+// Field names match AgySwarmLogEntry / SwarmPane display expectations.
+type MemberLogEntry struct {
+	Seq      int    `json:"seq"`
+	Kind     string `json:"kind"`
+	Time     string `json:"time"`
+	Summary  string `json:"summary"`
+	Detail   string `json:"detail,omitempty"`
+	ToolName string `json:"toolName,omitempty"`
+	Status   string `json:"status,omitempty"`
+}
+
+// MemberIdentity is the authenticated identity bound to a per-member MCP Bearer token.
+type MemberIdentity struct {
+	SwarmID    string
+	MemberName string
+	Role       string
+}
+
+// MemberSpec describes everything needed to start a MemberSession.
+type MemberSpec struct {
+	SwarmID      string
+	Name         string
+	Role         string
+	Brief        string
+	Harness      string
+	AccountID    string
+	Model        string
+	Effort       string
+	Tier         string
+	RepoPath     string
+	FeatureID    string
+	Branch       string
+	WorktreePath string
+	MCPURL       string
+	MCPToken     string
+	Cwd          string
+}
+
+// SessionCallbacks receives asynchronous events from a running MemberSession.
+type SessionCallbacks struct {
+	OnLog       func(MemberLogEntry)
+	OnUsage     func(inputTok, outputTok int64, costUSD float64)
+	OnRateLimit func(retryAfter time.Duration, reason string)
+	OnExit      func(err error)
+}
+
+// MemberSession is the pluggable ACP session interface managed by Runner.
+// Production uses acpSession (real ACP child subprocesses via apex/app/internal/acp);
+// tests inject a deterministic in-process fake.
+type MemberSession interface {
+	Prompt(ctx context.Context, text string) (stopReason string, err error)
+	Cancel() error
+	Close()
+}
+
+// SessionFactory creates MemberSession instances for swarm members and diagnostic subagents.
+type SessionFactory interface {
+	Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error)
+}
+
+// ACPSessionFactory spawns real ACP subprocesses using apex/app/internal/acp.
+type ACPSessionFactory struct{}
+
+// NewACPSessionFactory returns the default production SessionFactory.
+func NewACPSessionFactory() SessionFactory {
+	return ACPSessionFactory{}
+}
+
+// Start resolves the harness CLI, launches the ACP child, performs initialize +
+// session/new with the member's role-bound MCP Bearer token, and configures
+// optional model/effort overrides.
+func (ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
+	cfg, err := acp.Lookup(spec.Harness)
+	if err != nil {
+		return nil, fmt.Errorf("lookup harness %q: %w", spec.Harness, err)
+	}
+	cwd := strings.TrimSpace(spec.Cwd)
+	if cwd == "" {
+		cwd = strings.TrimSpace(spec.RepoPath)
+	}
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	h := &acpEventHandler{cb: cb}
+	client, err := acp.Start(cfg, cwd, h)
+	if err != nil {
+		return nil, err
+	}
+
+	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	if _, err := client.Initialize(initCtx, acp.Implementation{
+		Name:    "apex-swarmd",
+		Title:   "ApexCode Swarm Daemon",
+		Version: defaultVersion,
+	}); err != nil {
+		client.Close()
+		return nil, err
+	}
+
+	var mcpServers []acp.McpServer
+	if spec.MCPURL != "" && spec.MCPToken != "" {
+		mcpServers = append(mcpServers, acp.McpServer{
+			Type: "http",
+			Name: "apex-swarmd",
+			URL:  spec.MCPURL,
+			Headers: []acp.HTTPHeader{
+				{Name: "Authorization", Value: "Bearer " + spec.MCPToken},
+			},
+		})
+	}
+
+	newResp, err := client.NewSession(initCtx, cwd, mcpServers...)
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+
+	if spec.Model != "" {
+		if _, err := client.SetConfigOption(initCtx, newResp.SessionID, "model", spec.Model); err != nil {
+			_ = client.SetModel(initCtx, newResp.SessionID, spec.Model)
+		}
+	}
+	if spec.Effort != "" {
+		_, _ = client.SetConfigOption(initCtx, newResp.SessionID, "thought_level", spec.Effort)
+	}
+
+	sess := &acpSession{
+		client:    client,
+		sessionID: newResp.SessionID,
+		cb:        cb,
+	}
+	go func() {
+		<-client.Done()
+		if cb.OnExit != nil {
+			cb.OnExit(client.ExitErr())
+		}
+	}()
+	return sess, nil
+}
+
+type acpSession struct {
+	client    *acp.Client
+	sessionID string
+	cb        SessionCallbacks
+}
+
+func (s *acpSession) Prompt(ctx context.Context, text string) (string, error) {
+	reason, err := s.client.Prompt(ctx, s.sessionID, []acp.ContentBlock{acp.TextBlock(text)})
+	if err != nil && isRateLimitError(err) && s.cb.OnRateLimit != nil {
+		s.cb.OnRateLimit(defaultCooldownDur, err.Error())
+	}
+	return string(reason), err
+}
+
+func (s *acpSession) Cancel() error {
+	return s.client.Cancel(s.sessionID)
+}
+
+func (s *acpSession) Close() {
+	s.client.Close()
+}
+
+type acpEventHandler struct {
+	cb         SessionCallbacks
+	mu         sync.Mutex
+	lastUsed   int64
+	lastCost   float64
+	textBuf    strings.Builder
+	thoughtBuf strings.Builder
+}
+
+func (h *acpEventHandler) SessionUpdate(n acp.SessionNotification) {
+	u := n.Update
+	switch u.Kind {
+	case acp.UpdateAgentMessageChunk:
+		if u.Chunk != nil {
+			t := u.Chunk.Display()
+			if t != "" {
+				h.mu.Lock()
+				h.textBuf.WriteString(t)
+				bufLen := h.textBuf.Len()
+				h.mu.Unlock()
+				if h.cb.OnLog != nil && bufLen > 0 {
+					h.cb.OnLog(MemberLogEntry{
+						Kind:    "message",
+						Summary: truncateLog(t, 120),
+						Detail:  t,
+					})
+				}
+			}
+		}
+	case acp.UpdateAgentThoughtChunk:
+		if u.Chunk != nil {
+			t := u.Chunk.Display()
+			if t != "" {
+				h.mu.Lock()
+				h.thoughtBuf.WriteString(t)
+				h.mu.Unlock()
+				if h.cb.OnLog != nil {
+					h.cb.OnLog(MemberLogEntry{
+						Kind:    "thought",
+						Summary: truncateLog(t, 120),
+						Detail:  t,
+					})
+				}
+			}
+		}
+	case acp.UpdateToolCall, acp.UpdateToolCallUpdate:
+		if u.ToolCall != nil && h.cb.OnLog != nil {
+			title := ""
+			if u.ToolCall.Title != nil {
+				title = *u.ToolCall.Title
+			}
+			status := ""
+			if u.ToolCall.Status != nil {
+				status = *u.ToolCall.Status
+			}
+			kind := ""
+			if u.ToolCall.Kind != nil {
+				kind = *u.ToolCall.Kind
+			}
+			summary := title
+			if summary == "" {
+				summary = kind
+			}
+			if summary == "" {
+				summary = u.ToolCall.ToolCallID
+			}
+			h.cb.OnLog(MemberLogEntry{
+				Kind:     "tool_call",
+				Summary:  truncateLog(summary, 120),
+				Detail:   string(u.ToolCall.RawInput),
+				ToolName: title,
+				Status:   status,
+			})
+		}
+	case acp.UpdateUsage:
+		if u.Usage != nil && h.cb.OnUsage != nil {
+			h.mu.Lock()
+			var deltaTok int64
+			if u.Usage.Used > h.lastUsed {
+				deltaTok = u.Usage.Used - h.lastUsed
+				h.lastUsed = u.Usage.Used
+			}
+			var deltaCost float64
+			if u.Usage.Cost != nil && u.Usage.Cost.Amount > h.lastCost {
+				deltaCost = u.Usage.Cost.Amount - h.lastCost
+				h.lastCost = u.Usage.Cost.Amount
+			}
+			h.mu.Unlock()
+			if deltaTok > 0 || deltaCost > 0 {
+				h.cb.OnUsage(deltaTok, 0, deltaCost)
+			}
+		}
+	}
+}
+
+func (h *acpEventHandler) RequestPermission(_ context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	// Headless swarm workers operate inside isolated worktrees with strict server-side MCP RBAC.
+	for _, want := range []string{acp.OptionAllowOnce, acp.OptionAllowAlways} {
+		for _, opt := range req.Options {
+			if opt.Kind == want {
+				return acp.Selected(opt.OptionID), nil
+			}
+		}
+	}
+	if len(req.Options) > 0 {
+		return acp.Selected(req.Options[0].OptionID), nil
+	}
+	return acp.Cancelled(), nil
+}
+
+// SpawnMemberOpts configures Runner.SpawnMember.
+type SpawnMemberOpts struct {
+	SwarmID          string
+	Name             string
+	Role             string
+	Brief            string
+	Harness          string
+	AccountID        string
+	Model            string
+	Effort           string
+	Tier             string
+	PreferredHarness string
+	RepoPath         string
+	FeatureID        string
+	Branch           string
+	Worktree         *bool // nil = default by role (true for worker/feature-orch when in git repo)
+	Lazy             bool  // register member in store & wait without launching ACP subprocess until first wake
+}
+
+type tokenRecord struct {
+	hash     [32]byte
+	identity MemberIdentity
+}
+
+type memberRuntime struct {
+	key             string
+	swarmID         string
+	name            string
+	role            string
+	repoPath        string
+	worktreePath    string
+	managedWorktree bool
+	token           string
+	tokenHash       [32]byte
+
+	mu       sync.Mutex
+	spec     MemberSpec
+	session  MemberSession
+	started  bool
+	stopped  bool
+	busy     bool
+	pending  []string
+	logSeq   int
+	logs     []MemberLogEntry
+	cancelFn context.CancelFunc
+	wakeCh   chan struct{}
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+	stopOnce sync.Once
+}
+
+func newMemberRuntime(spec MemberSpec, managedWorktree bool) *memberRuntime {
+	tok := generateToken()
+	return &memberRuntime{
+		key:             memberKey(spec.SwarmID, spec.Name),
+		swarmID:         spec.SwarmID,
+		name:            spec.Name,
+		role:            spec.Role,
+		repoPath:        spec.RepoPath,
+		worktreePath:    spec.WorktreePath,
+		managedWorktree: managedWorktree,
+		token:           tok,
+		tokenHash:       sha256.Sum256([]byte(tok)),
+		spec:            spec,
+		wakeCh:          make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
+		doneCh:          make(chan struct{}),
+	}
+}
+
+func (mr *memberRuntime) appendLog(entry MemberLogEntry) {
+	mr.mu.Lock()
+	mr.logSeq++
+	entry.Seq = mr.logSeq
+	if entry.Time == "" {
+		entry.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	mr.logs = append(mr.logs, entry)
+	if len(mr.logs) > maxMemberLogEntries {
+		mr.logs = append([]MemberLogEntry(nil), mr.logs[len(mr.logs)-maxMemberLogEntries:]...)
+	}
+	mr.mu.Unlock()
+}
+
+func (mr *memberRuntime) getLogs(limit int) []MemberLogEntry {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	if len(mr.logs) == 0 {
+		return []MemberLogEntry{}
+	}
+	if limit <= 0 || limit >= len(mr.logs) {
+		out := make([]MemberLogEntry, len(mr.logs))
+		copy(out, mr.logs)
+		return out
+	}
+	out := make([]MemberLogEntry, limit)
+	copy(out, mr.logs[len(mr.logs)-limit:])
+	return out
+}
+
+func (mr *memberRuntime) enqueueWake(prompt string) {
+	mr.mu.Lock()
+	if mr.stopped {
+		mr.mu.Unlock()
+		return
+	}
+	if strings.TrimSpace(prompt) != "" {
+		mr.pending = append(mr.pending, prompt)
+	}
+	mr.mu.Unlock()
+	select {
+	case mr.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (mr *memberRuntime) drainPending() (string, bool) {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	if len(mr.pending) == 0 {
+		return "", false
+	}
+	joined := strings.Join(mr.pending, "\n\n---\n\n")
+	mr.pending = mr.pending[:0]
+	return joined, true
+}
+
+// Runner manages active member runtimes, MCP bearer tokens, git worktrees,
+// quota-aware tier routing, and zero-token wake delivery.
+type Runner struct {
+	store          *swarm.Store
+	quota          *quota.Store
+	watchdog       *swarm.Watchdog
+	factory        SessionFactory
+	mcpURLFn       func() string
+	onSwarmChanged func(swarmID string)
+	onQuotaChanged func()
+
+	mu      sync.RWMutex
+	members map[string]*memberRuntime
+	tokens  map[string]tokenRecord // keyed by memberKey
+}
+
+// NewRunner constructs a Runner bound to store, quota, watchdog, and SessionFactory.
+func NewRunner(
+	st *swarm.Store,
+	qs *quota.Store,
+	wd *swarm.Watchdog,
+	factory SessionFactory,
+	mcpURLFn func() string,
+	onSwarmChanged func(swarmID string),
+) *Runner {
+	if factory == nil {
+		factory = NewACPSessionFactory()
+	}
+	return &Runner{
+		store:          st,
+		quota:          qs,
+		watchdog:       wd,
+		factory:        factory,
+		mcpURLFn:       mcpURLFn,
+		onSwarmChanged: onSwarmChanged,
+		members:        make(map[string]*memberRuntime),
+		tokens:         make(map[string]tokenRecord),
+	}
+}
+
+func memberKey(swarmID, name string) string {
+	return swarmID + "\x00" + name
+}
+
+// LookupToken validates a Bearer Authorization header in constant time against active member tokens.
+func (r *Runner) LookupToken(authHeader string) (MemberIdentity, bool) {
+	raw, ok := parseBearerToken(authHeader)
+	if !ok || raw == "" {
+		return MemberIdentity{}, false
+	}
+	got := sha256.Sum256([]byte(raw))
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var matched MemberIdentity
+	found := false
+	for _, rec := range r.tokens {
+		if subtle.ConstantTimeCompare(got[:], rec.hash[:]) == 1 {
+			matched = rec.identity
+			found = true
+		}
+	}
+	return matched, found
+}
+
+// MemberToken returns the active MCP bearer token for (swarmID, name), if registered.
+func (r *Runner) MemberToken(swarmID, name string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	mr, ok := r.members[memberKey(swarmID, name)]
+	if !ok {
+		return "", false
+	}
+	return mr.token, true
+}
+
+// GetMemberLog returns the ring-buffered activity log for (swarmID, name).
+func (r *Runner) GetMemberLog(swarmID, name string, limit int) []MemberLogEntry {
+	r.mu.RLock()
+	mr, ok := r.members[memberKey(swarmID, name)]
+	r.mu.RUnlock()
+	if !ok {
+		return []MemberLogEntry{}
+	}
+	return mr.getLogs(limit)
+}
+
+// resolveRouting chooses concrete harness/account/model/effort using quota.Store.SelectForTier
+// whenever tier is specified or harness+model are empty.
+func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, model, effort string) (quota.TierCandidate, error) {
+	h := strings.TrimSpace(harness)
+	m := strings.TrimSpace(model)
+	t := strings.ToLower(strings.TrimSpace(tier))
+	eff := strings.TrimSpace(effort)
+	acc := strings.TrimSpace(accountID)
+
+	if t != "" || (h == "" && m == "") {
+		if t == "" {
+			t = "standard"
+		}
+		decision, err := r.quota.SelectForTier(quota.RouteRequest{
+			Tier:             t,
+			Effort:           eff,
+			PreferredHarness: preferredHarness,
+		})
+		if err != nil {
+			return quota.TierCandidate{}, err
+		}
+		sel := decision.Selected
+		if acc != "" {
+			sel.AccountID = acc
+		}
+		if eff != "" {
+			sel.Effort = eff
+		}
+		return sel, nil
+	}
+
+	normH := quota.NormalizeHarness(h)
+	if normH == "" {
+		normH = h
+	}
+	if acc == "" {
+		acc = quota.DefaultAccountID
+	}
+	return quota.TierCandidate{
+		Harness:     normH,
+		AccountID:   acc,
+		Model:       m,
+		ModelFamily: quota.NormalizeModelFamily(normH, m),
+		Effort:      eff,
+		Available:   true,
+	}, nil
+}
+
+// SpawnMember registers a member in the swarm store (applying quota routing and
+// Hardware Watchdog worktree admission) and launches its ACP session unless Lazy is true.
+func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.Member, error) {
+	if !swarm.ValidRole(opts.Role) {
+		return swarm.Member{}, fmt.Errorf("invalid role %q", opts.Role)
+	}
+	repoPath := strings.TrimSpace(opts.RepoPath)
+	if repoPath != "" {
+		repoPath = filepath.Clean(repoPath)
+	}
+
+	tier := strings.ToLower(strings.TrimSpace(opts.Tier))
+	if tier == "" && strings.TrimSpace(opts.Harness) == "" && strings.TrimSpace(opts.Model) == "" {
+		tier = defaultTierForRole(opts.Role)
+	}
+	cand, err := r.resolveRouting(tier, opts.PreferredHarness, opts.Harness, opts.AccountID, opts.Model, opts.Effort)
+	if err != nil {
+		return swarm.Member{}, err
+	}
+
+	wtPath, branch, managed, err := r.prepareWorktree(opts, repoPath)
+	if err != nil {
+		return swarm.Member{}, err
+	}
+
+	state := swarm.MemberStateWaiting
+	member := swarm.Member{
+		Name:         strings.TrimSpace(opts.Name),
+		Role:         opts.Role,
+		Availability: swarm.RoleAvailability(opts.Role),
+		Harness:      cand.Harness,
+		AccountID:    cand.AccountID,
+		Model:        cand.Model,
+		Effort:       cand.Effort,
+		Tier:         tier,
+		RepoPath:     repoPath,
+		FeatureID:    strings.TrimSpace(opts.FeatureID),
+		WorktreePath: wtPath,
+		Branch:       branch,
+		State:        state,
+		Task:         strings.TrimSpace(opts.Brief),
+	}
+
+	persisted, err := r.store.AddMember(opts.SwarmID, member)
+	if err != nil {
+		r.cleanupWorktree(repoPath, wtPath, managed)
+		return swarm.Member{}, err
+	}
+
+	cwd := wtPath
+	if cwd == "" {
+		cwd = repoPath
+	}
+	spec := MemberSpec{
+		SwarmID:      opts.SwarmID,
+		Name:         persisted.Name,
+		Role:         persisted.Role,
+		Brief:        opts.Brief,
+		Harness:      persisted.Harness,
+		AccountID:    persisted.AccountID,
+		Model:        persisted.Model,
+		Effort:       persisted.Effort,
+		Tier:         persisted.Tier,
+		RepoPath:     persisted.RepoPath,
+		FeatureID:    persisted.FeatureID,
+		Branch:       persisted.Branch,
+		WorktreePath: persisted.WorktreePath,
+		MCPURL:       r.mcpURL(),
+		Cwd:          cwd,
+	}
+
+	mr := newMemberRuntime(spec, managed)
+	mr.spec.MCPToken = mr.token
+
+	r.registerRuntime(mr)
+
+	if !opts.Lazy {
+		if err := r.ensureStarted(ctx, mr); err != nil {
+			r.unregisterRuntime(mr.key)
+			_, _ = r.store.RetireMember(opts.SwarmID, persisted.Name, "")
+			r.cleanupWorktree(repoPath, wtPath, managed)
+			return swarm.Member{}, err
+		}
+		if strings.TrimSpace(opts.Brief) != "" {
+			mr.enqueueWake(opts.Brief)
+		}
+	}
+
+	r.notifySwarm(opts.SwarmID)
+	return persisted, nil
+}
+
+// RegisterLazyMember ensures a member exists in store (without starting its ACP session).
+// Useful for auto-seeded HA swarm-orchestrator, hardware-watchdog, and merge-resolver members.
+func (r *Runner) RegisterLazyMember(swarmID, name, role, repoPath, preferredHarness string) (swarm.Member, bool, error) {
+	snap, err := r.store.LoadSwarm(swarmID)
+	if err != nil {
+		return swarm.Member{}, false, err
+	}
+	for _, m := range snap.Members {
+		if m.Name == name && !m.Killed {
+			return m, false, nil
+		}
+	}
+	noWT := false
+	m, err := r.SpawnMember(context.Background(), SpawnMemberOpts{
+		SwarmID:          swarmID,
+		Name:             name,
+		Role:             role,
+		Tier:             defaultTierForRole(role),
+		PreferredHarness: preferredHarness,
+		RepoPath:         repoPath,
+		Worktree:         &noWT,
+		Lazy:             true,
+	})
+	if err != nil {
+		return swarm.Member{}, false, err
+	}
+	return m, true, nil
+}
+
+// WakeMember delivers prompt to a waiting or busy member, lazily launching its ACP session
+// if the member was seeded lazily or recovered after daemon restart.
+func (r *Runner) WakeMember(swarmID, name, prompt string) error {
+	r.mu.RLock()
+	mr, ok := r.members[memberKey(swarmID, name)]
+	r.mu.RUnlock()
+
+	if !ok {
+		// Check if member exists on disk (e.g. daemon restart / pre-seeded store).
+		snap, err := r.store.LoadSwarm(swarmID)
+		if err != nil {
+			return err
+		}
+		var found *swarm.Member
+		for i := range snap.Members {
+			if snap.Members[i].Name == name {
+				cp := snap.Members[i]
+				found = &cp
+				break
+			}
+		}
+		if found == nil {
+			return fmt.Errorf("member %q not found in swarm %q", name, swarmID)
+		}
+		if found.Killed {
+			return fmt.Errorf("cannot wake killed member %q", name)
+		}
+		cwd := found.WorktreePath
+		if cwd == "" {
+			cwd = found.RepoPath
+		}
+		spec := MemberSpec{
+			SwarmID:      swarmID,
+			Name:         found.Name,
+			Role:         found.Role,
+			Brief:        found.Task,
+			Harness:      found.Harness,
+			AccountID:    found.AccountID,
+			Model:        found.Model,
+			Effort:       found.Effort,
+			Tier:         found.Tier,
+			RepoPath:     found.RepoPath,
+			FeatureID:    found.FeatureID,
+			Branch:       found.Branch,
+			WorktreePath: found.WorktreePath,
+			MCPURL:       r.mcpURL(),
+			Cwd:          cwd,
+		}
+		mr = newMemberRuntime(spec, false)
+		mr.spec.MCPToken = mr.token
+		r.registerRuntime(mr)
+	}
+
+	if err := r.ensureStarted(context.Background(), mr); err != nil {
+		mr.appendLog(MemberLogEntry{
+			Kind:    "error",
+			Summary: "failed to start session",
+			Detail:  err.Error(),
+			Status:  "failed",
+		})
+		_, _ = r.store.UpdateMemberState(swarmID, name, swarm.MemberStateStopped)
+		r.notifySwarm(swarmID)
+		return err
+	}
+
+	mr.enqueueWake(prompt)
+	return nil
+}
+
+// SpawnDiagnosticSubagent launches an ephemeral diagnostic child session on behalf of
+// a Merge Resolver (no worktree, no swarm-management MCP token) and runs brief synchronously.
+func (r *Runner) SpawnDiagnosticSubagent(ctx context.Context, swarmID, parentName, repoPath, brief, tier, preferredHarness, harness, model, effort string) (map[string]any, error) {
+	if tier == "" && strings.TrimSpace(harness) == "" && strings.TrimSpace(model) == "" {
+		tier = "fast"
+	}
+	cand, err := r.resolveRouting(tier, preferredHarness, harness, "", model, effort)
+	if err != nil {
+		return nil, err
+	}
+	subID := fmt.Sprintf("%s-diag-%s", parentName, shortRandHex(3))
+	spec := MemberSpec{
+		SwarmID:   swarmID,
+		Name:      subID,
+		Role:      swarm.RoleSwarmWorker,
+		Brief:     brief,
+		Harness:   cand.Harness,
+		AccountID: cand.AccountID,
+		Model:     cand.Model,
+		Effort:    cand.Effort,
+		Tier:      tier,
+		RepoPath:  repoPath,
+		Cwd:       repoPath,
+	}
+
+	var outputBuf strings.Builder
+	var outMu sync.Mutex
+	cb := SessionCallbacks{
+		OnLog: func(entry MemberLogEntry) {
+			if entry.Kind == "message" && entry.Detail != "" {
+				outMu.Lock()
+				outputBuf.WriteString(entry.Detail)
+				outMu.Unlock()
+			}
+		},
+		OnUsage: func(inTok, outTok int64, cost float64) {
+			r.quota.RecordUsage(cand.Harness, cand.AccountID, cand.Model, inTok, outTok, cost)
+		},
+		OnRateLimit: func(retryAfter time.Duration, reason string) {
+			r.quota.RecordRateLimit(cand.Harness, cand.AccountID, cand.Model, retryAfter, reason)
+		},
+	}
+
+	sess, err := r.factory.Start(ctx, spec, cb)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.Close()
+
+	stopReason, pErr := sess.Prompt(ctx, brief)
+	if pErr != nil {
+		if isRateLimitError(pErr) {
+			r.quota.RecordRateLimit(cand.Harness, cand.AccountID, cand.Model, defaultCooldownDur, pErr.Error())
+		}
+		return nil, pErr
+	}
+
+	outMu.Lock()
+	summary := strings.TrimSpace(outputBuf.String())
+	outMu.Unlock()
+	if summary == "" {
+		summary = "diagnostic completed (" + stopReason + ")"
+	}
+	return map[string]any{
+		"subagentId": subID,
+		"parent":     parentName,
+		"harness":    cand.Harness,
+		"model":      cand.Model,
+		"stopReason": stopReason,
+		"summary":    summary,
+	}, nil
+}
+
+// StopMember stops a member's ACP session, revokes its MCP token, and removes its
+// managed git worktree (if any).
+func (r *Runner) StopMember(swarmID, name string) {
+	key := memberKey(swarmID, name)
+	mr := r.unregisterRuntime(key)
+	if mr == nil {
+		return
+	}
+	r.stopRuntime(mr)
+	r.cleanupWorktree(mr.repoPath, mr.worktreePath, mr.managedWorktree)
+}
+
+// StopSwarm stops all active members belonging to swarmID and revokes their tokens.
+func (r *Runner) StopSwarm(swarmID string) {
+	prefix := swarmID + "\x00"
+	r.mu.Lock()
+	var toStop []*memberRuntime
+	for k, mr := range r.members {
+		if strings.HasPrefix(k, prefix) {
+			toStop = append(toStop, mr)
+			delete(r.members, k)
+			delete(r.tokens, k)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, mr := range toStop {
+		r.stopRuntime(mr)
+	}
+}
+
+// StopAll cleanly shuts down all active member runtimes across every swarm.
+func (r *Runner) StopAll() {
+	r.mu.Lock()
+	toStop := make([]*memberRuntime, 0, len(r.members))
+	for k, mr := range r.members {
+		toStop = append(toStop, mr)
+		delete(r.members, k)
+		delete(r.tokens, k)
+	}
+	r.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, mr := range toStop {
+		wg.Add(1)
+		go func(m *memberRuntime) {
+			defer wg.Done()
+			r.stopRuntime(m)
+		}(mr)
+	}
+	wg.Wait()
+}
+
+func (r *Runner) registerRuntime(mr *memberRuntime) {
+	r.mu.Lock()
+	r.members[mr.key] = mr
+	r.tokens[mr.key] = tokenRecord{
+		hash: mr.tokenHash,
+		identity: MemberIdentity{
+			SwarmID:    mr.swarmID,
+			MemberName: mr.name,
+			Role:       mr.role,
+		},
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runner) unregisterRuntime(key string) *memberRuntime {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	mr := r.members[key]
+	delete(r.members, key)
+	delete(r.tokens, key)
+	return mr
+}
+
+func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
+	mr.mu.Lock()
+	if mr.stopped {
+		mr.mu.Unlock()
+		return errors.New("member runtime stopped")
+	}
+	if mr.started {
+		mr.mu.Unlock()
+		return nil
+	}
+	spec := mr.spec
+	if spec.MCPURL == "" {
+		spec.MCPURL = r.mcpURL()
+		mr.spec.MCPURL = spec.MCPURL
+	}
+	mr.mu.Unlock()
+
+	cb := SessionCallbacks{
+		OnLog: func(entry MemberLogEntry) {
+			mr.appendLog(entry)
+		},
+		OnUsage: func(inTok, outTok int64, cost float64) {
+			r.quota.RecordUsage(spec.Harness, spec.AccountID, spec.Model, inTok, outTok, cost)
+			if r.onQuotaChanged != nil {
+				r.onQuotaChanged()
+			}
+		},
+		OnRateLimit: func(retryAfter time.Duration, reason string) {
+			r.quota.RecordRateLimit(spec.Harness, spec.AccountID, spec.Model, retryAfter, reason)
+			if r.onQuotaChanged != nil {
+				r.onQuotaChanged()
+			}
+		},
+		OnExit: func(exitErr error) {
+			mr.mu.Lock()
+			wasStopped := mr.stopped
+			mr.mu.Unlock()
+			if !wasStopped {
+				detail := "exited"
+				if exitErr != nil {
+					detail = exitErr.Error()
+				}
+				mr.appendLog(MemberLogEntry{
+					Kind:    "exit",
+					Summary: "session exited",
+					Detail:  detail,
+					Status:  "stopped",
+				})
+				_, _ = r.store.UpdateMemberState(mr.swarmID, mr.name, swarm.MemberStateStopped)
+				r.notifySwarm(mr.swarmID)
+			}
+		},
+	}
+
+	sess, err := r.factory.Start(ctx, spec, cb)
+	if err != nil {
+		return err
+	}
+
+	mr.mu.Lock()
+	if mr.stopped || mr.started {
+		mr.mu.Unlock()
+		sess.Close()
+		if mr.stopped {
+			return errors.New("member runtime stopped during startup")
+		}
+		return nil
+	}
+	mr.session = sess
+	mr.started = true
+	mr.mu.Unlock()
+
+	mr.appendLog(MemberLogEntry{
+		Kind:    "start",
+		Summary: fmt.Sprintf("started %s (%s/%s)", spec.Role, spec.Harness, spec.Model),
+		Status:  "started",
+	})
+	go r.runDeliveryLoop(mr)
+	return nil
+}
+
+func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
+	defer close(mr.doneCh)
+	for {
+		prompt, ok := mr.drainPending()
+		if !ok {
+			select {
+			case <-mr.stopCh:
+				return
+			case <-mr.wakeCh:
+				continue
+			}
+		}
+
+		mr.mu.Lock()
+		if mr.stopped || mr.session == nil {
+			mr.mu.Unlock()
+			return
+		}
+		sess := mr.session
+		turnCtx, cancel := context.WithTimeout(context.Background(), defaultPromptWait)
+		mr.cancelFn = cancel
+		mr.busy = true
+		mr.mu.Unlock()
+
+		_, _ = r.store.UpdateMemberState(mr.swarmID, mr.name, swarm.MemberStateWorking)
+		r.notifySwarm(mr.swarmID)
+
+		mr.appendLog(MemberLogEntry{
+			Kind:    "wake",
+			Summary: truncateLog(prompt, 120),
+			Detail:  prompt,
+			Status:  "running",
+		})
+
+		stopReason, err := sess.Prompt(turnCtx, prompt)
+		cancel()
+
+		mr.mu.Lock()
+		mr.cancelFn = nil
+		mr.busy = false
+		stopped := mr.stopped
+		mr.mu.Unlock()
+
+		if err != nil {
+			if isRateLimitError(err) {
+				r.quota.RecordRateLimit(mr.spec.Harness, mr.spec.AccountID, mr.spec.Model, defaultCooldownDur, err.Error())
+			}
+			mr.appendLog(MemberLogEntry{
+				Kind:    "error",
+				Summary: truncateLog(err.Error(), 120),
+				Detail:  err.Error(),
+				Status:  "failed",
+			})
+		} else {
+			mr.appendLog(MemberLogEntry{
+				Kind:    "turn_done",
+				Summary: fmt.Sprintf("turn finished (%s)", stopReason),
+				Status:  "done",
+			})
+		}
+
+		if !stopped {
+			// If member is still alive and didn't kill itself, park in waiting state so future @mentions wake it.
+			if snap, sErr := r.store.LoadSwarm(mr.swarmID); sErr == nil {
+				for _, m := range snap.Members {
+					if m.Name == mr.name && !m.Killed && m.State == swarm.MemberStateWorking {
+						_, _ = r.store.UpdateMemberState(mr.swarmID, mr.name, swarm.MemberStateWaiting)
+						r.notifySwarm(mr.swarmID)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+func (r *Runner) stopRuntime(mr *memberRuntime) {
+	mr.stopOnce.Do(func() {
+		mr.mu.Lock()
+		mr.stopped = true
+		cancel := mr.cancelFn
+		sess := mr.session
+		started := mr.started
+		mr.mu.Unlock()
+
+		close(mr.stopCh)
+		if cancel != nil {
+			cancel()
+		}
+		if sess != nil {
+			_ = sess.Cancel()
+			sess.Close()
+		}
+		if started {
+			select {
+			case <-mr.doneCh:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	})
+}
+
+func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath, branch string, managed bool, err error) {
+	wantWT := false
+	if opts.Worktree != nil {
+		wantWT = *opts.Worktree
+	} else {
+		wantWT = opts.Role == swarm.RoleSwarmWorker || opts.Role == swarm.RoleFeatureOrchestrator
+	}
+	if !wantWT || repoPath == "" {
+		return repoPath, strings.TrimSpace(opts.Branch), false, nil
+	}
+	if !isGitRepo(repoPath) {
+		return repoPath, strings.TrimSpace(opts.Branch), false, nil
+	}
+
+	admitted, reason, _ := r.watchdog.Admit("checkout", repoPath)
+	if !admitted {
+		return "", "", false, fmt.Errorf("watchdog denied checkout for %s: %s", opts.Name, reason)
+	}
+	r.watchdog.AcquireCheckout()
+	defer r.watchdog.ReleaseCheckout()
+
+	branch = strings.TrimSpace(opts.Branch)
+	if branch == "" {
+		fid := strings.TrimSpace(opts.FeatureID)
+		if fid == "" {
+			fid = opts.SwarmID
+		}
+		if opts.Role == swarm.RoleFeatureOrchestrator {
+			branch = "swarm/" + sanitizeBranchPart(fid)
+		} else {
+			// Use "--" instead of "/" so git's file-based refs allow the Feature Orchestrator
+			// comb (refs/heads/swarm/<featureId>) and worker branches to coexist without a D/F conflict.
+			branch = "swarm/" + sanitizeBranchPart(fid) + "--" + sanitizeBranchPart(opts.Name)
+		}
+	}
+
+	wtDir := filepath.Join(r.store.SwarmDir(opts.SwarmID), "worktrees", opts.Name)
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+		return "", "", false, err
+	}
+
+	baseRef := "HEAD"
+	if opts.Role == swarm.RoleSwarmWorker && strings.TrimSpace(opts.FeatureID) != "" {
+		featBranch := "swarm/" + sanitizeBranchPart(opts.FeatureID)
+		if gitRefExists(repoPath, "refs/heads/"+featBranch) {
+			baseRef = featBranch
+		}
+	}
+
+	var cmd *exec.Cmd
+	if gitRefExists(repoPath, "refs/heads/"+branch) {
+		cmd = exec.Command("git", "-C", repoPath, "worktree", "add", wtDir, branch)
+	} else {
+		cmd = exec.Command("git", "-C", repoPath, "worktree", "add", "-b", branch, wtDir, baseRef)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", "", false, fmt.Errorf("git worktree add %s (%s): %v: %s", wtDir, branch, err, strings.TrimSpace(stderr.String()))
+	}
+	return wtDir, branch, true, nil
+}
+
+func (r *Runner) cleanupWorktree(repoPath, wtPath string, managed bool) {
+	if !managed || wtPath == "" {
+		return
+	}
+	if repoPath != "" && isGitRepo(repoPath) {
+		_ = exec.Command("git", "-C", repoPath, "worktree", "remove", "--force", wtPath).Run()
+	}
+	_ = os.RemoveAll(wtPath)
+}
+
+func (r *Runner) mcpURL() string {
+	if r.mcpURLFn == nil {
+		return ""
+	}
+	return r.mcpURLFn()
+}
+
+func (r *Runner) notifySwarm(swarmID string) {
+	if r.onSwarmChanged != nil {
+		r.onSwarmChanged(swarmID)
+	}
+}
+
+func defaultTierForRole(role string) string {
+	switch role {
+	case swarm.RoleSwarmOrchestrator, swarm.RoleFeatureOrchestrator:
+		return "deep"
+	case swarm.RoleMergeResolver:
+		return "standard"
+	case swarm.RoleHardwareWatchdog:
+		return "fast"
+	case swarm.RoleSwarmWorker:
+		return "standard"
+	default:
+		return "standard"
+	}
+}
+
+var branchSanitizeRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+func sanitizeBranchPart(s string) string {
+	s = strings.TrimSpace(s)
+	s = branchSanitizeRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-./")
+	if s == "" {
+		return "work"
+	}
+	return s
+}
+
+func isGitRepo(dir string) bool {
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--git-dir")
+	return cmd.Run() == nil
+}
+
+func gitRefExists(repoPath, ref string) bool {
+	cmd := exec.Command("git", "-C", repoPath, "show-ref", "--verify", "--quiet", ref)
+	return cmd.Run() == nil
+}
+
+func isRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"429",
+		"rate limit",
+		"rate_limit",
+		"ratelimit",
+		"too many requests",
+		"overloaded",
+		"quota exceeded",
+		"capacity",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseBearerToken(header string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(header))
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "bearer") {
+		return "", false
+	}
+	return fields[1], true
+}
+
+func generateToken() string {
+	b := make([]byte, tokenEntropyBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func shortRandHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func truncateLog(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}

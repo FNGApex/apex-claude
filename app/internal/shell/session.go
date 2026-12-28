@@ -21,6 +21,7 @@ import (
 	"apex/app/internal/mcpbroker"
 	"apex/internal/config"
 	"apex/internal/sandbox"
+	"apex/internal/swarm"
 )
 
 // Thread registry errors; the frontend sees their messages as promise rejections.
@@ -86,6 +87,8 @@ type SessionManager struct {
 	vault             *VaultManager    // guarded by regMu; nil when vault unavailable
 	browser           *BrowserManager  // guarded by regMu; nil when browser unavailable
 	env               *envexec.Manager // guarded by regMu; nil when env manager unavailable
+	usage             *UsageService    // guarded by regMu; nil when usage tracking unavailable
+	swarmSvc          *SwarmService    // guarded by regMu; nil when persistent swarm bridge unavailable
 	store             *StateStore      // guarded by regMu; nil for memory-only
 	archiveEnabled    atomic.Bool      // true when a disk-backed StateStore is attached (lock-free read in newThread)
 	mcpStore          *MCPStore       // guarded by regMu; global MCP servers injected into all ACP sessions
@@ -264,7 +267,6 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 			t.accountID = strings.TrimSpace(lt.Meta.AccountID)
 			t.requestedModel = strings.TrimSpace(lt.Meta.RequestedModel)
 			t.effort = NormalizeEffort(lt.Meta.Effort)
-			t.ultracode = lt.Meta.Ultracode
 			if mStr := strings.TrimSpace(lt.Meta.Model); mStr != "" {
 				t.model = mStr
 			} else if t.requestedModel != "" {
@@ -617,6 +619,58 @@ func (m *SessionManager) SetEnvManager(e *envexec.Manager) {
 	m.regMu.Lock()
 	m.env = e
 	m.regMu.Unlock()
+}
+
+// SetUsageService attaches the cross-provider usage & quota service so ACP usage updates and rate-limit errors are recorded.
+func (m *SessionManager) SetUsageService(u *UsageService) {
+	m.regMu.Lock()
+	m.usage = u
+	m.regMu.Unlock()
+}
+
+// SetSwarmService attaches the persistent apex-swarmd bridge service and wires back-channel HITL notifications.
+func (m *SessionManager) SetSwarmService(s *SwarmService) {
+	m.regMu.Lock()
+	m.swarmSvc = s
+	m.regMu.Unlock()
+	if s != nil {
+		s.SetSessionManager(m)
+	}
+}
+
+func (m *SessionManager) usageService() *UsageService {
+	m.regMu.RLock()
+	u := m.usage
+	m.regMu.RUnlock()
+	return u
+}
+
+func (m *SessionManager) swarmService() *SwarmService {
+	m.regMu.RLock()
+	s := m.swarmSvc
+	m.regMu.RUnlock()
+	return s
+}
+
+func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITLMessage) {
+	t, err := m.get(rootThreadID)
+	if err != nil {
+		return
+	}
+	label := msg.Summary
+	if label == "" {
+		label = msg.Body
+	}
+	if label == "" {
+		label = msg.Kind
+	}
+	text := fmt.Sprintf("Swarm %s [%s from %s]: %s", msg.SwarmID, msg.Kind, msg.From, label)
+	t.update(func() []SessionEvent {
+		if t.closed {
+			return nil
+		}
+		return []SessionEvent{{Kind: EvSystem, Message: text}}
+	})
 }
 
 func (m *SessionManager) envManager() *envexec.Manager {
@@ -1031,7 +1085,6 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 	t.userRenamed = (titleSource == TitleSourceUser)
 	t.setAccountID(req.AccountID)
 	t.setModelAndEffort(req.Model, req.Effort)
-	t.setUltracode(req.Ultracode)
 	m.threads[t.id] = t
 	m.order = append(m.order, t)
 	m.starts.Add(1)
@@ -1407,25 +1460,6 @@ func (m *SessionManager) SetConfigOption(id, configID, value string) error {
 		return err
 	}
 	return t.SetConfigOption(context.Background(), configID, value)
-}
-
-// SetUltracode toggles Claude Ultracode mode on a thread, persisting the change and updating the roster.
-func (m *SessionManager) SetUltracode(id string, enabled bool) error {
-	t, err := m.get(id)
-	if err != nil {
-		return err
-	}
-	if err := t.SetUltracode(context.Background(), enabled); err != nil {
-		return err
-	}
-	m.regMu.RLock()
-	st := m.store
-	m.regMu.RUnlock()
-	if st != nil {
-		st.MarkThreadsDirty()
-	}
-	m.emitRoster()
-	return nil
 }
 
 // ClearEvents empties a thread's history.
@@ -1818,9 +1852,6 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 		}
 		reqModel, reqEffort := t.getModelAndEffort()
 		cfg, _, _ = ApplyModelAndEffort(cfg, reqModel, reqEffort)
-		if t.getUltracode() && cfg.ID == "claude" {
-			cfg.Env = append(slices.Clone(cfg.Env), "APEXCODE_CLAUDE_ULTRACODE=1")
-		}
 		// Only inject host vault shell env directly for local non-sandboxed workspaces.
 		// Non-local and local sandboxed workspaces receive vaultShellEnv via envexec.PrepareACPLaunch
 		// so guest forwarding and sandbox.BuildScrubbedEnv handle env scrubbing cleanly.
@@ -1975,6 +2006,16 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 	t.revokeBrowserMCP = m.revokeBrowserMCPToken
 	t.onTurnDone = m.onThreadTurnDone
 	t.onSwarmHint = m.NotifySwarmHint
+	t.onUsage = func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64) {
+		if u := m.usageService(); u != nil {
+			u.RecordUsage(harness, accountID, model, inputTok, outputTok, costUSD)
+		}
+	}
+	t.onRateLimit = func(harness, accountID, model string, retryAfter time.Duration, reason string) {
+		if u := m.usageService(); u != nil {
+			u.RecordRateLimit(harness, accountID, model, retryAfter, reason)
+		}
+	}
 	t.commsPreamble = m.commsInstructions
 	t.autoApprovePermissions = m.autoApprovePermissions
 	return t

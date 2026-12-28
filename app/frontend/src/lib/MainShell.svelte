@@ -115,22 +115,29 @@
     type SessionEventBatcher,
     type ThreadsState,
   } from './threads';
+  import { nonHealthyQuotaAccounts, worstQuotaStatus } from './swarm';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
     AgySwarmSnapshot,
     ApexChangedEvent,
+    ApexSwarmSnapshot,
     BrowserHostContext,
     BrowserTabInfo,
     CreateThreadRequest,
     EnvironmentStatus,
+    EquivalenceGroup,
     ModelRepositorySnapshot,
     OnboardProjectResult,
     QuickLaunchOptions,
     SessionEvent,
     SessionSnapshot,
+    SwarmDaemonStatus,
+    SwarmHardwareSnapshot,
+    SwarmQuotaHostContext,
     UIPrefs,
     UIState,
+    UsageSnapshot,
     VaultEntryRequest,
     VoiceStatus,
     WindowInfo,
@@ -175,6 +182,13 @@
   let modelRepo = $state<ModelRepositorySnapshot | null>(null);
   let windows = $state<WindowInfo[]>([]);
   let agySwarmsByThread = $state<Record<string, AgySwarmSnapshot>>({});
+  let apexSwarmsById = $state<Record<string, ApexSwarmSnapshot>>({});
+  let swarmDaemonStatus = $state<SwarmDaemonStatus | null>(null);
+  let swarmWatchdog = $state<SwarmHardwareSnapshot | null>(null);
+  let usageSnapshot = $state<UsageSnapshot | null>(null);
+  let equivalenceGroups = $state<EquivalenceGroup[]>([]);
+  let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(usageSnapshot));
+  let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
   let threads = $state<ThreadsState>(createInitialThreadsState());
   let tabStrip = $state<TabStripState>(createInitialTabStrip());
   let activeWorkspaceTab = $derived(getActiveWorkspaceTab(tabStrip));
@@ -351,6 +365,100 @@
     },
     get uiScale() {
       return uiPrefs.uiScale;
+    },
+  });
+
+  async function handleRunImproveCycle(repoPath?: string, swarmId?: string): Promise<void> {
+    globalError = null;
+    const targetRepo =
+      (repoPath ?? '').trim() ||
+      activeThread?.session.cwd ||
+      activeThread?.info.cwd ||
+      activeWorkspace?.repos[0]?.path ||
+      activeWorkspace?.roots[0] ||
+      '';
+    try {
+      const [stats, digest] = await Promise.all([
+        client.getReflectionStats(targetRepo).catch(() => null),
+        client.getReflectionDigest(targetRepo, 'pending', swarmId ?? ''),
+      ]);
+      if (
+        (stats && stats.pending === 0) ||
+        !digest.trim() ||
+        digest.includes('_No matching reflections._')
+      ) {
+        globalError = 'No pending sign-off reflections found for an improvement cycle.';
+        return;
+      }
+      const prompt = [
+        '/improve-cycle',
+        '',
+        'Run an Improvement Cycle over the pending sign-off reflections below. Analyze patterns, audit repo tooling/skills/configs for inconsistencies, implement improvements, and mark processed reflections consumed.',
+        '',
+        digest.trim(),
+      ].join('\n');
+
+      if (activeThreadId && activeThreadId in threads.byId) {
+        await client.submitPrompt(activeThreadId, prompt, [], 'soft');
+        handleFocusThread(activeThreadId);
+        return;
+      }
+      const wsId = activeWorkspaceId || workspaces[0]?.id || '';
+      if (!wsId) {
+        globalError = 'Open or select a workspace thread to run an Improvement Cycle.';
+        return;
+      }
+      const harness = uiPrefs.defaultHarness || agents[0]?.id || 'claude';
+      const resolvedModel = defaultModelForHarness(harness, uiPrefs.acpPrefs, modelRepo);
+      const resolvedEffort = defaultEffortForHarness(
+        harness,
+        uiPrefs.acpPrefs,
+        resolvedModel,
+        modelRepo,
+      );
+      await handleQuickLaunchInPane(layout.activePaneId, {
+        harness,
+        workspaceId: wsId,
+        model: resolvedModel || undefined,
+        effort: resolvedEffort || undefined,
+        initialPrompt: prompt,
+      });
+    } catch (err) {
+      globalError = formatError(err);
+    }
+  }
+
+  setContext<SwarmQuotaHostContext>('apexcode:swarm-quota-context', {
+    get apexSwarms() {
+      return apexSwarmsById;
+    },
+    get daemonStatus() {
+      return swarmDaemonStatus;
+    },
+    get watchdog() {
+      return swarmWatchdog;
+    },
+    get usageSnapshot() {
+      return usageSnapshot;
+    },
+    get equivalenceGroups() {
+      return equivalenceGroups;
+    },
+    onApexSwarmSnapshot(snap: ApexSwarmSnapshot) {
+      if (!snap.swarmId) return;
+      apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
+      if (snap.watchdog) {
+        swarmWatchdog = snap.watchdog;
+      }
+    },
+    onDaemonStatus(status: SwarmDaemonStatus) {
+      swarmDaemonStatus = status;
+    },
+    onOpenSettingsModels() {
+      handleOpenSettingsTab('models');
+    },
+    onRunImproveCycle(repoPath?: string, swarmId?: string) {
+      void handleRunImproveCycle(repoPath, swarmId);
     },
   });
 
@@ -556,8 +664,74 @@
     updateLayout((l) => openTabInPaneBackground(l, l.activePaneId, tab));
   }
 
+  function ensureApexSwarmTabForDetected(snap: ApexSwarmSnapshot, onlyIfLive = false): void {
+    if (!snap.swarmId) return;
+    const rootId = snap.rootThreadId || snap.swarmId;
+    if (isPopout) {
+      if (snap.rootThreadId !== popout?.initialThreadId) return;
+    } else if (snap.rootThreadId && otherWindows(windows).some((w) => w.threadId === snap.rootThreadId)) {
+      return;
+    }
+    if (onlyIfLive && !snap.live) return;
+
+    const key = `apex:${snap.swarmId}`;
+    const label = snap.title || 'Swarm';
+    const tab = swarmTab(rootId, label);
+
+    const existsInAnyTab = tabStrip.tabs.some(
+      (ws) => findPaneContainingTab(ws.layout.root, tab.id) !== null,
+    );
+    if (existsInAnyTab) {
+      autoOpenedSwarms.add(key);
+      updateAllLayouts((l) => {
+        const existingMeta = l.tabsById?.[tab.id];
+        if (!existingMeta || existingMeta.kind !== 'swarm' || existingMeta.label === label) {
+          return l;
+        }
+        return {
+          ...l,
+          tabsById: {
+            ...(l.tabsById ?? {}),
+            [tab.id]: { ...existingMeta, label },
+          },
+        };
+      });
+      return;
+    }
+
+    if (autoOpenedSwarms.has(key)) return;
+    autoOpenedSwarms.add(key);
+
+    if (snap.rootThreadId) {
+      const hostWsTab = findTabWithThread(tabStrip, snap.rootThreadId);
+      if (hostWsTab) {
+        const hostPane = findPaneContainingTab(hostWsTab.layout.root, snap.rootThreadId);
+        if (hostPane) {
+          tabStrip = {
+            ...tabStrip,
+            tabs: tabStrip.tabs.map((ws) =>
+              ws.id === hostWsTab.id
+                ? { ...ws, layout: openTabInPaneBackground(ws.layout, hostPane.id, tab) }
+                : ws,
+            ),
+          };
+          return;
+        }
+      }
+    }
+
+    updateLayout((l) => openTabInPaneBackground(l, l.activePaneId, tab));
+  }
+
   function handleOpenSwarm(paneId?: string, rootThreadId?: string): void {
-    const label = (rootThreadId && agySwarmsByThread[rootThreadId]?.title) || 'Swarm';
+    const matchedApex = rootThreadId
+      ? apexSwarmsById[rootThreadId] ??
+        Object.values(apexSwarmsById).find((s) => s.rootThreadId === rootThreadId)
+      : Object.values(apexSwarmsById).find((s) => s.live) ?? Object.values(apexSwarmsById)[0];
+    const label =
+      (rootThreadId && agySwarmsByThread[rootThreadId]?.title) ||
+      matchedApex?.title ||
+      'Swarm';
     const tab = swarmTab(rootThreadId ?? '', label);
     updateLayout((l) => {
       const existing = findPaneContainingTab(l.root, tab.id);
@@ -877,6 +1051,11 @@
         envStatuses,
         vcStatus,
         pendingReqs,
+        daemonSt,
+        apexSwarmList,
+        watchdogSnap,
+        usageSnap,
+        eqGroups,
       ] = await Promise.all([
         client.listWorkspaces(),
         client.listAgents().catch(() => [] as AgentInfo[]),
@@ -896,7 +1075,33 @@
         client.listEnvironmentStatuses().catch(() => [] as EnvironmentStatus[]),
         client.getVoiceStatus().catch(() => null),
         client.listPendingVaultRequests().catch(() => [] as VaultEntryRequest[]),
+        client.getSwarmDaemonStatus().catch(() => null),
+        client.listApexSwarms().catch(() => [] as ApexSwarmSnapshot[]),
+        client.getWatchdogStatus('').catch(() => null),
+        client.getUsageSnapshot().catch(() => null),
+        client.getEquivalenceGroups().catch(() => [] as EquivalenceGroup[]),
       ]);
+      if (daemonSt) {
+        swarmDaemonStatus = daemonSt;
+      }
+      if (watchdogSnap) {
+        swarmWatchdog = watchdogSnap;
+      }
+      if (usageSnap) {
+        usageSnapshot = usageSnap;
+      }
+      if (eqGroups.length > 0) {
+        equivalenceGroups = eqGroups;
+      }
+      if (apexSwarmList.length > 0) {
+        const nextApex: Record<string, ApexSwarmSnapshot> = { ...apexSwarmsById };
+        for (const snap of apexSwarmList) {
+          if (snap.swarmId) {
+            nextApex[snap.swarmId] = snap;
+          }
+        }
+        apexSwarmsById = nextApex;
+      }
       if (vcStatus) {
         voiceStatus = vcStatus;
       }
@@ -991,6 +1196,14 @@
             autoOpenedSwarms.add(swarmDetectionKey(snap));
           } else {
             ensureSwarmTabForDetected(snap, true);
+          }
+        }
+        for (const snap of Object.values(apexSwarmsById)) {
+          if (!snap.swarmId) continue;
+          if (!snap.live) {
+            autoOpenedSwarms.add(`apex:${snap.swarmId}`);
+          } else {
+            ensureApexSwarmTabForDetected(snap, true);
           }
         }
         lastSavedLayoutJson = serializeTabStrip(tabStrip);
@@ -1091,6 +1304,35 @@
         ensureSwarmTabForDetected(snap, false);
       }
     });
+    const offApexSwarm = client.onSwarmChanged((snap) => {
+      if (!snap.swarmId) return;
+      apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
+      if (snap.watchdog) {
+        swarmWatchdog = snap.watchdog;
+      }
+      if (layoutHydrated) {
+        ensureApexSwarmTabForDetected(snap, false);
+      }
+    });
+    const offSwarmWatchdog = client.onSwarmWatchdog((wd) => {
+      swarmWatchdog = wd;
+    });
+    const offSwarmHITL = client.onSwarmHITL((msg) => {
+      if (!msg.swarmId) return;
+      const existing = apexSwarmsById[msg.swarmId];
+      if (existing) {
+        apexSwarmsById = {
+          ...apexSwarmsById,
+          [msg.swarmId]: {
+            ...existing,
+            pendingHitlCount: existing.pendingHitlCount + (msg.delivered ? 0 : 1),
+          },
+        };
+      }
+    });
+    const offUsage = client.onUsageChanged((snap) => {
+      usageSnapshot = snap;
+    });
     const offBrowserOpen = client.onBrowserOpen((ev) => {
       if (isPopout || !ev.tabId) return;
       const label = ev.title || ev.url || 'Browser';
@@ -1166,6 +1408,10 @@
       offHarnesses();
       offModels();
       offSwarm();
+      offApexSwarm();
+      offSwarmWatchdog();
+      offSwarmHITL();
+      offUsage();
       offBrowserOpen();
       offBrowserChanged();
       offBrowserHuman();
@@ -1301,7 +1547,6 @@
         accountId: opts.accountId,
         model: opts.model,
         effort: opts.effort,
-        ultracode: opts.ultracode,
       });
       if (opts.initialPrompt) {
         pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: opts.initialPrompt };
@@ -2421,7 +2666,7 @@
           : activeThread.session.runState}
         <span class="status-dot state-dot-{threadStateKey}" aria-hidden="true"></span>
         <span class="status-harness">
-          <span class="status-mono">{harnessBadge(activeThread.session.harness || activeThread.info.harness, agents)}</span>{#if activeThread.session.model}<span class="status-sep" aria-hidden="true">·</span><span class="status-model">{activeThread.session.model}{#if activeThread.session.effort}{' '}({activeThread.session.effort}){/if}</span>{/if}{#if activeThread.session.ultracode && (activeThread.session.harness || activeThread.info.harness) === 'claude'}<span class="status-sep" aria-hidden="true">·</span><span class="status-tag">ultracode</span>{/if}
+          <span class="status-mono">{harnessBadge(activeThread.session.harness || activeThread.info.harness, agents)}</span>{#if activeThread.session.model}<span class="status-sep" aria-hidden="true">·</span><span class="status-model">{activeThread.session.model}{#if activeThread.session.effort}{' '}({activeThread.session.effort}){/if}</span>{/if}
         </span>
         {#if activeThread.session.branch}
           <span class="status-sep" aria-hidden="true">·</span>
@@ -2508,6 +2753,20 @@
       {#if detachedWindows.size > 0}
         <span class="status-detached status-count">↗ {detachedWindows.size} detached</span>
       {/if}
+      {#if constrainedQuotaAccounts.length > 0 && worstQuota}
+        <button
+          type="button"
+          class="status-pill-btn"
+          class:warn={worstQuota === 'constrained'}
+          class:err={worstQuota === 'throttled' || worstQuota === 'cooldown'}
+          title={constrainedQuotaAccounts
+            .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
+            .join('\n')}
+          onclick={() => handleOpenSettingsTab('models')}
+        >
+          Quota: {worstQuota}
+        </button>
+      {/if}
       {#if pendingVaultRequests.length > 0}
         <button
           type="button"
@@ -2581,6 +2840,8 @@
     {agents}
     {workspaces}
     {activeWorkspaceId}
+    {usageSnapshot}
+    {equivalenceGroups}
     tabRequest={fallbackSettingsTabRequest}
     onUpdatePrefs={handleUpdateUIPrefs}
     onSelectWorkspace={handleSelectWorkspace}
@@ -3087,12 +3348,6 @@
     font-weight: 400;
   }
 
-  .status-tag {
-    color: var(--accent);
-    font-size: 10px;
-    font-weight: 500;
-  }
-
   .status-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
@@ -3265,6 +3520,17 @@
   .status-pill-btn.warn:hover {
     background: color-mix(in srgb, var(--warn) 20%, transparent);
     color: var(--warn);
+  }
+
+  .status-pill-btn.err {
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    border-color: transparent;
+  }
+
+  .status-pill-btn.err:hover {
+    background: color-mix(in srgb, var(--err) 20%, transparent);
+    color: var(--err);
   }
 
   .status-kbd {

@@ -124,7 +124,7 @@ describe('extractNativeSubagents', () => {
     expect(nativeSubagentBadge('claude')).toBe('CLD·nat');
   });
 
-  it('detects Codex spawn_agent subagents and AGY /swarm members without duplicating conversationIds', () => {
+  it('ignores Codex spawn_agent/run_subagent hooks and preserves AGY /swarm members without duplicating conversationIds', () => {
     const codexThread = makeThread('codex', [
       {
         id: 'tool:cx1',
@@ -138,16 +138,20 @@ describe('extractNativeSubagents', () => {
         locations: [],
         collapsed: true,
       },
+      {
+        id: 'tool:cx2',
+        kind: 'tool_call',
+        toolCallId: 'cx2',
+        title: 'run_subagent',
+        toolKind: 'other',
+        status: 'completed',
+        rawInput: { agent_type: 'worker', message: 'Run lint' },
+        content: [{ type: 'text', text: 'ok' }],
+        locations: [],
+        collapsed: true,
+      },
     ]);
-    const cx = extractNativeSubagents(codexThread);
-    expect(cx).toHaveLength(1);
-    expect(cx[0]).toMatchObject({
-      source: 'codex',
-      role: 'explorer',
-      status: 'failed',
-      prompt: 'Check tests',
-      outputText: 'timed out',
-    });
+    expect(extractNativeSubagents(codexThread)).toEqual([]);
 
     const agyThread = makeThread('agy', []);
     const swarm: AgySwarmSnapshot = {

@@ -2,8 +2,11 @@
 
 Apex ships one stateful orchestration workflow across **two** airtight multi-ACP frontend integrations: **T3 Code
 (`t3`)** and **ApexCode (`apexcode`)**. One stateful Master Orchestrator owns the ledger, handoff, and notes. It routes
-work items to stateless, skill-based workers running in isolated worktrees. The shared state contract (ledger, handoff,
-notes, git discipline, sign off) is in [agents.md](agents.md).
+work items to stateless, skill-based workers running in isolated worktrees. On ApexCode, orchestrators may also
+permanently opt into **Persistent Cross-ACP Swarm Mode** (`metadata.swarm: true` or `.apex/config.json`
+`orchestration.mode: "swarm"` — see [swarm-orchestration.md](swarm-orchestration.md)) backed by the standalone
+`apex-swarmd` daemon, quota-aware cross-provider routing, and sign-off self-reflection cycles. The shared state contract
+(ledger, handoff, notes, git discipline, sign off) is in [agents.md](agents.md).
 
 ## Fixed Opinions
 

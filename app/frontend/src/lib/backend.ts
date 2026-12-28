@@ -1,4 +1,5 @@
 import type {
+  AccountUsage,
   AddWorkspaceRequest,
   AgentInfo,
   AgentLedger,
@@ -14,6 +15,8 @@ import type {
   ApexChangedScope,
   ApexErrorCode,
   ApexRepoOverview,
+  ApexSwarmMember,
+  ApexSwarmSnapshot,
   BrowserConsoleEntry,
   BrowserDOMRef,
   BrowserFileImportRequest,
@@ -37,7 +40,9 @@ import type {
   BrowserTabInfo,
   BrowserVaultMatch,
   BundledHelperBinary,
+  ClearCooldownRequest,
   CloneWorkspaceRequest,
+  CreateSwarmRequest,
   CreateThreadRequest,
   DetectedBrowser,
   DiffFileStat,
@@ -58,6 +63,8 @@ import type {
   EnvironmentState,
   EnvironmentStatus,
   EnvPathMapResult,
+  EquivalenceGroup,
+  FamilyRef,
   FileEntryKind,
   FileMatch,
   FilePreview,
@@ -103,6 +110,8 @@ import type {
   PromptDeliveryMode,
   PruneWorkersResult,
   QueuedPromptItem,
+  QuotaRouteDecision,
+  QuotaRouteRequest,
   RedockEvent,
   RedockReason,
   RelocateMode,
@@ -116,8 +125,10 @@ import type {
   SandboxMode,
   SandboxNetworkPolicy,
   SaveProjectConfigRequest,
+  ScoredCandidate,
   SessionEvent,
   SessionSnapshot,
+  SetSoftLimitRequest,
   SettingsNavigateEvent,
   ShellCommandResult,
   SkillDetail,
@@ -125,16 +136,31 @@ import type {
   SkillSummary,
   SpawnWorkerRequest,
   SubmitPromptResult,
+  SubmitSwarmFeatureRequest,
+  SwarmBoardPost,
+  SwarmDaemonStatus,
+  SwarmFeatureTask,
+  SwarmHardwareSnapshot,
+  SwarmHardwareToolRequest,
+  SwarmHITLMessage,
+  SwarmMergeRequest,
+  SwarmMeta,
+  SwarmPostResult,
+  SwarmReflection,
+  SwarmReflectionStats,
   TartVMInfo,
   ThreadHistoryPage,
   ThreadInfo,
   ThreadRoster,
+  TierCandidate,
   TiersDoc,
   TiersTable,
   TranscribeAudioRequest,
   TranscriptResult,
   UIPrefs,
   UIState,
+  UsageSnapshot,
+  UsageWindow,
   VaultAuditEntry,
   VaultAuthCodeResult,
   VaultCredentialDetail,
@@ -176,6 +202,37 @@ export const VAULT_SERVICE_FQN = 'apex/app/internal/shell.VaultService';
 export const BROWSER_SERVICE_FQN = 'apex/app/internal/shell.BrowserService';
 export const ENV_SERVICE_FQN = 'apex/app/internal/shell.EnvService';
 export const VOICE_SERVICE_FQN = 'apex/app/internal/shell.VoiceService';
+export const SWARM_SERVICE_FQN = 'apex/app/internal/shell.SwarmService';
+export const USAGE_SERVICE_FQN = 'apex/app/internal/shell.UsageService';
+
+export const SWARM_METHODS = {
+  daemonStatus: `${SWARM_SERVICE_FQN}.DaemonStatus`,
+  ensureDaemon: `${SWARM_SERVICE_FQN}.EnsureDaemon`,
+  listSwarms: `${SWARM_SERVICE_FQN}.ListSwarms`,
+  getSwarm: `${SWARM_SERVICE_FQN}.GetSwarm`,
+  createSwarm: `${SWARM_SERVICE_FQN}.CreateSwarm`,
+  submitRequest: `${SWARM_SERVICE_FQN}.SubmitRequest`,
+  postBoard: `${SWARM_SERVICE_FQN}.PostBoard`,
+  getMemberLog: `${SWARM_SERVICE_FQN}.GetMemberLog`,
+  listHITL: `${SWARM_SERVICE_FQN}.ListHITL`,
+  ackHITL: `${SWARM_SERVICE_FQN}.AckHITL`,
+  getWatchdogStatus: `${SWARM_SERVICE_FQN}.GetWatchdogStatus`,
+  listToolRequests: `${SWARM_SERVICE_FQN}.ListToolRequests`,
+  concludeSwarm: `${SWARM_SERVICE_FQN}.ConcludeSwarm`,
+  listReflections: `${SWARM_SERVICE_FQN}.ListReflections`,
+  getReflectionStats: `${SWARM_SERVICE_FQN}.GetReflectionStats`,
+  getReflectionDigest: `${SWARM_SERVICE_FQN}.GetReflectionDigest`,
+  consumeReflections: `${SWARM_SERVICE_FQN}.ConsumeReflections`,
+} as const;
+
+export const USAGE_METHODS = {
+  getUsageSnapshot: `${USAGE_SERVICE_FQN}.GetUsageSnapshot`,
+  getEquivalenceGroups: `${USAGE_SERVICE_FQN}.GetEquivalenceGroups`,
+  selectForTier: `${USAGE_SERVICE_FQN}.SelectForTier`,
+  setSoftLimit: `${USAGE_SERVICE_FQN}.SetSoftLimit`,
+  clearCooldown: `${USAGE_SERVICE_FQN}.ClearCooldown`,
+  refreshUsage: `${USAGE_SERVICE_FQN}.RefreshUsage`,
+} as const;
 
 export const VOICE_METHODS = {
   status: `${VOICE_SERVICE_FQN}.Status`,
@@ -318,7 +375,6 @@ export const SESSION_METHODS = {
   setMode: `${SESSION_SERVICE_FQN}.SetMode`,
   setModel: `${SESSION_SERVICE_FQN}.SetModel`,
   setConfigOption: `${SESSION_SERVICE_FQN}.SetConfigOption`,
-  setUltracode: `${SESSION_SERVICE_FQN}.SetUltracode`,
   clearEvents: `${SESSION_SERVICE_FQN}.ClearEvents`,
   getThreadSnapshot: `${SESSION_SERVICE_FQN}.GetThreadSnapshot`,
   loadThreadHistory: `${SESSION_SERVICE_FQN}.LoadThreadHistory`,
@@ -373,6 +429,10 @@ export const APEX_METHODS = {
 } as const;
 
 export const EVENT_AGY_SWARM_CHANGED = 'swarm:changed';
+export const EVENT_SWARM_CHANGED = 'swarm:changed';
+export const EVENT_SWARM_WATCHDOG = 'swarm:watchdog';
+export const EVENT_SWARM_HITL = 'swarm:hitl';
+export const EVENT_USAGE_CHANGED = 'usage:changed';
 export const EVENT_VAULT_CHANGED = 'vault:changed';
 export const EVENT_VAULT_CONFIG_CHANGED = 'vault:config-changed';
 export const EVENT_VAULT_REQUESTS_CHANGED = 'vault:requests-changed';
@@ -400,6 +460,9 @@ export const EVENTS = {
   modelsChanged: 'models:changed',
   mcpServersChanged: 'mcp:servers-changed',
   swarmChanged: EVENT_AGY_SWARM_CHANGED,
+  swarmWatchdog: EVENT_SWARM_WATCHDOG,
+  swarmHitl: EVENT_SWARM_HITL,
+  usageChanged: EVENT_USAGE_CHANGED,
   vaultChanged: EVENT_VAULT_CHANGED,
   vaultConfigChanged: EVENT_VAULT_CONFIG_CHANGED,
   vaultRequestsChanged: EVENT_VAULT_REQUESTS_CHANGED,
@@ -560,7 +623,6 @@ export interface BackendClient {
   setMode(threadId: string, modeId: string): Promise<void>;
   setModel(threadId: string, modelId: string): Promise<void>;
   setConfigOption(threadId: string, configId: string, value: string): Promise<void>;
-  setUltracode(threadId: string, enabled: boolean): Promise<void>;
   clearEvents(threadId: string): Promise<void>;
   getThreadSnapshot(threadId: string): Promise<SessionSnapshot>;
   loadThreadHistory(
@@ -706,6 +768,51 @@ export interface BackendClient {
   bootstrapEnvironmentHelper(workspaceId: string): Promise<HelperBootstrapResult>;
   getSandboxCapabilities(workspaceId?: string): Promise<SandboxCapabilities>;
   onEnvironmentChanged(handler: (status: EnvironmentStatus) => void): () => void;
+
+  // SwarmService (Persistent Cross-ACP Swarm Orchestration via apex-swarmd)
+  getSwarmDaemonStatus(): Promise<SwarmDaemonStatus>;
+  ensureSwarmDaemon(): Promise<SwarmDaemonStatus>;
+  listApexSwarms(): Promise<ApexSwarmSnapshot[]>;
+  getApexSwarm(swarmId: string): Promise<ApexSwarmSnapshot>;
+  createApexSwarm(req: CreateSwarmRequest): Promise<ApexSwarmSnapshot>;
+  submitSwarmRequest(req: SubmitSwarmFeatureRequest): Promise<SwarmFeatureTask>;
+  postSwarmBoard(
+    swarmId: string,
+    agent: string,
+    text: string,
+    channel?: string,
+  ): Promise<SwarmPostResult>;
+  getSwarmMemberLog(swarmId: string, memberName: string): Promise<AgySwarmLogEntry[]>;
+  listSwarmHITL(swarmId: string, includeDelivered?: boolean): Promise<SwarmHITLMessage[]>;
+  ackSwarmHITL(swarmId: string, upToSeq: number): Promise<void>;
+  getWatchdogStatus(repoPath?: string): Promise<SwarmHardwareSnapshot>;
+  listSwarmToolRequests(swarmId: string): Promise<SwarmHardwareToolRequest[]>;
+  concludeSwarm(swarmId: string, reflectionId?: string): Promise<SwarmMeta>;
+  listReflections(
+    repoPath?: string,
+    status?: string,
+    swarmId?: string,
+  ): Promise<SwarmReflection[]>;
+  getReflectionStats(repoPath?: string): Promise<SwarmReflectionStats>;
+  getReflectionDigest(repoPath?: string, status?: string, swarmId?: string): Promise<string>;
+  consumeReflections(
+    repoPath: string,
+    ids: string[],
+    all?: boolean,
+    cycleNote?: string,
+  ): Promise<SwarmReflection[]>;
+  onSwarmChanged(handler: (snap: ApexSwarmSnapshot) => void): () => void;
+  onSwarmWatchdog(handler: (snap: SwarmHardwareSnapshot) => void): () => void;
+  onSwarmHITL(handler: (msg: SwarmHITLMessage) => void): () => void;
+
+  // UsageService (Cross-Provider Quota & Tier Equivalence Routing)
+  getUsageSnapshot(): Promise<UsageSnapshot>;
+  getEquivalenceGroups(): Promise<EquivalenceGroup[]>;
+  selectForTier(req: QuotaRouteRequest): Promise<QuotaRouteDecision>;
+  setSoftLimit(req: SetSoftLimitRequest): Promise<UsageSnapshot>;
+  clearCooldown(req: ClearCooldownRequest): Promise<UsageSnapshot>;
+  refreshUsage(): Promise<UsageSnapshot>;
+  onUsageChanged(handler: (snap: UsageSnapshot) => void): () => void;
 }
 
 const DEFAULT_BADGES: Record<string, string> = {
@@ -1053,13 +1160,6 @@ export function normalizeSessionEvent(raw: unknown): SessionEvent | null {
     } else {
       delete ev.recovering;
     }
-    if (candidate.ultracode === true) {
-      ev.ultracode = true;
-    } else if (candidate.ultracode === false) {
-      ev.ultracode = false;
-    } else {
-      delete ev.ultracode;
-    }
     if (
       typeof candidate.crashCount === 'number' &&
       Number.isFinite(candidate.crashCount) &&
@@ -1222,9 +1322,6 @@ export function normalizeSessionSnapshot(raw: unknown): SessionSnapshot {
   }
   if (src.recovering === true) {
     snap.recovering = true;
-  }
-  if (src.ultracode === true) {
-    snap.ultracode = true;
   }
   if (typeof src.crashCount === 'number' && Number.isFinite(src.crashCount) && src.crashCount > 0) {
     snap.crashCount = Math.floor(src.crashCount);
@@ -2328,6 +2425,521 @@ export function normalizeAgySwarmLogEntryList(raw: unknown): AgySwarmLogEntry[] 
   return candidate
     .map(normalizeAgySwarmLogEntry)
     .filter((entry): entry is AgySwarmLogEntry => entry !== null);
+}
+
+// --- SwarmService & UsageService normalizers ---
+
+export function normalizeSwarmDaemonStatus(raw: unknown): SwarmDaemonStatus {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const out: SwarmDaemonStatus = {
+    running: Boolean(rec.running),
+    url: asString(rec.url),
+    pid: Math.max(0, Math.floor(asNumber(rec.pid, 0))),
+    version: asString(rec.version),
+    stateDir: asString(rec.stateDir),
+  };
+  if (typeof rec.error === 'string' && rec.error.length > 0) {
+    out.error = rec.error;
+  }
+  return out;
+}
+
+export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnapshot {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const out: SwarmHardwareSnapshot = {
+    timestamp: asString(rec.timestamp),
+    cpuCount: Math.max(0, Math.floor(asNumber(rec.cpuCount, 0))),
+    load1: asNumber(rec.load1, 0),
+    load5: asNumber(rec.load5, 0),
+    load15: asNumber(rec.load15, 0),
+    loadPerCpu: asNumber(rec.loadPerCpu, 0),
+    cpuPercent: asNumber(rec.cpuPercent, 0),
+    ramTotalGb: asNumber(rec.ramTotalGb, 0),
+    ramFreeGb: asNumber(rec.ramFreeGb, 0),
+    ramUsedPercent: asNumber(rec.ramUsedPercent, 0),
+    diskFreeGb: asNumber(rec.diskFreeGb, 0),
+    diskTotalGb: asNumber(rec.diskTotalGb, 0),
+    activeLeases: Math.max(0, Math.floor(asNumber(rec.activeLeases, 0))),
+    queuedWaiters: Math.max(0, Math.floor(asNumber(rec.queuedWaiters, 0))),
+    activeCheckouts: Math.max(0, Math.floor(asNumber(rec.activeCheckouts, 0))),
+    throttled: Boolean(rec.throttled),
+  };
+  if (typeof rec.diskPath === 'string' && rec.diskPath) {
+    out.diskPath = rec.diskPath;
+  }
+  const paused = asStringMap(rec.pausedPools);
+  if (paused) {
+    out.pausedPools = paused;
+  }
+  const reasons = asStringArray(rec.reasons);
+  if (reasons.length > 0) {
+    out.reasons = reasons;
+  }
+  return out;
+}
+
+function normalizeApexSwarmMember(raw: unknown): ApexSwarmMember | null {
+  if (!isRecord(raw)) return null;
+  const name = asString(raw.name);
+  if (!name) return null;
+  const killed = Boolean(raw.killed);
+  const state: AgySwarmMemberState = isAgySwarmMemberState(raw.state)
+    ? raw.state
+    : killed
+      ? 'killed'
+      : 'stopped';
+  const m: ApexSwarmMember = {
+    name,
+    role: asString(raw.role) || 'swarm-worker',
+    state,
+    killed,
+  };
+  if (typeof raw.availability === 'string' && raw.availability) m.availability = raw.availability;
+  if (typeof raw.harness === 'string' && raw.harness) m.harness = raw.harness;
+  if (typeof raw.accountId === 'string' && raw.accountId) m.accountId = raw.accountId;
+  if (typeof raw.model === 'string' && raw.model) m.model = raw.model;
+  if (typeof raw.effort === 'string' && raw.effort) m.effort = raw.effort;
+  if (typeof raw.tier === 'string' && raw.tier) m.tier = raw.tier;
+  if (typeof raw.repoPath === 'string' && raw.repoPath) m.repoPath = raw.repoPath;
+  if (typeof raw.featureId === 'string' && raw.featureId) m.featureId = raw.featureId;
+  if (typeof raw.worktreePath === 'string' && raw.worktreePath) m.worktreePath = raw.worktreePath;
+  if (typeof raw.branch === 'string' && raw.branch) m.branch = raw.branch;
+  if (typeof raw.waitSince === 'number' && Number.isFinite(raw.waitSince)) m.waitSince = raw.waitSince;
+  if (raw.mentionsOnly === true) m.mentionsOnly = true;
+  if (typeof raw.lastReadSeq === 'number' && Number.isFinite(raw.lastReadSeq)) m.lastReadSeq = raw.lastReadSeq;
+  if (typeof raw.lastPostSeq === 'number' && Number.isFinite(raw.lastPostSeq)) m.lastPostSeq = raw.lastPostSeq;
+  if (typeof raw.lastPostTime === 'string' && raw.lastPostTime) m.lastPostTime = raw.lastPostTime;
+  if (typeof raw.lastPostSnippet === 'string' && raw.lastPostSnippet) m.lastPostSnippet = raw.lastPostSnippet;
+  if (typeof raw.task === 'string' && raw.task) m.task = raw.task;
+  if (typeof raw.reflectionId === 'string' && raw.reflectionId) m.reflectionId = raw.reflectionId;
+  return m;
+}
+
+export function normalizeSwarmFeatureTask(raw: unknown): SwarmFeatureTask | null {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src) || typeof src.id !== 'string' || !src.id) return null;
+  const out: SwarmFeatureTask = {
+    id: src.id,
+    title: asString(src.title),
+    prompt: asString(src.prompt),
+    repoPath: asString(src.repoPath),
+    branch: asString(src.branch),
+    status: asString(src.status) || 'queued',
+    createdAt: asString(src.createdAt),
+    updatedAt: asString(src.updatedAt),
+  };
+  if (typeof src.worktreePath === 'string' && src.worktreePath) out.worktreePath = src.worktreePath;
+  if (typeof src.orchestratorName === 'string' && src.orchestratorName) {
+    out.orchestratorName = src.orchestratorName;
+  }
+  const workers = asStringArray(src.workerNames);
+  if (workers.length > 0) out.workerNames = workers;
+  if (typeof src.mergeRequestId === 'string' && src.mergeRequestId) {
+    out.mergeRequestId = src.mergeRequestId;
+  }
+  if (typeof src.summary === 'string' && src.summary) out.summary = src.summary;
+  if (typeof src.reflectionId === 'string' && src.reflectionId) out.reflectionId = src.reflectionId;
+  return out;
+}
+
+export function normalizeSwarmMergeRequest(raw: unknown): SwarmMergeRequest | null {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src) || typeof src.id !== 'string' || !src.id) return null;
+  const out: SwarmMergeRequest = {
+    id: src.id,
+    featureId: asString(src.featureId),
+    repoPath: asString(src.repoPath),
+    branch: asString(src.branch),
+    baseBranch: asString(src.baseBranch),
+    submittedBy: asString(src.submittedBy),
+    status: asString(src.status) || 'queued',
+    createdAt: asString(src.createdAt),
+    updatedAt: asString(src.updatedAt),
+  };
+  if (typeof src.resolverName === 'string' && src.resolverName) out.resolverName = src.resolverName;
+  if (typeof src.verdictReason === 'string' && src.verdictReason) out.verdictReason = src.verdictReason;
+  if (typeof src.mergeCommit === 'string' && src.mergeCommit) out.mergeCommit = src.mergeCommit;
+  return out;
+}
+
+export function normalizeSwarmHardwareToolRequest(raw: unknown): SwarmHardwareToolRequest | null {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src) || typeof src.id !== 'string' || !src.id) return null;
+  const out: SwarmHardwareToolRequest = {
+    id: src.id,
+    requestedBy: asString(src.requestedBy),
+    toolName: asString(src.toolName),
+    purpose: asString(src.purpose),
+    status: asString(src.status) || 'pending',
+    createdAt: asString(src.createdAt),
+  };
+  if (typeof src.swarmId === 'string' && src.swarmId) out.swarmId = src.swarmId;
+  if (typeof src.command === 'string' && src.command) out.command = src.command;
+  if (typeof src.pool === 'string' && src.pool) out.pool = src.pool;
+  if (typeof src.decisionNote === 'string' && src.decisionNote) out.decisionNote = src.decisionNote;
+  if (typeof src.decidedAt === 'string' && src.decidedAt) out.decidedAt = src.decidedAt;
+  return out;
+}
+
+export function normalizeSwarmHardwareToolRequestList(raw: unknown): SwarmHardwareToolRequest[] {
+  if (!Array.isArray(raw)) return [];
+  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return candidate
+    .map(normalizeSwarmHardwareToolRequest)
+    .filter((item): item is SwarmHardwareToolRequest => item !== null);
+}
+
+export function normalizeSwarmHITLMessage(raw: unknown): SwarmHITLMessage | null {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src) || typeof src.seq !== 'number') return null;
+  const out: SwarmHITLMessage = {
+    seq: Math.floor(src.seq),
+    swarmId: asString(src.swarmId),
+    from: asString(src.from),
+    kind: asString(src.kind) || 'update',
+    summary: asString(src.summary),
+    createdAt: asString(src.createdAt),
+    delivered: Boolean(src.delivered),
+  };
+  if (typeof src.featureId === 'string' && src.featureId) out.featureId = src.featureId;
+  if (typeof src.body === 'string' && src.body) out.body = src.body;
+  return out;
+}
+
+export function normalizeSwarmHITLMessageList(raw: unknown): SwarmHITLMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return candidate
+    .map(normalizeSwarmHITLMessage)
+    .filter((item): item is SwarmHITLMessage => item !== null);
+}
+
+export function normalizeSwarmPostResult(raw: unknown): SwarmPostResult {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const post: SwarmBoardPost = normalizeAgySwarmPost(rec.post) ?? {
+    seq: 0,
+    agent: '',
+    text: '',
+    mentions: [],
+  };
+  const out: SwarmPostResult = { post };
+  const wakeTargets = asStringArray(rec.wakeTargets);
+  if (wakeTargets.length > 0) out.wakeTargets = wakeTargets;
+  if (Array.isArray(rec.screenshots)) {
+    const shots = rec.screenshots
+      .map(normalizeAgySwarmScreenshot)
+      .filter((s): s is AgySwarmScreenshot => s !== null);
+    if (shots.length > 0) out.screenshots = shots;
+  }
+  return out;
+}
+
+export function normalizeSwarmMeta(raw: unknown): SwarmMeta {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const out: SwarmMeta = {
+    version: Math.max(1, Math.floor(asNumber(rec.version, 1))),
+    swarmId: asString(rec.swarmId),
+    title: asString(rec.title),
+    backend: asString(rec.backend) || 'apex-swarmd',
+    repoPaths: asStringArray(rec.repoPaths),
+    createdAt: asString(rec.createdAt),
+    live: Boolean(rec.live),
+    elastic: Boolean(rec.elastic),
+  };
+  if (typeof rec.rootThreadId === 'string' && rec.rootThreadId) out.rootThreadId = rec.rootThreadId;
+  if (typeof rec.concludedAt === 'string' && rec.concludedAt) out.concludedAt = rec.concludedAt;
+  if (typeof rec.reflectionId === 'string' && rec.reflectionId) out.reflectionId = rec.reflectionId;
+  return out;
+}
+
+export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const members = Array.isArray(rec.members)
+    ? rec.members.map(normalizeApexSwarmMember).filter((m): m is ApexSwarmMember => m !== null)
+    : [];
+  const posts = Array.isArray(rec.posts)
+    ? rec.posts.map(normalizeAgySwarmPost).filter((p): p is AgySwarmPost => p !== null)
+    : [];
+  const screenshots = Array.isArray(rec.screenshots)
+    ? rec.screenshots
+        .map(normalizeAgySwarmScreenshot)
+        .filter((s): s is AgySwarmScreenshot => s !== null)
+    : [];
+  const features = Array.isArray(rec.features)
+    ? rec.features.map(normalizeSwarmFeatureTask).filter((f): f is SwarmFeatureTask => f !== null)
+    : [];
+  const mergeQueue = Array.isArray(rec.mergeQueue)
+    ? rec.mergeQueue
+        .map(normalizeSwarmMergeRequest)
+        .filter((mr): mr is SwarmMergeRequest => mr !== null)
+    : [];
+  const snap: ApexSwarmSnapshot = {
+    swarmId: asString(rec.swarmId),
+    title: asString(rec.title),
+    backend: asString(rec.backend) || 'apex-swarmd',
+    repoPaths: asStringArray(rec.repoPaths),
+    live: Boolean(rec.live),
+    elastic: Boolean(rec.elastic),
+    workingCount: Math.max(0, Math.floor(asNumber(rec.workingCount, 0))),
+    waitingCount: Math.max(0, Math.floor(asNumber(rec.waitingCount, 0))),
+    stoppedCount: Math.max(0, Math.floor(asNumber(rec.stoppedCount, 0))),
+    killedCount: Math.max(0, Math.floor(asNumber(rec.killedCount, 0))),
+    postCount: Math.max(0, Math.floor(asNumber(rec.postCount, posts.length))),
+    members,
+    posts,
+    features,
+    mergeQueue,
+    pendingHitlCount: Math.max(0, Math.floor(asNumber(rec.pendingHitlCount, 0))),
+    reflectionCount: Math.max(0, Math.floor(asNumber(rec.reflectionCount, 0))),
+  };
+  if (typeof rec.rootThreadId === 'string' && rec.rootThreadId) {
+    snap.rootThreadId = rec.rootThreadId;
+  }
+  if (typeof rec.createdAt === 'string' && rec.createdAt) {
+    snap.createdAt = rec.createdAt;
+  }
+  const plan = normalizeAgySwarmPlan(rec.plan);
+  if (plan) snap.plan = plan;
+  if (screenshots.length > 0) snap.screenshots = screenshots;
+  if (isRecord(rec.watchdog)) {
+    snap.watchdog = normalizeSwarmHardwareSnapshot(rec.watchdog);
+  }
+  return snap;
+}
+
+export function normalizeApexSwarmSnapshotList(raw: unknown): ApexSwarmSnapshot[] {
+  if (!Array.isArray(raw)) return [];
+  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return candidate.map(normalizeApexSwarmSnapshot).filter((s) => s.swarmId.length > 0);
+}
+
+export function normalizeSwarmReflection(raw: unknown): SwarmReflection | null {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src) || typeof src.id !== 'string' || !src.id) return null;
+  const out: SwarmReflection = {
+    id: src.id,
+    role: asString(src.role),
+    agentName: asString(src.agentName),
+    createdAt: asString(src.createdAt),
+    status: asString(src.status) || 'pending',
+    summary: asString(src.summary),
+  };
+  if (typeof src.swarmId === 'string' && src.swarmId) out.swarmId = src.swarmId;
+  if (typeof src.featureId === 'string' && src.featureId) out.featureId = src.featureId;
+  if (typeof src.repoPath === 'string' && src.repoPath) out.repoPath = src.repoPath;
+  if (typeof src.harness === 'string' && src.harness) out.harness = src.harness;
+  if (typeof src.model === 'string' && src.model) out.model = src.model;
+  if (typeof src.consumedAt === 'string' && src.consumedAt) out.consumedAt = src.consumedAt;
+  if (typeof src.consumedBy === 'string' && src.consumedBy) out.consumedBy = src.consumedBy;
+  const wentRight = asStringArray(src.wentRight);
+  if (wentRight.length > 0) out.wentRight = wentRight;
+  const wentWrong = asStringArray(src.wentWrong);
+  if (wentWrong.length > 0) out.wentWrong = wentWrong;
+  const inconsistencies = asStringArray(src.inconsistencies);
+  if (inconsistencies.length > 0) out.inconsistencies = inconsistencies;
+  const toolingProposals = asStringArray(src.toolingProposals);
+  if (toolingProposals.length > 0) out.toolingProposals = toolingProposals;
+  const evidence = asStringArray(src.evidence);
+  if (evidence.length > 0) out.evidence = evidence;
+  if (typeof src.notes === 'string' && src.notes) out.notes = src.notes;
+  if (typeof src.path === 'string' && src.path) out.path = src.path;
+  return out;
+}
+
+export function normalizeSwarmReflectionList(raw: unknown): SwarmReflection[] {
+  if (!Array.isArray(raw)) return [];
+  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return candidate
+    .map(normalizeSwarmReflection)
+    .filter((item): item is SwarmReflection => item !== null);
+}
+
+function asNumberMap(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!isRecord(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function normalizeSwarmReflectionStats(raw: unknown): SwarmReflectionStats {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const out: SwarmReflectionStats = {
+    pending: Math.max(0, Math.floor(asNumber(rec.pending, 0))),
+    consumed: Math.max(0, Math.floor(asNumber(rec.consumed, 0))),
+    total: Math.max(0, Math.floor(asNumber(rec.total, 0))),
+    byRole: asNumberMap(rec.byRole),
+    bySwarm: asNumberMap(rec.bySwarm),
+  };
+  if (typeof rec.oldestPending === 'string' && rec.oldestPending) {
+    out.oldestPending = rec.oldestPending;
+  }
+  if (typeof rec.newestPending === 'string' && rec.newestPending) {
+    out.newestPending = rec.newestPending;
+  }
+  return out;
+}
+
+function normalizeUsageWindow(raw: unknown): UsageWindow | null {
+  if (!isRecord(raw) || typeof raw.name !== 'string' || !raw.name) return null;
+  const out: UsageWindow = {
+    name: raw.name,
+    utilization: asNumber(raw.utilization, 0),
+    source: asString(raw.source),
+  };
+  if (typeof raw.resetsAt === 'string' && raw.resetsAt && !raw.resetsAt.startsWith('0001-01-01')) {
+    out.resetsAt = raw.resetsAt;
+  }
+  if (typeof raw.remainingTokens === 'number' && Number.isFinite(raw.remainingTokens)) {
+    out.remainingTokens = Math.floor(raw.remainingTokens);
+  }
+  if (typeof raw.limitTokens === 'number' && Number.isFinite(raw.limitTokens)) {
+    out.limitTokens = Math.floor(raw.limitTokens);
+  }
+  return out;
+}
+
+export function normalizeAccountUsage(raw: unknown): AccountUsage | null {
+  if (!isRecord(raw) || typeof raw.harness !== 'string' || !raw.harness) return null;
+  const out: AccountUsage = {
+    harness: raw.harness,
+    accountId: asString(raw.accountId) || 'default',
+    modelFamily: asString(raw.modelFamily) || '*',
+    inputTokens: Math.max(0, Math.floor(asNumber(raw.inputTokens, 0))),
+    outputTokens: Math.max(0, Math.floor(asNumber(raw.outputTokens, 0))),
+    totalTokens: Math.max(0, Math.floor(asNumber(raw.totalTokens, 0))),
+    costUsd: Math.max(0, asNumber(raw.costUsd, 0)),
+    turnCount: Math.max(0, Math.floor(asNumber(raw.turnCount, 0))),
+    headroom: Math.max(0, Math.min(1, asNumber(raw.headroom, 1))),
+    status: asString(raw.status) || 'healthy',
+  };
+  if (typeof raw.label === 'string' && raw.label) out.label = raw.label;
+  if (Array.isArray(raw.windows)) {
+    const wins = raw.windows
+      .map(normalizeUsageWindow)
+      .filter((w): w is UsageWindow => w !== null);
+    if (wins.length > 0) out.windows = wins;
+  }
+  if (typeof raw.softTokenLimit === 'number' && Number.isFinite(raw.softTokenLimit) && raw.softTokenLimit > 0) {
+    out.softTokenLimit = Math.floor(raw.softTokenLimit);
+  }
+  if (
+    typeof raw.softCostLimitUsd === 'number' &&
+    Number.isFinite(raw.softCostLimitUsd) &&
+    raw.softCostLimitUsd > 0
+  ) {
+    out.softCostLimitUsd = raw.softCostLimitUsd;
+  }
+  if (
+    typeof raw.cooldownUntil === 'string' &&
+    raw.cooldownUntil &&
+    !raw.cooldownUntil.startsWith('0001-01-01')
+  ) {
+    out.cooldownUntil = raw.cooldownUntil;
+  }
+  if (typeof raw.cooldownReason === 'string' && raw.cooldownReason) {
+    out.cooldownReason = raw.cooldownReason;
+  }
+  if (typeof raw.lastUpdated === 'string' && raw.lastUpdated && !raw.lastUpdated.startsWith('0001-01-01')) {
+    out.lastUpdated = raw.lastUpdated;
+  }
+  return out;
+}
+
+export function normalizeUsageSnapshot(raw: unknown): UsageSnapshot {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const accounts = Array.isArray(rec.accounts)
+    ? rec.accounts.map(normalizeAccountUsage).filter((a): a is AccountUsage => a !== null)
+    : [];
+  return {
+    updatedAt: asString(rec.updatedAt),
+    accounts,
+  };
+}
+
+function normalizeFamilyRef(raw: unknown): FamilyRef | null {
+  if (!isRecord(raw) || typeof raw.harness !== 'string' || !raw.harness) return null;
+  const out: FamilyRef = {
+    harness: raw.harness,
+    modelFamily: asString(raw.modelFamily),
+  };
+  if (typeof raw.effort === 'string' && raw.effort) out.effort = raw.effort;
+  return out;
+}
+
+export function normalizeEquivalenceGroup(raw: unknown): EquivalenceGroup | null {
+  if (!isRecord(raw) || typeof raw.tier !== 'string' || !raw.tier) return null;
+  const members = Array.isArray(raw.members)
+    ? raw.members.map(normalizeFamilyRef).filter((m): m is FamilyRef => m !== null)
+    : [];
+  return {
+    tier: raw.tier,
+    members,
+  };
+}
+
+export function normalizeEquivalenceGroupList(raw: unknown): EquivalenceGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return candidate
+    .map(normalizeEquivalenceGroup)
+    .filter((g): g is EquivalenceGroup => g !== null);
+}
+
+function normalizeTierCandidate(raw: unknown): TierCandidate {
+  const rec = isRecord(raw) ? raw : {};
+  const out: TierCandidate = {
+    harness: asString(rec.harness),
+    accountId: asString(rec.accountId) || 'default',
+    model: asString(rec.model),
+    modelFamily: asString(rec.modelFamily),
+    available: Boolean(rec.available),
+  };
+  if (typeof rec.effort === 'string' && rec.effort) out.effort = rec.effort;
+  return out;
+}
+
+function normalizeScoredCandidate(raw: unknown): ScoredCandidate | null {
+  if (!isRecord(raw)) return null;
+  const out: ScoredCandidate = {
+    candidate: normalizeTierCandidate(raw.candidate),
+    headroom: asNumber(raw.headroom, 0),
+    status: asString(raw.status) || 'healthy',
+    score: asNumber(raw.score, 0),
+    preferred: Boolean(raw.preferred),
+  };
+  if (typeof raw.reason === 'string' && raw.reason) out.reason = raw.reason;
+  return out;
+}
+
+export function normalizeQuotaRouteDecision(raw: unknown): QuotaRouteDecision {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const out: QuotaRouteDecision = {
+    selected: normalizeTierCandidate(rec.selected),
+    tier: asString(rec.tier),
+    headroom: asNumber(rec.headroom, 0),
+    status: asString(rec.status) || 'healthy',
+    reason: asString(rec.reason),
+    fallbackUsed: Boolean(rec.fallbackUsed),
+  };
+  if (Array.isArray(rec.alternates)) {
+    const alts = rec.alternates
+      .map(normalizeScoredCandidate)
+      .filter((a): a is ScoredCandidate => a !== null);
+    if (alts.length > 0) out.alternates = alts;
+  }
+  return out;
 }
 
 // --- VaultService normalizers ---
@@ -4252,10 +4864,6 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       await adapter.callByName(SESSION_METHODS.setConfigOption, threadId, configId, value);
     },
 
-    async setUltracode(threadId: string, enabled: boolean): Promise<void> {
-      await adapter.callByName(SESSION_METHODS.setUltracode, threadId, enabled);
-    },
-
     async clearEvents(threadId: string): Promise<void> {
       await adapter.callByName(SESSION_METHODS.clearEvents, threadId);
     },
@@ -4330,6 +4938,8 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
 
     onAgySwarmChanged(handler: (snap: AgySwarmSnapshot) => void): () => void {
       return adapter.onEvent(EVENT_AGY_SWARM_CHANGED, (event) => {
+        const raw = unwrapEventData(event.data);
+        if (isRecord(raw) && raw.backend === 'apex-swarmd') return;
         const snap = normalizeAgySwarmSnapshot(event.data);
         if (snap.threadId) {
           handler(snap);
@@ -5113,6 +5723,207 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
         handler(normalizeEnvironmentStatus(event.data));
       });
     },
+
+    // --- SwarmService (Persistent Cross-ACP Swarm Orchestration) ---
+
+    async getSwarmDaemonStatus(): Promise<SwarmDaemonStatus> {
+      const result = await adapter.callByName(SWARM_METHODS.daemonStatus);
+      return normalizeSwarmDaemonStatus(result);
+    },
+
+    async ensureSwarmDaemon(): Promise<SwarmDaemonStatus> {
+      const result = await adapter.callByName(SWARM_METHODS.ensureDaemon);
+      return normalizeSwarmDaemonStatus(result);
+    },
+
+    async listApexSwarms(): Promise<ApexSwarmSnapshot[]> {
+      const result = await adapter.callByName(SWARM_METHODS.listSwarms);
+      return normalizeApexSwarmSnapshotList(result);
+    },
+
+    async getApexSwarm(swarmId: string): Promise<ApexSwarmSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.getSwarm, swarmId);
+      return normalizeApexSwarmSnapshot(result);
+    },
+
+    async createApexSwarm(req: CreateSwarmRequest): Promise<ApexSwarmSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.createSwarm, req);
+      return normalizeApexSwarmSnapshot(result);
+    },
+
+    async submitSwarmRequest(req: SubmitSwarmFeatureRequest): Promise<SwarmFeatureTask> {
+      const result = await adapter.callByName(SWARM_METHODS.submitRequest, req);
+      const task = normalizeSwarmFeatureTask(result);
+      if (!task) {
+        throw new Error('Invalid swarm feature task response from backend');
+      }
+      return task;
+    },
+
+    async postSwarmBoard(
+      swarmId: string,
+      agent: string,
+      text: string,
+      channel = '',
+    ): Promise<SwarmPostResult> {
+      const result = await adapter.callByName(
+        SWARM_METHODS.postBoard,
+        swarmId,
+        agent,
+        text,
+        channel,
+      );
+      return normalizeSwarmPostResult(result);
+    },
+
+    async getSwarmMemberLog(swarmId: string, memberName: string): Promise<AgySwarmLogEntry[]> {
+      const result = await adapter.callByName(SWARM_METHODS.getMemberLog, swarmId, memberName);
+      return normalizeAgySwarmLogEntryList(result);
+    },
+
+    async listSwarmHITL(swarmId: string, includeDelivered = false): Promise<SwarmHITLMessage[]> {
+      const result = await adapter.callByName(SWARM_METHODS.listHITL, swarmId, includeDelivered);
+      return normalizeSwarmHITLMessageList(result);
+    },
+
+    async ackSwarmHITL(swarmId: string, upToSeq: number): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.ackHITL, swarmId, upToSeq);
+    },
+
+    async getWatchdogStatus(repoPath = ''): Promise<SwarmHardwareSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.getWatchdogStatus, repoPath);
+      return normalizeSwarmHardwareSnapshot(result);
+    },
+
+    async listSwarmToolRequests(swarmId: string): Promise<SwarmHardwareToolRequest[]> {
+      const result = await adapter.callByName(SWARM_METHODS.listToolRequests, swarmId);
+      return normalizeSwarmHardwareToolRequestList(result);
+    },
+
+    async concludeSwarm(swarmId: string, reflectionId = ''): Promise<SwarmMeta> {
+      const result = await adapter.callByName(SWARM_METHODS.concludeSwarm, swarmId, reflectionId);
+      return normalizeSwarmMeta(result);
+    },
+
+    async listReflections(
+      repoPath = '',
+      status = '',
+      swarmId = '',
+    ): Promise<SwarmReflection[]> {
+      const result = await adapter.callByName(
+        SWARM_METHODS.listReflections,
+        repoPath,
+        status,
+        swarmId,
+      );
+      return normalizeSwarmReflectionList(result);
+    },
+
+    async getReflectionStats(repoPath = ''): Promise<SwarmReflectionStats> {
+      const result = await adapter.callByName(SWARM_METHODS.getReflectionStats, repoPath);
+      return normalizeSwarmReflectionStats(result);
+    },
+
+    async getReflectionDigest(
+      repoPath = '',
+      status = '',
+      swarmId = '',
+    ): Promise<string> {
+      const result = await adapter.callByName(
+        SWARM_METHODS.getReflectionDigest,
+        repoPath,
+        status,
+        swarmId,
+      );
+      return asString(unwrapEventData(result));
+    },
+
+    async consumeReflections(
+      repoPath: string,
+      ids: string[],
+      all = false,
+      cycleNote = '',
+    ): Promise<SwarmReflection[]> {
+      const result = await adapter.callByName(
+        SWARM_METHODS.consumeReflections,
+        repoPath,
+        ids,
+        all,
+        cycleNote,
+      );
+      return normalizeSwarmReflectionList(result);
+    },
+
+    onSwarmChanged(handler: (snap: ApexSwarmSnapshot) => void): () => void {
+      return adapter.onEvent(EVENT_SWARM_CHANGED, (event) => {
+        const raw = unwrapEventData(event.data);
+        if (!isRecord(raw)) return;
+        const isAgyEvent =
+          typeof raw.threadId === 'string' &&
+          raw.threadId.length > 0 &&
+          raw.backend !== 'apex-swarmd';
+        if (isAgyEvent) return;
+        const snap = normalizeApexSwarmSnapshot(raw);
+        if (snap.swarmId) {
+          handler(snap);
+        }
+      });
+    },
+
+    onSwarmWatchdog(handler: (snap: SwarmHardwareSnapshot) => void): () => void {
+      return adapter.onEvent(EVENT_SWARM_WATCHDOG, (event) => {
+        const raw = unwrapEventData(event.data);
+        if (!isRecord(raw)) return;
+        handler(normalizeSwarmHardwareSnapshot(raw));
+      });
+    },
+
+    onSwarmHITL(handler: (msg: SwarmHITLMessage) => void): () => void {
+      return adapter.onEvent(EVENT_SWARM_HITL, (event) => {
+        const parsed = normalizeSwarmHITLMessage(event.data);
+        if (parsed) {
+          handler(parsed);
+        }
+      });
+    },
+
+    // --- UsageService (Cross-Provider Quota & Tier Equivalence Routing) ---
+
+    async getUsageSnapshot(): Promise<UsageSnapshot> {
+      const result = await adapter.callByName(USAGE_METHODS.getUsageSnapshot);
+      return normalizeUsageSnapshot(result);
+    },
+
+    async getEquivalenceGroups(): Promise<EquivalenceGroup[]> {
+      const result = await adapter.callByName(USAGE_METHODS.getEquivalenceGroups);
+      return normalizeEquivalenceGroupList(result);
+    },
+
+    async selectForTier(req: QuotaRouteRequest): Promise<QuotaRouteDecision> {
+      const result = await adapter.callByName(USAGE_METHODS.selectForTier, req);
+      return normalizeQuotaRouteDecision(result);
+    },
+
+    async setSoftLimit(req: SetSoftLimitRequest): Promise<UsageSnapshot> {
+      const result = await adapter.callByName(USAGE_METHODS.setSoftLimit, req);
+      return normalizeUsageSnapshot(result);
+    },
+
+    async clearCooldown(req: ClearCooldownRequest): Promise<UsageSnapshot> {
+      const result = await adapter.callByName(USAGE_METHODS.clearCooldown, req);
+      return normalizeUsageSnapshot(result);
+    },
+
+    async refreshUsage(): Promise<UsageSnapshot> {
+      const result = await adapter.callByName(USAGE_METHODS.refreshUsage);
+      return normalizeUsageSnapshot(result);
+    },
+
+    onUsageChanged(handler: (snap: UsageSnapshot) => void): () => void {
+      return adapter.onEvent(EVENT_USAGE_CHANGED, (event) => {
+        handler(normalizeUsageSnapshot(event.data));
+      });
+    },
   };
 }
 
@@ -5382,6 +6193,207 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           }
           return undefined;
         }
+        case SWARM_METHODS.daemonStatus:
+        case SWARM_METHODS.ensureDaemon:
+          return {
+            running: true,
+            url: 'http://127.0.0.1:0',
+            pid: 0,
+            version: '0.1.0-mock',
+            stateDir: '/tmp/apex-mock',
+          } satisfies SwarmDaemonStatus;
+        case SWARM_METHODS.listSwarms:
+          return [] satisfies ApexSwarmSnapshot[];
+        case SWARM_METHODS.getSwarm:
+          return {
+            swarmId: String(args[0] ?? 'sw-mock'),
+            title: 'Mock Swarm',
+            backend: 'apex-swarmd',
+            repoPaths: [],
+            live: true,
+            elastic: true,
+            workingCount: 0,
+            waitingCount: 0,
+            stoppedCount: 0,
+            killedCount: 0,
+            postCount: 0,
+            members: [],
+            posts: [],
+            features: [],
+            mergeQueue: [],
+            pendingHitlCount: 0,
+            reflectionCount: 0,
+          } satisfies ApexSwarmSnapshot;
+        case SWARM_METHODS.createSwarm: {
+          const req = (args[0] as CreateSwarmRequest | undefined) ?? { title: 'Swarm' };
+          return {
+            swarmId: `sw-${Date.now()}`,
+            title: req.title || 'Swarm',
+            backend: 'apex-swarmd',
+            rootThreadId: req.rootThreadId,
+            repoPaths: req.repoPaths ?? [],
+            createdAt: new Date().toISOString(),
+            live: true,
+            elastic: true,
+            workingCount: 0,
+            waitingCount: 0,
+            stoppedCount: 0,
+            killedCount: 0,
+            postCount: 0,
+            members: [],
+            posts: [],
+            features: [],
+            mergeQueue: [],
+            pendingHitlCount: 0,
+            reflectionCount: 0,
+          } satisfies ApexSwarmSnapshot;
+        }
+        case SWARM_METHODS.submitRequest: {
+          const req = (args[0] as SubmitSwarmFeatureRequest | undefined) ?? {
+            swarmId: 'sw-mock',
+            prompt: '',
+          };
+          const now = new Date().toISOString();
+          return {
+            id: `feat-${Date.now()}`,
+            title: req.title || req.prompt.slice(0, 48) || 'Feature',
+            prompt: req.prompt,
+            repoPath: req.repoPath ?? '',
+            branch: 'swarm/feat-mock',
+            status: 'queued',
+            createdAt: now,
+            updatedAt: now,
+          } satisfies SwarmFeatureTask;
+        }
+        case SWARM_METHODS.postBoard:
+          return {
+            post: {
+              seq: 1,
+              agent: String(args[1] ?? 'hitl'),
+              text: String(args[2] ?? ''),
+              channel: String(args[3] ?? '') || undefined,
+              time: new Date().toISOString(),
+              mentions: [],
+            },
+          } satisfies SwarmPostResult;
+        case SWARM_METHODS.getMemberLog:
+          return [] satisfies AgySwarmLogEntry[];
+        case SWARM_METHODS.listHITL:
+          return [] satisfies SwarmHITLMessage[];
+        case SWARM_METHODS.ackHITL:
+          return undefined;
+        case SWARM_METHODS.getWatchdogStatus:
+          return {
+            timestamp: new Date().toISOString(),
+            cpuCount: 8,
+            load1: 1.2,
+            load5: 1.0,
+            load15: 0.9,
+            loadPerCpu: 0.15,
+            cpuPercent: 15,
+            ramTotalGb: 32,
+            ramFreeGb: 18,
+            ramUsedPercent: 43.8,
+            diskFreeGb: 120,
+            diskTotalGb: 512,
+            activeLeases: 0,
+            queuedWaiters: 0,
+            activeCheckouts: 0,
+            throttled: false,
+          } satisfies SwarmHardwareSnapshot;
+        case SWARM_METHODS.listToolRequests:
+          return [] satisfies SwarmHardwareToolRequest[];
+        case SWARM_METHODS.concludeSwarm:
+          return {
+            version: 1,
+            swarmId: String(args[0] ?? 'sw-mock'),
+            title: 'Mock Swarm',
+            backend: 'apex-swarmd',
+            repoPaths: [],
+            createdAt: new Date().toISOString(),
+            concludedAt: new Date().toISOString(),
+            live: false,
+            elastic: true,
+            reflectionId: String(args[1] ?? '') || undefined,
+          } satisfies SwarmMeta;
+        case SWARM_METHODS.listReflections:
+          return [] satisfies SwarmReflection[];
+        case SWARM_METHODS.getReflectionStats:
+          return {
+            pending: 0,
+            consumed: 0,
+            total: 0,
+            byRole: {},
+            bySwarm: {},
+          } satisfies SwarmReflectionStats;
+        case SWARM_METHODS.getReflectionDigest:
+          return '';
+        case SWARM_METHODS.consumeReflections:
+          return [] satisfies SwarmReflection[];
+        case USAGE_METHODS.getUsageSnapshot:
+        case USAGE_METHODS.setSoftLimit:
+        case USAGE_METHODS.clearCooldown:
+        case USAGE_METHODS.refreshUsage:
+          return {
+            updatedAt: new Date().toISOString(),
+            accounts: [],
+          } satisfies UsageSnapshot;
+        case USAGE_METHODS.getEquivalenceGroups:
+          return [
+            {
+              tier: 'fast',
+              members: [
+                { harness: 'claude', modelFamily: 'haiku', effort: 'low' },
+                { harness: 'agy', modelFamily: 'helium', effort: 'low' },
+              ],
+            },
+            {
+              tier: 'standard',
+              members: [
+                { harness: 'claude', modelFamily: 'sonnet' },
+                { harness: 'agy', modelFamily: 'helium' },
+                { harness: 'codex', modelFamily: 'codex' },
+              ],
+            },
+            {
+              tier: 'deep',
+              members: [
+                { harness: 'claude', modelFamily: 'opus' },
+                { harness: 'agy', modelFamily: 'neon' },
+              ],
+            },
+            {
+              tier: 'audit',
+              members: [
+                { harness: 'claude', modelFamily: 'fable' },
+                { harness: 'agy', modelFamily: 'carbon' },
+              ],
+            },
+            {
+              tier: 'security',
+              members: [
+                { harness: 'claude', modelFamily: 'mythos' },
+                { harness: 'agy', modelFamily: 'carbon' },
+              ],
+            },
+          ] satisfies EquivalenceGroup[];
+        case USAGE_METHODS.selectForTier: {
+          const req = (args[0] as QuotaRouteRequest | undefined) ?? { tier: 'standard' };
+          return {
+            selected: {
+              harness: req.preferredHarness || 'claude',
+              accountId: 'default',
+              model: 'sonnet',
+              modelFamily: 'sonnet',
+              available: true,
+            },
+            tier: req.tier || 'standard',
+            headroom: 1.0,
+            status: 'healthy',
+            reason: 'mock selection',
+            fallbackUsed: false,
+          } satisfies QuotaRouteDecision;
+        }
         default:
           throw new Error(`Mock adapter: unhandled method ${methodName}`);
       }
@@ -5401,5 +6413,13 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
 }
 
 export const createBackend = createWailsBackend;
+export const createBackendClient = createWailsBackend;
+
+/**
+ * Creates a safe in-memory `BackendClient` backed by `createMockEnvAdapter` for offline previews and tests.
+ */
+export function createMemoryClient(initialStatuses: EnvironmentStatus[] = []): BackendClient {
+  return createWailsBackend(createMockEnvAdapter(initialStatuses));
+}
 
 export const backend: BackendClient = createWailsBackend();

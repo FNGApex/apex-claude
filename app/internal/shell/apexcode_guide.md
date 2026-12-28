@@ -31,6 +31,8 @@ ApexCode stores persistent app state under `<stateDir>` (`~/Library/Application 
 | `vault_audit.jsonl` | Bounded audit log of vault accesses (metadata only; never stores secret values). |
 | `env_known_hosts` + `tmp-env/` | Isolated SSH `known_hosts` (`0600`) and ephemeral zero-wiped credential temp dir for WSL/Tart/VM environments. |
 | `models.json` | Discovered per-harness and per-account model catalogs and enabled toggles. |
+| `usage_limits.json` | Persisted cross-provider usage limits, OAuth/window utilization, cooldowns, and soft budgets (`0600`). |
+| `swarmd.json` + `swarms/` | Persistent `apex-swarmd` daemon discovery (`0600`) and elastic cross-ACP swarm state/boards/HITL inboxes. |
 | `APEXCODE_GUIDE.md` | This guide, auto-installed on startup for direct file reading. |
 
 ---
@@ -173,11 +175,14 @@ Never ask the user to paste API keys, passwords, or 2FA seeds into chat. Direct 
 
 | Tool | Role | Reporting |
 |---|---|---|
-| `launch_thread` | Independent top-level peer thread on any harness/account/model/effort/ultracode/workspace/skills | Peer-to-peer via `send_message` (no auto-report). Pass `accountId` (id or label from `get_app_state`) to choose account & its models. |
+| `launch_thread` | Independent top-level peer thread on any harness/account/model/effort/workspace/skills | Peer-to-peer via `send_message` (no auto-report). Pass `accountId` (id or label from `get_app_state`) to choose account & its models. |
 | `spawn_subagent` | Cross-ACP child subagent on **any** harness/account nested under caller | Auto-reports completion back to caller. Pass `accountId` (id or label) + `model` from `get_app_state.models.accounts`. |
 | `spawn_internal_subagent` | Same-harness child subagent locked to caller's harness (optional `accountId` / `model`) | Auto-reports completion back to caller. |
 | `list_sessions` / `send_message` | Discover active threads and message peers/children directly | Direct A2A delivery (self-messaging blocked). |
 | `delegate_worker` / `worker_status` | Git-worktree-isolated Apex workers (requires `.apex/workers/`) | Auto-reports with branch/ahead/dirty status. |
+| `swarm_start` / `swarm_request` / `swarm_status` / `swarm_post` / `swarm_read` / `swarm_conclude` | Persistent cross-ACP swarms hosted by TUI-agnostic `apex-swarmd` (5-tier worktree topology + Hardware Watchdog + sequential Merge Resolver) | Survives TUI disconnects; elastic lifecycle buffers HITL updates until reconnect. Native AGY `/swarm` remains supported alongside it. |
+| `quota_status` / `quota_select` | Cross-provider usage limits and tier equivalence routing (`Sonnet ↔ Helium ↔ Codex`, `Opus ↔ Neon`, `Fable/Mythos ↔ Carbon`) | Quota-aware provider/account selection and failover. |
+| `reflection_list` / `reflection_digest` | Tucked-away sign-off self-reflections (`<state>/reflections/`) | Used by `/improve` Improvement Cycles to audit tooling and inconsistencies. |
 
 ---
 

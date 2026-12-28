@@ -12,8 +12,8 @@ export type SlashCommand =
   | { kind: 'mode'; modeId: string }
   | { kind: 'model'; modelId: string }
   | { kind: 'effort'; effort: string }
-  | { kind: 'ultracode'; value: string }
   | { kind: 'swarm'; goal: string }
+  | { kind: 'improve'; filter?: string }
   | { kind: 'detach' }
   | { kind: 'redock' }
   | { kind: 'settings' }
@@ -84,10 +84,12 @@ export function parseSlashCommand(input: string): SlashCommand | null {
       return { kind: 'model', modelId: trimmed.slice(parts[0].length).trim() };
     case '/effort':
       return { kind: 'effort', effort: trimmed.slice(parts[0].length).trim() };
-    case '/ultracode':
-      return { kind: 'ultracode', value: trimmed.slice(parts[0].length).trim() };
     case '/swarm':
       return { kind: 'swarm', goal: trimmed.slice(parts[0].length).trim() };
+    case '/improve': {
+      const filter = trimmed.slice(parts[0].length).trim();
+      return filter ? { kind: 'improve', filter } : { kind: 'improve' };
+    }
     case '/detach':
     case '/popout':
       return { kind: 'detach' };
@@ -401,7 +403,7 @@ export function resolveDetachedShortcut(
 }
 
 export const HELP_TEXT = [
-  'commands: /mode <id> · /model <id> · /effort <level> · /ultracode [on|off] · /swarm [task|board] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
+  'commands: /mode <id> · /model <id> · /effort <level> · /swarm [task|board] · /improve [filter] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
   'prompt: Enter send (mid-run uses Per-ACP Queue or Steer) · Ctrl/Cmd+Enter interrupt & clear backlog · Shift+Enter newline · / command & skill menu · Esc/Ctrl+C cancel turn',
   'screens & windows: Cmd/Ctrl+T new screen · Cmd/Ctrl+Shift+T new window · Cmd/Ctrl+W close subtab/pane/screen · Cmd/Ctrl+Shift+O pop out / re-dock',
   'settings & view: Cmd/Ctrl+, settings window (incl. Apex) · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',

@@ -131,6 +131,8 @@ type thread struct {
 	revokeBrowserMCP func(threadID string)                         // revokes thread's browser MCP bearer token; nil for none
 	onTurnDone     func(t *thread, outcome turnOutcome)          // called after an active turn completes; nil for none
 	onSwarmHint    func()                                        // called when an agy tool call hints at swarm activity; nil for none
+	onUsage        func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64)
+	onRateLimit    func(harness, accountID, model string, retryAfter time.Duration, reason string)
 	prepareLaunch  func(ctx context.Context, agent acp.AgentConfig, hostCwd string) (envexec.LaunchSpec, error)
 	remoteBranch   func(ctx context.Context, guestCwd string) string
 	remoteFiles    func(ctx context.Context, guestCwd, query string, limit int) ([]FileMatch, bool, error)
@@ -149,7 +151,6 @@ type thread struct {
 	accountID      string
 	requestedModel string
 	effort         string
-	ultracode      bool
 	parentThreadID string
 	workerID       string
 	workerRepoPath string
@@ -307,7 +308,7 @@ func (t *thread) update(fn func() []SessionEvent) {
 
 func (t *thread) stateEventLocked() SessionEvent {
 	return SessionEvent{
-		Kind: EvState, State: t.state, Harness: t.harness, Model: t.model, Effort: t.effort, Ultracode: t.ultracode,
+		Kind: EvState, State: t.state, Harness: t.harness, Model: t.model, Effort: t.effort,
 		Branch: t.branchName, Cwd: t.cwd,
 		EnvTarget: t.envTarget, EnvSummary: t.envSummary, GuestCwd: t.guestCwd,
 		SandboxMode: t.sandboxMode, SandboxBackend: t.sandboxBackend,
@@ -595,7 +596,7 @@ func (t *thread) Snapshot() SessionSnapshot {
 	return SessionSnapshot{
 		ThreadID: t.id, WorkspaceID: t.workspaceID, Scratch: t.scratch, Title: t.title, TitleSource: t.titleSource,
 		SessionID: t.sessionID, State: t.state, Archived: t.archived, Harness: t.harness, AccountID: t.accountID,
-		Model: t.model, Effort: t.effort, Ultracode: t.ultracode, Branch: t.branchName, Cwd: t.cwd,
+		Model: t.model, Effort: t.effort, Branch: t.branchName, Cwd: t.cwd,
 		EnvTarget: t.envTarget, EnvSummary: t.envSummary, GuestCwd: t.guestCwd,
 		SandboxMode: t.sandboxMode, SandboxBackend: t.sandboxBackend,
 		PermissionMode: t.mode,
@@ -626,7 +627,7 @@ func (t *thread) info() ThreadInfo {
 		EnvTarget: t.envTarget, EnvSummary: t.envSummary, GuestCwd: t.guestCwd,
 		SandboxMode: t.sandboxMode, SandboxBackend: t.sandboxBackend,
 		Branch: t.branchName, State: t.state, Archived: t.archived, ArchivedAt: t.archivedAt,
-		SessionID: t.sessionID, Model: t.model, Effort: t.effort, Ultracode: t.ultracode, Error: t.errMsg,
+		SessionID: t.sessionID, Model: t.model, Effort: t.effort, Error: t.errMsg,
 		Recovering: t.recovering, CrashCount: t.crashCount,
 		CreatedAt: t.createdAt, LastActiveAt: lastActive, ParentThreadID: t.parentThreadID, WorkerID: t.workerID,
 		WorkerRepoPath: t.workerRepoPath, Role: t.role,
@@ -660,18 +661,6 @@ func (t *thread) getModelAndEffort() (string, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.requestedModel, t.effort
-}
-
-func (t *thread) setUltracode(enabled bool) {
-	t.mu.Lock()
-	t.ultracode = enabled
-	t.mu.Unlock()
-}
-
-func (t *thread) getUltracode() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.ultracode
 }
 
 // setTitle renames the thread explicitly (blocks future agent auto-renames).
@@ -1189,17 +1178,6 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 	if len(updatedConfig) > 0 {
 		sessConfig = updatedConfig
 	}
-	if t.getUltracode() {
-		if opt := findConfigOption(sessConfig, "ultracode"); opt != nil && strings.EqualFold(strings.TrimSpace(opt.CurrentValue), "off") {
-			if next, ucErr := client.SetConfigOption(ctx, sessID, opt.ID, "on"); ucErr == nil {
-				if len(next) > 0 {
-					sessConfig = next
-				} else {
-					opt.CurrentValue = "on"
-				}
-			}
-		}
-	}
 
 	t.mu.Lock()
 	autoApprove := t.autoApprovePermissions
@@ -1580,6 +1558,7 @@ func (t *thread) watch(gen uint64, c *acp.Client) {
 		resolved []*pendingPermission
 		revoked  bool
 		recPlan  *recoveryPlan
+		rlHarness, rlAccount, rlModel, rlErr string
 	)
 	t.update(func() []SessionEvent {
 		if t.gen != gen {
@@ -1588,10 +1567,16 @@ func (t *thread) watch(gen uint64, c *acp.Client) {
 		revoked = true
 		var evs []SessionEvent
 		evs, recPlan = t.onUnexpectedExitLocked(c, "agent exited ("+c.ExitReason()+")", &resolved)
+		if isRateLimitError(t.errMsg) {
+			rlHarness, rlAccount, rlModel, rlErr = t.harness, t.accountID, t.model, t.errMsg
+		}
 		return evs
 	})
 	if revoked {
 		t.revokeAllMCP()
+	}
+	if rlErr != "" && t.onRateLimit != nil {
+		t.onRateLimit(rlHarness, rlAccount, rlModel, 60*time.Second, rlErr)
 	}
 	replyCancelled(resolved)
 	if recPlan != nil {
@@ -2403,6 +2388,7 @@ func (t *thread) completePromptTurn(gen uint64, client *acp.Client, sid string, 
 		outcome  turnOutcome
 		nextTurn *queuedTurn
 		recPlan  *recoveryPlan
+		rlHarness, rlAccount, rlModel, rlErr string
 	)
 	t.update(func() []SessionEvent {
 		if t.gen != gen {
@@ -2416,6 +2402,9 @@ func (t *thread) completePromptTurn(gen uint64, client *acp.Client, sid string, 
 				return nil
 			}
 			return append(append([]SessionEvent(nil), preEvs...), t.stateEventLocked())
+		}
+		if err != nil && isRateLimitError(err.Error()) {
+			rlHarness, rlAccount, rlModel, rlErr = t.harness, t.accountID, t.model, err.Error()
 		}
 		wasCancelForQueue := t.cancelForQueue
 		wasUserCancel := t.cancelling && !t.cancelForQueue
@@ -2507,6 +2496,9 @@ func (t *thread) completePromptTurn(gen uint64, client *acp.Client, sid string, 
 		return append(evs, t.stateEventLocked())
 	})
 	replyCancelled(resolved)
+	if rlErr != "" && t.onRateLimit != nil {
+		t.onRateLimit(rlHarness, rlAccount, rlModel, 60*time.Second, rlErr)
+	}
 	if abandon {
 		t.revokeAllMCP()
 		client.Close()
@@ -2656,6 +2648,11 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 		steerSID    string
 		steerMethod string
 		steerBatch  []queuedUserPrompt
+		usageRec    *struct {
+			harness, accountID, model string
+			tokDelta                  int64
+			costDelta                 float64
+		}
 	)
 	t.update(func() []SessionEvent {
 		if t.gen != gen || (t.sessionID != "" && n.SessionID != "" && n.SessionID != t.sessionID) {
@@ -2775,7 +2772,28 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			if u.Usage == nil {
 				return nil
 			}
+			var tokDelta int64
+			var costDelta float64
+			if u.Usage.Used > t.contextUsed {
+				tokDelta = u.Usage.Used - t.contextUsed
+			}
+			if u.Usage.Cost != nil && u.Usage.Cost.Amount > t.costAmount {
+				costDelta = u.Usage.Cost.Amount - t.costAmount
+			}
 			t.applyUsageLocked(u.Usage)
+			if tokDelta > 0 || costDelta > 0 {
+				usageRec = &struct {
+					harness, accountID, model string
+					tokDelta                  int64
+					costDelta                 float64
+				}{
+					harness:   t.harness,
+					accountID: t.accountID,
+					model:     t.model,
+					tokDelta:  tokDelta,
+					costDelta: costDelta,
+				}
+			}
 			return []SessionEvent{t.stateEventLocked()}
 		default:
 			return nil // user_message_chunk and kinds from later ACP versions
@@ -2834,6 +2852,9 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 	}
 	if swarmHint && t.onSwarmHint != nil {
 		t.onSwarmHint()
+	}
+	if usageRec != nil && t.onUsage != nil {
+		t.onUsage(usageRec.harness, usageRec.accountID, usageRec.model, usageRec.tokDelta, 0, usageRec.costDelta)
 	}
 }
 
@@ -3075,7 +3096,6 @@ func (t *thread) persistedMeta() persistedThread {
 		Model:          t.model,
 		RequestedModel: t.requestedModel,
 		Effort:         t.effort,
-		Ultracode:      t.ultracode,
 		Archived:       t.archived,
 		ArchivedAt:     t.archivedAt,
 		ParentThreadID: t.parentThreadID,

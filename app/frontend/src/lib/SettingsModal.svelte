@@ -6,6 +6,7 @@
   import VaultPane from './VaultPane.svelte';
   import { formatError, type BackendClient } from './backend';
   import { copyTextToClipboard } from './clipboard';
+  import { swarmHarnessBadge } from './swarm';
   import {
     buildExternalMCPConfigSnippet,
     maskBearerToken,
@@ -45,11 +46,13 @@
     type SettingsTab,
   } from './settingsCommands';
   import type {
+    AccountUsage,
     ACPUIPrefs,
     AgentInfo,
     ApexChangedEvent,
     BrowserMCPConfig,
     BrowserMCPStatus,
+    EquivalenceGroup,
     GlobalMCPServer,
     ManagedHarnessStatus,
     MCPTransport,
@@ -58,6 +61,7 @@
     ProviderModelCatalog,
     UIPrefs,
     UITheme,
+    UsageSnapshot,
     VaultMCPConfig,
     VaultMCPStatus,
     VoiceConfig,
@@ -74,6 +78,8 @@
     agents: AgentInfo[];
     workspaces?: Workspace[];
     activeWorkspaceId?: string;
+    usageSnapshot?: UsageSnapshot | null;
+    equivalenceGroups?: EquivalenceGroup[];
     tabRequest?: { tab: SettingsTab; seq: number } | null;
     onUpdatePrefs: (next: UIPrefs) => void;
     onClose: () => void;
@@ -104,6 +110,8 @@
     agents,
     workspaces = [],
     activeWorkspaceId = '',
+    usageSnapshot = null,
+    equivalenceGroups = [],
     tabRequest = null,
     onUpdatePrefs,
     onClose,
@@ -176,6 +184,122 @@
   let addingModelFor = $state<string | null>(null);
   let newModelId = $state('');
   let newModelName = $state('');
+
+  // Cross-provider quota & usage limits state (Models tab)
+  let localUsageSnapshot = $state<UsageSnapshot | null>(null);
+  let localEquivalenceGroups = $state<EquivalenceGroup[]>([]);
+  let effectiveUsageSnapshot = $derived<UsageSnapshot | null>(
+    localUsageSnapshot ?? usageSnapshot ?? null,
+  );
+  let effectiveEquivalenceGroups = $derived<EquivalenceGroup[]>(
+    localEquivalenceGroups.length > 0 ? localEquivalenceGroups : equivalenceGroups,
+  );
+  let usageRefreshing = $state(false);
+  let usageError = $state<string | null>(null);
+  let editingLimitKey = $state<string | null>(null);
+  let softTokenDraft = $state('');
+  let softCostDraft = $state('');
+  let limitBusyKey = $state<string | null>(null);
+
+  function usageAccountKey(acc: AccountUsage): string {
+    return `${acc.harness}:${acc.accountId}:${acc.modelFamily}`;
+  }
+
+  function formatCompactTokens(n: number): string {
+    if (!Number.isFinite(n) || n <= 0) return '0';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(Math.floor(n));
+  }
+
+  function formatUsageCost(usd: number): string {
+    if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+    return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+  }
+
+  function formatFamilyLabel(family: string, effort?: string): string {
+    const base = family ? family.charAt(0).toUpperCase() + family.slice(1) : 'Default';
+    return effort ? `${base} (${effort})` : base;
+  }
+
+  async function handleRefreshUsage(): Promise<void> {
+    if (usageRefreshing) return;
+    usageRefreshing = true;
+    usageError = null;
+    try {
+      const [snap, groups] = await Promise.all([
+        client.refreshUsage(),
+        client.getEquivalenceGroups().catch(() => localEquivalenceGroups),
+      ]);
+      localUsageSnapshot = snap;
+      if (groups.length > 0) {
+        localEquivalenceGroups = groups;
+      }
+    } catch (err) {
+      usageError = formatError(err);
+    } finally {
+      usageRefreshing = false;
+    }
+  }
+
+  function openSoftLimitEditor(acc: AccountUsage): void {
+    const key = usageAccountKey(acc);
+    if (editingLimitKey === key) {
+      editingLimitKey = null;
+      return;
+    }
+    editingLimitKey = key;
+    softTokenDraft = acc.softTokenLimit ? String(acc.softTokenLimit) : '';
+    softCostDraft = acc.softCostLimitUsd ? String(acc.softCostLimitUsd) : '';
+    usageError = null;
+  }
+
+  async function handleSaveSoftLimit(acc: AccountUsage): Promise<void> {
+    const key = usageAccountKey(acc);
+    if (limitBusyKey === key) return;
+    const rawTok = softTokenDraft.trim();
+    const rawCost = softCostDraft.trim();
+    const maxTokens = rawTok === '' ? 0 : Math.max(0, Math.floor(Number(rawTok)));
+    const maxCostUsd = rawCost === '' ? 0 : Math.max(0, Number(rawCost));
+    if (!Number.isFinite(maxTokens) || !Number.isFinite(maxCostUsd)) {
+      usageError = 'Enter valid non-negative numbers for token and cost soft limits.';
+      return;
+    }
+    limitBusyKey = key;
+    usageError = null;
+    try {
+      localUsageSnapshot = await client.setSoftLimit({
+        harness: acc.harness,
+        accountId: acc.accountId,
+        modelFamily: acc.modelFamily,
+        maxTokens,
+        maxCostUsd,
+      });
+      editingLimitKey = null;
+    } catch (err) {
+      usageError = formatError(err);
+    } finally {
+      limitBusyKey = null;
+    }
+  }
+
+  async function handleClearCooldown(acc: AccountUsage): Promise<void> {
+    const key = usageAccountKey(acc);
+    if (limitBusyKey === key) return;
+    limitBusyKey = key;
+    usageError = null;
+    try {
+      localUsageSnapshot = await client.clearCooldown({
+        harness: acc.harness,
+        accountId: acc.accountId,
+        modelFamily: acc.modelFamily,
+      });
+    } catch (err) {
+      usageError = formatError(err);
+    } finally {
+      limitBusyKey = null;
+    }
+  }
 
   // Global MCP server add/edit form state
   let mcpFormOpen = $state(false);
@@ -844,13 +968,15 @@
       error = null;
     }
     try {
-      const [hList, mRepo, mcpList, vStatus, bStatus, vcStatus] = await Promise.all([
+      const [hList, mRepo, mcpList, vStatus, bStatus, vcStatus, uSnap, eqGroups] = await Promise.all([
         client.listHarnesses(),
         client.listModels(),
         client.listMCPServers().catch(() => [] as GlobalMCPServer[]),
         client.getVaultMCPStatus().catch(() => null),
         client.getBrowserMCPStatus().catch(() => null),
         client.getVoiceStatus().catch(() => null),
+        client.getUsageSnapshot().catch(() => null),
+        client.getEquivalenceGroups().catch(() => [] as EquivalenceGroup[]),
       ]);
       harnesses = hList;
       modelRepo = mRepo;
@@ -864,6 +990,12 @@
       }
       if (vcStatus) {
         syncVoiceDrafts(vcStatus);
+      }
+      if (uSnap) {
+        localUsageSnapshot = uSnap;
+      }
+      if (eqGroups.length > 0) {
+        localEquivalenceGroups = eqGroups;
       }
       hasLoaded = true;
     } catch (err) {
@@ -1199,6 +1331,9 @@
     const offWorkspaces = client.onWorkspacesChanged((list) => {
       localWorkspaces = list;
     });
+    const offUsage = client.onUsageChanged((snap) => {
+      localUsageSnapshot = snap;
+    });
     return () => {
       offH();
       offM();
@@ -1208,6 +1343,7 @@
       offVoice();
       offApex();
       offWorkspaces();
+      offUsage();
       if (vaultCopyTimer) {
         clearTimeout(vaultCopyTimer);
         vaultCopyTimer = null;
@@ -1362,6 +1498,10 @@
         addingModelFor = null;
         return;
       }
+      if (editingLimitKey) {
+        editingLimitKey = null;
+        return;
+      }
       if (activeTab === 'vault' && vaultPaneRef?.closeForm()) {
         return;
       }
@@ -1467,7 +1607,6 @@
       if (patch.showThoughts === true) delete merged.showThoughts;
     }
     if (!merged.autoExpandTools) delete merged.autoExpandTools;
-    if (!merged.ultracode) delete merged.ultracode;
 
     const nextMap: Record<string, ACPUIPrefs> = { ...prev };
     if (Object.keys(merged).length === 0) {
@@ -2481,24 +2620,6 @@
                                 <span>{cfg.autoExpandTools ? 'On' : 'Off'}</span>
                               </button>
                             </div>
-
-                            {#if agent.id === 'claude'}
-                              <div class="pref-row">
-                                <span class="pref-label">Ultracode (Default)</span>
-                                <button
-                                  type="button"
-                                  class="pill-toggle"
-                                  class:selected={Boolean(cfg.ultracode)}
-                                  onclick={() =>
-                                    updateAcpPref(agent.id, {
-                                      ultracode: !cfg.ultracode,
-                                    })}
-                                >
-                                  <span class="toggle-dot" aria-hidden="true"></span>
-                                  <span>{cfg.ultracode ? 'On' : 'Off'}</span>
-                                </button>
-                              </div>
-                            {/if}
                           </div>
                         </div>
                       {/each}
@@ -2974,6 +3095,197 @@
                       {/each}
                     </ul>
                   {/if}
+                </section>
+
+                <section class="section" aria-label="Usage Limits and Cross-Provider Routing">
+                  <div class="section-head-row">
+                    <div class="section-header">
+                      <h3 class="section-title">Usage Limits &amp; Cross-Provider Routing</h3>
+                      <p class="hint">
+                        Live provider headroom, soft budgets, cooldowns, and capability-tier equivalence groups for swarm failover.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      disabled={usageRefreshing}
+                      onclick={() => void handleRefreshUsage()}
+                    >
+                      {usageRefreshing ? 'Refreshing…' : '↻ Refresh Usage'}
+                    </button>
+                  </div>
+
+                  {#if usageError}
+                    <div class="banner err-banner" role="alert">{usageError}</div>
+                  {/if}
+
+                  <div class="settings-card">
+                    <div class="quota-subhead">
+                      <span class="sub-section-title">Cross-Provider Tier Equivalence</span>
+                      <span class="meta-chip">{effectiveEquivalenceGroups.length} tiers</span>
+                    </div>
+                    {#if effectiveEquivalenceGroups.length === 0}
+                      <div class="quota-empty">No equivalence groups loaded yet.</div>
+                    {:else}
+                      <div class="eq-table" role="table" aria-label="Cross-provider capability tier equivalence">
+                        {#each effectiveEquivalenceGroups as grp (grp.tier)}
+                          <div class="eq-row" role="row">
+                            <span class="eq-tier" role="cell" translate="no">{grp.tier}</span>
+                            <div class="eq-members" role="cell">
+                              {#each grp.members as mem, mIdx (`${mem.harness}:${mem.modelFamily}:${mem.effort ?? ''}`)}
+                                {#if mIdx > 0}
+                                  <span class="eq-arrow" aria-hidden="true">↔</span>
+                                {/if}
+                                <span class="eq-chip" translate="no">
+                                  <span class="eq-harness">{swarmHarnessBadge(mem.harness)}</span>
+                                  <span>{formatFamilyLabel(mem.modelFamily, mem.effort)}</span>
+                                </span>
+                              {/each}
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+
+                  <div class="settings-card">
+                    <div class="quota-subhead">
+                      <span class="sub-section-title">Provider Headroom &amp; Limits</span>
+                      <span class="meta-chip">
+                        {(effectiveUsageSnapshot?.accounts ?? []).length} tracked
+                      </span>
+                    </div>
+                    {#if !effectiveUsageSnapshot || effectiveUsageSnapshot.accounts.length === 0}
+                      <div class="quota-empty">
+                        No provider usage recorded yet. Usage and rate-limit headroom populate automatically as sessions run or after Refresh Usage.
+                      </div>
+                    {:else}
+                      <ul class="quota-list">
+                        {#each effectiveUsageSnapshot.accounts as acc (usageAccountKey(acc))}
+                          {@const accKey = usageAccountKey(acc)}
+                          {@const headroomPct = Math.round(Math.max(0, Math.min(1, acc.headroom)) * 100)}
+                          {@const isEditing = editingLimitKey === accKey}
+                          {@const isBusy = limitBusyKey === accKey}
+                          <li class="quota-row">
+                            <div class="quota-row-top">
+                              <div class="quota-id-group">
+                                <span class="h-badge" translate="no">{swarmHarnessBadge(acc.harness)}</span>
+                                <span class="quota-name">
+                                  {acc.label || acc.accountId}
+                                </span>
+                                <span class="model-row-id" translate="no">{acc.modelFamily}</span>
+                                <span
+                                  class="status-pill"
+                                  class:pill-ok={acc.status === 'healthy'}
+                                  class:pill-warn={acc.status === 'constrained'}
+                                  class:pill-err={acc.status === 'throttled' || acc.status === 'cooldown'}
+                                >
+                                  {acc.status}
+                                </span>
+                              </div>
+                              <div class="btn-group">
+                                {#if acc.status === 'cooldown'}
+                                  <button
+                                    type="button"
+                                    class="btn-secondary btn-sm"
+                                    disabled={isBusy}
+                                    onclick={() => void handleClearCooldown(acc)}
+                                  >
+                                    {isBusy ? 'Clearing…' : 'Clear Cooldown'}
+                                  </button>
+                                {/if}
+                                <button
+                                  type="button"
+                                  class="btn-secondary btn-sm"
+                                  disabled={isBusy}
+                                  onclick={() => openSoftLimitEditor(acc)}
+                                >
+                                  {isEditing
+                                    ? 'Cancel'
+                                    : acc.softTokenLimit || acc.softCostLimitUsd
+                                      ? 'Edit Limit'
+                                      : 'Set Limit'}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div class="quota-bar-row">
+                              <div class="quota-bar-track" aria-label={`Headroom ${headroomPct}%`}>
+                                <div
+                                  class="quota-bar-fill"
+                                  class:tone-ok={acc.status === 'healthy'}
+                                  class:tone-warn={acc.status === 'constrained'}
+                                  class:tone-err={acc.status === 'throttled' || acc.status === 'cooldown'}
+                                  style="width: {headroomPct}%"
+                                ></div>
+                              </div>
+                              <span class="quota-pct mono-num">{headroomPct}% headroom</span>
+                            </div>
+
+                            <div class="quota-metrics">
+                              <span class="mono-num">{formatCompactTokens(acc.totalTokens)} tok</span>
+                              <span class="quota-sep" aria-hidden="true">·</span>
+                              <span class="mono-num">{formatUsageCost(acc.costUsd)}</span>
+                              <span class="quota-sep" aria-hidden="true">·</span>
+                              <span class="mono-num">{acc.turnCount} turns</span>
+                              {#if acc.windows && acc.windows.length > 0}
+                                {#each acc.windows as win (win.name)}
+                                  <span class="quota-sep" aria-hidden="true">·</span>
+                                  <span class="quota-win-chip mono-num" title={win.resetsAt ? `Resets at ${win.resetsAt}` : win.source}>
+                                    {win.name}: {Math.round(win.utilization * 100)}%
+                                  </span>
+                                {/each}
+                              {/if}
+                              {#if acc.softTokenLimit}
+                                <span class="quota-sep" aria-hidden="true">·</span>
+                                <span class="quota-limit-tag mono-num">cap {formatCompactTokens(acc.softTokenLimit)} tok</span>
+                              {/if}
+                              {#if acc.softCostLimitUsd}
+                                <span class="quota-sep" aria-hidden="true">·</span>
+                                <span class="quota-limit-tag mono-num">cap {formatUsageCost(acc.softCostLimitUsd)}</span>
+                              {/if}
+                              {#if acc.cooldownReason}
+                                <span class="quota-sep" aria-hidden="true">·</span>
+                                <span class="quota-cooldown-note">{acc.cooldownReason}</span>
+                              {/if}
+                            </div>
+
+                            {#if isEditing}
+                              <form
+                                class="inline-form quota-limit-form"
+                                onsubmit={(e) => {
+                                  e.preventDefault();
+                                  void handleSaveSoftLimit(acc);
+                                }}
+                              >
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="1000"
+                                  class="text-field"
+                                  aria-label="Soft token limit"
+                                  bind:value={softTokenDraft}
+                                  placeholder="Max tokens (0 = off)"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.5"
+                                  class="text-field"
+                                  aria-label="Soft USD cost limit"
+                                  bind:value={softCostDraft}
+                                  placeholder="Max USD (0 = off)"
+                                />
+                                <button type="submit" class="btn-primary btn-sm" disabled={isBusy}>
+                                  {isBusy ? 'Saving…' : 'Save Limit'}
+                                </button>
+                              </form>
+                            {/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
                 </section>
               </div>
             {:else if activeTab === 'voice'}
@@ -3964,6 +4276,8 @@
 
                   <div class="settings-card shortcut-card">
                     <div class="shortcut-row"><code class="slash-key">/</code><span>Open ACP command &amp; custom skills menu</span></div>
+                    <div class="shortcut-row"><code class="slash-key">/swarm [task | --apex | board]</code><span>Start persistent cross-ACP or AGY swarm, or open Swarm Board</span></div>
+                    <div class="shortcut-row"><code class="slash-key">/improve [filter]</code><span>Run sign-off reflection Improvement Cycle</span></div>
                     <div class="shortcut-row"><code class="slash-key">/rename &lt;title&gt;</code><span>Rename thread &amp; window title</span></div>
                     <div class="shortcut-row"><code class="slash-key">/archive</code><span>Archive and settle chat session</span></div>
                     <div class="shortcut-row"><code class="slash-key">/detach · /redock</code><span>Pop out or re-dock thread window</span></div>
@@ -5520,6 +5834,195 @@
   .chip-remove:hover {
     color: var(--err);
     background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  /* Usage Limits & Cross-Provider Routing */
+  .quota-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+  }
+
+  .quota-empty {
+    padding: 14px;
+    font-size: 12px;
+    color: var(--fg-muted);
+    line-height: 1.5;
+  }
+
+  .eq-table {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .eq-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .eq-row:last-child {
+    border-bottom: none;
+  }
+
+  .eq-tier {
+    min-width: 72px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    text-transform: lowercase;
+    flex-shrink: 0;
+  }
+
+  .eq-members {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .eq-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--fg);
+    padding: 2px 7px;
+    border-radius: var(--radius-xs, 4px);
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .eq-harness {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+
+  .eq-arrow {
+    color: var(--fg-dim);
+    font-size: 11px;
+  }
+
+  .quota-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .quota-row {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .quota-row:last-child {
+    border-bottom: none;
+  }
+
+  .quota-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .quota-id-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .quota-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .quota-bar-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .quota-bar-track {
+    flex: 1 1 auto;
+    height: 6px;
+    border-radius: var(--radius-pill, 999px);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    overflow: hidden;
+  }
+
+  .quota-bar-fill {
+    height: 100%;
+    border-radius: var(--radius-pill, 999px);
+    background: var(--ok);
+    transition: width var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .quota-bar-fill.tone-warn {
+    background: var(--warn);
+  }
+
+  .quota-bar-fill.tone-err {
+    background: var(--err);
+  }
+
+  .quota-pct {
+    font-size: 11px;
+    color: var(--fg-muted);
+    min-width: 82px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  .quota-metrics {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+
+  .quota-sep {
+    color: var(--fg-dim);
+    opacity: 0.6;
+  }
+
+  .quota-win-chip {
+    padding: 0 5px;
+    border-radius: var(--radius-xs, 4px);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    color: var(--fg);
+  }
+
+  .quota-limit-tag {
+    color: var(--accent);
+  }
+
+  .quota-cooldown-note {
+    color: var(--err);
+  }
+
+  .quota-limit-form {
+    padding-top: 4px;
   }
 
   /* Voice Mode */

@@ -21,6 +21,14 @@ const (
 	EventOpenFile = "ui:open-file"
 	// EventEnvironmentChanged broadcasts updated envexec.Status after environment lifecycle transitions.
 	EventEnvironmentChanged = envexec.EventEnvironmentChanged
+	// EventSwarmChanged broadcasts updated swarm.SwarmSnapshot payloads from apex-swarmd.
+	EventSwarmChanged = "swarm:changed"
+	// EventSwarmWatchdog broadcasts updated swarm.HardwareSnapshot telemetry from apex-swarmd.
+	EventSwarmWatchdog = "swarm:watchdog"
+	// EventSwarmHITL broadcasts new swarm.HITLMessage notifications from apex-swarmd.
+	EventSwarmHITL = "swarm:hitl"
+	// EventUsageChanged broadcasts updated quota.UsageSnapshot payloads from UsageService.
+	EventUsageChanged = "usage:changed"
 )
 
 // OpenFileEvent instructs the frontend to open a local file or directory inside a File Browser tab.
@@ -189,7 +197,6 @@ type SessionEvent struct {
 	Harness           string             `json:"harness,omitempty"`
 	Model             string             `json:"model,omitempty"`
 	Effort            string             `json:"effort,omitempty"`
-	Ultracode         bool               `json:"ultracode,omitempty"`
 	Branch            string             `json:"branch,omitempty"`
 	Cwd               string             `json:"cwd,omitempty"`
 	EnvTarget         string             `json:"envTarget,omitempty"`
@@ -280,7 +287,6 @@ type SessionSnapshot struct {
 	AccountID          string              `json:"accountId,omitempty"`
 	Model              string              `json:"model"`
 	Effort             string              `json:"effort,omitempty"`
-	Ultracode          bool                `json:"ultracode,omitempty"`
 	Branch             string              `json:"branch"`
 	Cwd                string              `json:"cwd"`
 	EnvTarget          string              `json:"envTarget,omitempty"`
@@ -331,7 +337,6 @@ type CreateThreadRequest struct {
 	AccountID   string `json:"accountId,omitempty"`
 	Model       string `json:"model,omitempty"`
 	Effort      string `json:"effort,omitempty"`
-	Ultracode   bool   `json:"ultracode,omitempty"`
 	Title       string `json:"title,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
 }
@@ -358,7 +363,6 @@ type ThreadInfo struct {
 	SessionID      string      `json:"sessionId"`
 	Model          string      `json:"model"`
 	Effort         string      `json:"effort,omitempty"`
-	Ultracode      bool        `json:"ultracode,omitempty"`
 	Error          string      `json:"error"`
 	Recovering     bool        `json:"recovering,omitempty"`
 	CrashCount     int         `json:"crashCount,omitempty"`

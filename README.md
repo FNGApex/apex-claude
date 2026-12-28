@@ -25,18 +25,22 @@ skill-based workers in isolated worktrees, an independent Builder-Verifier revie
 hardening tools built into `apex`.
 
 The contracts are [docs/design/orchestration.md](docs/design/orchestration.md) (Orchestration workflow & two-integration
-primitives) and [docs/design/agents.md](docs/design/agents.md) (shared state, ledger, handoff, and git discipline).
+primitives), [docs/design/swarm-orchestration.md](docs/design/swarm-orchestration.md) (opt-in persistent cross-ACP Swarm
+Mode, Hardware Watchdog, quota-aware tier routing, and sign-off reflections), and
+[docs/design/agents.md](docs/design/agents.md) (shared state, ledger, handoff, and git discipline).
 
 ## ApexCode Desktop App
 
 ApexCode (`app/`) is a native desktop shell (custom Go + CEF C-API host + Svelte 5 TUI frontend; zero Electron, zero
 Wails) for running multiple coding agents side by side over the Agent Client Protocol (ACP):
 
-- **Supported ACP backends & Model Repository:** Antigravity (`agy`), Claude Code (`@anthropic-ai/claude-agent-sdk`
-  with embedded Claude ACP bridge, Ultracode toggle, and Agent Teams support), and Codex (`@agentclientprotocol/codex-acp`),
+- **Supported ACP backends, Model Repository & Usage Limits:** Antigravity (`agy`), Claude Code
+  (`@anthropic-ai/claude-agent-sdk` with embedded Claude ACP bridge), and Codex (`@agentclientprotocol/codex-acp`),
   managed under **Settings → Models** with user-approved installs, isolated multi-account profiles, per-account live ACP
-  model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), and per-ACP TUI
-  defaults (**Settings → TUI → Per-ACP Settings**).
+  model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), live **Usage Limits &
+  Cross-Provider Tier Routing** (`usage_limits.json`, `UsageService`, Claude OAuth 5h/7d probes, 429 cooldowns, soft
+  token/cost budgets, and automatic failover across equivalent families: Sonnet ↔ Helium ↔ Codex, Opus ↔ Neon,
+  Fable/Mythos ↔ Carbon, Haiku ↔ Helium Low), and per-ACP TUI defaults (**Settings → TUI → Per-ACP Settings**).
 - **Screen, pane & media UX:** Ghostty-style topbar **Screen** strip (`Cmd+1`–`9`), per-screen **Pane** splitting (`Cmd+D` /
   `Cmd+Shift+D`) where each Pane hosts a streamlined, separator-based In-TUI thread (minimal inner chrome, flat
   cardless turns/tool rows, zero distracting focus rings) and its child **subtabs** (Files, Browser, Swarm, Subagent,
@@ -53,11 +57,15 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   respawn loops if the app bundle is moved or deleted while running),
   built-in **File Browser** subtab (selectable from New Tab or `/files`, or opened by clicking chat links or via the
   built-in `open_file` MCP tool, with a responsive minified hover-unwrap file rail on narrow panes, line-range
-  highlighting, and text/code, image, audio, video, and PDF previews), native Google Antigravity **`/swarm`**
-  in-TUI tab (`SwarmPane` auto-opens alongside the thread tab whenever the `agy` ACP session detects a swarm, with
-  **Overview**, **Board**, **Members** + worker transcript viewer, and **Graph** + replay backed by Antigravity's
-  `.system_generated/swarm/` files and instant ACP tool-call nudge + `swarm:changed` watcher), `agy`-scoped
-  `/swarm [task|board]` commands + live Swarm status row in `ChatCanvas`, encrypted **Credential Vault** under
+  highlighting, and text/code, image, audio, video, and PDF previews), unified **Persistent Cross-ACP Swarm Mode**
+  (`apex-swarmd` standalone detached daemon + `SwarmService`, 5-tier worktree topology: HITL Thread → HA Swarm
+  Orchestrator → MA Feature Orchestrator combs + sequential per-repo DevOps Merge Resolver + deterministic/on-demand
+  Hardware Watchdog + subagent-free Swarm Workers; elastic lifecycle that survives TUI disconnects and buffers HITL
+  updates; opt-in per orchestrator via `metadata.swarm: true` or `.apex/config.json` `orchestration.mode: "swarm"`)
+  alongside native Google Antigravity **`/swarm`** support inside one unified `SwarmPane` (**Overview** with Watchdog
+  telemetry / Feature Combs / Merge Queue / HITL Inbox / Reflections, **Board**, **Members** + transcript viewer, and
+  **Graph** + replay), `/swarm [task | --apex <task> | board]` and `/improve [filter]` (sign-off self-reflection
+  Improvement Cycles) in `ChatCanvas`, encrypted **Credential Vault** under
   **Settings → Vault** (`VaultPane`, `/vault`) with 4
   credential types (`secret` env-var injection with echo scrubbing, domain-checked `password` logins, RFC 6238
   `auth_code` TOTP codes that never expose seeds, and host-only `ssh_key` PEM credentials strictly excluded from MCP)
@@ -77,7 +85,7 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   mode + CAPTCHA/SSO handoff + 1-click blind Vault login/2FA autofill + collapsible DOM Refs/Network/Console & on-demand
   redacted Snapshot drawer, backed by a pure-Go control plane with **`ChromiumCEFDriver`** plus optional external
   **Chromium CDP** and **Gecko BiDi** fallbacks, 5-layer zero-leak Vault defense, and togglable internal/external 12-tool
-  `apexcode-browser` MCP under **Settings → MCP**), live Claude `/ultracode [on|off]` mid-session, `@file`
+  `apexcode-browser` MCP under **Settings → MCP**), `@file`
   prompt autocomplete with ACP embedded resource blocks, full-width left-aligned inline TUI chat composer with red-highlighted `!` shell mode (running in the project's current working directory), mid-turn steer read receipts, 100-command prompt history (`↑`/`↓` + `↑` to edit queued commands), and in-place `/mode`/`/model`/`/effort` picker
   plus agent-advertised slash commands, full GFM Markdown chat rendering (tables, task lists, ordered/nested lists, H1–H6, callout alerts, strikethrough, horizontal rules, rich inline media & file chips), diff-rendering permission prompts, session cost/context telemetry, right-click
   context menus, external & detached windows (`Cmd+Shift+T` / `Cmd+Shift+O`), launcher prompt box with per-account
@@ -214,13 +222,16 @@ fail-closed state locking, and optional dual-drive scratch environment injection
 | `repo maintain [--dry-run\|--apply] [--json]` | quiet-window `multi-pack-index write --verify`, `commit-graph write --reachable`, and conditional repack; refuses if active workers or active leases exist |
 | `bench [--warmup 1] [--runs 3] [--json] -- <cmd...>` | discards cold warmup run(s), measures child `user+kernel` CPU vs wall time, and flags Defender/I/O contention (`wait_ratio > 2.0x`) |
 
-### Skills, Config & Environment
+### Skills, Config, Environment, Swarms, Quota & Reflections
 
 | Verb | Does |
 |---|---|
-| `skill list \| search \| show \| check` | progressive discovery (`domain/name` supported) and frontmatter validation |
+| `skill list \| search \| show \| check` | progressive discovery (`domain/name` supported) and frontmatter validation (`metadata.swarm` on `kind: orchestrator`) |
 | `config show \| init \| check \| offload` | static per-repo config (`.apex/config.json`) validation and state offloading |
 | `env status \| check \| map` | project environment (`local`, `wsl`, `tart`, `vm`, `remote`) inspection and path mapping |
+| `swarm status \| list \| board \| features \| merges \| watchdog \| hitl \| start \| request \| conclude` | inspect and control persistent `apex-swarmd` swarms, Hardware Watchdog telemetry, feature combs, sequential merge queues, and buffered HITL updates |
+| `quota status \| select \| set-limit \| clear-cooldown` | inspect cross-provider usage limits, test tier-equivalence routing (`Sonnet ↔ Helium ↔ Codex`, `Opus ↔ Neon`, `Fable/Mythos ↔ Carbon`), and manage soft limits/cooldowns |
+| `reflect write \| list \| show \| stats \| digest \| consume` | manage tucked-away sign-off self-reflections under `<state>/reflections/` and generate Improvement Cycle digests |
 
 ### Exit Codes
 

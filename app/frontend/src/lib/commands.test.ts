@@ -34,11 +34,19 @@ describe('parseSlashCommand', () => {
     expect(parseSlashCommand(' /ARCHIVE ')).toEqual({ kind: 'archive' });
     expect(parseSlashCommand('/cancel')).toEqual({ kind: 'cancel' });
     expect(parseSlashCommand('/clear')).toEqual({ kind: 'clear' });
-    expect(parseSlashCommand('/ultracode')).toEqual({ kind: 'ultracode', value: '' });
-    expect(parseSlashCommand('/ultracode on')).toEqual({ kind: 'ultracode', value: 'on' });
-    expect(parseSlashCommand('/ultracode off')).toEqual({ kind: 'ultracode', value: 'off' });
+    expect(parseSlashCommand('/ultracode')).toEqual({
+      kind: 'unknown',
+      name: '/ultracode',
+      raw: '/ultracode',
+    });
     expect(parseSlashCommand('/swarm')).toEqual({ kind: 'swarm', goal: '' });
     expect(parseSlashCommand('/swarm fix auth')).toEqual({ kind: 'swarm', goal: 'fix auth' });
+    expect(parseSlashCommand('/improve')).toEqual({ kind: 'improve' });
+    expect(parseSlashCommand('  /IMPROVE  ')).toEqual({ kind: 'improve' });
+    expect(parseSlashCommand('/improve swarm=sw-1')).toEqual({
+      kind: 'improve',
+      filter: 'swarm=sw-1',
+    });
     expect(parseSlashCommand('/vault')).toEqual({ kind: 'vault' });
     expect(parseSlashCommand('  /VAULT  ')).toEqual({ kind: 'vault' });
     expect(parseSlashCommand('/env')).toEqual({ kind: 'env' });
@@ -52,6 +60,7 @@ describe('parseSlashCommand', () => {
       url: 'https://example.com/login',
     });
     expect(parseSlashCommand('/help')).toEqual({ kind: 'help' });
+    expect(HELP_TEXT).toContain('/improve');
     expect(HELP_TEXT).toContain('/vault');
     expect(HELP_TEXT).toContain('/env');
     expect(HELP_TEXT).toContain('/onboard');
@@ -59,6 +68,7 @@ describe('parseSlashCommand', () => {
     expect(HELP_TEXT).toContain('Ctrl+~');
     expect(HELP_TEXT).toContain('Ctrl+Space');
     expect(HELP_TEXT).not.toContain('Hold Spacebar');
+    expect(HELP_TEXT).not.toContain('/ultracode');
     expect(HELP_TEXT).toContain('new screen');
   });
 

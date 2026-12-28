@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { getContext, tick, untrack } from 'svelte';
   import ApexLogo from './ApexLogo.svelte';
   import { isApexAgentSkill } from './apex';
   import { formatError, harnessBadge, type BackendClient } from './backend';
@@ -53,15 +53,25 @@
     type SessionState,
   } from './stream';
   import type { ThreadRecord } from './threads';
-  import { buildAgySwarmCommand, isSwarmBoardCommand, latestPostSnippet } from './swarm';
+  import {
+    buildAgySwarmCommand,
+    isCrossAcpSwarmIntent,
+    isSwarmBoardCommand,
+    latestPostSnippet,
+    nonHealthyQuotaAccounts,
+    worstQuotaStatus,
+  } from './swarm';
   import type {
     AgentInfo,
     AgySwarmSnapshot,
+    ApexSwarmSnapshot,
     EnvironmentStatus,
     FileMatch,
     PermissionResponse,
     PromptDeliveryMode,
     SkillSummary,
+    SwarmQuotaHostContext,
+    UsageSnapshot,
     VaultEntryRequest,
     VoiceStatus,
   } from './types';
@@ -81,6 +91,8 @@
     threadId: string;
     thread: ThreadRecord;
     agySwarm?: AgySwarmSnapshot | null;
+    apexSwarm?: ApexSwarmSnapshot | null;
+    usageSnapshot?: UsageSnapshot | null;
     envStatus?: EnvironmentStatus | null;
     workspaceEnvTarget?: string;
     workspaceEnvSummary?: string;
@@ -115,6 +127,8 @@
     threadId,
     thread,
     agySwarm = null,
+    apexSwarm = null,
+    usageSnapshot,
     envStatus = null,
     workspaceEnvTarget = '',
     workspaceEnvSummary = '',
@@ -146,6 +160,7 @@
 
   const voiceShortcutLabel = 'Ctrl+Space';
   const voiceAltShortcutLabel = 'Ctrl+Shift+Space';
+  const swarmQuotaCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
 
   const initialDraft = getThreadDraft(untrack(() => threadId));
   let promptText = $state(initialDraft.text);
@@ -345,8 +360,8 @@
     { cmd: '/mode', usage: '/mode <id>', description: 'Switch ACP permission/operation mode', source: 'builtin' },
     { cmd: '/model', usage: '/model <id>', description: 'Switch active ACP model', source: 'builtin' },
     { cmd: '/effort', usage: '/effort <level>', description: 'Switch reasoning/thinking effort level', source: 'builtin' },
-    { cmd: '/ultracode', usage: '/ultracode [on|off]', description: 'Toggle Claude Ultracode mode', source: 'builtin' },
-    { cmd: '/swarm', usage: '/swarm [task | board]', description: 'Antigravity /swarm (start swarm or open board)', source: 'builtin' },
+    { cmd: '/swarm', usage: '/swarm [task | --apex task | board]', description: 'Start persistent cross-ACP or AGY swarm, or open board', source: 'builtin' },
+    { cmd: '/improve', usage: '/improve [filter]', description: 'Run sign-off reflection Improvement Cycle', source: 'builtin' },
     { cmd: '/rename', usage: '/rename <title>', description: 'Rename thread & window title', source: 'builtin' },
     { cmd: '/resume', description: 'Resume ACP session preserving scrollback', source: 'builtin', submitImmediately: true },
     { cmd: '/restart', description: 'Start a fresh ACP session', source: 'builtin', submitImmediately: true },
@@ -928,27 +943,46 @@
   let effectiveSandboxMode = $derived(thread.info.sandboxMode || '');
   let effectiveSandboxBackend = $derived(thread.info.sandboxBackend || '');
   let sandboxBadgeLabel = $derived(formatSandboxBadge(effectiveSandboxMode));
-  let swarmActiveCount = $derived(
-    threadHarness === 'agy' && agySwarm?.exists ? agySwarm.workingCount : 0,
+  let effectiveApexSwarm = $derived.by((): ApexSwarmSnapshot | null => {
+    if (apexSwarm?.swarmId) return apexSwarm;
+    const all = Object.values(swarmQuotaCtx?.apexSwarms ?? {});
+    const matching = all.filter((s) => s.rootThreadId === threadId);
+    if (matching.length === 0) return null;
+    matching.sort((a, b) => {
+      if (a.live !== b.live) return a.live ? -1 : 1;
+      const aT = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const bT = b.createdAt ? Date.parse(b.createdAt) : 0;
+      return bT - aT;
+    });
+    return matching[0];
+  });
+  let effectiveUsageSnapshot = $derived<UsageSnapshot | null>(
+    usageSnapshot !== undefined ? usageSnapshot : (swarmQuotaCtx?.usageSnapshot ?? null),
   );
+  let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(effectiveUsageSnapshot));
+  let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
+
+  let activeDisplaySwarm = $derived<ApexSwarmSnapshot | AgySwarmSnapshot | null>(
+    effectiveApexSwarm ?? (threadHarness === 'agy' && agySwarm?.exists ? agySwarm : null),
+  );
+  let swarmActiveCount = $derived(activeDisplaySwarm ? activeDisplaySwarm.workingCount : 0);
   let swarmLatest = $derived(
-    threadHarness === 'agy' && agySwarm?.exists ? latestPostSnippet(agySwarm) : null,
+    activeDisplaySwarm ? latestPostSnippet(activeDisplaySwarm) : null,
   );
   let dismissedSwarmPostCount = $state<number | null>(null);
   let dismissedSwarmThreadId = $state('');
   let showSwarmStatusRow = $derived(
-    threadHarness === 'agy' &&
-      Boolean(agySwarm?.exists) &&
+    Boolean(activeDisplaySwarm) &&
       (dismissedSwarmThreadId !== threadId ||
         dismissedSwarmPostCount === null ||
-        (agySwarm?.postCount ?? 0) > dismissedSwarmPostCount),
+        (activeDisplaySwarm?.postCount ?? 0) > dismissedSwarmPostCount),
   );
   $effect(() => {
     if (
       dismissedSwarmThreadId === threadId &&
       dismissedSwarmPostCount !== null &&
-      agySwarm?.exists &&
-      agySwarm.postCount > dismissedSwarmPostCount
+      activeDisplaySwarm &&
+      activeDisplaySwarm.postCount > dismissedSwarmPostCount
     ) {
       dismissedSwarmPostCount = null;
     }
@@ -993,36 +1027,16 @@
     }
   });
 
-  // Live ACP config controls (used by /mode, /model, /effort, /ultracode commands & picker)
+  // Live ACP config controls (used by /mode, /model, /effort commands & picker)
   let configBusy = $state(false);
   let selectConfigOptions = $derived(
     (session.configOptions ?? []).filter(
       (o) =>
         (o.options?.length ?? 0) > 0 &&
-        o.id.toLowerCase() !== 'ultracode' &&
-        o.category?.toLowerCase() !== 'ultracode' &&
         o.id.toLowerCase() !== 'mode' &&
         o.category?.toLowerCase() !== 'mode',
     ),
   );
-
-  async function handleToggleUltracode(nextValue?: boolean): Promise<void> {
-    if (configBusy) return;
-    if (threadHarness !== 'claude') {
-      localNotice = 'Ultracode is only supported on Claude Code sessions.';
-      return;
-    }
-    const next = nextValue ?? !Boolean(session.ultracode);
-    configBusy = true;
-    localError = null;
-    try {
-      await client.setUltracode(threadId, next);
-    } catch (err) {
-      localError = formatError(err);
-    } finally {
-      configBusy = false;
-    }
-  }
 
   async function handleSelectConfigOption(configId: string, value: string): Promise<void> {
     if (!value || configBusy) return;
@@ -1690,52 +1704,129 @@
           await handleSelectConfigOption(effortOpt.id, cmd.effort);
           return;
         }
-        case 'ultracode': {
-          if (threadHarness !== 'claude') {
-            localNotice = 'Ultracode is only supported on Claude Code sessions.';
-            return;
-          }
-          const val = cmd.value.trim().toLowerCase();
-          const next =
-            val === 'off' || val === 'false'
-              ? false
-              : val === 'on' || val === 'true'
-                ? true
-                : !Boolean(session.ultracode);
-          await handleToggleUltracode(next);
-          return;
-        }
         case 'swarm': {
-          if (threadHarness !== 'agy') {
-            localNotice = 'Antigravity /swarm is only supported on Antigravity (agy) sessions.';
-            return;
-          }
           if (isSwarmBoardCommand(cmd.goal)) {
-            if (!agySwarm?.exists) {
-              localNotice = 'No active Antigravity swarm detected on this thread yet.';
+            if (effectiveApexSwarm) {
+              onOpenSwarm?.(threadId);
               return;
             }
-            onOpenSwarm?.(threadId);
+            if (threadHarness === 'agy' && agySwarm?.exists) {
+              onOpenSwarm?.(threadId);
+              return;
+            }
+            const anyApex = Object.values(swarmQuotaCtx?.apexSwarms ?? {});
+            if (anyApex.length > 0) {
+              onOpenSwarm?.('');
+              return;
+            }
+            localNotice = 'No active swarm detected yet. Run /swarm <task> to start one.';
             return;
           }
-          if (session.runState !== 'idle' && session.runState !== 'stopped' && session.runState !== 'error') {
-            localError = `Thread is ${session.runState}. Press Esc or Ctrl+C to cancel.`;
+
+          const intent = isCrossAcpSwarmIntent(
+            cmd.goal,
+            threadHarness,
+            Boolean(effectiveApexSwarm?.live),
+          );
+
+          if (!intent.useApex) {
+            if (session.runState !== 'idle' && session.runState !== 'stopped' && session.runState !== 'error') {
+              localError = `Thread is ${session.runState}. Press Esc or Ctrl+C to cancel.`;
+              return;
+            }
+            const swarmPrompt = buildAgySwarmCommand(intent.cleanGoal);
+            const filesToSend = [...attachedFiles];
+            attachedFiles = [];
+            fileMenuItems = [];
+            fileMenuDismissed = false;
+            localError = null;
+            pinnedToBottom = true;
+            try {
+              await client.submitPrompt(threadId, swarmPrompt, filesToSend, 'soft');
+              localNotice = 'Antigravity /swarm started';
+            } catch (err) {
+              promptText = raw;
+              attachedFiles = filesToSend;
+              void tick().then(resizePrompt);
+              localError = formatError(err);
+            }
             return;
           }
-          const swarmPrompt = buildAgySwarmCommand(cmd.goal);
-          const filesToSend = [...attachedFiles];
-          attachedFiles = [];
-          fileMenuItems = [];
-          fileMenuDismissed = false;
+
+          if (!intent.cleanGoal) {
+            if (effectiveApexSwarm) {
+              onOpenSwarm?.(threadId);
+            } else {
+              localError = 'Usage: /swarm [--apex] <task>';
+            }
+            return;
+          }
+
           localError = null;
-          pinnedToBottom = true;
           try {
-            await client.submitPrompt(threadId, swarmPrompt, filesToSend, 'soft');
-            localNotice = 'Antigravity /swarm started';
+            const daemonSt = await client.ensureSwarmDaemon();
+            swarmQuotaCtx?.onDaemonStatus(daemonSt);
+            let targetSwarm = effectiveApexSwarm?.live ? effectiveApexSwarm : null;
+            if (!targetSwarm) {
+              targetSwarm = await client.createApexSwarm({
+                title: intent.cleanGoal.slice(0, 64),
+                rootThreadId: threadId,
+                repoPaths: effectiveCwd ? [effectiveCwd] : [],
+                preferredHarness: threadHarness,
+              });
+              swarmQuotaCtx?.onApexSwarmSnapshot(targetSwarm);
+            }
+            const task = await client.submitSwarmRequest({
+              swarmId: targetSwarm.swarmId,
+              prompt: intent.cleanGoal,
+              title: intent.cleanGoal.slice(0, 64),
+              repoPath: effectiveCwd || targetSwarm.repoPaths[0] || '',
+              preferredHarness: threadHarness,
+            });
+            void client
+              .getApexSwarm(targetSwarm.swarmId)
+              .then((updated) => swarmQuotaCtx?.onApexSwarmSnapshot(updated))
+              .catch(() => {});
+            onOpenSwarm?.(targetSwarm.rootThreadId || targetSwarm.swarmId);
+            localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId}) — queued feature ${task.id}`;
           } catch (err) {
             promptText = raw;
-            attachedFiles = filesToSend;
             void tick().then(resizePrompt);
+            localError = formatError(err);
+          }
+          return;
+        }
+        case 'improve': {
+          const filter = (cmd.filter ?? '').trim();
+          const swarmMatch = /^swarm=(\S+)$/i.exec(filter);
+          const swarmFilterId = swarmMatch ? swarmMatch[1] : '';
+          localError = null;
+          try {
+            const [stats, digest] = await Promise.all([
+              client.getReflectionStats(effectiveCwd).catch(() => null),
+              client.getReflectionDigest(effectiveCwd, 'pending', swarmFilterId),
+            ]);
+            if (
+              (stats && stats.pending === 0 && !swarmFilterId) ||
+              !digest.trim() ||
+              digest.includes('_No matching reflections._')
+            ) {
+              localNotice = 'No pending sign-off reflections found for an improvement cycle.';
+              return;
+            }
+            const improvePrompt = [
+              '/improve-cycle',
+              filter ? `Filter: ${filter}` : '',
+              '',
+              'Run an Improvement Cycle over the accumulated sign-off reflections below. Analyze cross-feature patterns, audit repo tooling/skills/configs for inconsistencies, implement improvements, and mark processed reflections consumed.',
+              '',
+              digest.trim(),
+            ]
+              .filter((line, idx) => idx > 1 || line.length > 0)
+              .join('\n');
+            await client.submitPrompt(threadId, improvePrompt, [], 'soft');
+            localNotice = 'Improvement cycle submitted with pending reflections digest.';
+          } catch (err) {
             localError = formatError(err);
           }
           return;
@@ -2347,20 +2438,40 @@
         {/if}
       </div>
       <div class="head-actions">
+        {#if constrainedQuotaAccounts.length > 0 && worstQuota}
+          <button
+            type="button"
+            class="quota-pill"
+            class:warn={worstQuota === 'constrained'}
+            class:err={worstQuota === 'throttled' || worstQuota === 'cooldown'}
+            title={constrainedQuotaAccounts
+              .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
+              .join('\n')}
+            onclick={() => {
+              if (swarmQuotaCtx) {
+                swarmQuotaCtx.onOpenSettingsModels();
+              } else {
+                onOpenSettings?.();
+              }
+            }}
+          >
+            Quota: {worstQuota}
+          </button>
+        {/if}
         <span class="state-pill state-text-{displayStateClass}">{displayStateLabel}</span>
-        {#if onOpenSwarm && threadHarness === 'agy' && Boolean(agySwarm?.exists)}
+        {#if onOpenSwarm && Boolean(activeDisplaySwarm)}
           <button
             type="button"
             class="swarm-head-btn"
-            class:has-active={swarmActiveCount > 0 || Boolean(agySwarm?.exists)}
-            title="Open Antigravity Swarm Board"
+            class:has-active={swarmActiveCount > 0 || Boolean(activeDisplaySwarm)}
+            title={effectiveApexSwarm ? 'Open Persistent Swarm Board' : 'Open Antigravity Swarm Board'}
             onclick={() => onOpenSwarm(threadId)}
           >
             <span>Swarm</span>
             {#if swarmActiveCount > 0}
               <span class="swarm-badge">{swarmActiveCount}</span>
-            {:else if agySwarm?.exists && agySwarm.postCount > 0}
-              <span class="swarm-badge muted">#{agySwarm.postCount}</span>
+            {:else if activeDisplaySwarm && activeDisplaySwarm.postCount > 0}
+              <span class="swarm-badge muted">#{activeDisplaySwarm.postCount}</span>
             {/if}
           </button>
         {/if}
@@ -2863,21 +2974,25 @@
         </div>
       {/if}
 
-      {#if showSwarmStatusRow && agySwarm}
-        <div class="swarm-status-row" role="status" aria-label="Antigravity swarm status">
+      {#if showSwarmStatusRow && activeDisplaySwarm}
+        <div
+          class="swarm-status-row"
+          role="status"
+          aria-label={effectiveApexSwarm ? 'Persistent cross-ACP swarm status' : 'Antigravity swarm status'}
+        >
           <div class="swarm-status-main">
-            {#if agySwarm.live}
+            {#if activeDisplaySwarm.live}
               <span class="swarm-live-dot" title="Swarm live" aria-hidden="true"></span>
             {/if}
-            <span class="swarm-status-tag">Swarm</span>
-            <span class="swarm-status-title truncate" title={agySwarm.title || agySwarm.swarmId}>
-              {agySwarm.title || 'Antigravity Swarm'}
+            <span class="swarm-status-tag">{effectiveApexSwarm ? 'Apex Swarm' : 'Swarm'}</span>
+            <span class="swarm-status-title truncate" title={activeDisplaySwarm.title || activeDisplaySwarm.swarmId}>
+              {activeDisplaySwarm.title || (effectiveApexSwarm ? 'Persistent Swarm' : 'Antigravity Swarm')}
             </span>
             <span class="swarm-status-meta">
-              {agySwarm.workingCount > 0 ? `${agySwarm.workingCount} working` : 'idle'}
+              {activeDisplaySwarm.workingCount > 0 ? `${activeDisplaySwarm.workingCount} working` : 'idle'}
             </span>
             <span class="swarm-status-sep" aria-hidden="true">·</span>
-            <span class="swarm-status-meta">#{agySwarm.postCount} posts</span>
+            <span class="swarm-status-meta">#{activeDisplaySwarm.postCount} posts</span>
             {#if swarmLatest}
               <span class="swarm-status-sep" aria-hidden="true">·</span>
               <span class="swarm-status-snippet truncate" title={`#${swarmLatest.seq} @${swarmLatest.agent}: ${swarmLatest.snippet}`}>
@@ -2902,7 +3017,7 @@
               aria-label="Dismiss swarm status row"
               onclick={() => {
                 dismissedSwarmThreadId = threadId;
-                dismissedSwarmPostCount = agySwarm.postCount;
+                dismissedSwarmPostCount = activeDisplaySwarm.postCount;
               }}
             >
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -3484,6 +3599,41 @@
 
   .sbx-pill.strict:hover {
     background: color-mix(in srgb, var(--warn) 18%, transparent);
+  }
+
+  .quota-pill {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: var(--fg-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    touch-action: manipulation;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease);
+  }
+
+  .quota-pill.warn {
+    color: var(--warn);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+  }
+
+  .quota-pill.warn:hover {
+    background: color-mix(in srgb, var(--warn) 20%, transparent);
+  }
+
+  .quota-pill.err {
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  .quota-pill.err:hover {
+    background: color-mix(in srgb, var(--err) 20%, transparent);
   }
 
   .state-pill {

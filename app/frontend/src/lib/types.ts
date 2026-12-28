@@ -488,7 +488,6 @@ export interface CreateThreadRequest {
   accountId?: string;
   model?: string;
   effort?: string;
-  ultracode?: boolean;
   title?: string;
   cwd?: string;
 }
@@ -500,7 +499,6 @@ export interface QuickLaunchOptions {
   scratch?: boolean;
   model?: string;
   effort?: string;
-  ultracode?: boolean;
   initialPrompt?: string;
 }
 
@@ -699,7 +697,6 @@ export interface SessionEvent {
   costAmount?: number;
   costCurrency?: string;
   error?: string;
-  ultracode?: boolean;
   recovering?: boolean;
   crashCount?: number;
   queuedPrompts?: QueuedPromptItem[];
@@ -776,7 +773,6 @@ export interface SessionSnapshot {
   costAmount?: number;
   costCurrency?: string;
   error: string;
-  ultracode?: boolean;
   lastActiveAt?: string;
   lastSeq: number;
   truncated: boolean;
@@ -1085,7 +1081,6 @@ export interface ACPUIPrefs {
   defaultEffort?: string;
   showThoughts?: boolean;
   autoExpandTools?: boolean;
-  ultracode?: boolean;
   midRunDelivery?: 'queue' | 'steer';
 }
 
@@ -1931,4 +1926,396 @@ export interface VoiceCaptureReadyResult {
   ready: boolean;
   error?: string;
   missingPath?: string;
+}
+
+// --- Persistent Cross-ACP Swarm Orchestration (`apex-swarmd` / `SwarmService`) ---
+
+export type SwarmRole =
+  | 'hitl'
+  | 'swarm-orchestrator'
+  | 'feature-orchestrator'
+  | 'merge-resolver'
+  | 'hardware-watchdog'
+  | 'swarm-worker'
+  | string;
+
+export type SwarmAvailability = 'high' | 'medium' | 'ephemeral' | string;
+
+export type SwarmMemberState = AgySwarmMemberState;
+
+export type SwarmFeatureStatus =
+  | 'queued'
+  | 'implementing'
+  | 'in_merge_review'
+  | 'rejected'
+  | 'merged'
+  | 'completed'
+  | 'failed'
+  | string;
+
+export type SwarmMergeStatus = 'queued' | 'reviewing' | 'approved' | 'rejected' | string;
+
+export type SwarmToolRequestStatus = 'pending' | 'approved' | 'rejected' | string;
+
+export type SwarmHITLKind = 'update' | 'completed' | 'escalation' | 'approval_needed' | string;
+
+export interface SwarmDaemonStatus {
+  running: boolean;
+  url: string;
+  pid: number;
+  version: string;
+  stateDir: string;
+  error?: string;
+}
+
+export interface SwarmMeta {
+  version: number;
+  swarmId: string;
+  title: string;
+  backend: string;
+  rootThreadId?: string;
+  repoPaths: string[];
+  createdAt: string;
+  concludedAt?: string;
+  live: boolean;
+  elastic: boolean;
+  reflectionId?: string;
+}
+
+export interface ApexSwarmMember {
+  name: string;
+  role: SwarmRole;
+  availability?: SwarmAvailability;
+  harness?: string;
+  accountId?: string;
+  model?: string;
+  effort?: string;
+  tier?: string;
+  repoPath?: string;
+  featureId?: string;
+  worktreePath?: string;
+  branch?: string;
+  state: SwarmMemberState;
+  waitSince?: number;
+  mentionsOnly?: boolean;
+  lastReadSeq?: number;
+  lastPostSeq?: number;
+  lastPostTime?: string;
+  lastPostSnippet?: string;
+  task?: string;
+  killed: boolean;
+  reflectionId?: string;
+}
+
+export interface SwarmGoal {
+  title: string;
+  line: string;
+}
+
+export interface SwarmPlanThread {
+  id: string;
+  title: string;
+  goal: string;
+  tasks: string[];
+}
+
+export interface SwarmPlan {
+  goal?: SwarmGoal;
+  tasks?: Record<string, string>;
+  threads?: SwarmPlanThread[];
+}
+
+export interface SwarmBoardPost {
+  seq: number;
+  agent: string;
+  text: string;
+  time?: string;
+  kind?: string;
+  channel?: string;
+  requestId?: string;
+  mentions?: string[];
+}
+
+export interface SwarmScreenshot {
+  seq: number;
+  agent: string;
+  path: string;
+  caption: string;
+  time?: string;
+  dataUrl?: string;
+}
+
+export interface SwarmPostResult {
+  post: SwarmBoardPost;
+  wakeTargets?: string[];
+  screenshots?: SwarmScreenshot[];
+}
+
+export interface SwarmFeatureTask {
+  id: string;
+  title: string;
+  prompt: string;
+  repoPath: string;
+  branch: string;
+  worktreePath?: string;
+  orchestratorName?: string;
+  workerNames?: string[];
+  status: SwarmFeatureStatus;
+  mergeRequestId?: string;
+  summary?: string;
+  reflectionId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SwarmMergeRequest {
+  id: string;
+  featureId: string;
+  repoPath: string;
+  branch: string;
+  baseBranch: string;
+  submittedBy: string;
+  resolverName?: string;
+  status: SwarmMergeStatus;
+  verdictReason?: string;
+  mergeCommit?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SwarmHardwareToolRequest {
+  id: string;
+  requestedBy: string;
+  swarmId?: string;
+  toolName: string;
+  purpose: string;
+  command?: string;
+  pool?: string;
+  status: SwarmToolRequestStatus;
+  decisionNote?: string;
+  createdAt: string;
+  decidedAt?: string;
+}
+
+export interface SwarmHITLMessage {
+  seq: number;
+  swarmId: string;
+  from: string;
+  kind: SwarmHITLKind;
+  featureId?: string;
+  summary: string;
+  body?: string;
+  createdAt: string;
+  delivered: boolean;
+}
+
+export interface SwarmHardwareSnapshot {
+  timestamp: string;
+  cpuCount: number;
+  load1: number;
+  load5: number;
+  load15: number;
+  loadPerCpu: number;
+  cpuPercent: number;
+  ramTotalGb: number;
+  ramFreeGb: number;
+  ramUsedPercent: number;
+  diskPath?: string;
+  diskFreeGb: number;
+  diskTotalGb: number;
+  activeLeases: number;
+  queuedWaiters: number;
+  pausedPools?: Record<string, string>;
+  activeCheckouts: number;
+  throttled: boolean;
+  reasons?: string[];
+}
+
+export interface ApexSwarmSnapshot {
+  swarmId: string;
+  title: string;
+  backend: string;
+  rootThreadId?: string;
+  repoPaths: string[];
+  createdAt?: string;
+  live: boolean;
+  elastic: boolean;
+  workingCount: number;
+  waitingCount: number;
+  stoppedCount: number;
+  killedCount: number;
+  postCount: number;
+  members: ApexSwarmMember[];
+  plan?: SwarmPlan;
+  posts: SwarmBoardPost[];
+  screenshots?: SwarmScreenshot[];
+  features: SwarmFeatureTask[];
+  mergeQueue: SwarmMergeRequest[];
+  watchdog?: SwarmHardwareSnapshot;
+  pendingHitlCount: number;
+  reflectionCount: number;
+}
+
+export interface CreateSwarmRequest {
+  title: string;
+  rootThreadId?: string;
+  repoPaths?: string[];
+  preferredHarness?: string;
+}
+
+export interface SubmitSwarmFeatureRequest {
+  swarmId: string;
+  prompt: string;
+  title?: string;
+  repoPath?: string;
+  tier?: string;
+  preferredHarness?: string;
+}
+
+export type SwarmReflectionStatus = 'pending' | 'consumed' | string;
+
+export interface SwarmReflection {
+  id: string;
+  swarmId?: string;
+  featureId?: string;
+  repoPath?: string;
+  role: SwarmRole;
+  agentName: string;
+  harness?: string;
+  model?: string;
+  createdAt: string;
+  status: SwarmReflectionStatus;
+  consumedAt?: string;
+  consumedBy?: string;
+  summary: string;
+  wentRight?: string[];
+  wentWrong?: string[];
+  inconsistencies?: string[];
+  toolingProposals?: string[];
+  evidence?: string[];
+  notes?: string;
+  path?: string;
+}
+
+export interface SwarmReflectionStats {
+  pending: number;
+  consumed: number;
+  total: number;
+  byRole: Record<string, number>;
+  bySwarm: Record<string, number>;
+  oldestPending?: string;
+  newestPending?: string;
+}
+
+// --- Cross-Provider Usage Limits & Tier Equivalence (`UsageService`) ---
+
+export type QuotaStatus = 'healthy' | 'constrained' | 'throttled' | 'cooldown' | string;
+
+export interface UsageWindow {
+  name: string;
+  utilization: number;
+  resetsAt?: string;
+  remainingTokens?: number;
+  limitTokens?: number;
+  source: string;
+}
+
+export interface AccountUsage {
+  harness: string;
+  accountId: string;
+  label?: string;
+  modelFamily: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  turnCount: number;
+  windows?: UsageWindow[];
+  softTokenLimit?: number;
+  softCostLimitUsd?: number;
+  cooldownUntil?: string;
+  cooldownReason?: string;
+  lastUpdated?: string;
+  headroom: number;
+  status: QuotaStatus;
+}
+
+export interface UsageSnapshot {
+  updatedAt: string;
+  accounts: AccountUsage[];
+}
+
+export interface FamilyRef {
+  harness: string;
+  modelFamily: string;
+  effort?: string;
+}
+
+export interface EquivalenceGroup {
+  tier: string;
+  members: FamilyRef[];
+}
+
+export interface TierCandidate {
+  harness: string;
+  accountId: string;
+  model: string;
+  modelFamily: string;
+  effort?: string;
+  available: boolean;
+}
+
+export interface QuotaRouteRequest {
+  tier: string;
+  effort?: string;
+  preferredHarness?: string;
+  excludeHarnesses?: string[];
+  requireHealthy?: boolean;
+  candidates?: TierCandidate[];
+  customGroups?: Record<string, FamilyRef[]>;
+}
+
+export interface ScoredCandidate {
+  candidate: TierCandidate;
+  headroom: number;
+  status: QuotaStatus;
+  score: number;
+  preferred: boolean;
+  reason?: string;
+}
+
+export interface QuotaRouteDecision {
+  selected: TierCandidate;
+  tier: string;
+  headroom: number;
+  status: QuotaStatus;
+  reason: string;
+  fallbackUsed: boolean;
+  alternates?: ScoredCandidate[];
+}
+
+export interface SetSoftLimitRequest {
+  harness: string;
+  accountId: string;
+  modelFamily: string;
+  maxTokens: number;
+  maxCostUsd: number;
+}
+
+export interface ClearCooldownRequest {
+  harness: string;
+  accountId: string;
+  modelFamily: string;
+}
+
+export interface SwarmQuotaHostContext {
+  readonly apexSwarms: Record<string, ApexSwarmSnapshot>;
+  readonly daemonStatus: SwarmDaemonStatus | null;
+  readonly watchdog: SwarmHardwareSnapshot | null;
+  readonly usageSnapshot: UsageSnapshot | null;
+  readonly equivalenceGroups: EquivalenceGroup[];
+  readonly onApexSwarmSnapshot: (snap: ApexSwarmSnapshot) => void;
+  readonly onDaemonStatus: (status: SwarmDaemonStatus) => void;
+  readonly onOpenSettingsModels: () => void;
+  readonly onRunImproveCycle: (repoPath?: string, swarmId?: string) => void;
 }

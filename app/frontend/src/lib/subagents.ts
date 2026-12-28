@@ -3,7 +3,7 @@ import type { ThreadRecord } from './threads';
 import type { AgySwarmSnapshot } from './types';
 
 export type NativeSubagentStatus = 'running' | 'completed' | 'failed';
-export type NativeSubagentSource = 'agy' | 'agy-swarm' | 'claude' | 'codex' | 'native';
+export type NativeSubagentSource = 'agy' | 'agy-swarm' | 'claude' | 'native';
 
 export interface NativeSubagentItem {
   /** Stable ID within the parent thread (`tool:<toolCallId>` or `swarm:<memberName>`). */
@@ -140,14 +140,7 @@ function detectNativeSubagentTool(
     kindLower.includes('subagent') ||
     (Boolean(readStr(input, 'TypeName', 'typeName')) && Boolean(readStr(input, 'Prompt', 'prompt')));
 
-  const isCodexSubagent =
-    normName === 'spawn_agent' ||
-    normName === 'run_subagent' ||
-    titleLower.startsWith('spawn_agent') ||
-    (harnessLower === 'codex' &&
-      (titleLower.includes('subagent') || Boolean(readStr(input, 'agent_type'))));
-
-  if (!isClaudeSubagent && !isAgySubagent && !isCodexSubagent) {
+  if (!isClaudeSubagent && !isAgySubagent) {
     return null;
   }
 
@@ -156,13 +149,11 @@ function detectNativeSubagentTool(
     source = 'agy';
   } else if (isClaudeSubagent || harnessLower === 'claude') {
     source = 'claude';
-  } else if (isCodexSubagent || harnessLower === 'codex') {
-    source = 'codex';
   }
 
   const cleanedTitle = block.title.replace(/^\[subagent\]\s*/i, '').trim();
   const role =
-    readStr(input, 'Role', 'role', 'subagent_type', 'TypeName', 'typeName', 'taskType', 'agent_type') ||
+    readStr(input, 'Role', 'role', 'subagent_type', 'TypeName', 'typeName', 'taskType') ||
     'subagent';
   const title =
     readStr(input, 'Role', 'role', 'description', 'nickname', 'TypeName', 'typeName', 'subagent_type') ||
@@ -211,7 +202,7 @@ function detectNativeSubagentTool(
 
 /**
  * Extracts all harness-native subagents spawned inside a thread (Claude Agent/Task, AGY
- * invoke_subagent + /swarm members, Codex spawn_agent) while excluding ApexCode MCP spawns
+ * invoke_subagent + /swarm members) while excluding ApexCode MCP spawns
  * (which already appear as full child ThreadRecords).
  */
 export function extractNativeSubagents(
@@ -277,8 +268,6 @@ export function nativeSubagentBadge(source: NativeSubagentSource): string {
       return 'SWARM';
     case 'claude':
       return 'CLD·nat';
-    case 'codex':
-      return 'CDX·nat';
     default:
       return 'NATIVE';
   }

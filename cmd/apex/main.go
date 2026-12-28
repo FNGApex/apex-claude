@@ -103,6 +103,41 @@ usage: apex env <verb> [args] [--json]
   check                                                 validate environment config and mount boundaries
   map <path> [--to-guest|--to-host]                     map a host or guest path via mounts, workDir, or WSL drive rules
 
+usage: apex quota <verb> [args] [--json]
+  status                                                show usage limits, headroom, windows, and cooldowns
+  select --tier <t> [--prefer h] [--exclude h,h] [--require-healthy]
+                                                        choose best available provider/model candidate for a tier
+  set-limit --harness <h> [--account a] [--family f] [--max-tokens n] [--max-cost usd]
+                                                        configure soft token/cost limits
+  clear-cooldown --harness <h> [--account a] [--family f]
+                                                        clear an active rate-limit cooldown
+
+usage: apex reflect <verb> [args] [--json]
+  write --role <r> --agent <a> [--swarm s] [--feature f] [--harness h] [--model m]
+        [--summary s] [--right x]... [--wrong x]... [--inconsistency x]...
+        [--proposal x]... [--evidence x]... [--notes-stdin]
+                                                        write a structured sign-off reflection
+  list [--status pending|consumed|all] [--swarm s] [--role r] [--feature f]
+                                                        list stored reflections
+  show <id>                                             show one reflection
+  stats                                                 summarize pending/consumed reflection counts
+  digest [--status s] [--swarm s] [--role r] [--feature f]
+                                                        build a Markdown digest for an improvement cycle
+  consume --cycle <note> (--all | <id>...)              mark reflections consumed
+
+usage: apex swarm <verb> [args] [--json]
+  status                                                show apex-swarmd status, swarms, and watchdog telemetry
+  list                                                  list persistent cross-ACP swarms
+  board <swarmId> [--since n] [--limit n]               read board posts for a swarm
+  features <swarmId>                                    list feature tasks in a swarm
+  merges <swarmId>                                      list merge queue entries in a swarm
+  watchdog                                              show live hardware watchdog telemetry
+  hitl <swarmId> [--all]                                list HITL messages for a swarm
+  start --title <title> [--repo path] [--root-thread id]
+                                                        create a persistent elastic swarm
+  request <swarmId> <prompt...>                         submit a feature request to a swarm
+  conclude <swarmId> [--reflection id]                  explicitly conclude a swarm
+
 exit: 0 ok, 1 not found, 2 environment, 3 illegal transition, 4 corrupt state, 5 merge conflict, 64 usage
 `
 
@@ -167,6 +202,39 @@ func run(dir string, args []string, stdout, stderr io.Writer) int {
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "apex bench: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
+	case "quota":
+		rc, err := quotaCmd(dir, args, stdout, stderr)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex quota: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
+	case "reflect":
+		rc, err := reflectCmd(dir, args, stdout, stderr)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex reflect: %v\n", err)
+			return exit.Code(err)
+		}
+		return rc
+	case "swarm":
+		rc, err := swarmCmd(dir, args, stdout, stderr)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return 0
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "apex swarm: %v\n", err)
 			return exit.Code(err)
 		}
 		return rc

@@ -140,13 +140,12 @@ func normalizeSidebarPlacement(p SidebarPlacement) SidebarPlacement {
 	}
 }
 
-// ACPUIPrefs holds per-ACP harness TUI defaults (model, effort, ultracode, mid-run Enter behavior, and display toggles).
+// ACPUIPrefs holds per-ACP harness TUI defaults (model, effort, mid-run Enter behavior, and display toggles).
 type ACPUIPrefs struct {
 	DefaultModel    string `json:"defaultModel,omitempty"`
 	DefaultEffort   string `json:"defaultEffort,omitempty"`
 	ShowThoughts    *bool  `json:"showThoughts,omitempty"`
 	AutoExpandTools bool   `json:"autoExpandTools,omitempty"`
-	Ultracode       bool   `json:"ultracode,omitempty"`
 	MidRunDelivery  string `json:"midRunDelivery,omitempty"` // "queue" | "steer"
 }
 
@@ -175,14 +174,13 @@ func normalizeACPPrefs(raw map[string]ACPUIPrefs) map[string]ACPUIPrefs {
 			DefaultModel:    strings.TrimSpace(v.DefaultModel),
 			DefaultEffort:   NormalizeEffort(v.DefaultEffort),
 			AutoExpandTools: v.AutoExpandTools,
-			Ultracode:       v.Ultracode,
 			MidRunDelivery:  normalizeMidRunDelivery(v.MidRunDelivery),
 		}
 		if v.ShowThoughts != nil {
 			b := *v.ShowThoughts
 			entry.ShowThoughts = &b
 		}
-		if entry.DefaultModel != "" || entry.DefaultEffort != "" || entry.ShowThoughts != nil || entry.AutoExpandTools || entry.Ultracode || entry.MidRunDelivery != "" {
+		if entry.DefaultModel != "" || entry.DefaultEffort != "" || entry.ShowThoughts != nil || entry.AutoExpandTools || entry.MidRunDelivery != "" {
 			out[id] = entry
 		}
 	}
@@ -361,7 +359,6 @@ type persistedThread struct {
 	Model          string      `json:"model,omitempty"`
 	RequestedModel string      `json:"requestedModel,omitempty"`
 	Effort         string      `json:"effort,omitempty"`
-	Ultracode      bool        `json:"ultracode,omitempty"`
 	Archived       bool        `json:"archived,omitempty"`
 	ArchivedAt     string      `json:"archivedAt,omitempty"`
 	ParentThreadID string      `json:"parentThreadId,omitempty"`

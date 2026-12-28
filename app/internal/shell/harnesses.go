@@ -1178,7 +1178,6 @@ func accountEnvPairs(harnessID, accDir string) []string {
 	if harnessID == "claude" {
 		env := []string{
 			"CLAUDE_CODE_ENTRYPOINT=apexcode",
-			"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
 		}
 		if accDir != "" {
 			env = append(env, "CLAUDE_CONFIG_DIR="+accDir)
