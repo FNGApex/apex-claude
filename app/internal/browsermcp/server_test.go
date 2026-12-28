@@ -26,6 +26,7 @@ type fakeBackend struct {
 	mu sync.Mutex
 
 	lastOpenOpts       browser.OpenTabOptions
+	lastCloseTabID     string
 	lastNavOpts        browser.NavigateOptions
 	lastSnapOpts       browser.SnapshotOptions
 	lastClickOpts      browser.ClickOptions
@@ -48,6 +49,7 @@ type fakeBackend struct {
 
 	openRes       browser.TabInfo
 	openErr       error
+	closeErr      error
 	navRes        browser.NavigateResult
 	navErr        error
 	snapRes       browser.SnapshotResult
@@ -68,83 +70,144 @@ type fakeBackend struct {
 	fillLoginErr  error
 	fillAuthRes   browser.FillAuthCodeResult
 	fillAuthErr   error
+
+	lastModes  []browser.TelemetryMode
+	toolCalls  []recordedToolCall
+	toolErrors []browser.ErrorLogEntry
 }
 
-func (f *fakeBackend) Open(_ context.Context, opts browser.OpenTabOptions) (browser.TabInfo, error) {
+type recordedToolCall struct {
+	tabID  string
+	action string
+	mode   browser.TelemetryMode
+	err    error
+	errCat browser.ErrorCategory
+	code   string
+	rawURL string
+}
+
+func (f *fakeBackend) recordMode(ctx context.Context) {
+	if mode, ok := browser.ActionModeFromContext(ctx); ok {
+		f.lastModes = append(f.lastModes, mode)
+	} else {
+		f.lastModes = append(f.lastModes, "")
+	}
+}
+
+func (f *fakeBackend) RecordToolCall(tabID, action string, mode browser.TelemetryMode, _ time.Duration, err error, errCat browser.ErrorCategory, code, rawURL string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.toolCalls = append(f.toolCalls, recordedToolCall{
+		tabID:  tabID,
+		action: action,
+		mode:   mode,
+		err:    err,
+		errCat: errCat,
+		code:   code,
+		rawURL: rawURL,
+	})
+}
+
+func (f *fakeBackend) RecordError(entry browser.ErrorLogEntry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.toolErrors = append(f.toolErrors, entry)
+}
+
+func (f *fakeBackend) Open(ctx context.Context, opts browser.OpenTabOptions) (browser.TabInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastOpenOpts = opts
 	return f.openRes, f.openErr
 }
 
-func (f *fakeBackend) Navigate(_ context.Context, opts browser.NavigateOptions) (browser.NavigateResult, error) {
+func (f *fakeBackend) CloseTab(ctx context.Context, tabID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
+	f.lastCloseTabID = tabID
+	return f.closeErr
+}
+
+func (f *fakeBackend) Navigate(ctx context.Context, opts browser.NavigateOptions) (browser.NavigateResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastNavOpts = opts
 	return f.navRes, f.navErr
 }
 
-func (f *fakeBackend) Snapshot(_ context.Context, opts browser.SnapshotOptions) (browser.SnapshotResult, error) {
+func (f *fakeBackend) Snapshot(ctx context.Context, opts browser.SnapshotOptions) (browser.SnapshotResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastSnapOpts = opts
 	return f.snapRes, f.snapErr
 }
 
-func (f *fakeBackend) Click(_ context.Context, opts browser.ClickOptions) error {
+func (f *fakeBackend) Click(ctx context.Context, opts browser.ClickOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastClickOpts = opts
 	return f.clickErr
 }
 
-func (f *fakeBackend) Type(_ context.Context, opts browser.TypeOptions) error {
+func (f *fakeBackend) Type(ctx context.Context, opts browser.TypeOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastTypeOpts = opts
 	return f.typeErr
 }
 
-func (f *fakeBackend) Scroll(_ context.Context, opts browser.ScrollOptions) (browser.ScrollResult, error) {
+func (f *fakeBackend) Scroll(ctx context.Context, opts browser.ScrollOptions) (browser.ScrollResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastScrollOpts = opts
 	return f.scrollRes, f.scrollErr
 }
 
-func (f *fakeBackend) Screenshot(_ context.Context, opts browser.ScreenshotOptions) (browser.ScreenshotResult, error) {
+func (f *fakeBackend) Screenshot(ctx context.Context, opts browser.ScreenshotOptions) (browser.ScreenshotResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastScreenshotOpts = opts
 	return f.screenshotRes, f.screenshotErr
 }
 
-func (f *fakeBackend) Console(_ context.Context, opts browser.ConsoleOptions) ([]browser.ConsoleEntry, error) {
+func (f *fakeBackend) Console(ctx context.Context, opts browser.ConsoleOptions) ([]browser.ConsoleEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastConsoleOpts = opts
 	return f.consoleRes, f.consoleErr
 }
 
-func (f *fakeBackend) Network(_ context.Context, opts browser.NetworkOptions) (browser.NetworkResult, error) {
+func (f *fakeBackend) Network(ctx context.Context, opts browser.NetworkOptions) (browser.NetworkResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastNetworkOpts = opts
 	return f.networkRes, f.networkErr
 }
 
-func (f *fakeBackend) Eval(_ context.Context, tabID, expression string, isolatedWorld bool) (browser.EvalOutcome, error) {
+func (f *fakeBackend) Eval(ctx context.Context, tabID, expression string, isolatedWorld bool) (browser.EvalOutcome, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastEvalTabID = tabID
 	f.lastEvalExpr = expression
 	f.lastEvalIsolated = isolatedWorld
 	return f.evalRes, f.evalErr
 }
 
-func (f *fakeBackend) FillLogin(_ context.Context, caller string, opts browser.FillLoginOptions) (browser.FillLoginResult, error) {
+func (f *fakeBackend) FillLogin(ctx context.Context, caller string, opts browser.FillLoginOptions) (browser.FillLoginResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastFillLoginCall = struct {
 		caller string
 		opts   browser.FillLoginOptions
@@ -152,9 +215,10 @@ func (f *fakeBackend) FillLogin(_ context.Context, caller string, opts browser.F
 	return f.fillLoginRes, f.fillLoginErr
 }
 
-func (f *fakeBackend) FillAuthCode(_ context.Context, caller string, opts browser.FillAuthCodeOptions) (browser.FillAuthCodeResult, error) {
+func (f *fakeBackend) FillAuthCode(ctx context.Context, caller string, opts browser.FillAuthCodeOptions) (browser.FillAuthCodeResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordMode(ctx)
 	f.lastFillAuthCall = struct {
 		caller string
 		opts   browser.FillAuthCodeOptions
@@ -416,7 +480,7 @@ func TestServerProtocolAndGuards(t *testing.T) {
 		}
 	}
 
-	// tools/list contains exact 12 tools; fill tools MUST NOT expose a url parameter.
+	// tools/list contains exact 13 tools; fill tools MUST NOT expose a url parameter.
 	_, data := postRPC(t, endpoint, tok, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	var listResp struct {
 		Result struct {
@@ -446,6 +510,7 @@ func TestServerProtocolAndGuards(t *testing.T) {
 	}
 	wantNames := []string{
 		ToolBrowserOpen,
+		ToolBrowserClose,
 		ToolBrowserNavigate,
 		ToolBrowserSnapshot,
 		ToolBrowserClick,
@@ -721,6 +786,38 @@ func TestServerAllToolsAndValidation(t *testing.T) {
 	if rpcErr != nil || res.IsError || fb.lastFillAuthCall.caller != CallerExternalMCP || fb.lastFillAuthCall.opts.MinRemainingSeconds != 5 {
 		t.Fatalf("browser_fill_auth_code failed: rpcErr=%v res=%+v call=%+v", rpcErr, res, fb.lastFillAuthCall)
 	}
+
+	// 13. browser_close
+	res, rpcErr = call(inURL, inTok, ToolBrowserClose, map[string]any{"tabId": "tab-1"})
+	if rpcErr != nil || res.IsError || fb.lastCloseTabID != "tab-1" {
+		t.Fatalf("browser_close failed: rpcErr=%v res=%+v closeTabID=%q", rpcErr, res, fb.lastCloseTabID)
+	}
+
+	// Verify all backend calls carried TelemetryModeAgentic on context.
+	fb.mu.Lock()
+	if len(fb.lastModes) == 0 {
+		fb.mu.Unlock()
+		t.Fatal("expected recorded telemetry modes")
+	}
+	for i, m := range fb.lastModes {
+		if m != browser.TelemetryModeAgentic {
+			fb.mu.Unlock()
+			t.Fatalf("backend call %d mode = %q, want %q", i, m, browser.TelemetryModeAgentic)
+		}
+	}
+	// Only console & network should be recorded by browsermcp (no double counting).
+	if len(fb.toolCalls) != 2 || fb.toolCalls[0].action != "console" || fb.toolCalls[1].action != "network" {
+		got := append([]recordedToolCall(nil), fb.toolCalls...)
+		fb.mu.Unlock()
+		t.Fatalf("unexpected browsermcp toolCalls: %+v", got)
+	}
+	for _, tc := range fb.toolCalls {
+		if tc.mode != browser.TelemetryModeAgentic || tc.errCat != browser.ErrCatToolError {
+			fb.mu.Unlock()
+			t.Fatalf("unexpected toolCall metadata: %+v", tc)
+		}
+	}
+	fb.mu.Unlock()
 
 	// ERR_STALE_SNAPSHOT surfacing.
 	fb.clickErr = browser.ErrStaleSnapshot
@@ -1042,5 +1139,83 @@ func TestEndToEndZeroLeakWithRealManager(t *testing.T) {
 	}
 	if int(shotMeta["maskedRects"].(float64)) < 1 {
 		t.Fatalf("expected maskedRects >= 1, got %+v", shotMeta)
+	}
+}
+
+func TestServerDiagnosticsModeAndErrorScrubbing(t *testing.T) {
+	fb := &fakeBackend{
+		consoleRes: []browser.ConsoleEntry{},
+		networkRes: browser.NetworkResult{TabID: "tab-1", Action: "list"},
+	}
+	srv, err := Start(fb, Options{InternalEnabled: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	endpoint, tok, err := srv.IssueThreadToken("diag-thread")
+	if err != nil {
+		t.Fatalf("IssueThreadToken: %v", err)
+	}
+
+	// Parse error -> recorded as tool_error without leaking raw payload.
+	secretArg := "SuperSecretRawBody!99"
+	_, _ = postRPC(t, endpoint, tok, `{invalid json "`+secretArg+`"`)
+
+	// Method not found -> recorded as tool_error.
+	_, _ = postRPC(t, endpoint, tok, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "does/not/exist"})
+
+	// Unknown tool -> recorded as tool_error.
+	_, _ = postRPC(t, endpoint, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "no_such_tool", "arguments": map[string]any{"password": secretArg}},
+	})
+
+	// Invalid params with secret value in text -> recorded as tool_error WITHOUT secret value.
+	_, _ = postRPC(t, endpoint, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": ToolBrowserType, "arguments": map[string]any{"tabId": "tab-1", "ref": "@e1", "text": secretArg}},
+	})
+
+	// Invalid browser_close params -> recorded as tool_error.
+	_, _ = postRPC(t, endpoint, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": ToolBrowserClose, "arguments": map[string]any{}},
+	})
+
+	// Console and network recorded via RecordToolCall.
+	_, _ = postRPC(t, endpoint, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": ToolBrowserConsole, "arguments": map[string]any{"tabId": "tab-1"}},
+	})
+	_, _ = postRPC(t, endpoint, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+		"params": map[string]any{"name": ToolBrowserNetwork, "arguments": map[string]any{"tabId": "tab-1", "action": "list"}},
+	})
+
+	fb.mu.Lock()
+	errs := append([]browser.ErrorLogEntry(nil), fb.toolErrors...)
+	calls := append([]recordedToolCall(nil), fb.toolCalls...)
+	modes := append([]browser.TelemetryMode(nil), fb.lastModes...)
+	fb.mu.Unlock()
+
+	if len(errs) != 5 {
+		t.Fatalf("expected 5 tool_error entries, got %d: %+v", len(errs), errs)
+	}
+	for _, e := range errs {
+		if e.Category != browser.ErrCatToolError || e.Source != "browsermcp" || e.Mode != string(browser.TelemetryModeAgentic) {
+			t.Fatalf("unexpected error entry metadata: %+v", e)
+		}
+		if strings.Contains(e.Message, secretArg) || strings.Contains(e.Action, secretArg) {
+			t.Fatalf("tool_error leaked secret argument: %+v", e)
+		}
+	}
+	if len(calls) != 2 || calls[0].action != "console" || calls[1].action != "network" {
+		t.Fatalf("expected console+network toolCalls, got %+v", calls)
+	}
+	for _, m := range modes {
+		if m != browser.TelemetryModeAgentic {
+			t.Fatalf("expected agentic mode context, got %q", m)
+		}
 	}
 }

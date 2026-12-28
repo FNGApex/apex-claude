@@ -749,3 +749,208 @@ func TestBrowserServiceEmbeddedCEFAndBlockedRPCPort(t *testing.T) {
 		t.Fatalf("expected loopback RPC port %d to be blocked, got (%v, %q)", rpcPort, blocked, reason)
 	}
 }
+
+func TestBrowserServiceDiagnosticsModesAndScrubbing(t *testing.T) {
+	dir := t.TempDir()
+	em := &fakeEmitter{}
+	vm, _ := newTestVaultManager(t, dir, em)
+
+	secretPW := "DiagZ3roL3ak!Pass#42"
+	_, err := vm.SaveCredential(vault.CredentialInput{
+		Name:           "DiagLogin",
+		Kind:           vault.KindPassword,
+		Domains:        []string{"diag.example.com"},
+		Username:       "bob@example.com",
+		Password:       secretPW,
+		AllowAgentRead: false,
+	})
+	if err != nil {
+		t.Fatalf("SaveCredential: %v", err)
+	}
+
+	driver := browser.NewMockEngineDriver()
+	driver.RegisterPage(browser.MockPage{
+		URL:   "https://diag.example.com/",
+		Title: "Diag Page",
+		Nodes: []browser.RawDOMNode{
+			{BackendNodeID: 1, Tag: "input", InputType: "email", Name: "user", Visible: true, Interactive: true, Rect: browser.Rect{X: 10, Y: 10, Width: 180, Height: 30}},
+			{BackendNodeID: 2, Tag: "input", InputType: "password", Name: "password", Visible: true, Interactive: true, Rect: browser.Rect{X: 10, Y: 50, Width: 180, Height: 30}},
+			{BackendNodeID: 3, Tag: "button", Label: "Go", Visible: true, Interactive: true, Rect: browser.Rect{X: 10, Y: 90, Width: 80, Height: 30}},
+		},
+	})
+
+	bm := newTestBrowserManager(t, dir, vm, driver, em)
+	if _, err := bm.UpdateBrowserMCPConfig(BrowserMCPConfig{
+		InternalEnabled: true,
+		ExternalEnabled: false,
+		ExternalPort:    browsermcp.DefaultExternalPort,
+		Engine:          "auto",
+	}); err != nil {
+		t.Fatalf("UpdateBrowserMCPConfig: %v", err)
+	}
+	svc := NewBrowserService(bm)
+
+	// 1. Human-mode UI actions via BrowserService.
+	tab, err := svc.OpenTab("https://diag.example.com/", "ephemeral")
+	if err != nil {
+		t.Fatalf("OpenTab: %v", err)
+	}
+	if _, err := svc.Navigate(tab.TabID, "reload", ""); err != nil {
+		t.Fatalf("Navigate reload: %v", err)
+	}
+	if _, err := svc.GetSnapshot(tab.TabID, "interactive"); err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	if _, err := svc.CaptureScreenshot(tab.TabID); err != nil {
+		t.Fatalf("CaptureScreenshot: %v", err)
+	}
+	if err := bm.DispatchHumanInput(tab.TabID, browser.TrustedInputEvent{Kind: "click", X: 50, Y: 105, Button: "left", ClickCount: 1}); err != nil {
+		t.Fatalf("DispatchHumanInput: %v", err)
+	}
+
+	// 2. Agentic-mode actions via internal browsermcp listener.
+	desc, ok := bm.MCPServerForThread("t-diag")
+	if !ok {
+		t.Fatal("expected internal browser MCP descriptor")
+	}
+	tok := strings.TrimPrefix(desc.Headers[0].Value, "Bearer ")
+	code, body := callBrowserMCP(t, desc.URL, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": browsermcp.ToolBrowserSnapshot, "arguments": map[string]any{"tabId": tab.TabID}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("agent snapshot status = %d body=%s", code, string(body))
+	}
+	// Trigger a scrubbed console error containing secretPW.
+	driver.EmitEvent(browser.EngineEvent{
+		Kind:  "console",
+		TabID: tab.TabID,
+		Level: "error",
+		Text:  "token=abc123 password=" + secretPW,
+	})
+	// Trigger an SSRF policy_blocked error via agent navigate.
+	_, _ = callBrowserMCP(t, desc.URL, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": browsermcp.ToolBrowserNavigate, "arguments": map[string]any{"tabId": tab.TabID, "action": "goto", "url": "http://169.254.169.254/latest/meta-data/"}},
+	})
+	// Trigger a browsermcp tool_error with secret argument (must not leak!).
+	_, _ = callBrowserMCP(t, desc.URL, tok, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": browsermcp.ToolBrowserType, "arguments": map[string]any{"tabId": tab.TabID, "ref": "@e1", "text": secretPW}},
+	})
+
+	// Wait for EventBrowserDiagnosticsChanged broadcast and telemetry flush.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := em.last(EventBrowserDiagnosticsChanged); ok {
+			if len(svc.GetBrowserErrorLogs(tab.TabID, 20)) >= 2 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	diagEv, ok := em.last(EventBrowserDiagnosticsChanged)
+	if !ok {
+		t.Fatalf("expected %s event", EventBrowserDiagnosticsChanged)
+	}
+	if _, ok := diagEv.payload.(browser.TelemetrySnapshot); !ok {
+		t.Fatalf("unexpected %s payload type: %T", EventBrowserDiagnosticsChanged, diagEv.payload)
+	}
+
+	tel := svc.GetBrowserTelemetry()
+	if tel.Aggregate.ByMode[string(browser.TelemetryModeHuman)].Actions.Total < 5 {
+		t.Fatalf("expected >= 5 human actions, got %+v", tel.Aggregate.ByMode)
+	}
+	if tel.Aggregate.ByMode[string(browser.TelemetryModeAgentic)].Actions.Total < 1 {
+		t.Fatalf("expected >= 1 agentic actions, got %+v", tel.Aggregate.ByMode)
+	}
+	if tel.Aggregate.Latency.Count == 0 {
+		t.Fatalf("expected non-zero latency sample count: %+v", tel.Aggregate.Latency)
+	}
+
+	errs := svc.GetBrowserErrorLogs("", 50)
+	if len(errs) < 2 {
+		t.Fatalf("expected >= 2 error logs, got %+v", errs)
+	}
+	for _, e := range errs {
+		if strings.Contains(e.Message, secretPW) || strings.Contains(e.URL, secretPW) {
+			t.Fatalf("error log leaked secret: %+v", e)
+		}
+	}
+
+	exp, err := svc.ExportBrowserDiagnostics()
+	if err != nil {
+		t.Fatalf("ExportBrowserDiagnostics: %v", err)
+	}
+	if exp.Telemetry.Aggregate.TotalActions == 0 || len(exp.Errors) == 0 {
+		t.Fatalf("unexpected ExportBrowserDiagnostics: %+v", exp)
+	}
+
+	// Flush on shutdown and verify on-disk files and secret scrubbing.
+	if err := svc.CloseTab(tab.TabID); err != nil {
+		t.Fatalf("CloseTab: %v", err)
+	}
+	bm.Shutdown()
+
+	telPath := filepath.Join(dir, "browser", "telemetry.json")
+	errPath := filepath.Join(dir, "browser", "errors.jsonl")
+	telRaw, err := os.ReadFile(telPath)
+	if err != nil {
+		t.Fatalf("read telemetry.json: %v", err)
+	}
+	errRaw, err := os.ReadFile(errPath)
+	if err != nil {
+		t.Fatalf("read errors.jsonl: %v", err)
+	}
+	if strings.Contains(string(telRaw), secretPW) || strings.Contains(string(errRaw), secretPW) || strings.Contains(string(errRaw), "abc123") {
+		t.Fatalf("on-disk diagnostics leaked secret! errors=%s", string(errRaw))
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(telPath); err == nil && info.Mode().Perm() != 0o600 {
+			t.Fatalf("telemetry.json perm = %o, want 0600", info.Mode().Perm())
+		}
+		if info, err := os.Stat(errPath); err == nil && info.Mode().Perm() != 0o600 {
+			t.Fatalf("errors.jsonl perm = %o, want 0600", info.Mode().Perm())
+		}
+	}
+
+	// Re-open fresh manager against same dir to test ResetBrowserTelemetry & ClearBrowserErrorLogs.
+	bm2 := newTestBrowserManager(t, dir, vm, browser.NewMockEngineDriver(), em)
+	svc2 := NewBrowserService(bm2)
+	if err := svc2.ResetBrowserTelemetry(); err != nil {
+		t.Fatalf("ResetBrowserTelemetry: %v", err)
+	}
+	if got := svc2.GetBrowserTelemetry(); got.Aggregate.TotalActions != 0 {
+		t.Fatalf("expected TotalActions=0 after reset, got %+v", got.Aggregate)
+	}
+	if err := svc2.ClearBrowserErrorLogs(); err != nil {
+		t.Fatalf("ClearBrowserErrorLogs: %v", err)
+	}
+	if got := svc2.GetBrowserErrorLogs("", 50); len(got) != 0 {
+		t.Fatalf("expected empty error logs after clear, got %+v", got)
+	}
+
+	// Nil-receiver safety for all new methods.
+	var nilBM *BrowserManager
+	if tel := nilBM.GetBrowserTelemetry(); tel.Aggregate.TotalActions != 0 || tel.Aggregate.ByMode == nil || tel.Tabs == nil {
+		t.Fatalf("unexpected nil BrowserManager.GetBrowserTelemetry: %+v", tel)
+	}
+	if logs := nilBM.GetBrowserErrorLogs("", 10); len(logs) != 0 {
+		t.Fatalf("expected empty nil BrowserManager.GetBrowserErrorLogs, got %+v", logs)
+	}
+	if err := nilBM.ResetBrowserTelemetry(); err == nil {
+		t.Fatal("nil BrowserManager.ResetBrowserTelemetry must return error")
+	}
+	if err := nilBM.ClearBrowserErrorLogs(); err == nil {
+		t.Fatal("nil BrowserManager.ClearBrowserErrorLogs must return error")
+	}
+	if _, err := nilBM.ExportBrowserDiagnostics(); err == nil {
+		t.Fatal("nil BrowserManager.ExportBrowserDiagnostics must return error")
+	}
+	if err := nilBM.DispatchHumanInput("tab-1", browser.TrustedInputEvent{Kind: "click"}); err == nil {
+		t.Fatal("nil BrowserManager.DispatchHumanInput must return error")
+	}
+	if _, err := nilBM.OpenTabWithOptions("https://example.com", "ephemeral", true); err == nil {
+		t.Fatal("nil BrowserManager.OpenTabWithOptions must return error")
+	}
+}
