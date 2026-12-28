@@ -1,110 +1,90 @@
-# Agents, ledger and handoff
+# Shared State, Ledger, Handoff & Git Discipline
 
-> **Orchestration-based Workflow is now the primary workflow**: one stateful Orchestrator driving stateless,
-> skill-based workers in temporary worktrees. Its contract is [orchestration.md](orchestration.md). This document
-> covers the state contract both workflows share (Part 1) and **Multi-Agent Collaboration (legacy workflow)**, where
-> named Agents work as peers (Part 2).
+This document specifies the shared state contract for stateful Apex roles (the Master Orchestrator in every adopted
+repo, plus any repo-local stateful agent). The orchestration workflow and the two supported multi-ACP frontend
+integrations (`t3` and `apexcode`) are specified in [orchestration.md](orchestration.md).
 
 The previous Apex lives in `example/` as a reference only.
 
-# Part 1: Shared state contract
+## Fixed Opinions
 
-## Fixed opinions
+- **No separate planning artifact.** The plan is a ledger item.
+- **One ledger and one handoff per stateful role** (one per ticket in `per-ticket` mode).
+- **Live notes replace harness memory.** A handoff's startup steps point at the role's `LIVE.md` and shared
+  `<state>/LIVE.md`.
+- **Paths come from `apex where`.** State lives in `.apex/` (or legacy `.claude/`), skills in `.agents/skills/`, framing
+  in `AGENTS.md` (with a thin `CLAUDE.md` `@AGENTS.md` bridge for Claude ACP sessions). Each role's private folder
+  ignores itself and stays in the main checkout.
+- **LF-only state files.** Ledger files use strict LF endings; use `apex log`, `apex set`, `apex show`, and
+  `apex ledger fix-eol` instead of text-mode edits that can inject CRLF on Windows.
+- **Binary-light and deterministic.** Go owns ledger transitions, layout resolution, `--no-optional-locks` git probes,
+  worktrees, hardware leases, precommit index checks, pipeline doctor/maintenance, warmup benchmarks, and skill indexing.
+- **Model-neutral skills.** Roles ask for a capability tier, never a model name.
+- **Reply style.** Follow `reply-style`: answer first, terse, ledger items cited by id, completion claims backed by the
+  command that proved them.
+- **Local autonomy.** Reading, research, code edits, local builds/tests, worker dispatch, and ledger upkeep need no
+  operator approval. Ask only for gated actions (leaving the machine, external/irreversible changes, git actions
+  restricted by `git.md`) or real tradeoffs. Keep pulling open actionable items until the ledger is dry or blocked.
 
-- No planning step. The plan is a ledger item.
-- A stateful role (the Orchestrator, or a Collaboration Agent) owns exactly one ledger and one handoff, one per ticket
-  in per-ticket mode.
-- A handoff's startup procedure points at the role's live notes, which replace harness memory.
-- State lives in the state directory `<state>/`: `.apex/` in the `apex` layout. Skills live in `.agents/skills/`, and
-  `AGENTS.md` frames every session. The skill, ledger, handoff and shared notes are tracked; each role's private
-  folder ignores itself and stays in the main checkout.
-- Binary-light: Go only where the answer must be deterministic.
-- Model and harness agnostic: roles ask for a capability tier, and harness tools are named only in the
-  [Harness primitives](orchestration.md#harness-primitives) table.
-- Review skills are optional. A role runs any review skill the repo provides, and reviews by hand when none exists.
-- The protocol skills install as user skills, so they keep bare names (`/apex-init`).
-- Replies follow the `reply-style` skill: answer first, terse, ledger items cited by id, a completion claim backed by
-  the command that proved it.
-- Local work is granted by default: reading, research, code edits, local verification, worker dispatch and ledger
-  upkeep need no operator approval. Operator permission is for gated actions (external, irreversible, or git-policy
-  rules), never for doing work. Agents work continuously through open ledger items until none remain actionable.
-- Git is governed by a git-discipline skill with per-repo conventions; push and PR happen only on the operator's word.
-
-## Resolving paths
+## Resolving Paths
 
 `apex where [--agent <a>] [--json]` prints every path below, so no skill derives one by hand.
 
 | Key | `apex` layout | Legacy layout |
 |---|---|---|
-| `root` | the main checkout | the same |
+| `root` | main checkout | same |
 | `state` | `.apex` | `.claude` (legacy) |
 | `skills` | `.agents/skills` | `.claude/skills` (legacy) |
 | `framing` | `AGENTS.md` | `CLAUDE.md` (legacy) |
-| `workers` | `.apex/workers` | the same |
-| `live`, `git`, `tiers` | `<state>/LIVE.md`, `<state>/git.md`, `<state>/tiers.md` | the same |
-| `skill`, `ledger`, `handoff`, `private` (with `--agent`) | the role's skill file, ledger directory, handoff and private folder | the same |
+| `workers` | `.apex/workers` (when present) | same |
+| `live`, `git`, `tiers` | `<state>/LIVE.md`, `<state>/git.md`, `<state>/tiers.md` | same |
+| `skill`, `ledger`, `handoff`, `private` (with `--agent`) | role skill file, ledger dir, handoff, private folder | same |
 
 ## Layout
 
-```
+```text
 <root>/
   AGENTS.md                         framing
-  .agents/skills/<role>/SKILL.md    the role's skill, user-owned; body lists the skills to pre-load
+  CLAUDE.md                         thin @AGENTS.md framing bridge for Claude ACP sessions
+  .agents/skills/<role>/SKILL.md    role skill, user-owned
   .apex/                            <state>
-    <role>/.gitignore               one line, *: the folder ignores itself
-    <role>/LIVE.md                  live notes, role-owned; replaces memory
-    <role>/RULES.md                 what the operator allows
-    <role>/skills/*.md              reminder skills, role-owned
-    LIVE.md                         shared notes: facts true for every role in this repo
-    git.md                          this repo's commit, push and PR conventions
-    tiers.md                        capability tier to model, per harness
-    ledger/<role>/NNN.md            one item per file, never deleted
-    ledger/<role>/handoff.md        one file, overwritten
-    ledger/<role>/per-ticket        optional marker: one ledger per ticket instead
+    config.json                     static per-repo config (workflow: t3|apexcode, worktrees, leases, checks, doctor, env)
+    <role>/.gitignore               one line, *: private folder ignores itself
+    <role>/LIVE.md                  live notes, role-owned; replaces harness memory
+    <role>/RULES.md                 explicit operator grants ("Allowed: ...")
+    <role>/skills/*.md              reminder skills: traps, do's and don'ts (plain markdown)
+    LIVE.md                         shared notes true for every role in this repo
+    git.md                          commit, push, worker merge, and PR conventions
+    tiers.md                        capability tier to model/effort map
+    ledger/<role>/NNN.md            one item per file, never deleted (LF-only)
+    ledger/<role>/handoff.md        one file, overwritten at sign-off
+    ledger/<role>/per-ticket        optional marker: one ledger per ticket/branch
     ledger/<role>/concurrent        optional marker: several items may be in progress
-    ledger/<role>/<ticket>/         a ticket's own NNN.md items and handoff.md
-    workers/                        worker manifests and worktrees; ignores itself
+    ledger/<role>/<ticket>/         ticket ledger when per-ticket is set
+    workers/                        git-ignored: worker manifests and optional worktrees
 ```
 
-The skill and the private folder are separate so the role can keep notes without rewriting its own skill. The role
-reads the private folder with file reads at start rather than embedding it. The folder lives only in the main
-checkout; a worktree reads it through `<root>`.
-
-| File | Holds | Written by |
+| Private file | Holds | Written by |
 |---|---|---|
-| `LIVE.md` | facts about the current state that outlive one item | the role |
-| `RULES.md` | what the operator has decided the role may do | the role, only from the operator's words |
-| `skills/<topic>.md` | reminders on how to do the work: traps, good-to-knows, do's and don'ts, one topic per file | the role |
+| `LIVE.md` | current-state facts that outlive one item | the role |
+| `RULES.md` | explicit `Allowed:` grants from the operator | the role, only from operator words |
+| `skills/<topic>.md` | traps, reminders, do's and don'ts (one topic per file) | the role |
 
-A rule starts with `Allowed:` and grants one specific gated action: what, on what, when. It carries no date and no
-history, and holds no prohibition or trap; those go in a reminder skill. Local work that stays on the machine and
-changes no external or shared state (research, code edits, local builds and tests, worker dispatch, ledger upkeep) is
-granted by default; only gated actions (leaving the machine, external or irreversible changes, and git actions
-restricted by `git-discipline`) need a rule or the operator's approval.
+## Mono, Per-Ticket, and Concurrent Ledgers
 
-A reminder skill never overrides the role's skill or the protocol. It is plain markdown read with a file read, never
-discovered or invoked by a harness.
+Only the operator (or `/apex-init` on the operator's word) creates or removes markers in `<ledger>/`:
 
-`<state>/LIVE.md` holds facts every role in the repo needs, kept once. Every role reads it at start, after its own
-`LIVE.md`, and any role may edit it.
+- **Mono** (default): one ledger and handoff across all branches and worktrees.
+- **Per-ticket** (`per-ticket`): routes verbs into `ledger/<role>/<ticket>/` derived from the branch ticket ID (or
+  sanitized branch name); detached HEAD falls back to mono.
+- **Concurrent** (`concurrent`): lifts the single in-progress limit so an Orchestrator can drive several items at once.
 
-## Mono, per-ticket and concurrent ledgers
+## Ledger Item
 
-Two markers in the ledger directory change how `apex` treats it. Only the operator, or `apex-init` on the operator's
-word, creates or deletes them.
+The binary owns the frontmatter; the model updates the body via LF-safe CLI verbs (`apex show`, `apex log`, `apex set`)
+or LF-safe edits.
 
-- **Mono** (no marker): one ledger and one handoff across every branch, worktree and ticket.
-- **Per-ticket** (`per-ticket`): every `apex` verb works on `ledger/<role>/<ticket>/`, a full ledger with its own ids
-  from 001, its own in-progress items and its own `handoff.md`. `<ticket>` is the ticket id in the current checkout's
-  branch, upper-cased (`feat/eng-42-login` gives `ENG-42`), or the branch name with `/` as `-` when it names none. A
-  detached HEAD or a directory outside git falls back to the mono ledger. `apex list` prints `ledger: <dir>` first.
-- **Concurrent** (`concurrent`): lifts the one-in-progress limit, so an Orchestrator can drive several items at once.
-
-## Ledger item
-
-The binary owns the frontmatter; the model owns the body.
-
-```
+```text
 ---
 id: 007
 title: one line
@@ -114,186 +94,54 @@ created: 2026-09-30
 closed: 2026-10-01
 reason: one line
 ---
-## Goal       From: <who asked: user, 003, repo:role/004>; what done means, checkable
+## Goal       From: <who asked>; what done means, checkable
 ## Approach   direct | subagent | worker | fan-out, and why
-## Log        one line per step; the crash cursor
-## Outcome    written at close
+## Log        one line per step; crash cursor (append via `apex log`)
+## Outcome    written at close (update via `apex set --section outcome`)
 ```
 
-An item too big for one pass closes with `reason: split: 008-010`, and the children are added. Every reason starts
-`done: `, `dropped: ` or `split: `.
+Every close reason starts with `done: `, `dropped: `, or `split: `. Lifecycle: `open -> in-progress -> closed`; `close`
+also works from `open`; `reopen` returns either to `open`.
 
-`open -> in-progress -> closed`; `close` also works from open; `reopen` returns either to open. At most one item is
-in progress unless the ledger holds `concurrent`.
-
-`apex retitle <id> <title>` replaces a title in any status, and a wrong close reason is fixed with `reopen` then
-`close`, which also moves `closed:` to the day of the correction.
-
-| Exit | Meaning |
-|---|---|
-| 0 | ok |
-| 1 | not found |
-| 2 | environment |
-| 3 | illegal transition |
-| 4 | corrupt state |
-| 5 | merge conflict (`apex worker merge`) |
-| 64 | usage |
-
-Every stateful `apex` verb takes an explicit `--agent`. There is no default role. Workers and subagents never run a
-stateful verb.
+Every stateful `apex` verb requires `--agent <name>`. Workers and subagents never run stateful ledger verbs.
 
 ## Handoff
 
-The handoff is a markdown file the role writes and reads with ordinary commands; the binary has no handoff verb. Its
-format and startup steps live in `state-protocol`.
-
-```
+```text
 ---
 checkout: <absolute path of the checkout worked in>
 branch: <git rev-parse --abbrev-ref HEAD>
 head: <git rev-parse HEAD>
 ---
-## Startup     invoke the role's skill (reads its private folder and <state>/LIVE.md); apex list --agent <role>
+## Startup     invoke the role's skill; read private folder and <state>/LIVE.md; run apex list --agent <role>
 ## State       current items and where they stopped, uncommitted work, live workers
 ## Next
 ## Open threads
 ```
 
-The handoff is stale when the recorded checkout no longer exists, its branch differs, or the code outside the state
-directory differs from `head` in either direction: `git diff --quiet <head> HEAD -- . ':(exclude)<state>'` exits
-non-zero, which also covers a branch moved backward and a `head` git no longer knows. Committing the handoff, ledger or
-`LIVE.md` never makes it stale. `head` is always the full SHA. A stale handoff is still read; staleness tells the role
-to reconcile State against what changed.
+The handoff is stale when the recorded checkout is missing, its branch differs, or tracked code outside `<state>` differs
+from `head` (`git --no-optional-locks diff --quiet <head> HEAD -- . ':(exclude)<state>'` exits non-zero). A stale
+handoff is still read and reconciled against current state.
 
-## Git discipline
+## Git Discipline
 
-The `git-discipline` skill keeps Conventional Commits, a terse subject, a body only for a non-obvious why, and no AI
-attribution. It adds three things.
-
-1. **Per-repo conventions** in `<state>/git.md`: message format, branch naming, ticket prefixes, remotes, PR
-   template. The skill reads that file first and falls back to its defaults for anything unstated.
-2. **Permission defaults.**
+`git-discipline` enforces Conventional Commits, terse subjects, no AI attribution, staged-index `apex precommit` checks
+(CR guard + `--owned` scope), and per-repo rules from `<state>/git.md`:
 
 | Action | Default |
 |---|---|
-| Commit | on the operator's approval, or automatically when `<state>/git.md` says so |
+| Commit | on the operator's approval, or automatically when `<state>/git.md` says `Commit: automatically` |
 | Push | on the operator's approval only |
-| PR | only when the operator asks for one |
-| Worker merge-back | on the operator's request, or when a `RULES.md` line allows it after verification |
+| PR | only when the operator asks |
+| Worker merge-back | on the operator's request, or after verification when `<state>/git.md` or `RULES.md` grants it |
 
-The role never reminds the operator to open a PR, and says nothing about pushing until the operator gives Sign off. A
-worker commits freely on its own temporary `apex/<id>-<slug>` branch; that branch is never pushed.
+Workers commit freely on temporary worktree branches, run `apex precommit` before committing, and never push.
 
-3. **Few commits.** A commit is a unit someone would review or revert on its own, never a save point. A role considers
-   a commit only when a ledger item closes, at Sign off, or before a branch switch, rebase or worktree removal, and
-   commits only when the work is whole, stands alone under its subject line, and is more than state-directory
-   bookkeeping. The check is silent. A direct order to commit skips it.
+## Peer Messaging Between Threads
 
-## Session start and Sign off
-
-`apex-init` adds a short section to `AGENTS.md` that frames every session.
-
-- **Start:** invoke the role's skill: `/orchestrator`, or `/<agent>` for a Collaboration Agent.
-- **Sign off:** the operator's notice to end a session, handled by the `sign-off` skill. The role then:
-  1. logs where each in-progress item stopped, or closes it;
-  2. updates its private folder and `<state>/LIVE.md`;
-  3. audits workers: `apex worker list`; prunes clean merged ones, asks about unmerged ones;
-  4. writes the handoff, naming any worker left active;
-  5. cleans up what the session started: scratch files, servers, merged worktrees;
-  6. commits the session's state-directory changes per git-discipline, in `<root>`, staging only the paths the session
-     changed;
-  7. reports unpushed commits, leaving out worker branches. This is the only point where pushing comes up.
-
-## Memory
-
-Harness memory is off, and `LIVE.md` replaces it. How to turn it off depends on the harness; see
-[Harness primitives](orchestration.md#harness-primitives).
-
-## Init and migrate
-
-A repo adopts the protocol in a single-use session that runs the `apex-init` skill.
-
-| State found | Outcome |
-|---|---|
-| No roles, no ledgers | blank slate: Orchestration-based Workflow by default, Multi-Agent Collaboration on request |
-| Role skills, ledgers or handoffs in a foreign layout | migrate |
-| A legacy `.claude/` layout | move it to `.apex/`, `.agents/skills/` and `AGENTS.md`, on request |
-| Already follows the rules | report conformant, change nothing |
-
-The binary has no init or migrate verb. The skill moves files and rewrites them, and files ledger items through
-`apex add`. Migration renumbers each role's items from 001 in old order and rewrites every in-repo reference to an old
-number; references in other repos are listed for the operator. Facts several roles share go to `<state>/LIVE.md`,
-once.
-
-## PR review
-
-`/pr-review <pr> [mode]` makes the session the Master Reviewer for one pull request. It owns no ledger and no handoff.
-Its roles run at capability tiers: reviewers at `standard`, security reviewers at `security`, judges and editor at
-`deep`, auditors at `audit`. The skill holds the rest.
-
-## Open questions
-
-1. `apex-init` detection: which signals prove a repo conformant. Evolving by design: implement first, dry-run on a
-   real migration, then calibrate.
-
-# Part 2: Multi-Agent Collaboration (legacy workflow)
-
-Named Agents that each own a ledger and work as peers. New setups use the Orchestration-based Workflow; this one stays
-for repos that run it and for work split across several home repos.
-
-## What an Agent is
-
-An Agent is a user-defined skill with `metadata.kind: agent`. The operator names it at session start; nothing selects
-it automatically. Any number of Agents can be active in one repo at once, and they work independently or collaborate.
-
-An Agent defines two things:
-
-1. What to pre-load: other skills, listed in its body.
-2. What it owns: one ledger and one handoff.
-
-An Agent's skill, ledger and handoff live in its home repo. It may work in other repos, but its state never moves
-there: it notes the other repo in the ledger item it is working.
-
-An Agent executes an item directly, through a subagent, through one worker (`apex worker spawn`, as in
-`orchestrator-protocol`), or through a fan-out of parallel workers. Subagents and workers own no state.
-
-```mermaid
-flowchart LR
-  subgraph repo-a
-    dev[Dev Agent] --- devL[(dev ledger + handoff)]
-    res[Research Agent] --- resL[(research ledger + handoff)]
-  end
-  subgraph repo-b
-    ops[Ops Agent] --- opsL[(ops ledger + handoff)]
-  end
-  dev <-- peer message --> res
-  res <-- peer message --> ops
-  ops -. files item .-> devL
-```
-
-## Collaboration
-
-- Peers talk through the harness's peer-messaging primitive: find the peer, then send it a message.
-- A peer can file an item into another Agent's ledger; only the owner starts or closes it.
-- An Agent that receives a request replies right away when it has no item in progress, and otherwise files the request
-  in its own ledger and replies with the item id.
-- Peer traffic stays out of the operator's chat: the Agent acknowledges in one line and never repeats to the operator
-  what it sent to a peer, unless it needs the operator's answer.
-- `apex-init` writes these rules into the repo's `AGENTS.md` section, so they hold before any skill loads.
-
-### Claude Code harness
-
-In Claude Code, `ListAgents` finds peers and `SendMessage` reaches them.
-
-## Legacy layout
-
-A repo set up before `.apex/` keeps everything under `.claude/` (legacy): `.claude/skills/<agent>/SKILL.md`,
-`.claude/apex/<agent>/`, `.claude/ledger/<agent>/`, `.claude/LIVE.md`, `.claude/git.md`, framed by `CLAUDE.md`.
-`apex where` reports `layout: legacy` and the protocol skills run unchanged; `apex-init` moves a legacy repo to the
-`apex` layout on request. An Agent whose `LIVE.md` still sits tracked
-next to its legacy skill moves to its private folder by [MIGRATION.md](../../MIGRATION.md).
-
-### Claude Code extras
-
-`mods/` holds optional Claude Code plugins with a hooks module, such as `token-spend` for `/spend`, and the optional
-`Apex` output style mirrors `reply-style` for Claude Code. Neither is part of the protocol.
+When two top-level threads collaborate across repos or tasks (using T3 Code's `t3_thread_send`/`t3_thread_read` or
+ApexCode's `send_message`/`list_sessions`):
+1. If idle (no item in progress), act on a peer's request and reply directly.
+2. If an item is in progress, file the request in your ledger (`apex add ...`) and reply with the new item id.
+3. Keep peer traffic out of the operator's chat: acknowledge in one line and reply to the peer; bring it to the
+   operator only when an operator decision is needed.

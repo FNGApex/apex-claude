@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 
+	"apex/internal/config"
+	"apex/internal/exit"
 	"apex/internal/layout"
 	"apex/internal/repo"
 	"apex/internal/worker"
@@ -25,7 +27,7 @@ type workerView struct {
 // workerCmd validates every flag and argument before touching git or the disk, so usage errors always exit 64.
 func workerCmd(dir string, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return usageErr("worker needs a verb: spawn, adopt, list, status, merge, remove or prune")
+		return usageErr("worker needs a verb: spawn, adopt, list, status, merge, remove, prune, audit or reap")
 	}
 	sub, args := args[0], args[1:]
 	if sub == "-h" || sub == "--help" {
@@ -34,12 +36,15 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("worker "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "")
-	var base, skill, item, states, message, slug *string
-	var force, purge *bool
+	var base, skill, item, states, message, slug, sparse, activeThreadsFile *string
+	var force, purge, fullSizes, noActiveThreadsOK, applyReap, removeEmptyOrphans, fetchRefs *bool
+	var staleHours *float64
+	var activeBranches, activePaths, worktreesParents, integrationRefs, protectedBranches stringSliceFlag
 	want := 1
 	switch sub {
 	case "spawn":
 		base, skill, item = fs.String("base", "", ""), fs.String("skill", "", ""), fs.String("item", "", "")
+		sparse = fs.String("sparse", "", "")
 	case "adopt":
 		base, skill, item = fs.String("base", "", ""), fs.String("skill", "", ""), fs.String("item", "", "")
 		slug = fs.String("slug", "", "")
@@ -52,6 +57,22 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 		force, purge = fs.Bool("force", false, ""), fs.Bool("purge", false, "")
 	case "prune":
 		want = 0
+	case "audit", "reap":
+		want = 0
+		activeThreadsFile = fs.String("active-threads-file", "", "")
+		fs.Var(&activeBranches, "active-branch", "")
+		fs.Var(&activePaths, "active-path", "")
+		fs.Var(&worktreesParents, "worktrees-parent", "")
+		fs.Var(&integrationRefs, "integration-ref", "")
+		fs.Var(&protectedBranches, "protected-branch", "")
+		staleHours = fs.Float64("stale-hours", 0, "")
+		fullSizes = fs.Bool("full-sizes", false, "")
+		noActiveThreadsOK = fs.Bool("no-active-threads-confirmed", false, "")
+		fetchRefs = fs.Bool("fetch", false, "")
+		if sub == "reap" {
+			applyReap = fs.Bool("apply", false, "")
+			removeEmptyOrphans = fs.Bool("remove-empty-orphans", false, "")
+		}
 	default:
 		return usageErr("unknown worker verb %q", sub)
 	}
@@ -103,6 +124,44 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if sub == "audit" || sub == "reap" {
+		opts := worker.AuditOptions{
+			CurrentDir:        dir,
+			WorktreesParents:  []string(worktreesParents),
+			IntegrationRefs:   []string(integrationRefs),
+			ProtectedBranches: []string(protectedBranches),
+			StaleHours:        *staleHours,
+			FullSizes:         *fullSizes,
+			ActiveBranches:    []string(activeBranches),
+			ActivePaths:       []string(activePaths),
+			ActiveThreadsFile: *activeThreadsFile,
+			NoActiveThreadsOK: *noActiveThreadsOK,
+			Fetch:             *fetchRefs,
+		}
+		if sub == "audit" {
+			rep, err := worker.AuditWorktrees(root, opts)
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				return printJSON(stdout, rep)
+			}
+			printAuditReport(stdout, rep)
+			return nil
+		}
+		opts.Apply = *applyReap
+		opts.RemoveEmptyOrphans = *removeEmptyOrphans
+		res, err := worker.ReapWorktrees(root, opts)
+		if *asJSON && res != nil {
+			_ = printJSON(stdout, res)
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		printReapResult(stdout, res)
+		return nil
+	}
 	if !layout.WorkersEnabled(root) {
 		return errors.New("worker tracking is not enabled in this repo")
 	}
@@ -120,7 +179,19 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 	}
 	switch sub {
 	case "spawn":
-		mf, err := m.Spawn(dir, pos[0], *base, skills, *item)
+		var sparsePatterns []string
+		profile := strings.TrimSpace(*sparse)
+		if profile != "" {
+			cfg, _, err := config.Load(root)
+			if err != nil {
+				return err
+			}
+			if cfg == nil || cfg.Worktrees == nil || len(cfg.Worktrees.SparseProfiles[profile]) == 0 {
+				return fmt.Errorf("%w: sparse profile %q is not defined in .apex/config.json worktrees.sparseProfiles", exit.NotFound, profile)
+			}
+			sparsePatterns = cfg.Worktrees.SparseProfiles[profile]
+		}
+		mf, err := m.SpawnSparse(dir, pos[0], *base, profile, sparsePatterns, skills, *item)
 		if err != nil {
 			return err
 		}
@@ -128,6 +199,9 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 			return printJSON(stdout, workerView{Manifest: mf, Worktree: m.WorktreePath(mf)})
 		}
 		fmt.Fprintf(stdout, "id: %s\nworktree: %s\nbranch: %s\nbase: %s\n", mf.ID, m.Worktree(mf.ID), mf.Branch, mf.Base)
+		if mf.SparseProfile != "" {
+			fmt.Fprintf(stdout, "sparse: %s\n", mf.SparseProfile)
+		}
 		return nil
 	case "adopt":
 		mf, err := m.Adopt(dir, pos[0], *slug, *base, skills, *item)
@@ -148,18 +222,22 @@ func workerCmd(dir string, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		views := []workerView{}
+		var selected []worker.Manifest
 		counts := map[string]int{}
 		for _, mf := range all {
 			counts[mf.State]++
 			if !slices.Contains(show, mf.State) {
 				continue
 			}
-			v, err := view(mf)
-			if err != nil {
-				return err
-			}
-			views = append(views, v)
+			selected = append(selected, mf)
+		}
+		lives, err := m.LiveAll(selected)
+		if err != nil {
+			return err
+		}
+		views := make([]workerView, 0, len(selected))
+		for i, mf := range selected {
+			views = append(views, workerView{Manifest: mf, Worktree: m.WorktreePath(mf), Live: lives[i]})
 		}
 		if *asJSON {
 			return printJSON(stdout, views)
@@ -272,4 +350,93 @@ func printWorker(w io.Writer, v workerView) {
 			fmt.Fprintf(w, "%s: %s\n", p[0], p[1])
 		}
 	}
+}
+
+func printAuditReport(w io.Writer, rep *worker.AuditReport) {
+	fmt.Fprintf(w, "root: %s\n", rep.Root)
+	fmt.Fprintf(w, "integration_refs: %s | stale_hours: %.1f | elapsed: %.1f ms\n",
+		strings.Join(rep.IntegrationRefs, ", "), rep.StaleHours, rep.ElapsedMS)
+	if rep.Gate1Notice != "" {
+		fmt.Fprintf(w, "notice: %s\n", rep.Gate1Notice)
+	}
+	if rep.ProcessCheckError != "" {
+		fmt.Fprintf(w, "process_check_error: %s\n", rep.ProcessCheckError)
+	}
+	if rep.LeaseCheckError != "" {
+		fmt.Fprintf(w, "lease_check_error: %s\n", rep.LeaseCheckError)
+	}
+	for _, wt := range rep.Worktrees {
+		age := "-"
+		if wt.EffectiveAgeHours != nil {
+			age = fmt.Sprintf("%.1fh", *wt.EffectiveAgeHours)
+		}
+		br := wt.Branch
+		if br == "" {
+			br = "(detached)"
+		}
+		extra := ""
+		if len(wt.FailedGates) > 0 {
+			extra = " [" + strings.Join(wt.FailedGates, ",") + "]"
+		}
+		fmt.Fprintf(w, "%-24s  %-28s  age %-8s  dirty %-3d  ignored %-2d  %s%s\n",
+			wt.Classification, br, age, wt.DirtyFiles, len(wt.NonAllowlistedIgnored), wt.Path, extra)
+		var large []worker.IgnoredEntry
+		for _, ig := range wt.NonAllowlistedIgnored {
+			if ig.Large {
+				large = append(large, ig)
+			}
+		}
+		slices.SortFunc(large, func(a, b worker.IgnoredEntry) int {
+			if a.SizeBytes != b.SizeBytes {
+				if a.SizeBytes > b.SizeBytes {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Path, b.Path)
+		})
+		const maxLargeHuman = 5
+		for i, ig := range large {
+			if i >= maxLargeHuman {
+				fmt.Fprintf(w, "  ! ... and %d more large ignored (>1 MiB) items (use --json for full list)\n", len(large)-maxLargeHuman)
+				break
+			}
+			fmt.Fprintf(w, "  ! large ignored (>1 MiB): %s (%.2f MiB)\n", ig.Path, float64(ig.SizeBytes)/(1024*1024))
+		}
+	}
+	if len(rep.Orphans) > 0 {
+		fmt.Fprintf(w, "orphans (%d total, %d empty):\n", rep.Counts.Orphans, rep.Counts.EmptyOrphans)
+		for _, o := range rep.Orphans {
+			state := "non-empty"
+			if o.Empty {
+				state = "empty"
+			}
+			fmt.Fprintf(w, "  %-10s  %s\n", state, o.Path)
+		}
+	}
+	fmt.Fprintf(w, "summary: %d total, %d ready, %d pending-gate1, %d protected, %d locked, %d active/held, %d orphan(s)\n",
+		rep.Counts.TotalRegistered, rep.Counts.CandidatesReady, rep.Counts.CandidatesPendingGate1,
+		rep.Counts.Protected, rep.Counts.Locked, rep.Counts.ActiveOrHeld, rep.Counts.Orphans)
+}
+
+func printReapResult(w io.Writer, res *worker.ReapResult) {
+	if res.DryRun {
+		fmt.Fprintln(w, "DRY-RUN (pass --apply to remove ready worktrees):")
+		printAuditReport(w, res.Audit)
+		return
+	}
+	for _, p := range res.RemovedWorktrees {
+		fmt.Fprintf(w, "removed worktree %s\n", p)
+	}
+	for _, p := range res.RemovedEmptyOrphans {
+		fmt.Fprintf(w, "removed empty orphan %s\n", p)
+	}
+	for _, p := range res.SkippedWorktrees {
+		fmt.Fprintf(w, "skipped %s\n", p)
+	}
+	for _, e := range res.Errors {
+		fmt.Fprintf(w, "error: %s\n", e)
+	}
+	fmt.Fprintf(w, "%d worktree(s) removed, %d empty orphan(s) removed, %d skipped, %d error(s)\n",
+		len(res.RemovedWorktrees), len(res.RemovedEmptyOrphans), len(res.SkippedWorktrees), len(res.Errors))
 }

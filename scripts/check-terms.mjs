@@ -1,20 +1,25 @@
-// Lints the harness-neutral docs and skills.
-//   1. Terminology: a model name, a Claude Code or T3 Code tool name, or a `.claude/` or `.t3/` path is allowed only on
-//      a line that says claude, t3, legacy or harness, or under a heading that does.
-//   2. Reply style: the body of output-styles/apex.md equals the body of skills/reply-style/SKILL.md.
-//   3. Line endings: no checked file holds CRLF.
-// Usage: node scripts/check-terms.mjs [path ...]   (default: skills output-styles README.md docs/design)
+// Lints the two-integration (T3 Code + ApexCode) skills and docs:
+//   1. Line endings: zero checked files may hold CRLF.
+//   2. Airtight cross-leakage guard:
+//        - skills/apex-init/templates/t3/** must never contain ApexCode-only MCP tools or "ApexCode".
+//        - skills/apex-init/templates/apexcode/** must never contain T3-only MCP tools or "T3 Code" / ".t3/".
+//   3. Removed-integration guard: zero references to removed integrations (apex channel, mono-harness,
+//      multi-agent, ListAgents, SendMessage, token-spend, usage-footer, output-styles) across skills,
+//      README.md, and docs/design/orchestration.md.
+//   4. Model-name neutrality in skills/: no hardcoded model family names (sonnet, opus, fable, mythos, haiku).
+// Usage: node scripts/check-terms.mjs [path ...]   (default: skills README.md docs/design/orchestration.md)
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
-const DEFAULTS = ['skills', 'output-styles', 'README.md', 'docs/design']
-const EXEMPT = new Set(['skills/apex-init/templates/tiers.md', 'skills/apex-init/templates/CLAUDE-section.md', 'MIGRATION.md'])
-const TERMS = /\b(sonnet|opus|fable|mythos|haiku|ListAgents|SendMessage|Ultracode|delegate_task|orchestrator_capabilities|pull_request_review)\b|CLAUDE\.md|\.claude\/|~\/\.claude|t3_thread_\w+|\.t3\/|~\/\.t3/
-const SELF_EXCUSE = /~?\/?\.claude\/?|CLAUDE\.md|~?\/?\.t3\/?|t3_thread_\w+/gi
-const EXCUSE = /claude|t3|legacy|harness/i
-const HEADING = /^#{1,4}\s/
+const DEFAULTS = ['skills', 'README.md', 'docs/design/orchestration.md', 'docs/design/agents.md']
+const EXEMPT = new Set(['MIGRATION.md'])
+
+const T3_ONLY = /\b(delegate_task|orchestrator_capabilities|t3_thread_\w+|t3_worktree_\w+|pull_request_review|T3 Code)\b|\.t3\//
+const APEXCODE_ONLY = /\b(launch_thread|spawn_subagent|spawn_internal_subagent|delegate_worker|worker_status|list_sessions|apexcode-comms|ApexCode)\b/
+const REMOVED = /\b(apex channel|mono-harness|multi-agent|ListAgents|SendMessage|token-spend|usage-footer|output-styles|--with-claude-mods|--with-output-style|--check-ponytail)\b/i
+const MODEL_NAMES = /\b(sonnet|opus|fable|mythos|haiku)\b/i
 
 const errors = []
 const fail = (file, line, msg) => errors.push(`${file}${line ? `:${line}` : ''}: ${msg}`)
@@ -30,9 +35,8 @@ const given = process.argv.slice(2)
 const files = []
 for (const arg of given.length ? given : DEFAULTS) {
   const p = resolve(root, arg)
-  // docs/design may not exist in a checkout that predates it; anything named explicitly must.
   if (!existsSync(p)) {
-    if (given.length || arg !== 'docs/design') fail(arg, 0, 'does not exist')
+    fail(arg, 0, 'does not exist')
     continue
   }
   files.push(...collect(p))
@@ -43,29 +47,26 @@ for (const file of [...new Set(files)]) {
   if (EXEMPT.has(name)) continue
   const text = readFileSync(file, 'utf8')
   if (text.includes('\r\n')) fail(name, 0, 'has CRLF line endings; use LF')
-  let heading = '', fenced = false
-  text.split('\n').forEach((line, i) => {
-    if (name.endsWith('.md')) {
-      if (/^\s*(```|~~~)/.test(line)) fenced = !fenced
-      else if (!fenced && HEADING.test(line)) heading = line
-    }
-    if (!TERMS.test(line) || EXCUSE.test(line.replace(SELF_EXCUSE, '')) || EXCUSE.test(heading)) return
-    fail(name, i + 1, `"${line.match(TERMS)[0]}" outside a claude, t3, legacy or harness context: ${line.trim()}`)
-  })
-}
 
-const bodyOf = (file) => {
-  const text = readFileSync(join(root, file), 'utf8')
-  const m = /^---\n[\s\S]*?\n---\n/.exec(text)
-  return m ? text.slice(m[0].length) : null
-}
-const [skill, style] = ['skills/reply-style/SKILL.md', 'output-styles/apex.md']
-if (!existsSync(join(root, skill)) || !existsSync(join(root, style))) {
-  fail(`${skill} / ${style}`, 0, 'both files must exist')
-} else if (bodyOf(skill) === null || bodyOf(style) === null) {
-  fail(`${skill} / ${style}`, 0, 'frontmatter is missing or unclosed')
-} else if (bodyOf(skill) !== bodyOf(style)) {
-  fail(style, 0, `body differs from ${skill}; the output style must repeat the skill's body byte for byte`)
+  const isT3Template = name.startsWith('skills/apex-init/templates/t3/')
+  const isApexCodeTemplate = name.startsWith('skills/apex-init/templates/apexcode/')
+  const isSkill = name.startsWith('skills/')
+
+  text.split('\n').forEach((line, i) => {
+    const ln = i + 1
+    if (isT3Template && APEXCODE_ONLY.test(line)) {
+      fail(name, ln, `ApexCode-only term "${line.match(APEXCODE_ONLY)[0]}" leaked into templates/t3: ${line.trim()}`)
+    }
+    if (isApexCodeTemplate && T3_ONLY.test(line)) {
+      fail(name, ln, `T3-only term "${line.match(T3_ONLY)[0]}" leaked into templates/apexcode: ${line.trim()}`)
+    }
+    if (REMOVED.test(line)) {
+      fail(name, ln, `removed-integration term "${line.match(REMOVED)[0]}" found: ${line.trim()}`)
+    }
+    if (isSkill && MODEL_NAMES.test(line)) {
+      fail(name, ln, `hardcoded model name "${line.match(MODEL_NAMES)[0]}" in skill: ${line.trim()}`)
+    }
+  })
 }
 
 if (errors.length) {
