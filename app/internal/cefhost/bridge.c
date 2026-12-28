@@ -46,6 +46,7 @@
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_keyboard_handler_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
+#include "include/capi/cef_load_handler_capi.h"
 #include "include/capi/cef_permission_handler_capi.h"
 #include "include/capi/cef_registration_capi.h"
 #include "include/capi/cef_request_capi.h"
@@ -75,7 +76,7 @@ typedef char cefhost_abi_check_config_mainx[(offsetof(cefhost_config_t, main_x) 
 typedef char cefhost_abi_check_config_bg[(offsetof(cefhost_config_t, background_color) == 96) ? 1 : -1];
 typedef char cefhost_abi_check_config_argv[(offsetof(cefhost_config_t, argv) == 112) ? 1 : -1];
 #ifdef CEFHOST_BUILD_DLL
-typedef char cefhost_abi_check_cb_size[(sizeof(cefhost_callbacks_t) == 64) ? 1 : -1];
+typedef char cefhost_abi_check_cb_size[(sizeof(cefhost_callbacks_t) == 80) ? 1 : -1];
 #endif
 #endif
 
@@ -121,6 +122,16 @@ static void goCEFLog(char* msg) {
         g_callbacks.on_log(msg);
     } else if (msg) {
         fprintf(stderr, "apexcode: %s\n", msg);
+    }
+}
+static void goCEFOnLoadError(char* tab_id, int error_code, char* error_text, char* failed_url) {
+    if (g_callbacks.on_load_error) {
+        g_callbacks.on_load_error(tab_id, error_code, error_text, failed_url);
+    }
+}
+static void goCEFOnRenderProcessTerminated(char* tab_id, int status, char* reason) {
+    if (g_callbacks.on_render_process_terminated) {
+        g_callbacks.on_render_process_terminated(tab_id, status, reason);
     }
 }
 #endif
@@ -861,6 +872,40 @@ static cef_resource_request_handler_t* CEF_CALLBACK apex_req_get_resource_reques
     return out;
 }
 
+static const char* termination_status_str(cef_termination_status_t status) {
+    switch (status) {
+        case TS_ABNORMAL_TERMINATION: return "abnormal_termination";
+        case TS_PROCESS_WAS_KILLED:   return "killed";
+        case TS_PROCESS_CRASHED:      return "crashed";
+        case TS_PROCESS_OOM:          return "oom";
+        case TS_LAUNCH_FAILED:        return "launch_failed";
+        case TS_INTEGRITY_FAILURE:    return "integrity_failure";
+        default:                      return "terminated";
+    }
+}
+
+static void CEF_CALLBACK apex_req_on_render_process_terminated(
+    cef_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_termination_status_t status,
+    int error_code,
+    const cef_string_t* error_string) {
+    apex_req_handler_t* h = (apex_req_handler_t*)self;
+    if (h->is_embedded) {
+        char* err_str = str_to_cstr(error_string);
+        const char* status_str = termination_status_str(status);
+        char reason_buf[512];
+        if (err_str && err_str[0] != '\0') {
+            snprintf(reason_buf, sizeof(reason_buf), "%s (code %d): %s", status_str, error_code, err_str);
+        } else {
+            snprintf(reason_buf, sizeof(reason_buf), "%s (code %d)", status_str, error_code);
+        }
+        goCEFOnRenderProcessTerminated(h->owner_id, (int)status, reason_buf);
+        free(err_str);
+    }
+    cef_release(browser);
+}
+
 static apex_req_handler_t* new_req_handler(int is_embedded, const char* owner_id) {
     apex_req_handler_t* h = (apex_req_handler_t*)calloc(1, sizeof(apex_req_handler_t));
     if (!h) return NULL;
@@ -869,6 +914,56 @@ static apex_req_handler_t* new_req_handler(int is_embedded, const char* owner_id
     h->owner_id = dup_str(owner_id);
     h->base.on_before_browse = apex_req_on_before_browse;
     h->base.get_resource_request_handler = apex_req_get_resource_request_handler;
+    h->base.on_render_process_terminated = apex_req_on_render_process_terminated;
+    return h;
+}
+
+/* -------------------------------------------------------------------------
+ * LoadHandler (embedded tabs — main-frame load error reporting)
+ * ---------------------------------------------------------------------- */
+typedef struct apex_load_handler {
+    cef_load_handler_t base;
+    cefhost_atomic_t ref_count;
+    char* tab_id;
+} apex_load_handler_t;
+
+DEFINE_REFCOUNT_METHODS(apex_load, apex_load_handler_t, ref_count)
+static int CEF_CALLBACK apex_load_release(cef_base_ref_counted_t* self) {
+    apex_load_handler_t* h = (apex_load_handler_t*)self;
+    int r = atomic_sub(&h->ref_count, 1);
+    if (r == 0) {
+        free(h->tab_id);
+        free(h);
+        return 1;
+    }
+    return 0;
+}
+
+static void CEF_CALLBACK apex_load_on_load_error(
+    cef_load_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_errorcode_t errorCode,
+    const cef_string_t* errorText,
+    const cef_string_t* failedUrl) {
+    if (frame && frame->is_main && frame->is_main(frame)) {
+        apex_load_handler_t* h = (apex_load_handler_t*)self;
+        char* err_str = str_to_cstr(errorText);
+        char* url_str = str_to_cstr(failedUrl);
+        goCEFOnLoadError(h->tab_id, (int)errorCode, err_str, url_str);
+        free(err_str);
+        free(url_str);
+    }
+    cef_release(browser);
+    cef_release(frame);
+}
+
+static apex_load_handler_t* new_load_handler(const char* tab_id) {
+    apex_load_handler_t* h = (apex_load_handler_t*)calloc(1, sizeof(apex_load_handler_t));
+    if (!h) return NULL;
+    INIT_BASE_REF(h, cef_load_handler_t, apex_load, ref_count);
+    h->tab_id = dup_str(tab_id);
+    h->base.on_load_error = apex_load_on_load_error;
     return h;
 }
 
@@ -1622,6 +1717,7 @@ typedef struct apex_client {
     apex_drag_handler_t* drag;
     apex_perm_handler_t* permission;
     apex_kbd_handler_t* keyboard;
+    apex_load_handler_t* load;
     apex_req_handler_t* request;
 } apex_client_t;
 
@@ -1635,6 +1731,7 @@ static int CEF_CALLBACK apex_cli_release(cef_base_ref_counted_t* self) {
         if (c->drag) apex_drag_release((cef_base_ref_counted_t*)c->drag);
         if (c->permission) apex_perm_release((cef_base_ref_counted_t*)c->permission);
         if (c->keyboard) apex_kbd_release((cef_base_ref_counted_t*)c->keyboard);
+        if (c->load) apex_load_release((cef_base_ref_counted_t*)c->load);
         if (c->request) apex_req_release((cef_base_ref_counted_t*)c->request);
         free(c);
         return 1;
@@ -1677,6 +1774,13 @@ static cef_keyboard_handler_t* CEF_CALLBACK apex_cli_get_keyboard(cef_client_t* 
     return &c->keyboard->base;
 }
 
+static cef_load_handler_t* CEF_CALLBACK apex_cli_get_load(cef_client_t* self) {
+    apex_client_t* c = (apex_client_t*)self;
+    if (!c->load) return NULL;
+    apex_load_add_ref((cef_base_ref_counted_t*)c->load);
+    return &c->load->base;
+}
+
 static cef_request_handler_t* CEF_CALLBACK apex_cli_get_request(cef_client_t* self) {
     apex_client_t* c = (apex_client_t*)self;
     if (!c->request) return NULL;
@@ -1692,6 +1796,7 @@ static apex_client_t* new_client(int is_embedded, const char* owner_id) {
     if (is_embedded) {
         c->display = new_display_handler(owner_id);
         c->keyboard = new_kbd_handler(owner_id);
+        c->load = new_load_handler(owner_id);
     } else {
         c->drag = new_drag_handler(owner_id);
         c->permission = new_perm_handler(owner_id);
@@ -1702,6 +1807,7 @@ static apex_client_t* new_client(int is_embedded, const char* owner_id) {
     c->base.get_drag_handler = apex_cli_get_drag;
     c->base.get_permission_handler = apex_cli_get_permission;
     c->base.get_keyboard_handler = apex_cli_get_keyboard;
+    c->base.get_load_handler = apex_cli_get_load;
     c->base.get_request_handler = apex_cli_get_request;
     return c;
 }
@@ -2579,19 +2685,38 @@ static void ui_sync_embedded_bounds(void* raw) {
     win_str_arg_t* a = (win_str_arg_t*)raw;
     cef_overlay_controller_t* ov = NULL;
     cef_browser_t* shell_br = NULL;
+    char* prev_wid = NULL;
+    int wid_changed = 0;
     mtx_lock(&g_mu);
     tab_entry_t* t = find_tab_locked(a->id);
-    if (t && !t->closed && t->overlay) {
-        ov = t->overlay;
-        ov->base.add_ref((cef_base_ref_counted_t*)ov);
-        const char* wid = (t->window_id && *t->window_id) ? t->window_id : "main";
-        window_entry_t* w = find_window_locked(wid);
-        if (w && w->browser) {
-            shell_br = w->browser;
-            shell_br->base.add_ref((cef_base_ref_counted_t*)shell_br);
+    if (t && !t->closed) {
+        const char* cur_wid = (t->window_id && *t->window_id) ? t->window_id : "main";
+        if (a->val && *a->val && strcmp(cur_wid, a->val) != 0) {
+            prev_wid = dup_str(cur_wid);
+            free(t->window_id);
+            t->window_id = dup_str(a->val);
+            wid_changed = (t->overlay != NULL) ? 1 : 0;
+        }
+        if (t->overlay) {
+            ov = t->overlay;
+            ov->base.add_ref((cef_base_ref_counted_t*)ov);
+            const char* wid = (t->window_id && *t->window_id) ? t->window_id : "main";
+            window_entry_t* w = find_window_locked(wid);
+            if (w && w->browser) {
+                shell_br = w->browser;
+                shell_br->base.add_ref((cef_base_ref_counted_t*)shell_br);
+            }
         }
     }
     mtx_unlock(&g_mu);
+
+    if (prev_wid) {
+        if (wid_changed) {
+            ceflog("cefhost: embedded tab %s target window updated %s -> %s while overlay is attached",
+                   a->id, prev_wid, a->val);
+        }
+        free(prev_wid);
+    }
 
     if (ov) {
         if (ov->is_valid(ov)) {
@@ -2678,6 +2803,7 @@ static void ui_focus_embedded_tab(void* raw) {
     }
     cef_overlay_controller_t* ov = NULL;
     cef_browser_t* br = NULL;
+    cef_window_t* win = NULL;
 
     mtx_lock(&g_mu);
     tab_entry_t* t = find_tab_locked(a->id);
@@ -2690,6 +2816,12 @@ static void ui_focus_embedded_tab(void* raw) {
             br = t->browser;
             br->base.add_ref((cef_base_ref_counted_t*)br);
         }
+        const char* wid = (t->window_id && *t->window_id) ? t->window_id : "main";
+        window_entry_t* w = find_window_locked(wid);
+        if (w && w->window) {
+            win = w->window;
+            ((cef_base_ref_counted_t*)win)->add_ref((cef_base_ref_counted_t*)win);
+        }
     }
     mtx_unlock(&g_mu);
 
@@ -2697,18 +2829,26 @@ static void ui_focus_embedded_tab(void* raw) {
         if (ov->is_valid(ov)) ov->set_visible(ov, 1);
         ov->base.release((cef_base_ref_counted_t*)ov);
     }
-    /* Only grant keyboard focus when ApexCode is already the active app so agent actions
+    /* Only activate/focus when ApexCode is already the active app so agent actions
      * never steal OS focus from the user. */
-    if (br) {
-        if (cefhost_platform_app_is_active()) {
+    if (cefhost_platform_app_is_active()) {
+        if (win) {
+            if (!win->is_closed(win)) {
+                if (win->is_minimized(win)) win->restore(win);
+                win->show(win);
+                win->activate(win);
+            }
+        }
+        if (br) {
             cef_browser_host_t* host = br->get_host(br);
             if (host) {
                 host->set_focus(host, 1);
                 host->base.release((cef_base_ref_counted_t*)host);
             }
         }
-        br->base.release((cef_base_ref_counted_t*)br);
     }
+    if (win) cef_release(win);
+    if (br) br->base.release((cef_base_ref_counted_t*)br);
     free_win_str_arg(a);
 }
 

@@ -62,6 +62,8 @@ typedef struct cefhost_callbacks {
     void (CEFHOST_CB* on_tab_closed)(char* tab_id);
     int  (CEFHOST_CB* on_before_resource_load)(char* tab_id, char* url, char* method, int is_nav);
     void (CEFHOST_CB* on_log)(char* msg);
+    void (CEFHOST_CB* on_load_error)(char* tab_id, int error_code, char* error_text, char* failed_url);
+    void (CEFHOST_CB* on_render_process_terminated)(char* tab_id, int status, char* reason);
 } cefhost_callbacks_t;
 
 CEFHOST_API void cefhost_set_callbacks(const cefhost_callbacks_t* cb);
@@ -156,6 +158,8 @@ extern void goCEFOnNavigation(char* tab_id, char* url, char* title);
 extern void goCEFOnTabClosed(char* tab_id);
 extern int goCEFOnBeforeResourceLoad(char* tab_id, char* url, char* method, int is_nav);
 extern void goCEFLog(char* msg);
+extern void goCEFOnLoadError(char* tab_id, int error_code, char* error_text, char* failed_url);
+extern void goCEFOnRenderProcessTerminated(char* tab_id, int status, char* reason);
 #endif
 
 #ifdef __cplusplus

@@ -84,13 +84,14 @@ type chromiumTab struct {
 	isolatedCtxID int64
 	width         int
 	height        int
-	url           string
-	origin        string
-	title         string
-	policy        NetworkPolicy
-	seq           uint64
-	taintedNodes  map[uint64]bool
-	reqMeta       map[string]chromiumReqMeta
+	url            string
+	origin         string
+	title          string
+	lastHTTPStatus int
+	policy         NetworkPolicy
+	seq            uint64
+	taintedNodes   map[uint64]bool
+	reqMeta        map[string]chromiumReqMeta
 }
 
 type chromiumReqMeta struct {
@@ -1771,6 +1772,19 @@ const chromiumIsolatedInitJS = `(() => {
 				el.focus();
 			}
 		},
+		focusAndRect(nodeId) {
+			const el = mapGet(nodeId);
+			if (!el) return null;
+			el.scrollIntoView({ block: 'center', inline: 'center' });
+			el.focus();
+			const r = el.getBoundingClientRect();
+			return {
+				x: r.x + r.width / 2,
+				y: r.y + r.height / 2,
+				width: r.width,
+				height: r.height
+			};
+		},
 		clearNode(nodeId) {
 			const el = mapGet(nodeId);
 			if (el && 'value' in el) {
@@ -2097,6 +2111,24 @@ func cdpModifiers(mods []string) int {
 	return mask
 }
 
+func extractFocusRect(val any) (x, y float64, ok bool) {
+	m, isMap := val.(map[string]any)
+	if !isMap || m == nil {
+		return 0, 0, false
+	}
+	w, _ := m["width"].(float64)
+	h, _ := m["height"].(float64)
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	fx, okX := m["x"].(float64)
+	fy, okY := m["y"].(float64)
+	if !okX || !okY || math.IsNaN(fx) || math.IsNaN(fy) {
+		return 0, 0, false
+	}
+	return fx, fy, true
+}
+
 func (d *ChromiumCDPDriver) DispatchInput(ctx context.Context, tab TabHandle, ev TrustedInputEvent) error {
 	ct, err := d.resolveTab(tab)
 	if err != nil {
@@ -2127,6 +2159,14 @@ func (d *ChromiumCDPDriver) DispatchInput(ctx context.Context, tab TabHandle, ev
 		}
 		x := math.Round(ev.X)
 		y := math.Round(ev.Y)
+		if ev.NodeID != 0 {
+			if val, err := d.evalInIsolatedWorld(ctx, ct, fmt.Sprintf(`globalThis.__apexBridge && globalThis.__apexBridge.focusAndRect(%d)`, ev.NodeID)); err == nil {
+				if fx, fy, ok := extractFocusRect(val); ok {
+					x = math.Round(fx)
+					y = math.Round(fy)
+				}
+			}
+		}
 		if err := d.send(ctx, ct.sessionID, "Input.dispatchMouseEvent", map[string]any{
 			"type":      "mouseMoved",
 			"x":         x,

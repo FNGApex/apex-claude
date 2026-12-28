@@ -454,7 +454,7 @@ type FillAuthCodeResult struct {
 
 // EngineEvent is an asynchronous event emitted by an EngineDriver.
 type EngineEvent struct {
-	Kind          string            `json:"kind"` // "navigated" | "navigation" | "console" | "network_request" | "network_response" | "human_challenge" | "frame" | "closed" | "crash"
+	Kind          string            `json:"kind"` // "navigated" | "navigation" | "console" | "network_request" | "network_response" | "human_challenge" | "frame" | "closed" | "crash" | "load_error" | "cdp_error"
 	TabID         string            `json:"tabId"`
 	URL           string            `json:"url,omitempty"`
 	Title         string            `json:"title,omitempty"`
@@ -475,10 +475,11 @@ type EngineEvent struct {
 
 // BrowserEvent is emitted by Manager to observers (e.g., Wails shell bridge).
 type BrowserEvent struct {
-	Type          string              `json:"type"` // "changed" | "open" | "human_required"
+	Type          string              `json:"type"` // "changed" | "open" | "human_required" | "diagnostics_changed"
 	Tabs          []TabInfo           `json:"tabs,omitempty"`
 	Open          *OpenPaneEvent      `json:"open,omitempty"`
 	HumanRequired *HumanRequiredEvent `json:"humanRequired,omitempty"`
+	Telemetry     *TelemetrySnapshot  `json:"telemetry,omitempty"`
 }
 
 // OpenPaneEvent asks the UI shell to open or focus a BrowserPane for a tab.
