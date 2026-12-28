@@ -42,11 +42,14 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   Codex OAuth probes, 429 cooldowns, soft budgets, and a configurable bottom-right **Usage** footer in the Threads
   sidebar — keeping each provider strictly isolated with no cross-provider pooling), and per-ACP TUI defaults
   (**Settings → TUI → Per-ACP Settings**).
-- **Screen, pane & media UX:** Ghostty-style topbar **Screen** strip (`Cmd+1`–`9`), per-screen **Pane** splitting (`Cmd+D` /
-  `Cmd+Shift+D`) where each Pane hosts a streamlined, separator-based In-TUI thread (minimal inner chrome, flat
-  cardless turns/tool rows, zero distracting focus rings) and its child **subtabs** (Files, Browser, Swarm, Subagent,
-  Diff, Ledger), a single persistent drag-resizable left sidebar focused exclusively on project-grouped **Thread
-  Selection** (leaving **New Thread** setup for new panes), a dedicated singleton native **Settings** window (`Cmd+,`,
+- **Screen, pane & media UX:** Ghostty-style topbar **Screen** strip (`Cmd+1`–`9`) where each Screen belongs to a single
+  parent TUI thread (or Subagent), infinite recursive per-screen **child-window splitting** (`Cmd+D` / `Cmd+Shift+D`
+  opening a `WindowPicker` for Swarm, File Browser, repeatable Agentic Browsers, Subagents, Diff, and Ledger, plus
+  intra-screen drag-and-drop between panes — keeping all tool windows inherited by one parent TUI with no cross-TUI
+  screen splits), phone-conversation chat alignment (outgoing user bubbles right-aligned, incoming assistant/A2A/Swarm
+  bubbles left-aligned, capped at 75% width) with custom **A2A** and **Swarm** message bubbles (`MessageBubble.svelte` +
+  `messages.ts`) alongside a minimal separator-based In-TUI aesthetic, a single persistent drag-resizable left sidebar
+  focused exclusively on project-grouped **Thread Selection**, a dedicated singleton native **Settings** window (`Cmd+,`,
   with arrow-key-navigable **General**, **TUI** Basic/Per-ACP, **Apex** [merged Ledger/Workers/Skills + Workspace
   management bridged back to main panes via `OpenMainPane`], **Models**, **Voice**, **Vault**, **MCP**, **Shortcuts &
   /**), 9 built-in themes (including **Midnight Black**

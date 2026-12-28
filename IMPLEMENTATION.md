@@ -155,7 +155,7 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `openFileInRightPane`), the built-in `open_file` MCP tool (`ui:open-file`), `Ctrl+Space` local voice PTT
   (`voice.ts`, guarded by `VoiceService.CheckCaptureReady` / `RuntimeBundleMonitor` in `runtime_integrity.go` so moved
   or deleted bundles show an error instead of launching `audio.mojom.AudioService`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
-  `settings:navigate`, `SettingsShell.svelte`, merging the **Apex** Ledger/Workers/Skills + Workspace controls and opening Ledger/Worker Diff tabs back in the main window via `AppService.OpenMainPane` / `main:open-pane`) alongside the single persistent drag-resizable thread sidebar and Screen / Pane / Subtab model (`layout.ts`, `tabs.ts`),
+  `settings:navigate`, `SettingsShell.svelte`, merging the **Apex** Ledger/Workers/Skills + Workspace controls and opening Ledger/Worker Diff tabs back in the main window via `AppService.OpenMainPane` / `main:open-pane`) alongside the single persistent drag-resizable thread sidebar, single-owner Screen / infinite child-window split model (`layout.ts`, `tabs.ts`, `WindowPicker.svelte`, intra-screen drag/drop, no standalone aux screens or cross-TUI screen splits), and phone-style 75%-width chat alignment with custom **A2A** and **Swarm** bubbles (`messages.ts`, `MessageBubble.svelte`, structured HITL `SessionEvent` metadata),
   persistent per-session projectless threads (`CreateThreadRequest.Scratch`, stored under `<stateDir>/projectless/<threadId>`), and macOS `.app` `os.Getwd() == "/"` workspace pruning
   on `AttachStore`.
 
