@@ -640,7 +640,31 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		if args.MentionsOnly != nil {
 			mentionsOnly = *args.MentionsOnly
 		}
-		m, err := d.store.SetMemberWait(id.SwarmID, id.MemberName, args.Since, mentionsOnly)
+		var (
+			m   swarm.Member
+			err error
+		)
+		if d.runner.IsMemberBusy(id.SwarmID, id.MemberName) {
+			since := args.Since
+			if since < 0 {
+				since = 0
+			}
+			// Keep State == working while the current turn is still executing tool calls;
+			// runDeliveryLoop flips working -> waiting on turn end while preserving WaitSince/MentionsOnly.
+			m, err = d.store.UpdateMember(id.SwarmID, id.MemberName, func(member *swarm.Member) error {
+				if member.Killed || member.State == swarm.MemberStateKilled {
+					return fmt.Errorf("cannot wait killed member %q", id.MemberName)
+				}
+				member.WaitSince = since
+				member.MentionsOnly = mentionsOnly
+				if since > member.LastReadSeq {
+					member.LastReadSeq = since
+				}
+				return nil
+			})
+		} else {
+			m, err = d.store.SetMemberWait(id.SwarmID, id.MemberName, args.Since, mentionsOnly)
+		}
 		if err == nil {
 			d.emitSwarmUpdated(id.SwarmID)
 		}
