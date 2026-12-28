@@ -117,6 +117,75 @@ export const MIN_SPLIT_RATIO = 0.15;
 export const MAX_SPLIT_RATIO = 0.85;
 export const DEFAULT_SPLIT_RATIO = 0.5;
 export const THREAD_DRAG_MIME = 'application/x-apex-thread';
+export const PANE_TAB_DRAG_MIME = 'application/x-apex-pane-tab';
+
+export interface PaneTabDragPayload {
+  screenId: string;
+  sourcePaneId: string;
+  tabId: string;
+}
+
+let activeTabDrag: PaneTabDragPayload | null = null;
+
+export function setActiveTabDrag(payload: PaneTabDragPayload | null): void {
+  activeTabDrag = payload ? { ...payload } : null;
+}
+
+export function getActiveTabDrag(): PaneTabDragPayload | null {
+  return activeTabDrag ? { ...activeTabDrag } : null;
+}
+
+export function serializeTabDragPayload(payload: PaneTabDragPayload): string {
+  return JSON.stringify({
+    screenId: payload.screenId,
+    sourcePaneId: payload.sourcePaneId,
+    tabId: payload.tabId,
+  });
+}
+
+export function parseTabDragPayload(raw: string): PaneTabDragPayload | null {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return null;
+    }
+    const { screenId, sourcePaneId, tabId } = parsed;
+    if (
+      typeof screenId !== 'string' ||
+      screenId.trim().length === 0 ||
+      typeof sourcePaneId !== 'string' ||
+      sourcePaneId.trim().length === 0 ||
+      typeof tabId !== 'string' ||
+      tabId.trim().length === 0
+    ) {
+      return null;
+    }
+    return { screenId, sourcePaneId, tabId };
+  } catch {
+    return null;
+  }
+}
+
+export type ScreenOwner =
+  | { kind: 'thread'; threadId: string }
+  | { kind: 'subagent'; parentThreadId: string; subagentId: string; tabId: string; label?: string };
+
+export function isChildWindowKind(kind: PaneTabKind): boolean {
+  return kind !== 'thread';
+}
+
+export function isStandaloneChildOnlyKind(kind: PaneTabKind): boolean {
+  return (
+    kind === 'files' ||
+    kind === 'browser' ||
+    kind === 'swarm' ||
+    kind === 'ledger' ||
+    kind === 'worker-diff'
+  );
+}
 
 const EPS = 1e-6;
 
@@ -215,16 +284,25 @@ export function browserTabId(tabId: string): string {
   return `browser:${encodeURIComponent(tabId)}`;
 }
 
-export function browserTab(tabId: string, label?: string): BrowserPaneTab {
+export function browserTab(tabId: string, label?: string, instanceId?: string): BrowserPaneTab {
+  const baseId = browserTabId(tabId);
+  const id = instanceId ? `${baseId}#${encodeURIComponent(instanceId)}` : baseId;
   const tab: BrowserPaneTab = {
     kind: 'browser',
-    id: browserTabId(tabId),
+    id,
     tabId,
   };
   if (label) {
     tab.label = label;
   }
   return tab;
+}
+
+let browserTabSeq = 0;
+
+export function uniqueBrowserTab(tabId: string, label?: string): BrowserPaneTab {
+  browserTabSeq += 1;
+  return browserTab(tabId, label, `${Date.now().toString(36)}-${browserTabSeq}`);
 }
 
 let filesTabSeq = 0;
@@ -372,6 +450,63 @@ export function getActiveTab(state: LayoutState): PaneTab | null {
 export function getActiveThreadId(state: LayoutState): string | null {
   const tab = getActiveTab(state);
   return tab?.kind === 'thread' ? tab.threadId : null;
+}
+
+export function listLayoutTabs(state: LayoutState): Array<{ paneId: string; tab: PaneTab }> {
+  const out: Array<{ paneId: string; tab: PaneTab }> = [];
+  for (const leaf of listLeaves(state.root)) {
+    for (const tabId of leaf.tabs) {
+      out.push({ paneId: leaf.id, tab: resolveTab(state, tabId) });
+    }
+  }
+  return out;
+}
+
+function getOrderedLayoutTabs(state: LayoutState): PaneTab[] {
+  const activePane = getActivePane(state);
+  const ordered: PaneTab[] = [];
+  if (activePane.activeTabId) {
+    ordered.push(resolveTab(state, activePane.activeTabId));
+  }
+  for (const tabId of activePane.tabs) {
+    if (tabId !== activePane.activeTabId) {
+      ordered.push(resolveTab(state, tabId));
+    }
+  }
+  for (const leaf of listLeaves(state.root)) {
+    if (leaf.id === activePane.id) continue;
+    for (const tabId of leaf.tabs) {
+      ordered.push(resolveTab(state, tabId));
+    }
+  }
+  return ordered;
+}
+
+export function getLayoutOwner(state: LayoutState): ScreenOwner | null {
+  const ordered = getOrderedLayoutTabs(state);
+  const primaryThread = ordered.find((tab): tab is ThreadPaneTab => tab.kind === 'thread');
+  if (primaryThread) {
+    return { kind: 'thread', threadId: primaryThread.threadId };
+  }
+  const primarySubagent = ordered.find((tab): tab is SubagentPaneTab => tab.kind === 'subagent');
+  if (primarySubagent) {
+    const owner: ScreenOwner = {
+      kind: 'subagent',
+      parentThreadId: primarySubagent.parentThreadId,
+      subagentId: primarySubagent.subagentId,
+      tabId: primarySubagent.id,
+    };
+    if (primarySubagent.label !== undefined) {
+      owner.label = primarySubagent.label;
+    }
+    return owner;
+  }
+  return null;
+}
+
+export function getLayoutOwnerThreadId(state: LayoutState): string | null {
+  const owner = getLayoutOwner(state);
+  return owner?.kind === 'thread' ? owner.threadId : null;
 }
 
 /**
@@ -1051,6 +1186,192 @@ export function dropThreadOnPane(
     case 'bottom':
       return splitPane(state, targetPaneId, 'vertical', { threadId, place: 'second' });
   }
+}
+
+export function moveTabToPane(
+  state: LayoutState,
+  sourcePaneId: string,
+  tabId: string,
+  targetPaneId: string,
+  zone: DropZone,
+): LayoutState {
+  const sourceLeaf = findLeaf(state.root, sourcePaneId);
+  const targetLeaf = findLeaf(state.root, targetPaneId);
+  if (!sourceLeaf || !targetLeaf || !sourceLeaf.tabs.includes(tabId)) {
+    return state;
+  }
+
+  const tab = resolveTab(state, tabId);
+
+  if (zone === 'center') {
+    if (sourcePaneId === targetPaneId) {
+      return activateTab(state, targetPaneId, tabId);
+    }
+
+    const sourceIdx = sourceLeaf.tabs.indexOf(tabId);
+    const nextSourceTabs = sourceLeaf.tabs.filter((id) => id !== tabId);
+    const nextSourceActive =
+      sourceLeaf.activeTabId === tabId
+        ? (nextSourceTabs[Math.min(sourceIdx, nextSourceTabs.length - 1)] ?? null)
+        : sourceLeaf.activeTabId;
+
+    let nextRoot = mapLeaves(state.root, (leaf) => {
+      if (leaf.id === targetPaneId) {
+        const tabs = leaf.tabs.includes(tabId) ? leaf.tabs : [...leaf.tabs, tabId];
+        return { ...leaf, tabs, activeTabId: tabId };
+      }
+      if (leaf.id === sourcePaneId) {
+        return { ...leaf, tabs: nextSourceTabs, activeTabId: nextSourceActive };
+      }
+      return leaf;
+    });
+
+    if (nextSourceTabs.length === 0 && listLeaves(nextRoot).length > 1) {
+      const removed = removeLeafNode(nextRoot, sourcePaneId);
+      if (removed.removed && removed.node) {
+        nextRoot = removed.node;
+      }
+    }
+
+    const remainingLeaves = listLeaves(nextRoot);
+    let nextZoom = state.zoomedPaneId;
+    if (
+      nextZoom &&
+      (nextZoom !== targetPaneId || remainingLeaves.length <= 1 || !findLeaf(nextRoot, nextZoom))
+    ) {
+      nextZoom = null;
+    }
+
+    const nextTabsById = gcTabsById(nextRoot, registerTab(state.tabsById, tab));
+    return {
+      ...state,
+      root: nextRoot,
+      activePaneId: targetPaneId,
+      zoomedPaneId: nextZoom,
+      tabsById: nextTabsById,
+    };
+  }
+
+  if (sourcePaneId === targetPaneId && sourceLeaf.tabs.length <= 1) {
+    return state;
+  }
+
+  const direction: SplitDirection = zone === 'left' || zone === 'right' ? 'horizontal' : 'vertical';
+  const place: 'first' | 'second' = zone === 'left' || zone === 'top' ? 'first' : 'second';
+  const splitResult = splitPane(state, targetPaneId, direction, { tab, place });
+  const newPaneId = splitResult.activePaneId;
+
+  const updatedSource = findLeaf(splitResult.root, sourcePaneId);
+  if (!updatedSource) {
+    return splitResult;
+  }
+
+  const sourceIdx = updatedSource.tabs.indexOf(tabId);
+  const nextSourceTabs = updatedSource.tabs.filter((id) => id !== tabId);
+
+  let nextRoot: LayoutNode;
+  if (nextSourceTabs.length > 0) {
+    const nextSourceActive =
+      updatedSource.activeTabId === tabId
+        ? (nextSourceTabs[Math.min(sourceIdx, nextSourceTabs.length - 1)] ?? null)
+        : updatedSource.activeTabId;
+    nextRoot = mapLeaves(splitResult.root, (leaf) =>
+      leaf.id === sourcePaneId ? { ...leaf, tabs: nextSourceTabs, activeTabId: nextSourceActive } : leaf,
+    );
+  } else {
+    const removed = removeLeafNode(splitResult.root, sourcePaneId);
+    nextRoot = removed.removed && removed.node ? removed.node : splitResult.root;
+  }
+
+  const nextTabsById = gcTabsById(nextRoot, registerTab(splitResult.tabsById, tab));
+  return {
+    ...splitResult,
+    root: nextRoot,
+    activePaneId: newPaneId,
+    zoomedPaneId: null,
+    tabsById: nextTabsById,
+  };
+}
+
+export function splitTabFromPane(
+  state: LayoutState,
+  paneId: string,
+  tabId: string,
+  direction: SplitDirection,
+): LayoutState {
+  const pane = findLeaf(state.root, paneId);
+  if (pane && pane.tabs.includes(tabId) && pane.tabs.length > 1) {
+    return moveTabToPane(
+      state,
+      paneId,
+      tabId,
+      paneId,
+      direction === 'horizontal' ? 'right' : 'bottom',
+    );
+  }
+  return splitPane(state, paneId, direction);
+}
+
+export function enforceSingleOwnerLayout(
+  state: LayoutState,
+  allowedChildThreadIds?: ReadonlySet<string>,
+): LayoutState {
+  const ordered = getOrderedLayoutTabs(state);
+  const primaryThread = ordered.find((tab): tab is ThreadPaneTab => tab.kind === 'thread');
+
+  if (primaryThread) {
+    const primaryThreadId = primaryThread.threadId;
+    return pruneTabsMatching(state, (tab) => {
+      if (tab.kind === 'thread') {
+        return tab.threadId !== primaryThreadId && !allowedChildThreadIds?.has(tab.threadId);
+      }
+      if (tab.kind === 'swarm') {
+        return Boolean(tab.rootThreadId && tab.rootThreadId !== primaryThreadId);
+      }
+      if (tab.kind === 'subagent') {
+        return tab.parentThreadId !== primaryThreadId;
+      }
+      return false;
+    });
+  }
+
+  const primarySubagent = ordered.find((tab): tab is SubagentPaneTab => tab.kind === 'subagent');
+  if (primarySubagent) {
+    return pruneTabsMatching(state, (tab) => {
+      if (tab.kind === 'subagent') {
+        return (
+          tab.subagentId !== primarySubagent.subagentId ||
+          tab.parentThreadId !== primarySubagent.parentThreadId
+        );
+      }
+      if (tab.kind === 'swarm') {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  const leaves = listLeaves(state.root);
+  const firstLeafId = leaves[0]?.id || 'p1';
+  if (
+    state.root.kind === 'leaf' &&
+    state.root.id === firstLeafId &&
+    state.root.tabs.length === 0 &&
+    state.root.activeTabId === null &&
+    state.activePaneId === firstLeafId &&
+    state.zoomedPaneId === null &&
+    Object.keys(state.tabsById ?? {}).length === 0
+  ) {
+    return state;
+  }
+
+  return {
+    root: { kind: 'leaf', id: firstLeafId, tabs: [], activeTabId: null },
+    activePaneId: firstLeafId,
+    zoomedPaneId: null,
+    nextId: state.nextId,
+    tabsById: {},
+  };
 }
 
 /**
