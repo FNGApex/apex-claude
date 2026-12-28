@@ -739,6 +739,14 @@ export interface SessionEvent {
   // system | error
   message?: string;
 
+  // system swarm HITL metadata
+  swarmId?: string;
+  swarmFrom?: string;
+  swarmKind?: string;
+  swarmFeatureId?: string;
+  swarmSummary?: string;
+  swarmBody?: string;
+
   // a2a_message (CP5)
   a2aFrom?: string;
   a2aFromThreadId?: string;

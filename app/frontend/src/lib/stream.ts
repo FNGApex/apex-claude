@@ -86,12 +86,22 @@ export interface PlanBlock {
   timestamp?: string;
 }
 
+export interface SwarmSystemMeta {
+  swarmId?: string;
+  from?: string;
+  kind?: string;
+  featureId?: string;
+  summary?: string;
+  body?: string;
+}
+
 export interface SystemBlock {
   id: string;
   kind: 'system';
   message: string;
   level: 'info' | 'warn' | 'error';
   timestamp?: string;
+  swarm?: SwarmSystemMeta;
 }
 
 export type CollapsibleStreamBlock = ThoughtBlock | ToolCallBlock | DiffBlock | A2AMessageBlock;
@@ -485,6 +495,15 @@ export function estimateBlockChars(block: StreamBlock): number {
       break;
     case 'system':
       chars = block.message.length;
+      if (block.swarm) {
+        chars +=
+          (block.swarm.swarmId?.length ?? 0) +
+          (block.swarm.from?.length ?? 0) +
+          (block.swarm.kind?.length ?? 0) +
+          (block.swarm.featureId?.length ?? 0) +
+          (block.swarm.summary?.length ?? 0) +
+          (block.swarm.body?.length ?? 0);
+      }
       break;
     case 'plan':
       for (const entry of block.entries) {
@@ -1164,6 +1183,14 @@ export function applySessionEvent(
       if (!message) {
         return next;
       }
+      const hasSwarm = Boolean(
+        ev.swarmId ||
+          ev.swarmFrom ||
+          ev.swarmKind ||
+          ev.swarmFeatureId ||
+          ev.swarmSummary ||
+          ev.swarmBody,
+      );
       const block: SystemBlock = {
         id: `sys:${ev.seq}`,
         kind: 'system',
@@ -1171,6 +1198,16 @@ export function applySessionEvent(
         level: 'info',
         timestamp: ev.timestamp,
       };
+      if (hasSwarm) {
+        block.swarm = {
+          ...(ev.swarmId ? { swarmId: ev.swarmId } : {}),
+          ...(ev.swarmFrom ? { from: ev.swarmFrom } : {}),
+          ...(ev.swarmKind ? { kind: ev.swarmKind } : {}),
+          ...(ev.swarmFeatureId ? { featureId: ev.swarmFeatureId } : {}),
+          ...(ev.swarmSummary ? { summary: ev.swarmSummary } : {}),
+          ...(ev.swarmBody ? { body: ev.swarmBody } : {}),
+        };
+      }
       return cap({
         ...next,
         blocks: [...next.blocks, block],
