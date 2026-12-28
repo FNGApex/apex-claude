@@ -6,9 +6,17 @@
   import { formatError, type BackendClient } from './backend';
   import ChatMarkdown from './ChatMarkdown.svelte';
   import {
+    SWARM_ZOOM_DEFAULT,
+    SWARM_ZOOM_MAX,
+    SWARM_ZOOM_MIN,
+    SWARM_ZOOM_STEP,
+    clampSwarmZoom,
     filterSwarmPosts,
+    loadSwarmZoom,
     normalizeApexSwarm,
     normalizeUnifiedSwarm,
+    saveSwarmZoom,
+    stepSwarmZoom,
     swarmHarnessBadge,
     swarmRoleGroupTitle,
     swarmRoleLabel,
@@ -170,6 +178,13 @@
   let concluding = $state(false);
   let confirmConclude = $state(false);
   let paneError = $state<string | null>(null);
+  let paneZoom = $state(loadSwarmZoom());
+
+  function setPaneZoom(next: number): void {
+    const clamped = clampSwarmZoom(next);
+    paneZoom = clamped;
+    saveSwarmZoom(clamped);
+  }
 
   // Per-apex-swarm auxiliary data (HITL inbox + reflections stats + tool requests)
   let hitlMessages = $state<SwarmHITLMessage[]>([]);
@@ -251,6 +266,11 @@
       selectedGraphNode = '';
       hoveredGraphNode = '';
       graphZoom = 1;
+      showFinishedGraph = false;
+      if (graphCanvasEl) {
+        graphCanvasEl.scrollLeft = 0;
+        graphCanvasEl.scrollTop = 0;
+      }
       steerTarget = snap.kind === 'apex' ? resolveApexOrchName(snap.members) : 'coordinator';
       replaySeq = snap.posts.reduce((m, p) => (p.seq > m ? p.seq : m), 0);
     }
@@ -956,14 +976,29 @@
     hubNames: [],
     maxDepth: 0,
     hiddenKilledCount: 0,
+    hiddenFinishedFeatureCount: 0,
   };
+
+  const GRAPH_ZOOM_MIN = 0.55;
+  const GRAPH_ZOOM_MAX = 2.2;
 
   let graphLive = $state(true);
   let replaySeq = $state(0);
-  let hideKilledGraph = $state(false);
+  let showFinishedGraph = $state(false);
   let graphZoom = $state(1);
   let hoveredGraphNode = $state('');
   let selectedGraphNode = $state('');
+  let graphCanvasEl = $state<HTMLDivElement | null>(null);
+  let canPanGraph = $state(false);
+  let draggingGraph = $state(false);
+  let pointerDownGraph = false;
+  let activeGraphPointerId: number | null = null;
+  let didDragGraph = false;
+  let dragResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragStartScrollLeft = 0;
+  let dragStartScrollTop = 0;
 
   let graphMarkerPrefix = $derived(
     `swarm-arrow-${paneId.replace(/[^a-zA-Z0-9_-]/g, '') || 'default'}`,
@@ -989,15 +1024,50 @@
     (activeSwarm?.members ?? []).some((m) => m.killed),
   );
 
+  let hasFinishedFeatures = $derived(
+    (activeSwarm?.features ?? []).some((f) => f.status === 'completed'),
+  );
+
   let graph = $derived.by<SwarmRadialGraph>(() => {
     if (!activeRawSwarm) {
       return EMPTY_RADIAL_GRAPH;
     }
     return buildSwarmRadialGraph(activeRawSwarm, {
       maxSeq: graphLive ? undefined : replaySeq,
-      hideKilled: hideKilledGraph,
+      showFinished: showFinishedGraph,
       toolRequests,
     });
+  });
+
+  let hiddenGraphCount = $derived(
+    graph.hiddenFinishedFeatureCount + graph.hiddenKilledCount,
+  );
+
+  let finishedToggleTitle = $derived.by(() => {
+    if (showFinishedGraph) {
+      return 'Hide completed features and retired members';
+    }
+    const parts: string[] = [];
+    if (graph.hiddenFinishedFeatureCount > 0) {
+      parts.push(
+        `${graph.hiddenFinishedFeatureCount} finished ${graph.hiddenFinishedFeatureCount === 1 ? 'feature' : 'features'}`,
+      );
+    }
+    if (graph.hiddenKilledCount > 0) {
+      parts.push(
+        `${graph.hiddenKilledCount} retired ${graph.hiddenKilledCount === 1 ? 'member' : 'members'}`,
+      );
+    }
+    if (parts.length > 0) {
+      return `Showing active graph only — hidden: ${parts.join(', ')}`;
+    }
+    return 'Show completed features and retired members';
+  });
+
+  $effect(() => {
+    if (selectedGraphNode && !graph.nodes.some((n) => n.name === selectedGraphNode)) {
+      selectedGraphNode = '';
+    }
   });
 
   let layout = $derived(layoutSwarmRadialGraph(graph));
@@ -1027,9 +1097,186 @@
     return `width: ${w}px; height: ${h}px; max-width: none; max-height: none; aspect-ratio: ${layout.viewBox.width} / ${layout.viewBox.height};`;
   });
 
+  function updateGraphCanPan(): void {
+    const el = graphCanvasEl;
+    if (!el) {
+      canPanGraph = false;
+      return;
+    }
+    canPanGraph = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+  }
+
+  $effect(() => {
+    const el = graphCanvasEl;
+    void graphZoom;
+    void paneZoom;
+    void layout.viewBox.width;
+    void layout.viewBox.height;
+    void layout.nodes.length;
+    if (!el) {
+      canPanGraph = false;
+      return;
+    }
+    void tick().then(updateGraphCanPan);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateGraphCanPan);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
   function adjustGraphZoom(delta: number): void {
-    const next = Math.min(2.2, Math.max(0.55, Number((graphZoom + delta).toFixed(2))));
+    const next = Math.min(
+      GRAPH_ZOOM_MAX,
+      Math.max(GRAPH_ZOOM_MIN, Number((graphZoom + delta).toFixed(2))),
+    );
     graphZoom = next;
+  }
+
+  function fitGraphView(): void {
+    graphZoom = 1;
+    if (graphCanvasEl) {
+      graphCanvasEl.scrollLeft = 0;
+      graphCanvasEl.scrollTop = 0;
+    }
+    void tick().then(() => {
+      if (graphCanvasEl) {
+        graphCanvasEl.scrollLeft = 0;
+        graphCanvasEl.scrollTop = 0;
+      }
+      updateGraphCanPan();
+    });
+  }
+
+  function graphWheelZoom(node: HTMLElement) {
+    function onWheel(e: WheelEvent): void {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+
+      const oldZoom = graphZoom;
+      const clampedDelta = Math.max(-60, Math.min(60, e.deltaY));
+      const factor = Math.exp(-clampedDelta * 0.008);
+      const nextZoom = Math.min(
+        GRAPH_ZOOM_MAX,
+        Math.max(GRAPH_ZOOM_MIN, Math.round(oldZoom * factor * 100) / 100),
+      );
+      if (nextZoom === oldZoom) return;
+
+      const svg = node.querySelector('svg.swarm-graph-svg') as SVGElement | null;
+      const anchorEl = svg ?? node;
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const fracX = anchorRect.width > 0 ? (e.clientX - anchorRect.left) / anchorRect.width : 0.5;
+      const fracY = anchorRect.height > 0 ? (e.clientY - anchorRect.top) / anchorRect.height : 0.5;
+
+      graphZoom = nextZoom;
+      void tick().then(() => {
+        if (!graphCanvasEl) return;
+        const newRect = anchorEl.getBoundingClientRect();
+        const scale = paneZoom || 1;
+        const dx = (newRect.left + fracX * newRect.width - e.clientX) / scale;
+        const dy = (newRect.top + fracY * newRect.height - e.clientY) / scale;
+        graphCanvasEl.scrollLeft = Math.max(0, graphCanvasEl.scrollLeft + dx);
+        graphCanvasEl.scrollTop = Math.max(0, graphCanvasEl.scrollTop + dy);
+        updateGraphCanPan();
+      });
+    }
+
+    node.addEventListener('wheel', onWheel, { passive: false });
+    return {
+      destroy() {
+        node.removeEventListener('wheel', onWheel);
+      },
+    };
+  }
+
+  function clearDragResetTimer(): void {
+    if (dragResetTimer !== null) {
+      clearTimeout(dragResetTimer);
+      dragResetTimer = null;
+    }
+  }
+
+  function handleGraphPointerDown(e: PointerEvent): void {
+    const el = graphCanvasEl;
+    if (!el || e.button !== 0) return;
+    const target = e.target as Element | null;
+    if (target?.closest('button, input, a, select, [role="listbox"]')) return;
+    const scrollable =
+      el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+    if (!scrollable) return;
+
+    clearDragResetTimer();
+    pointerDownGraph = true;
+    activeGraphPointerId = e.pointerId;
+    draggingGraph = false;
+    didDragGraph = false;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragStartScrollLeft = el.scrollLeft;
+    dragStartScrollTop = el.scrollTop;
+  }
+
+  function handleGraphPointerMove(e: PointerEvent): void {
+    const el = graphCanvasEl;
+    if (
+      !pointerDownGraph ||
+      !el ||
+      (activeGraphPointerId !== null && e.pointerId !== activeGraphPointerId)
+    ) {
+      return;
+    }
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
+    if (!didDragGraph) {
+      if (Math.hypot(dx, dy) <= 4) return;
+      didDragGraph = true;
+      draggingGraph = true;
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable.
+      }
+    }
+    const scale = paneZoom || 1;
+    el.scrollLeft = dragStartScrollLeft - dx / scale;
+    el.scrollTop = dragStartScrollTop - dy / scale;
+  }
+
+  function handleGraphPointerUp(e: PointerEvent): void {
+    const el = graphCanvasEl;
+    if (activeGraphPointerId !== null && e.pointerId !== activeGraphPointerId) return;
+    const wasDragging = didDragGraph;
+    if (draggingGraph && el) {
+      try {
+        if (el.hasPointerCapture(e.pointerId)) {
+          el.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore if pointer capture release fails.
+      }
+    }
+    pointerDownGraph = false;
+    activeGraphPointerId = null;
+    draggingGraph = false;
+    if (wasDragging) {
+      clearDragResetTimer();
+      dragResetTimer = setTimeout(() => {
+        didDragGraph = false;
+        dragResetTimer = null;
+      }, 0);
+    }
+  }
+
+  function handleGraphPointerCancel(e: PointerEvent): void {
+    handleGraphPointerUp(e);
+    clearDragResetTimer();
+    didDragGraph = false;
+  }
+
+  function consumeGraphDragClick(): boolean {
+    if (!didDragGraph) return false;
+    clearDragResetTimer();
+    didDragGraph = false;
+    return true;
   }
 
   function coreRoleMonogram(role?: SwarmCoreRole): string {
@@ -1308,6 +1555,38 @@
           </button>
         {/if}
         {#if activeSwarm}
+          <div class="swarm-zoom-controls" role="group" aria-label="Swarm view zoom">
+            <button
+              type="button"
+              class="hdr-btn zoom-step-btn"
+              disabled={paneZoom <= SWARM_ZOOM_MIN}
+              aria-label="Zoom out swarm view"
+              title="Zoom out swarm view"
+              onclick={() => setPaneZoom(stepSwarmZoom(paneZoom, -SWARM_ZOOM_STEP))}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              class="hdr-btn zoom-pct-btn"
+              class:modified={paneZoom !== SWARM_ZOOM_DEFAULT}
+              title="Reset swarm view zoom to 100%"
+              aria-label="Reset swarm view zoom"
+              onclick={() => setPaneZoom(SWARM_ZOOM_DEFAULT)}
+            >
+              {Math.round(paneZoom * 100)}%
+            </button>
+            <button
+              type="button"
+              class="hdr-btn zoom-step-btn"
+              disabled={paneZoom >= SWARM_ZOOM_MAX}
+              aria-label="Zoom in swarm view"
+              title="Zoom in swarm view"
+              onclick={() => setPaneZoom(stepSwarmZoom(paneZoom, SWARM_ZOOM_STEP))}
+            >
+              +
+            </button>
+          </div>
           <button
             type="button"
             class="hdr-btn icon-btn"
@@ -1411,7 +1690,9 @@
         {/if}
       </div>
     </div>
-  {:else if activeView === 'overview'}
+  {:else}
+    <div class="swarm-zoom-body" style={`zoom: ${paneZoom};`}>
+    {#if activeView === 'overview'}
     <div class="tab-scroll overview-view" role="tabpanel" aria-label="Swarm Overview">
       <section class="goal-card">
         <span class="goal-card-label">{isApex ? 'Persistent Cross-ACP Swarm' : 'Goal'}</span>
@@ -2368,24 +2649,27 @@
         <span class="replay-readout" translate="no">
           {graphLive ? `Live (#${fullMaxSeq})` : `#${replaySeq} / #${fullMaxSeq}`}
         </span>
-        {#if graph.hiddenKilledCount > 0 || hasKilledNodes}
+        {#if graph.hiddenFinishedFeatureCount > 0 || graph.hiddenKilledCount > 0 || hasFinishedFeatures || hasKilledNodes}
           <button
             type="button"
             class="ctrl-btn"
-            class:selected={hideKilledGraph}
-            aria-pressed={hideKilledGraph}
-            onclick={() => (hideKilledGraph = !hideKilledGraph)}
+            class:selected={showFinishedGraph}
+            aria-pressed={showFinishedGraph}
+            title={finishedToggleTitle}
+            onclick={() => (showFinishedGraph = !showFinishedGraph)}
           >
-            {hideKilledGraph
-              ? `Show Retired${graph.hiddenKilledCount > 0 ? ` (${graph.hiddenKilledCount})` : ''}`
-              : 'Hide Retired'}
+            {#if showFinishedGraph}
+              Hide finished
+            {:else}
+              Show finished{hiddenGraphCount > 0 ? ` (${hiddenGraphCount})` : ''}
+            {/if}
           </button>
         {/if}
         <div class="zoom-controls" role="group" aria-label="Graph zoom controls">
           <button
             type="button"
             class="ctrl-btn step-btn"
-            disabled={graphZoom <= 0.55}
+            disabled={graphZoom <= GRAPH_ZOOM_MIN}
             aria-label="Zoom out"
             title="Zoom out"
             onclick={() => adjustGraphZoom(-0.2)}
@@ -2397,14 +2681,14 @@
             class="ctrl-btn zoom-fit-btn"
             class:selected={graphZoom === 1}
             title={`Reset zoom to Fit (${Math.round(graphZoom * 100)}%)`}
-            onclick={() => (graphZoom = 1)}
+            onclick={fitGraphView}
           >
             Fit
           </button>
           <button
             type="button"
             class="ctrl-btn step-btn"
-            disabled={graphZoom >= 2.2}
+            disabled={graphZoom >= GRAPH_ZOOM_MAX}
             aria-label="Zoom in"
             title="Zoom in"
             onclick={() => adjustGraphZoom(0.2)}
@@ -2419,7 +2703,16 @@
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="graph-canvas-wrap"
+        class:can-pan={canPanGraph || graphZoom > 1}
+        class:dragging={draggingGraph}
+        bind:this={graphCanvasEl}
+        use:graphWheelZoom
+        onpointerdown={handleGraphPointerDown}
+        onpointermove={handleGraphPointerMove}
+        onpointerup={handleGraphPointerUp}
+        onpointercancel={handleGraphPointerCancel}
         onclick={(e) => {
+          if (consumeGraphDragClick()) return;
           const t = e.target as Element | null;
           if (t === e.currentTarget || t?.classList?.contains('swarm-graph-svg')) {
             selectedGraphNode = '';
@@ -2635,6 +2928,7 @@
                   }}
                   onclick={(e) => {
                     e.stopPropagation();
+                    if (consumeGraphDragClick()) return;
                     selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
                   }}
                   onkeydown={(e) => {
@@ -2890,6 +3184,8 @@
         </div>
       </footer>
     </div>
+    {/if}
+    </div>
   {/if}
 </div>
 
@@ -3086,6 +3382,51 @@
     padding: 0;
     background: transparent;
     border-color: transparent;
+  }
+
+  .swarm-zoom-body {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .swarm-zoom-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .hdr-btn.zoom-step-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .hdr-btn.zoom-pct-btn {
+    height: 24px;
+    min-width: 40px;
+    padding: 0 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hdr-btn.zoom-pct-btn.modified {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .hdr-btn.zoom-pct-btn.modified:hover:not(:disabled) {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .hdr-btn:hover:not(:disabled) {
@@ -4488,8 +4829,6 @@
     min-height: 0;
     min-width: 0;
     display: flex;
-    align-items: center;
-    justify-content: center;
     padding: 16px;
     overflow: auto;
     overscroll-behavior: contain;
@@ -4500,9 +4839,27 @@
     background-size: 20px 20px;
   }
 
+  .graph-canvas-wrap.can-pan {
+    cursor: grab;
+  }
+
+  .graph-canvas-wrap.dragging {
+    cursor: grabbing;
+    user-select: none;
+  }
+
+  .graph-canvas-wrap.dragging .graph-node {
+    cursor: grabbing;
+  }
+
+  .graph-canvas-wrap > .empty-inline {
+    margin: auto;
+  }
+
   .swarm-graph-svg {
     display: block;
     flex-shrink: 0;
+    margin: auto;
     overflow: visible;
   }
 
