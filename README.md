@@ -47,9 +47,12 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   opening a `WindowPicker` for Swarm, File Browser, repeatable Agentic Browsers, Subagents, Diff, and Ledger, plus
   intra-screen drag-and-drop between panes — keeping all tool windows inherited by one parent TUI with no cross-TUI
   screen splits), phone-conversation chat alignment (outgoing user bubbles right-aligned, incoming assistant/A2A/Swarm
-  bubbles left-aligned, capped at 75% width) with custom **A2A** and **Swarm** message bubbles (`MessageBubble.svelte` +
-  `messages.ts`) alongside a minimal separator-based In-TUI aesthetic, a single persistent drag-resizable left sidebar
-  focused exclusively on project-grouped **Thread Selection**, a dedicated singleton native **Settings** window (`Cmd+,`,
+  bubbles left-aligned, capped at 75% width, with top-right timestamps on normal and steer messages plus editable
+  mid-turn steers where `ArrowUp` pulls and removes queued/steered prompts before scrolling history) with custom **A2A**
+  and **Swarm** message bubbles (`MessageBubble.svelte` + `messages.ts`), top-tab bouncing left↔right working lights and
+  a top-bar Swarm indicator beside subagents (`Pane.svelte`, `MainShell.svelte`), a single persistent drag-resizable
+  left sidebar focused exclusively on project-grouped **Thread Selection**, a dedicated singleton native **Settings**
+  window (`Cmd+,`,
   with arrow-key-navigable **General**, **TUI** Basic/Per-ACP, **Apex** [merged Ledger/Workers/Skills + Workspace
   management bridged back to main panes via `OpenMainPane`], **Models**, **Voice**, **Vault**, **MCP**, **Shortcuts &
   /**), 9 built-in themes (including **Midnight Black**
@@ -65,11 +68,13 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   (`apex-swarmd` standalone detached daemon + `SwarmService`, 5-tier worktree topology: HITL Thread → HA Swarm
   Orchestrator → MA Feature Orchestrator combs + sequential per-repo DevOps Merge Resolver + deterministic/on-demand
   Hardware Watchdog + subagent-free Swarm Workers; elastic lifecycle that survives TUI disconnects and buffers HITL
-  updates; opt-in per orchestrator via `metadata.swarm: true` or `.apex/config.json` `orchestration.mode: "swarm"`)
-  alongside native Google Antigravity **`/swarm`** support inside one unified `SwarmPane` (**Overview** with Watchdog
-  telemetry / Feature Combs / Merge Queue / HITL Inbox / Reflections, **Board**, **Members** + transcript viewer, and
-  **Graph** + replay), `/swarm [task | --apex <task> | board]` and `/improve [filter]` (sign-off self-reflection
-  Improvement Cycles) in `ChatCanvas`, encrypted **Credential Vault** under
+  updates and auto-wakes the parent HITL agent thread via `deliverIncoming`; opt-in per orchestrator via
+  `metadata.swarm: true` or `.apex/config.json` `orchestration.mode: "swarm"`) alongside native Google Antigravity
+  **`/swarm`** support inside one unified `SwarmPane` (**Overview** with Watchdog telemetry / Feature Combs / Merge
+  Queue / compact expandable HITL Inbox / Reflections, per-agent **Board** showing each message separately, **Members**
+  + transcript viewer, and expanding radial Core-Hub **Graph** + progressive timeline replay), `/swarm [task | --apex
+  <task> | board]` and `/improve [filter]` (sign-off self-reflection Improvement Cycles) in `ChatCanvas`, encrypted
+  **Credential Vault** under
   **Settings → Vault** (`VaultPane`, `/vault`) with 4
   credential types (`secret` env-var injection with echo scrubbing, domain-checked `password` logins, RFC 6238
   `auth_code` TOTP codes that never expose seeds, and host-only `ssh_key` PEM credentials strictly excluded from MCP)
@@ -86,8 +91,9 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   daemon, and strict MCP/Vault sandbox isolation), built-in native in-pane Chromium **Agentic Browser** (`BrowserPane`,
   New Tab → **Browser** or `/browser [url]`, real native Chromium embedded directly inside split panes via CEF Views
   `CefOverlayController` + in-process CDP with zero open TCP ports + 1-click native Chromium **DevTools** + Agent/Human
-  mode + CAPTCHA/SSO handoff + 1-click blind Vault login/2FA autofill + collapsible DOM Refs/Network/Console & on-demand
-  redacted Snapshot drawer, backed by a pure-Go control plane with **`ChromiumCEFDriver`** plus optional external
+  mode + CAPTCHA/SSO handoff + 1-click blind Vault login/2FA autofill + collapsible DOM Refs/Network/Console, on-demand
+  redacted Snapshot, and secret-scrubbed **Diagnostics** error log (`errors.jsonl`) & per-mode **Telemetry**
+  (`telemetry.json`) drawer, backed by a pure-Go control plane with **`ChromiumCEFDriver`** plus optional external
   **Chromium CDP** and **Gecko BiDi** fallbacks, 5-layer zero-leak Vault defense, and togglable internal/external 12-tool
   `apexcode-browser` MCP under **Settings → MCP**), `@file`
   prompt autocomplete with ACP embedded resource blocks, full-width left-aligned inline TUI chat composer with red-highlighted `!` shell mode (running in the project's current working directory), mid-turn steer read receipts, 100-command prompt history (`↑`/`↓` + `↑` to edit queued commands), and in-place `/mode`/`/model`/`/effort` picker
