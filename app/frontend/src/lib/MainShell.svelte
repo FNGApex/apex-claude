@@ -537,7 +537,7 @@
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class'],
+        attributeFilter: ['class', 'aria-modal'],
       });
     }
 
