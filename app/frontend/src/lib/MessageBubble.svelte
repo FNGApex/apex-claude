@@ -4,7 +4,7 @@
   import ChatMarkdown from './ChatMarkdown.svelte';
   import HighlightedText from './HighlightedText.svelte';
   import { parseMessageSegments } from './markdown';
-  import { extractMessagePreview } from './messages';
+  import { extractMessagePreview, formatMessageTimestamp } from './messages';
   import { countMatchesInText } from './search';
 
   interface Props {
@@ -91,16 +91,7 @@
   let showExpandedSummary = $derived(
     Boolean(summary && displayBody && summary.trim() !== displayBody.trim() && !collapsible),
   );
-  let formattedTime = $derived.by(() => {
-    if (!timestamp) return '';
-    const trimmed = timestamp.trim();
-    if (!trimmed) return '';
-    // Keep already-compact times like "14:05" verbatim; format ISO dates as HH:MM.
-    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(trimmed)) return trimmed;
-    const parsed = new Date(trimmed);
-    if (Number.isNaN(parsed.getTime())) return trimmed;
-    return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-  });
+  let formattedTime = $derived(formatMessageTimestamp(timestamp));
   let senderLabel = $derived(variant === 'swarm' ? `@${sender}` : sender);
   let cleanSourceChip = $derived(
     sourceId && sourceId !== sender && sourceId !== target ? sourceId : '',

@@ -36,6 +36,7 @@
   import MessageBubble from './MessageBubble.svelte';
   import { parseMessageSegments, type MessageSegment } from './markdown';
   import {
+    formatMessageTimestamp,
     parseA2AMessageBlock,
     parseLegacyA2AEnvelope,
     parseSwarmSystemBlock,
@@ -2777,6 +2778,7 @@
                       {onOpenFileLink}
                     />
                   {:else}
+                  {@const userTime = formatMessageTimestamp(block.timestamp)}
                   <div class="user-bubble" class:is-steer={block.delivery === 'hard'} data-slot="user-turn">
                     <div class="user-row">
                       <span class="user-prompt-mark" aria-hidden="true">›</span>
@@ -2801,7 +2803,6 @@
                         {/if}
                         {#if block.delivery === 'hard'}
                           {@const readLabel = formatSteerTime(block.steerReadAt)}
-                          {@const sentLabel = formatSteerTime(block.timestamp)}
                           {@const delayLabel = formatSteerDelay(block.timestamp, block.steerReadAt)}
                           <div
                             class="steer-receipt"
@@ -2819,13 +2820,16 @@
                               {/if}
                             {:else if isTurnActive}
                               <span class="steer-receipt-dot" aria-hidden="true"></span>
-                              <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''} · waiting</span>
+                              <span>Steer · Sent · waiting</span>
                             {:else}
-                              <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''}</span>
+                              <span>Steer · Sent</span>
                             {/if}
                           </div>
                         {/if}
                       </div>
+                      {#if userTime}
+                        <span class="timestamp tabular-nums user-timestamp" data-slot="message-timestamp" title={block.timestamp}>{userTime}</span>
+                      {/if}
                     </div>
                   </div>
                   {/if}
@@ -2855,9 +2859,15 @@
                     onFocus={() => handleFocusBlock(block.id)}
                   />
                 {:else if block.kind === 'assistant'}
+                  {@const assistantTime = formatMessageTimestamp(block.timestamp)}
                   {@const segments = parseMessageSegments(block.text)}
                   {@const segOffsets = segmentOffsets(segments, blockOffset, activeSearchQuery)}
                   <div class="assistant-block" data-slot="assistant-turn">
+                    {#if assistantTime}
+                      <div class="assistant-head">
+                        <span class="timestamp tabular-nums" data-slot="message-timestamp" title={block.timestamp}>{assistantTime}</span>
+                      </div>
+                    {/if}
                     {#each segments as seg, sIdx (sIdx)}
                       {#if seg.kind === 'code'}
                         {@const copyKey = `${block.id}:${sIdx}`}
@@ -3110,6 +3120,7 @@
           </div>
           <div class="queue-list">
             {#each session.queuedPrompts as item, idx (item.id)}
+              {@const queuedTime = formatMessageTimestamp(item.queuedAt)}
               <div class="queue-row mode-{item.mode}">
                 <span class="queue-idx">#{idx + 1}</span>
                 <span class="queue-mode-badge mode-{item.mode}">
@@ -3120,6 +3131,9 @@
                 </span>
                 {#if item.files && item.files.length > 0}
                   <span class="queue-files">+{item.files.length}f</span>
+                {/if}
+                {#if queuedTime}
+                  <span class="timestamp tabular-nums queue-timestamp" data-slot="message-timestamp" title={item.queuedAt}>{queuedTime}</span>
                 {/if}
                 <div class="queue-row-actions">
                   <button
@@ -4252,6 +4266,21 @@
     user-select: none;
   }
 
+  .timestamp {
+    font-size: 10.5px;
+    line-height: 1;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .user-timestamp {
+    margin-left: auto;
+    align-self: flex-start;
+    padding-left: 6px;
+    padding-top: 3px;
+  }
+
   .user-content {
     flex: 1 1 auto;
     min-width: 0;
@@ -4310,6 +4339,13 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .assistant-head {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin-bottom: -2px;
   }
 
   .assistant-block :global(.prose-block) {
