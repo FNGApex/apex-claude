@@ -1867,19 +1867,21 @@ func (t *thread) SubmitPrompt(text string, files []string, mode PromptDeliveryMo
 				return nil
 			}
 			activeTurn := t.state == StateRunning || t.state == StateWaitingPermission
-			if normMode == PromptDeliveryHard && activeTurn && !t.cancelling && t.client != nil && t.sessionID != "" {
+			if normMode == PromptDeliveryHard && activeTurn && !t.cancelling && t.client != nil && t.sessionID != "" && len(t.activeTools) == 0 {
 				if t.steerMethod != "" {
-					// Inject immediately via native _session/steering or session/steer — even while
-					// tool calls are active. The harness buffers/injects at the earliest safe boundary
-					// without cancelling active tools or racing Go's tool_call_update notifications.
+					// Inject immediately via native _session/steering or session/steer when no tool call
+					// is active. While tools are executing, keep the steer in promptQueue so it stays
+					// editable/removable via RemoveQueuedPrompt and flushes at the post-tool boundary.
 					steerClient, steerSID, steerMethod = t.client, t.sessionID, t.steerMethod
 					res = SubmitPromptResult{Delivery: "steering", Depth: len(t.promptQueue)}
 					return nil
 				}
 				if strings.EqualFold(t.harness, "agy") && t.state == StateRunning && len(t.pending) == 0 {
 					// Antigravity (agy acp 1.5+) steers an active turn via a concurrent session/prompt
-					// RPC. Guard strictly on StateRunning + zero pending permissions to avoid agy's
-					// permission-wait rejection/wedge.
+					// RPC when no tool is running. Guard strictly on StateRunning + zero pending
+					// permissions to avoid agy's permission-wait rejection/wedge. While tools are
+					// active, keep the steer in promptQueue so it can be edited/removed and flushes
+					// as a single batch at the post-tool boundary.
 					t.inFlightPrompts++
 					promptSteerClient, promptSteerSID, promptSteerGen = t.client, t.sessionID, t.gen
 					res = SubmitPromptResult{Delivery: "steering", Depth: len(t.promptQueue)}
@@ -1935,121 +1937,23 @@ func (t *thread) SubmitPrompt(text string, files []string, mode PromptDeliveryMo
 		return SubmitPromptResult{}, err
 	}
 	if promptSteerClient != nil {
-		doneCh := make(chan promptSteerResult, 1)
-		go func(c *acp.Client, s string, blks []acp.ContentBlock) {
-			reason, perr := c.Prompt(context.Background(), s, blks)
-			doneCh <- promptSteerResult{reason: reason, err: perr}
-		}(promptSteerClient, promptSteerSID, blocks)
-
-		timer := time.NewTimer(promptSteerAckWindow)
-		select {
-		case r := <-doneCh:
-			timer.Stop()
-			if r.err == nil {
-				// Concurrent steer accepted & returned immediately while the primary turn continues
-				// (or completed as the final prompt). Emit EvUserMessage and complete refcount.
-				nextTurn := t.completePromptTurn(
-					promptSteerGen, promptSteerClient, promptSteerSID,
-					queuedTurn{prompt: text, blocks: blocks}, r.reason, nil,
-					SessionEvent{Kind: EvUserMessage, Text: text, Delivery: PromptDeliveryHard},
-				)
-				if nextTurn != nil {
-					go t.runTurn(promptSteerGen, promptSteerClient, promptSteerSID, *nextTurn)
-				}
-				t.mu.Lock()
-				res.Depth = len(t.promptQueue)
-				t.mu.Unlock()
-				return res, nil
-			}
-			// Synchronous rejection (e.g. pending question/permission race or older agy):
-			// decrement inFlightPrompts and cleanly fall back without failing or wedging the turn.
-			t.update(func() []SessionEvent {
-				if t.gen == promptSteerGen && t.inFlightPrompts > 0 {
-					t.inFlightPrompts--
-				}
-				if t.archived || t.closed {
-					return nil
-				}
-				if t.state == StateIdle && t.client != nil && t.sessionID != "" {
-					t.state, t.cancelling, t.cancelForQueue = StateRunning, false, false
-					t.resetTurnTrackingLocked()
-					client, sid, gen = t.client, t.sessionID, t.gen
-					startNow = true
-					res = SubmitPromptResult{Delivery: "sent", Depth: len(t.promptQueue)}
-					return []SessionEvent{{Kind: EvUserMessage, Text: text}, t.stateEventLocked()}
-				}
-				if len(t.promptQueue) < maxPromptQueue {
-					t.queuePaused = false
-					t.promptQueueSeq++
-					qid := fmt.Sprintf("q%d", t.promptQueueSeq)
-					t.insertQueuedPromptLocked(queuedUserPrompt{
-						id:       qid,
-						text:     text,
-						files:    slices.Clone(files),
-						blocks:   blocks,
-						mode:     PromptDeliveryHard,
-						queuedAt: t.now().UTC().Format(time.RFC3339),
-					})
-					res = SubmitPromptResult{Delivery: "steering", QueueID: qid, Depth: len(t.promptQueue)}
-					return []SessionEvent{t.stateEventLocked()}
-				}
-				return nil
-			})
-		case <-timer.C:
-			// Concurrent steer accepted and blocking until steered turn completes: emit EvUserMessage
-			// immediately so the user sees their steered message in the stream, and await completion.
-			var emittedSeq int64
-			t.update(func() []SessionEvent {
-				if t.gen != promptSteerGen || t.closed {
-					return nil
-				}
-				res.Depth = len(t.promptQueue)
-				emittedSeq = t.seq + 1
-				return []SessionEvent{{Kind: EvUserMessage, Text: text, Delivery: PromptDeliveryHard}, t.stateEventLocked()}
-			})
-			go func(g uint64, c *acp.Client, s, rawText string, rawFiles []string, blks []acp.ContentBlock, msgSeq int64) {
-				r := <-doneCh
-				if r.err != nil && !errors.Is(r.err, acp.ErrClosed) {
-					// If another prompt is still in flight, treat late error as fallback queue without
-					// failing the running turn; otherwise complete normally so state never wedges.
-					requeued := false
-					t.update(func() []SessionEvent {
-						if t.gen != g || t.closed {
-							requeued = true
-							return nil
-						}
-						if t.inFlightPrompts > 1 {
-							t.inFlightPrompts--
-							t.removeUnreadSteerLocked(msgSeq)
-							requeued = true
-							if !t.archived && len(t.promptQueue) < maxPromptQueue {
-								t.queuePaused = false
-								t.promptQueueSeq++
-								t.insertQueuedPromptLocked(queuedUserPrompt{
-									id:          fmt.Sprintf("q%d", t.promptQueueSeq),
-									text:        rawText,
-									files:       slices.Clone(rawFiles),
-									blocks:      blks,
-									mode:        PromptDeliveryHard,
-									queuedAt:    t.now().UTC().Format(time.RFC3339),
-									userEmitted: true,
-									userSeq:     msgSeq,
-								})
-							}
-							return []SessionEvent{t.stateEventLocked()}
-						}
-						return nil
-					})
-					if requeued {
-						return
-					}
-				}
-				if nextTurn := t.completePromptTurn(g, c, s, queuedTurn{prompt: rawText, blocks: blks}, r.reason, r.err); nextTurn != nil {
-					go t.runTurn(g, c, s, *nextTurn)
-				}
-			}(promptSteerGen, promptSteerClient, promptSteerSID, text, files, blocks, emittedSeq)
-			return res, nil
+		batch := []queuedUserPrompt{{
+			text:     text,
+			files:    slices.Clone(files),
+			blocks:   blocks,
+			mode:     PromptDeliveryHard,
+			queuedAt: t.now().UTC().Format(time.RFC3339),
+		}}
+		var psStart bool
+		var psGen uint64
+		var psClient *acp.Client
+		var psSID string
+		var psTurn queuedTurn
+		res, psStart, psGen, psClient, psSID, psTurn = t.dispatchPromptSteerBatch(promptSteerGen, promptSteerClient, promptSteerSID, batch, true)
+		if psStart {
+			go t.runTurn(psGen, psClient, psSID, psTurn)
 		}
+		return res, nil
 	}
 	if steerClient != nil {
 		steerCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2646,16 +2550,175 @@ func hasOption(opts []PermissionOption, id string) bool {
 	return false
 }
 
+// dispatchPromptSteerBatch sends batch via a concurrent agy session/prompt RPC (caller must have
+// already incremented t.inFlightPrompts for gen). It returns the updated SubmitPromptResult (when
+// called synchronously from SubmitPrompt) and, if a rejected steer fell back to an idle thread,
+// the parameters needed for the caller to launch runTurn.
+func (t *thread) dispatchPromptSteerBatch(
+	gen uint64,
+	c *acp.Client,
+	sid string,
+	batch []queuedUserPrompt,
+	syncFallback bool,
+) (res SubmitPromptResult, startNow bool, rGen uint64, rClient *acp.Client, rSID string, rTurn queuedTurn) {
+	qt, userEvs, reusedSeqs := combineSteerBatch(batch)
+	res = SubmitPromptResult{Delivery: "steering"}
+	doneCh := make(chan promptSteerResult, 1)
+	go func() {
+		reason, perr := c.Prompt(context.Background(), sid, qt.blocks)
+		doneCh <- promptSteerResult{reason: reason, err: perr}
+	}()
+
+	timer := time.NewTimer(promptSteerAckWindow)
+	select {
+	case r := <-doneCh:
+		timer.Stop()
+		if r.err == nil {
+			// Concurrent steer accepted & returned immediately while the primary turn continues
+			// (or completed as the final prompt). Emit EvUserMessage and complete refcount.
+			if len(reusedSeqs) > 0 {
+				t.mu.Lock()
+				if t.gen == gen && !t.cancelling && !t.closed {
+					t.unreadSteerSeqs = append(t.unreadSteerSeqs, reusedSeqs...)
+				}
+				t.mu.Unlock()
+			}
+			nextTurn := t.completePromptTurn(gen, c, sid, qt, r.reason, nil, userEvs...)
+			if nextTurn != nil {
+				go t.runTurn(gen, c, sid, *nextTurn)
+			}
+			t.mu.Lock()
+			res.Depth = len(t.promptQueue)
+			t.mu.Unlock()
+			return res, false, 0, nil, "", queuedTurn{}
+		}
+		// Synchronous rejection (e.g. pending question/permission race or older agy):
+		// decrement inFlightPrompts and cleanly fall back without failing or wedging the turn.
+		t.update(func() []SessionEvent {
+			if t.gen == gen && t.inFlightPrompts > 0 {
+				t.inFlightPrompts--
+			}
+			if t.archived || t.closed {
+				return nil
+			}
+			if t.state == StateIdle && t.client != nil && t.sessionID != "" {
+				t.state, t.cancelling, t.cancelForQueue = StateRunning, false, false
+				t.resetTurnTrackingLocked()
+				if len(reusedSeqs) > 0 {
+					t.unreadSteerSeqs = append(t.unreadSteerSeqs, reusedSeqs...)
+				}
+				rClient, rSID, rGen = t.client, t.sessionID, t.gen
+				rTurn = qt
+				startNow = true
+				res = SubmitPromptResult{Delivery: "sent", Depth: len(t.promptQueue)}
+				if syncFallback && len(batch) == 1 && !batch[0].userEmitted {
+					return []SessionEvent{{Kind: EvUserMessage, Text: batch[0].text}, t.stateEventLocked()}
+				}
+				return append(userEvs, t.stateEventLocked())
+			}
+			if syncFallback && len(batch) == 1 {
+				if len(t.promptQueue) < maxPromptQueue {
+					t.queuePaused = false
+					qp := batch[0]
+					if qp.id == "" {
+						t.promptQueueSeq++
+						qp.id = fmt.Sprintf("q%d", t.promptQueueSeq)
+					}
+					t.insertQueuedPromptLocked(qp)
+					res = SubmitPromptResult{Delivery: "steering", QueueID: qp.id, Depth: len(t.promptQueue)}
+					return []SessionEvent{t.stateEventLocked()}
+				}
+				return nil
+			}
+			for _, qp := range batch {
+				if len(t.promptQueue) < maxPromptQueue {
+					if qp.id == "" {
+						t.promptQueueSeq++
+						qp.id = fmt.Sprintf("q%d", t.promptQueueSeq)
+					}
+					t.insertQueuedPromptLocked(qp)
+				}
+			}
+			return []SessionEvent{t.stateEventLocked()}
+		})
+		return res, startNow, rGen, rClient, rSID, rTurn
+	case <-timer.C:
+		// Concurrent steer accepted and blocking until steered turn completes: emit EvUserMessage
+		// immediately so the user sees their steered message in the stream, and await completion.
+		updatedBatch := slices.Clone(batch)
+		t.update(func() []SessionEvent {
+			if t.gen != gen || t.closed {
+				return nil
+			}
+			res.Depth = len(t.promptQueue)
+			if len(reusedSeqs) > 0 {
+				t.unreadSteerSeqs = append(t.unreadSteerSeqs, reusedSeqs...)
+			}
+			nextSeq := t.seq
+			for i := range updatedBatch {
+				if !updatedBatch[i].userEmitted {
+					nextSeq++
+					updatedBatch[i].userEmitted = true
+					updatedBatch[i].userSeq = nextSeq
+				}
+			}
+			return append(userEvs, t.stateEventLocked())
+		})
+		go func(b []queuedUserPrompt) {
+			r := <-doneCh
+			if r.err != nil && !errors.Is(r.err, acp.ErrClosed) {
+				// If another prompt is still in flight, treat late error as fallback queue without
+				// failing the running turn; otherwise complete normally so state never wedges.
+				requeued := false
+				t.update(func() []SessionEvent {
+					if t.gen != gen || t.closed {
+						requeued = true
+						return nil
+					}
+					if t.inFlightPrompts > 1 {
+						t.inFlightPrompts--
+						requeued = true
+						for _, qp := range b {
+							t.removeUnreadSteerLocked(qp.userSeq)
+							if !t.archived && len(t.promptQueue) < maxPromptQueue {
+								t.queuePaused = false
+								if qp.id == "" {
+									t.promptQueueSeq++
+									qp.id = fmt.Sprintf("q%d", t.promptQueueSeq)
+								}
+								t.insertQueuedPromptLocked(qp)
+							}
+						}
+						return []SessionEvent{t.stateEventLocked()}
+					}
+					return nil
+				})
+				if requeued {
+					return
+				}
+			}
+			if nextTurn := t.completePromptTurn(gen, c, sid, qt, r.reason, r.err); nextTurn != nil {
+				go t.runTurn(gen, c, sid, *nextTurn)
+			}
+		}(updatedBatch)
+		return res, false, 0, nil, "", queuedTurn{}
+	}
+}
+
 // onUpdate records a session/update from the client of generation gen.
 func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 	var (
-		agentTitle  string
-		swarmHint   bool
-		steerClient *acp.Client
-		steerSID    string
-		steerMethod string
-		steerBatch  []queuedUserPrompt
-		usageRec    *struct {
+		agentTitle        string
+		swarmHint         bool
+		steerClient       *acp.Client
+		steerSID          string
+		steerMethod       string
+		steerBatch        []queuedUserPrompt
+		promptSteerClient *acp.Client
+		promptSteerSID    string
+		promptSteerGen    uint64
+		promptSteerBatch  []queuedUserPrompt
+		usageRec          *struct {
 			harness, accountID, model string
 			tokDelta                  int64
 			costDelta                 float64
@@ -2741,14 +2804,40 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			evs := make([]SessionEvent, 0, len(readEvs)+2)
 			evs = append(evs, readEvs...)
 			evs = append(evs, ev)
-			// Post-tool native Steer injection: when active tool(s) finish on a harness advertising
-			// _session/steering or session/steer, drain ALL pending Steer items and inject at once (no cancel).
+			// Post-tool Steer flush: when active tool(s) finish, drain ALL pending Steer items and
+			// dispatch them as a single batch (no cancel):
+			//   - Native steer harnesses (_session/steering or session/steer): call c.Steer(...)
+			//   - Antigravity (agy): dispatch concurrent session/prompt when StateRunning & no pending permissions
+			// Otherwise leave them at the head of promptQueue to run via popNextPromptTurnLocked on turn completion.
 			if prevActive > 0 && len(t.activeTools) == 0 && !t.queuePaused && !t.cancelling &&
-				t.steerMethod != "" && t.client != nil && t.sessionID != "" &&
+				t.client != nil && t.sessionID != "" &&
 				(t.state == StateRunning || t.state == StateWaitingPermission) {
-				if batch := t.drainPendingSteerLocked(); len(batch) > 0 {
-					steerClient, steerSID, steerMethod, steerBatch = t.client, t.sessionID, t.steerMethod, batch
-					evs = append(evs, t.stateEventLocked())
+				if t.steerMethod != "" {
+					if batch := t.drainPendingSteerLocked(); len(batch) > 0 {
+						steerClient, steerSID, steerMethod, steerBatch = t.client, t.sessionID, t.steerMethod, batch
+						_, userEvs, reusedSeqs := combineSteerBatch(batch)
+						if len(reusedSeqs) > 0 {
+							t.unreadSteerSeqs = append(t.unreadSteerSeqs, reusedSeqs...)
+						}
+						// Stamp userSeq values that t.update will assign so EvUserMessage strictly precedes
+						// the agent's post-tool reply and a failed c.Steer can re-queue without duplicating it.
+						nextSeq := t.seq + int64(len(evs))
+						for i := range steerBatch {
+							if !steerBatch[i].userEmitted {
+								nextSeq++
+								steerBatch[i].userEmitted = true
+								steerBatch[i].userSeq = nextSeq
+							}
+						}
+						evs = append(evs, userEvs...)
+						evs = append(evs, t.stateEventLocked())
+					}
+				} else if strings.EqualFold(t.harness, "agy") && t.state == StateRunning && len(t.pending) == 0 {
+					if batch := t.drainPendingSteerLocked(); len(batch) > 0 {
+						t.inFlightPrompts++
+						promptSteerClient, promptSteerSID, promptSteerGen, promptSteerBatch = t.client, t.sessionID, t.gen, batch
+						evs = append(evs, t.stateEventLocked())
+					}
 				}
 			}
 			if len(t.activeTools) != prevActive && len(t.promptQueue) > 0 {
@@ -2807,18 +2896,12 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 		}
 	})
 	if steerClient != nil && len(steerBatch) > 0 {
-		go func(c *acp.Client, sid, method string, batch []queuedUserPrompt) {
-			qt, userEvs, reusedSeqs := combineSteerBatch(batch)
+		go func(g uint64, c *acp.Client, sid, method string, batch []queuedUserPrompt) {
+			qt, _, _ := combineSteerBatch(batch)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			err := c.Steer(ctx, sid, method, qt.blocks)
 			cancel()
 			if err == nil {
-				t.update(func() []SessionEvent {
-					if len(reusedSeqs) > 0 {
-						t.unreadSteerSeqs = append(t.unreadSteerSeqs, reusedSeqs...)
-					}
-					return append(userEvs, t.stateEventLocked())
-				})
 				return
 			}
 			// Re-queue if turn ended right before native steer landed so it runs as one batched turn next.
@@ -2830,21 +2913,26 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 				rTurn    queuedTurn
 			)
 			t.update(func() []SessionEvent {
-				if t.archived || t.closed {
+				if t.gen != g || t.archived || t.closed {
 					return nil
 				}
 				if t.state == StateIdle && t.client != nil && t.sessionID != "" {
 					t.state, t.cancelling, t.cancelForQueue = StateRunning, false, false
 					t.resetTurnTrackingLocked()
-					if len(reusedSeqs) > 0 {
-						t.unreadSteerSeqs = append(t.unreadSteerSeqs, reusedSeqs...)
+					for _, qp := range batch {
+						if qp.userSeq > 0 {
+							t.unreadSteerSeqs = append(t.unreadSteerSeqs, qp.userSeq)
+						}
 					}
 					rClient, rSID, rGen = t.client, t.sessionID, t.gen
 					rTurn = qt
 					startNow = true
-					return append(userEvs, t.stateEventLocked())
+					return []SessionEvent{t.stateEventLocked()}
 				}
 				for _, qp := range batch {
+					if qp.userSeq > 0 {
+						t.removeUnreadSteerLocked(qp.userSeq)
+					}
 					t.insertQueuedPromptLocked(qp)
 				}
 				return []SessionEvent{t.stateEventLocked()}
@@ -2852,7 +2940,15 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			if startNow {
 				go t.runTurn(rGen, rClient, rSID, rTurn)
 			}
-		}(steerClient, steerSID, steerMethod, steerBatch)
+		}(gen, steerClient, steerSID, steerMethod, steerBatch)
+	}
+	if promptSteerClient != nil && len(promptSteerBatch) > 0 {
+		go func(g uint64, c *acp.Client, sid string, batch []queuedUserPrompt) {
+			_, startNow, rGen, rClient, rSID, rTurn := t.dispatchPromptSteerBatch(g, c, sid, batch, false)
+			if startNow {
+				go t.runTurn(rGen, rClient, rSID, rTurn)
+			}
+		}(promptSteerGen, promptSteerClient, promptSteerSID, promptSteerBatch)
 	}
 	if agentTitle != "" && t.onTitle != nil {
 		t.onTitle(agentTitle)
