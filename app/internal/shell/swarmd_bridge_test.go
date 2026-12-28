@@ -295,7 +295,15 @@ func TestSwarmServiceLiveRPCAndSSE(t *testing.T) {
 	// Push SSE events and verify translation + HITL forwarding into root thread t1.
 	snapBytes, _ := json.Marshal(mock.snap)
 	wdBytes, _ := json.Marshal(swarm.HardwareSnapshot{CPUCount: 12, Throttled: true})
-	hitlBytes, _ := json.Marshal(swarm.HITLMessage{Seq: 5, SwarmID: "swarm-mock-1", From: "swarm-orch", Kind: swarm.HITLKindUpdate, Summary: "Checkpoint ready"})
+	hitlBytes, _ := json.Marshal(swarm.HITLMessage{
+		Seq:       5,
+		SwarmID:   "swarm-mock-1",
+		From:      "swarm-orch",
+		Kind:      swarm.HITLKindUpdate,
+		FeatureID: "feat-001",
+		Summary:   "Checkpoint ready",
+		Body:      "Full **markdown** checkpoint details.",
+	})
 
 	mock.sseEvents <- swarm.DaemonEvent{Type: "swarm.updated", Data: snapBytes}
 	mock.sseEvents <- swarm.DaemonEvent{Type: "watchdog.updated", Data: wdBytes}
@@ -305,22 +313,31 @@ func TestSwarmServiceLiveRPCAndSSE(t *testing.T) {
 	em.waitFor(t, EventSwarmWatchdog, 2*time.Second)
 	em.waitFor(t, EventSwarmHITL, 2*time.Second)
 
-	// Verify HITL notice surfaced on t1.
-	foundNotice := false
+	// Verify HITL notice surfaced on t1 with backwards-compatible Message and structured Swarm* fields.
+	var noticeEv *SessionEvent
 	noticeDeadline := time.Now().Add(2 * time.Second)
-	for !foundNotice && time.Now().Before(noticeDeadline) {
+	for noticeEv == nil && time.Now().Before(noticeDeadline) {
 		for _, ev := range t1.Snapshot().Events {
 			if ev.Kind == EvSystem && ev.Message != "" {
-				foundNotice = true
+				cp := ev
+				noticeEv = &cp
 				break
 			}
 		}
-		if !foundNotice {
+		if noticeEv == nil {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if !foundNotice {
+	if noticeEv == nil {
 		t.Fatalf("expected EvSystem HITL notice on root thread t1, got %+v", t1.Snapshot().Events)
+	}
+	if noticeEv.SwarmID != "swarm-mock-1" ||
+		noticeEv.SwarmFrom != "swarm-orch" ||
+		noticeEv.SwarmKind != swarm.HITLKindUpdate ||
+		noticeEv.SwarmFeatureID != "feat-001" ||
+		noticeEv.SwarmSummary != "Checkpoint ready" ||
+		noticeEv.SwarmBody != "Full **markdown** checkpoint details." {
+		t.Fatalf("unexpected structured Swarm* fields on HITL notice: %+v", *noticeEv)
 	}
 
 	// ConcludeSwarm RPC works.

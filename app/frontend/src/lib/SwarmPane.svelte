@@ -4,12 +4,15 @@
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect, { type ApexSelectOption } from './ApexSelect.svelte';
   import { formatError, type BackendClient } from './backend';
+  import MessageBubble from './MessageBubble.svelte';
   import {
     buildSwarmGraph,
     filterSwarmPosts,
+    formatSwarmMemberBadge,
     normalizeApexSwarm,
     normalizeUnifiedSwarm,
     swarmHarnessBadge,
+    swarmPostDirection,
     swarmRoleGroupTitle,
     swarmRoleLabel,
     swarmRoleTone,
@@ -379,11 +382,6 @@
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
-  function firstLinePreview(text: string): string {
-    const line = text.replace(/\s+/g, ' ').trim();
-    return line.length > 110 ? `${line.slice(0, 109)}…` : line;
-  }
-
   function featureStatusTone(status: string): string {
     switch (status) {
       case 'completed':
@@ -516,9 +514,18 @@
   });
 
   let lastBoardPostCount = $state(0);
+  let lastBoardView: SwarmViewTab = 'board';
   $effect(() => {
     const count = filteredPosts.length;
-    if (boardFollow && count > 0 && count !== lastBoardPostCount && activeView === 'board') {
+    const view = activeView;
+    const enteredBoard = view === 'board' && lastBoardView !== 'board';
+    lastBoardView = view;
+    if (
+      boardFollow &&
+      count > 0 &&
+      view === 'board' &&
+      (count !== lastBoardPostCount || enteredBoard)
+    ) {
       lastBoardPostCount = count;
       selectedPostSeq = filteredPosts[count - 1].seq;
       void tick().then(() => {
@@ -1195,20 +1202,22 @@
                 {/if}
               </div>
             </div>
-            <div class="compact-list">
+            <div class="hitl-bubble-list">
               {#each hitlMessages as msg (msg.seq)}
-                <article class="compact-row">
-                  <div class="compact-row-top">
-                    <span class="seq-badge" translate="no">#{msg.seq}</span>
-                    <span class="kind-pill" class:muted={msg.kind === 'update'}>{msg.kind.replace(/_/g, ' ')}</span>
-                    <span class="member-name" translate="no">@{msg.from}</span>
-                    {#if msg.featureId}
-                      <span class="ws-pill" translate="no">{msg.featureId}</span>
-                    {/if}
-                    <span class="meta time-meta push-right">{formatShortTime(msg.createdAt)}</span>
-                  </div>
-                  <div class="compact-row-summary">{msg.summary}</div>
-                </article>
+                <MessageBubble
+                  variant="swarm"
+                  direction="incoming"
+                  sender={msg.from}
+                  sourceId={msg.swarmId}
+                  badge={msg.kind.replace(/_/g, ' ')}
+                  featureId={msg.featureId}
+                  seq={msg.seq}
+                  summary={msg.summary}
+                  body={msg.body || ''}
+                  timestamp={msg.createdAt}
+                  fullWidth={true}
+                  {client}
+                />
               {/each}
             </div>
           </section>
@@ -1462,88 +1471,58 @@
         {/each}
       </div>
 
-      <div class="board-split">
+      <div class="board-feed-wrap">
         <div class="posts-list" bind:this={postsListEl} role="list" aria-label="Board posts">
           {#if filteredPosts.length === 0}
             <div class="empty-inline">No posts match the current filter.</div>
           {:else}
             {#each filteredPosts as post (post.seq)}
               {@const isSel = selectedPost?.seq === post.seq}
-              <button
-                type="button"
-                class="post-row"
+              {@const direction = swarmPostDirection(post.agent)}
+              {@const badge = formatSwarmMemberBadge(membersByName[post.agent], post.kind)}
+              <div
+                class="board-post-item"
+                class:outgoing={direction === 'outgoing'}
+                class:incoming={direction === 'incoming'}
                 class:selected={isSel}
-                data-state={isSel ? 'selected' : 'idle'}
-                onclick={() => {
-                  selectedPostSeq = post.seq;
-                  boardFollow = false;
-                }}
+                role="listitem"
               >
-                <div class="post-row-top">
-                  <span class="seq-badge" translate="no">#{post.seq}</span>
-                  <span class="member-name truncate" translate="no">@{post.agent}</span>
-                  {#if post.kind === 'brief'}
-                    <span class="kind-pill">brief</span>
-                  {:else if post.kind}
-                    <span class="kind-pill muted">{post.kind}</span>
-                  {/if}
-                  {#if post.channel}
-                    <span class="meta" translate="no">#{post.channel}</span>
-                  {/if}
-                  {#if post.time}
-                    <span class="meta time-meta push-right">{formatShortTime(post.time)}</span>
-                  {/if}
-                </div>
-                <div class="post-row-preview truncate">{firstLinePreview(post.text)}</div>
-                {#if post.mentions && post.mentions.length > 0}
-                  <div class="mention-row">
-                    {#each post.mentions as mention (mention)}
-                      <span class="mention-tag" translate="no">@{mention.replace(/^@+/, '')}</span>
-                    {/each}
-                  </div>
-                {/if}
-              </button>
+                <MessageBubble
+                  variant="swarm"
+                  {direction}
+                  sender={post.agent}
+                  sourceId={activeSwarm.swarmId}
+                  {badge}
+                  channel={post.channel}
+                  seq={post.seq}
+                  body={post.text}
+                  mentions={post.mentions}
+                  timestamp={post.time}
+                  selected={isSel}
+                  fullWidth={false}
+                  searchQuery={boardQuery}
+                  {client}
+                  onSelect={() => {
+                    selectedPostSeq = post.seq;
+                    boardFollow = false;
+                  }}
+                >
+                  {#snippet headerAction()}
+                    <button
+                      type="button"
+                      class="reply-btn"
+                      title={`Reply to @${post.agent}`}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        focusSteerFor(post.agent);
+                      }}
+                    >
+                      Reply
+                    </button>
+                  {/snippet}
+                </MessageBubble>
+              </div>
             {/each}
-          {/if}
-        </div>
-
-        <div class="post-detail" aria-label="Selected message">
-          {#if selectedPost}
-            <div class="detail-head">
-              <div class="detail-head-left">
-                <span class="seq-badge" translate="no">#{selectedPost.seq}</span>
-                <span class="member-name" translate="no">@{selectedPost.agent}</span>
-                {#if selectedPost.kind}
-                  <span class="kind-pill" class:muted={selectedPost.kind !== 'brief'}>
-                    {selectedPost.kind}
-                  </span>
-                {/if}
-                {#if selectedPost.channel}
-                  <span class="meta" translate="no">#{selectedPost.channel}</span>
-                {/if}
-                {#if selectedPost.time}
-                  <span class="meta time-meta">{formatShortTime(selectedPost.time)}</span>
-                {/if}
-              </div>
-              <button
-                type="button"
-                class="ctrl-btn"
-                onclick={() => focusSteerFor(selectedPost.agent)}
-              >
-                Reply to @{selectedPost.agent}
-              </button>
-            </div>
-            {#if selectedPost.mentions && selectedPost.mentions.length > 0}
-              <div class="detail-mentions">
-                <span class="meta">Mentions</span>
-                {#each selectedPost.mentions as mention (mention)}
-                  <span class="mention-tag" translate="no">@{mention.replace(/^@+/, '')}</span>
-                {/each}
-              </div>
-            {/if}
-            <pre class="detail-body">{selectedPost.text}</pre>
-          {:else}
-            <div class="empty-inline">Select a post to inspect the full message.</div>
           {/if}
         </div>
       </div>
@@ -2406,7 +2385,7 @@
   .ctrl-btn:focus-visible,
   .launch-btn:focus-visible,
   .chip:focus-visible,
-  .post-row:focus-visible,
+  .reply-btn:focus-visible,
   .member-link:focus-visible,
   .section-toggle:focus-visible,
   .replay-slider:focus-visible {
@@ -2640,6 +2619,13 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .hitl-bubble-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
   }
 
   .compact-row {
@@ -2979,66 +2965,64 @@
     background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
   }
 
-  .board-split {
+  .board-feed-wrap {
     flex: 1;
     min-height: 0;
     min-width: 0;
-    display: grid;
-    grid-template-columns: minmax(250px, 40%) minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
   }
 
   .posts-list {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     overscroll-behavior: contain;
-    border-right: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    background: var(--bg);
     display: flex;
     flex-direction: column;
-    padding: 6px;
-    gap: 4px;
-    min-width: 0;
+    padding: 14px 16px;
+    gap: 10px;
   }
 
-  .post-row {
+  .board-post-item {
+    width: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 9px 11px;
-    border-radius: var(--radius-md, 8px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--fg);
-    text-align: left;
+  }
+
+  .reply-btn {
+    padding: 1px 7px;
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.45;
+    border-radius: var(--radius-pill, 999px);
+    background: color-mix(in srgb, var(--bg-elevated) 70%, transparent);
+    color: var(--fg-muted);
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     cursor: pointer;
-    min-width: 0;
+    flex-shrink: 0;
     touch-action: manipulation;
     transition:
+      opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .post-row:hover {
-    background: var(--bg-hover);
+  .board-post-item:not(.selected):not(:hover):not(:focus-within) .reply-btn {
+    opacity: 0.55;
   }
 
-  .post-row.selected {
-    background: var(--bg-surface, var(--bg-elevated));
-    border-color: color-mix(in srgb, var(--accent) 32%, var(--border-subtle, var(--border)));
-    box-shadow: var(--shadow-sm, 0 2px 8px rgba(0, 0, 0, 0.2));
-  }
-
-  .post-row-top {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .post-row-preview {
-    font-size: 12.5px;
-    color: var(--fg-muted);
-    line-height: 1.4;
+  .reply-btn:hover {
+    opacity: 1;
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
   }
 
   .mention-row {
@@ -3064,15 +3048,6 @@
     background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
   }
 
-  .post-detail {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    min-width: 0;
-    overflow: hidden;
-    background: var(--bg);
-  }
-
   .detail-head {
     display: flex;
     align-items: center;
@@ -3091,32 +3066,6 @@
     gap: 7px;
     min-width: 0;
     flex-wrap: wrap;
-  }
-
-  .detail-mentions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
-    flex-shrink: 0;
-  }
-
-  .detail-body {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    margin: 0;
-    padding: 16px 18px;
-    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif);
-    font-size: 13px;
-    line-height: 1.62;
-    white-space: pre-wrap;
-    word-break: break-word;
-    color: var(--fg);
   }
 
   .steer-bar {
@@ -3428,14 +3377,6 @@
   }
 
   @media (max-width: 760px) {
-    .board-split {
-      grid-template-columns: 1fr;
-      grid-template-rows: 45% 55%;
-    }
-    .posts-list {
-      border-right: none;
-      border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    }
     .members-split {
       flex-direction: column;
     }
@@ -3462,7 +3403,7 @@
     .toggle-chevron,
     .shot-card,
     .chip,
-    .post-row,
+    .reply-btn,
     .member-card {
       transition: none;
     }

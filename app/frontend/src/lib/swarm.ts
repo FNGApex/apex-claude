@@ -1,3 +1,4 @@
+import { isOutgoingSwarmAgent } from './messages';
 import type {
   AccountUsage,
   AgySwarmMemberState,
@@ -571,6 +572,37 @@ export function filterSwarmPosts<T extends AgySwarmPost | SwarmBoardPost>(
 
     return true;
   });
+}
+
+/**
+ * Returns the chat-bubble direction for a swarm board post author.
+ * Operator / HITL / user / human posts align right (`'outgoing'`);
+ * all swarm agent posts align left (`'incoming'`).
+ */
+export function swarmPostDirection(agent: string): 'incoming' | 'outgoing' {
+  return isOutgoingSwarmAgent(agent) ? 'outgoing' : 'incoming';
+}
+
+/**
+ * Formats a concise badge string for a swarm board bubble from member role and/or post kind.
+ * Prefers the member role when present, appending a distinct kind like `brief`, or falls back to kind.
+ */
+export function formatSwarmMemberBadge(
+  member: Pick<NormalizedSwarmMember, 'role' | 'harness'> | undefined,
+  kind?: string,
+): string | undefined {
+  const cleanRole = member?.role?.trim() ?? '';
+  const cleanKind = kind?.trim() ?? '';
+  if (cleanRole && cleanKind && cleanKind.toLowerCase() !== cleanRole.toLowerCase()) {
+    return `${cleanRole} · ${cleanKind.replace(/_/g, ' ')}`;
+  }
+  if (cleanRole) {
+    return cleanRole;
+  }
+  if (cleanKind) {
+    return cleanKind.replace(/_/g, ' ');
+  }
+  return undefined;
 }
 
 /**

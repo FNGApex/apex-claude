@@ -1147,6 +1147,32 @@ export function normalizeSessionEvent(raw: unknown): SessionEvent | null {
     ev.a2aBody = typeof candidate.a2aBody === 'string' ? candidate.a2aBody : undefined;
     return ev;
   }
+  if (candidate.kind === 'system') {
+    const ev: SessionEvent = {
+      ...(candidate as unknown as SessionEvent),
+      seq: candidate.seq,
+      timestamp: typeof candidate.timestamp === 'string' ? candidate.timestamp : '',
+      threadId: candidate.threadId,
+      kind: 'system',
+    };
+    const swarmKeys = [
+      'swarmId',
+      'swarmFrom',
+      'swarmKind',
+      'swarmFeatureId',
+      'swarmSummary',
+      'swarmBody',
+    ] as const;
+    for (const key of swarmKeys) {
+      const val = candidate[key];
+      if (typeof val === 'string' && val.length > 0) {
+        ev[key] = val;
+      } else {
+        delete ev[key];
+      }
+    }
+    return ev;
+  }
   if (candidate.kind === 'state') {
     const ev: SessionEvent = {
       ...(candidate as unknown as SessionEvent),

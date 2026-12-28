@@ -452,6 +452,9 @@
 
 <style>
   .block {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
     border: none;
     border-radius: 0;
     background: transparent;
@@ -459,7 +462,9 @@
   }
 
   .summary {
+    box-sizing: border-box;
     width: 100%;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -682,6 +687,9 @@
   }
 
   .detail {
+    box-sizing: border-box;
+    max-width: calc(100% - 6px);
+    min-width: 0;
     margin: 2px 0 4px 6px;
     padding: 4px 0 4px 10px;
     border: none;
@@ -704,10 +712,14 @@
     align-items: baseline;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
     font-size: var(--text-sm);
   }
 
   .detail-section {
+    max-width: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -760,6 +772,9 @@
   }
 
   .pre {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
     margin: 0;
     padding: 8px 10px;
     border-radius: var(--radius-sm);
@@ -771,11 +786,13 @@
     font-size: var(--text-sm);
     line-height: 1.48;
     max-height: 360px;
-    overflow-y: auto;
+    overflow: auto;
     overscroll-behavior: contain;
   }
 
   .thought-body {
+    max-width: 100%;
+    min-width: 0;
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
@@ -789,6 +806,9 @@
   }
 
   .diff-view {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
     font-family: var(--font-mono);
     font-size: var(--text-sm);
     line-height: 1.45;

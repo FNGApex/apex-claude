@@ -258,6 +258,14 @@ type SessionEvent struct {
 
 	// system, error
 	Message string `json:"message,omitempty"`
+
+	// system swarm HITL metadata
+	SwarmID        string `json:"swarmId,omitempty"`
+	SwarmFrom      string `json:"swarmFrom,omitempty"`
+	SwarmKind      string `json:"swarmKind,omitempty"`
+	SwarmFeatureID string `json:"swarmFeatureId,omitempty"`
+	SwarmSummary   string `json:"swarmSummary,omitempty"`
+	SwarmBody      string `json:"swarmBody,omitempty"`
 }
 
 // PermissionRequest is a pending session/request_permission, as snapshot.pendingPermissions lists it.
@@ -579,6 +587,8 @@ func eventBytes(ev SessionEvent) int {
 		len(ev.StopReason) +
 		len(ev.A2AFrom) + len(ev.A2AFromThreadID) + len(ev.A2ATo) + len(ev.A2AToThreadID) +
 		len(ev.A2ADirection) + len(ev.A2ASummary) + len(ev.A2ABody) +
+		len(ev.SwarmID) + len(ev.SwarmFrom) + len(ev.SwarmKind) +
+		len(ev.SwarmFeatureID) + len(ev.SwarmSummary) + len(ev.SwarmBody) +
 		len(ev.Message)
 	if ev.Content != nil {
 		for _, c := range *ev.Content {
@@ -653,6 +663,7 @@ func clampEventToBytes(ev *SessionEvent, maxBytes int) bool {
 	trimTailUTF8(&ev.Text)
 	trimTailUTF8(&ev.Message)
 	trimTailUTF8(&ev.A2ABody)
+	trimTailUTF8(&ev.SwarmBody)
 
 	if eventBytes(*ev) > maxBytes && ev.Content != nil {
 		items := make([]ToolContent, len(*ev.Content))

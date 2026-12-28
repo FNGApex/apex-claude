@@ -3465,4 +3465,49 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     const secTier = memTiers.find((g) => g.tier === 'security');
     expect(secTier?.members.find((m) => m.harness === 'claude')?.modelFamily).toBe('fable');
   });
+
+  it('preserves optional swarm* metadata on system events in normalizeSessionEvent', () => {
+    const withSwarm = normalizeSessionEvent({
+      seq: 10,
+      threadId: 't1',
+      timestamp: '2026-12-28T14:00:00Z',
+      kind: 'system',
+      message: 'Swarm swarm-1 [update from swarm-orch]: Phase 1 done',
+      swarmId: 'swarm-1',
+      swarmFrom: 'swarm-orch',
+      swarmKind: 'update',
+      swarmFeatureId: 'feat-001',
+      swarmSummary: 'Phase 1 done',
+      swarmBody: 'Details in **markdown**.',
+    });
+    expect(withSwarm).toMatchObject({
+      seq: 10,
+      threadId: 't1',
+      kind: 'system',
+      message: 'Swarm swarm-1 [update from swarm-orch]: Phase 1 done',
+      swarmId: 'swarm-1',
+      swarmFrom: 'swarm-orch',
+      swarmKind: 'update',
+      swarmFeatureId: 'feat-001',
+      swarmSummary: 'Phase 1 done',
+      swarmBody: 'Details in **markdown**.',
+    });
+
+    const withoutSwarm = normalizeSessionEvent({
+      seq: 11,
+      threadId: 't1',
+      timestamp: '2026-12-28T14:00:01Z',
+      kind: 'system',
+      message: 'sandbox active: seatbelt',
+      swarmId: '',
+      swarmFrom: 42,
+    });
+    expect(withoutSwarm).not.toBeNull();
+    expect(withoutSwarm?.swarmId).toBeUndefined();
+    expect(withoutSwarm?.swarmFrom).toBeUndefined();
+    expect(withoutSwarm?.swarmKind).toBeUndefined();
+    expect(withoutSwarm?.swarmFeatureId).toBeUndefined();
+    expect(withoutSwarm?.swarmSummary).toBeUndefined();
+    expect(withoutSwarm?.swarmBody).toBeUndefined();
+  });
 });

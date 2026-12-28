@@ -665,11 +665,24 @@ func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITL
 		label = msg.Kind
 	}
 	text := fmt.Sprintf("Swarm %s [%s from %s]: %s", msg.SwarmID, msg.Kind, msg.From, label)
+	summary := msg.Summary
+	if summary == "" {
+		summary = label
+	}
 	t.update(func() []SessionEvent {
 		if t.closed {
 			return nil
 		}
-		return []SessionEvent{{Kind: EvSystem, Message: text}}
+		return []SessionEvent{{
+			Kind:           EvSystem,
+			Message:        text,
+			SwarmID:        msg.SwarmID,
+			SwarmFrom:      msg.From,
+			SwarmKind:      msg.Kind,
+			SwarmFeatureID: msg.FeatureID,
+			SwarmSummary:   summary,
+			SwarmBody:      msg.Body,
+		}}
 	})
 }
 
