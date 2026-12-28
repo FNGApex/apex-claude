@@ -195,6 +195,46 @@ app-canary-build: app-frontend cef-helper remote-helpers
 	fi
 	cd app && $(APP_CEF_ENV) go build -tags "production,cef" -trimpath -ldflags="-w -s -X apex/app/internal/shell.BuildChannel=canary" -o ../bin/apexcode-canary .
 
+# Gracefully stop processes rooted inside macOS .app bundle $(1) and verify all exited before replacing it.
+define stop_and_wait_app
+	if [ -d "$(1)" ]; then \
+		BUNDLE_REAL="$$(cd "$(1)" 2>/dev/null && pwd -P || printf '%s' "$(1)")"; \
+		bundle_pids() { \
+			ps -axo pid=,comm= 2>/dev/null | awk -v p1="$(1)/Contents/" -v p2="$${BUNDLE_REAL}/Contents/" ' \
+				{ \
+					line = $$0; sub(/^[[:space:]]*/, "", line); \
+					pid = line; sub(/[[:space:]].*$$/, "", pid); \
+					sub(/^[0-9]+[[:space:]]+/, "", line); \
+					if (substr(line, 1, length(p1)) == p1 || substr(line, 1, length(p2)) == p2) print pid; \
+				}'; \
+		}; \
+		main_pids() { \
+			ps -axo pid=,comm= 2>/dev/null | awk -v m1="$(1)/Contents/MacOS/$(2)" -v m2="$${BUNDLE_REAL}/Contents/MacOS/$(2)" ' \
+				{ \
+					line = $$0; sub(/^[[:space:]]*/, "", line); \
+					pid = line; sub(/[[:space:]].*$$/, "", pid); \
+					sub(/^[0-9]+[[:space:]]+/, "", line); \
+					if (line == m1 || line == m2) print pid; \
+				}'; \
+		}; \
+		PIDS="$$(bundle_pids)"; \
+		if [ -n "$$PIDS" ]; then \
+			MPIDS="$$(main_pids)"; \
+			if [ -n "$$MPIDS" ]; then kill -TERM $$MPIDS 2>/dev/null || true; \
+			else kill -TERM $$PIDS 2>/dev/null || true; fi; \
+			WAITED=0; \
+			while [ -n "$$(bundle_pids)" ] && [ "$$WAITED" -lt 50 ]; do \
+				sleep 0.2; \
+				WAITED=$$((WAITED + 1)); \
+			done; \
+			if [ -n "$$(bundle_pids)" ]; then \
+				echo "error: $(1) is still running after 10s (pids: $$(bundle_pids | tr '\n' ' ')); quit it first before replacing the bundle" >&2; \
+				exit 1; \
+			fi; \
+		fi; \
+	fi
+endef
+
 app-canary-install: app-canary-build
 	@set -e; \
 	if [ "$$(uname -s)" != "Darwin" ]; then echo "app-canary-install requires macOS" >&2; exit 1; fi; \
@@ -202,7 +242,7 @@ app-canary-install: app-canary-build
 	STAGE="$$(mktemp -d)"; \
 	trap 'rm -rf "$$STAGE"' EXIT; \
 	$(call bundle_cef_darwin,$$STAGE/ApexCode Canary.app,ApexCode Canary,dev.apex.apexcode.canary,bin/apexcode-canary,app/build/darwin/Info.canary.plist,1); \
-	pkill -x apexcode-canary 2>/dev/null || true; sleep 0.4; \
+	$(call stop_and_wait_app,/Applications/ApexCode Canary.app,apexcode-canary); \
 	rm -rf "/Applications/ApexCode Canary.app" && mv "$$STAGE/ApexCode Canary.app" "/Applications/ApexCode Canary.app"; \
 	if [ "$(OPEN)" = "bg" ]; then \
 		open -g -j "/Applications/ApexCode Canary.app"; \
@@ -218,7 +258,7 @@ app-active-install: app-frontend cef-helper remote-helpers
 	STAGE="$$(mktemp -d)"; \
 	trap 'rm -rf "$$STAGE"' EXIT; \
 	$(call bundle_cef_darwin,$$STAGE/ApexCode.app,ApexCode,dev.apex.apexcode,bin/apexcode,app/build/darwin/Info.plist,1); \
-	pkill -x apexcode 2>/dev/null || true; sleep 0.4; \
+	$(call stop_and_wait_app,/Applications/ApexCode.app,apexcode); \
 	rm -rf "/Applications/ApexCode.app" && mv "$$STAGE/ApexCode.app" "/Applications/ApexCode.app"; \
 	open "/Applications/ApexCode.app"
 
