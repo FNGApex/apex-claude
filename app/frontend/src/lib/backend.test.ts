@@ -2750,6 +2750,9 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
   it('invokes VoiceService and extended VaultService (import + entry requests) RPCs and events', async () => {
     expect(VOICE_SERVICE_FQN).toBe('apex/app/internal/shell.VoiceService');
     expect(VOICE_METHODS.status).toBe('apex/app/internal/shell.VoiceService.Status');
+    expect(VOICE_METHODS.checkCaptureReady).toBe(
+      'apex/app/internal/shell.VoiceService.CheckCaptureReady',
+    );
     expect(VOICE_METHODS.updateConfig).toBe('apex/app/internal/shell.VoiceService.UpdateConfig');
     expect(VOICE_METHODS.installEngine).toBe('apex/app/internal/shell.VoiceService.InstallEngine');
     expect(VOICE_METHODS.downloadModel).toBe('apex/app/internal/shell.VoiceService.DownloadModel');
@@ -2883,6 +2886,18 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     const unsubVoice = client.onVoiceStatus((st) => voiceEvents.push(st.activeModelId));
     emit(EVENT_VOICE_STATUS, { activeModelId: 'small.en', config: { modelId: 'small.en' } });
     unsubVoice();
+
+    callByName.mockResolvedValueOnce({
+      ready: false,
+      error: 'ApexCode was moved or deleted. Please restart it.',
+      missingPath: '/Applications/ApexCode.app/Contents/Frameworks/ApexCode Helper.app/Contents/MacOS/ApexCode Helper',
+    });
+    const capReady = await client.checkVoiceCaptureReady();
+    expect(capReady).toEqual({
+      ready: false,
+      error: 'ApexCode was moved or deleted. Please restart it.',
+      missingPath: '/Applications/ApexCode.app/Contents/Frameworks/ApexCode Helper.app/Contents/MacOS/ApexCode Helper',
+    });
     expect(voiceEvents).toEqual(['small.en']);
 
     const reqEvents: number[] = [];

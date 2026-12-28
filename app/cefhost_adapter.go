@@ -224,6 +224,9 @@ func (h *cefShellHost) SetCallbacks(cb browser.CEFCallbacks) {
 }
 
 func (h *cefShellHost) CreateEmbeddedTab(_ context.Context, tabID, windowID, profile, initialURL string, bounds browser.EmbeddedBounds) error {
+	if st := shell.DefaultRuntimeBundleMonitor().Check(); !st.Ready {
+		return fmt.Errorf("%s", st.Error)
+	}
 	if windowID == "" {
 		windowID = shell.MainID
 	}

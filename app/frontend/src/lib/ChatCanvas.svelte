@@ -219,6 +219,13 @@
         composerElement: promptEl ?? null,
         composerValue: promptText,
       }),
+      beforeStart: async () => {
+        if (typeof client.checkVoiceCaptureReady !== 'function') return;
+        const check = await client.checkVoiceCaptureReady();
+        if (!check.ready) {
+          throw new Error(check.error || 'ApexCode was moved or deleted. Please restart it.');
+        }
+      },
       transcribe: async (req) => {
         const res = await client.transcribeAudio({
           audioBase64: req.audioBase64,

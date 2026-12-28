@@ -45,7 +45,9 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   monochrome UI with color reserved for syntax highlighting, plus Dark TUI, High Contrast, Tokyo Night, Gruvbox Dark,
   Nord, Catppuccin, Light TUI, and Solarized Light), client-side code syntax highlighting, native **chat file links &
   inline media** (clickable `file://` / path / `#L10-L20` links opening in a companion right-side pane, plus inline
-  images, audio, video, and PDF previews), `Ctrl+Space` local `whisper.cpp` Push-to-Talk Voice Mode,
+  images, audio, video, and PDF previews), `Ctrl+Space` local `whisper.cpp` Push-to-Talk Voice Mode (with runtime
+  bundle/helper preflight check before audio capture and a CEF child-launch circuit breaker that prevents runaway helper
+  respawn loops if the app bundle is moved or deleted while running),
   built-in **File Browser** subtab (selectable from New Tab or `/files`, or opened by clicking chat links or via the
   built-in `open_file` MCP tool, with a responsive minified hover-unwrap file rail on narrow panes, line-range
   highlighting, and text/code, image, audio, video, and PDF previews), native Google Antigravity **`/swarm`**

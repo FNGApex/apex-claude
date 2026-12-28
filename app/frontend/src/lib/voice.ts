@@ -76,6 +76,8 @@ export interface PTTControllerOptions {
   previewIntervalMs?: number;
   levelPollIntervalMs?: number;
   getContext: () => SpacePTTContext;
+  /** Optional async preflight check run before requesting microphone capture (getUserMedia). */
+  beforeStart?: () => Promise<void> | void;
   createCapture?: () => VoiceAudioCaptureLike;
   transcribe: (req: PTTTranscribeRequest) => Promise<PTTTranscribeResponse>;
   onStateChange?: (snapshot: PTTStateSnapshot) => void;
@@ -811,8 +813,7 @@ export function createPTTController(options: PTTControllerOptions): PTTControlle
   async function beginRecording(clearComposerSpace: boolean, clearEmptyComposer: boolean): Promise<void> {
     clearTimers();
     const gen = ++sessionGen;
-    const capture = captureFactory();
-    activeCapture = capture;
+    activeCapture = null;
     state = 'recording';
     level = 0;
     durationMs = 0;
@@ -829,13 +830,26 @@ export function createPTTController(options: PTTControllerOptions): PTTControlle
     }
     emitState();
 
+    let capture: VoiceAudioCaptureLike | null = null;
     try {
+      if (options.beforeStart) {
+        await options.beforeStart();
+        if (gen !== sessionGen || state !== 'recording') {
+          return;
+        }
+      }
+      capture = captureFactory();
+      activeCapture = capture;
       await capture.start();
     } catch (err) {
       if (gen !== sessionGen) {
-        capture.cancel();
+        capture?.cancel();
+        if (activeCapture === capture) {
+          activeCapture = null;
+        }
         return;
       }
+      capture?.cancel();
       activeCapture = null;
       const msg = err instanceof Error ? err.message : String(err);
       resetToIdle(msg);
@@ -845,6 +859,9 @@ export function createPTTController(options: PTTControllerOptions): PTTControlle
 
     if (gen !== sessionGen || state !== 'recording') {
       capture.cancel();
+      if (activeCapture === capture) {
+        activeCapture = null;
+      }
       return;
     }
 

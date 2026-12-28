@@ -37,6 +37,10 @@ func main() {
 	// CEF / AppKit UI loop MUST run on the process main OS thread.
 	runtime.LockOSThread()
 
+	// Snapshot the running executable and CEF helper paths at startup before the bundle
+	// can ever be moved or deleted on disk.
+	_ = shell.DefaultRuntimeBundleMonitor()
+
 	// Never inherit ambient provider API keys (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
 	// from the user's shell or launchd environment.
 	acp.ScrubAmbientAPIKeyEnv()

@@ -455,3 +455,23 @@ func goCEFLog(msg *C.char) {
 	}
 	log.Printf("apexcode: %s", text)
 }
+
+func resetChildLaunchTrackerForTest() {
+	C.cefhost_reset_child_launch_tracker()
+}
+
+func evalChildLaunchForTest(nowMS int64, ptype, subtype string, exists bool) (tripped bool, reason string, count int) {
+	cType := C.CString(ptype)
+	cSub := C.CString(subtype)
+	defer C.free(unsafe.Pointer(cType))
+	defer C.free(unsafe.Pointer(cSub))
+
+	var buf [64]C.char
+	var cnt C.int
+	ex := C.int(0)
+	if exists {
+		ex = 1
+	}
+	res := C.cefhost_eval_child_launch(C.int64_t(nowMS), cType, cSub, ex, &buf[0], C.size_t(len(buf)), &cnt)
+	return res != 0, C.GoString(&buf[0]), int(cnt)
+}

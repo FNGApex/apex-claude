@@ -20,7 +20,7 @@ an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 
 | Service / Package | Path | Responsibility |
 |---|---|---|
-| Go + CEF C-API Host | `app/main.go`, `app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c` | Runtime `dlopen`/`LoadLibraryA` CEF 156 host (zero C++ wrapper), CEF Views multi-window shell, native `CefOverlayController` embedded Chromium panes, OS menus & folder picker, silent `APEXCODE_BACKGROUND=1` mode |
+| Go + CEF C-API Host | `app/main.go`, `app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c` | Runtime `dlopen`/`LoadLibraryA` CEF 156 host (zero C++ wrapper), CEF Views multi-window shell, native `CefOverlayController` embedded Chromium panes, child-launch logging & missing-helper/rate-limit circuit breaker (`on_before_child_process_launch`), OS menus & folder picker, silent `APEXCODE_BACKGROUND=1` mode |
 | Loopback RPC & Events | `app/internal/rpcserver/` | Loopback-only (`127.0.0.1:0`) 256-bit Bearer-authenticated `/rpc` reflection dispatcher and `/events` WebSocket broadcaster with DNS-rebinding and iframe guards |
 | ACP Transport & Client | `app/internal/acp/` | JSON-RPC 2.0 over stdio, process lifecycle, session streaming, permissions, slash commands |
 | Managed Harnesses & Auth | `app/internal/shell/harnesses.go` | User-approved harness installs, isolated multi-account profiles, official per-provider auth & probes |
@@ -149,7 +149,8 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   minified hover-unwrap file rail on narrow panes, `#L...` line-range highlighting, XSS-safe inline chat file links and
   media (`ChatMarkdown.svelte` + `markdown.ts`, opening clicked links in a companion right-side pane via
   `openFileInRightPane`), the built-in `open_file` MCP tool (`ui:open-file`), `Ctrl+Space` local voice PTT
-  (`voice.ts`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
+  (`voice.ts`, guarded by `VoiceService.CheckCaptureReady` / `RuntimeBundleMonitor` in `runtime_integrity.go` so moved
+  or deleted bundles show an error instead of launching `audio.mojom.AudioService`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
   `settings:navigate`, `SettingsShell.svelte`) alongside the Screen / Pane / Subtab model (`layout.ts`, `tabs.ts`),
   persistent per-session projectless threads (`CreateThreadRequest.Scratch`, stored under `<stateDir>/projectless/<threadId>`), and macOS `.app` `os.Getwd() == "/"` workspace pruning
   on `AttachStore`.

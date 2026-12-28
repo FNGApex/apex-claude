@@ -35,12 +35,36 @@ type TranscribeAudioRequest struct {
 // VoiceService is the Go service bound to the frontend over loopback RPC.
 // Binding name: "apex/app/internal/shell.VoiceService.<Method>".
 type VoiceService struct {
-	manager *voice.Manager
+	manager        *voice.Manager
+	integrityCheck func() RuntimeBundleStatus
 }
 
 // NewVoiceService wraps manager for loopback RPC exposure.
 func NewVoiceService(manager *voice.Manager) *VoiceService {
-	return &VoiceService{manager: manager}
+	return &VoiceService{
+		manager:        manager,
+		integrityCheck: DefaultRuntimeBundleMonitor().Check,
+	}
+}
+
+// SetBundleIntegrityChecker overrides the runtime bundle/helper check (used in tests).
+func (s *VoiceService) SetBundleIntegrityChecker(fn func() RuntimeBundleStatus) {
+	if s == nil {
+		return
+	}
+	s.integrityCheck = fn
+}
+
+// CheckCaptureReady verifies that the ApexCode application bundle and CEF helper executable
+// still exist on disk before the frontend triggers Chromium audio capture (getUserMedia).
+func (s *VoiceService) CheckCaptureReady() RuntimeBundleStatus {
+	if s == nil {
+		return RuntimeBundleStatus{Ready: false, Error: "voice service unavailable"}
+	}
+	if s.integrityCheck != nil {
+		return s.integrityCheck()
+	}
+	return DefaultRuntimeBundleMonitor().Check()
 }
 
 // Status returns the live status of the local whisper.cpp engine, models, and config.

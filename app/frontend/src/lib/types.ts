@@ -1915,3 +1915,9 @@ export interface TranscriptResult {
   engineKind: string;
   isPreview: boolean;
 }
+
+export interface VoiceCaptureReadyResult {
+  ready: boolean;
+  error?: string;
+  missingPath?: string;
+}

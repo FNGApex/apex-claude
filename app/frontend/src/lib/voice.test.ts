@@ -530,4 +530,27 @@ describe('createPTTController', () => {
     await stopPromise;
     expect(onFinalTranscript).not.toHaveBeenCalled();
   });
+
+  it('aborts before invoking capture.start when beforeStart fails (moved/deleted bundle)', async () => {
+    const cap = makeMockCapture();
+    const createCapture = vi.fn(() => cap);
+    const onError = vi.fn();
+
+    const ctrl = createPTTController({
+      getContext: () => ({ voiceEnabled: true, isTargetEditable: false }),
+      beforeStart: async () => {
+        throw new Error('ApexCode was moved or deleted. Please restart it.');
+      },
+      createCapture,
+      transcribe: vi.fn(async () => ({ text: '' })),
+      onError,
+    });
+
+    await ctrl.startManualRecording();
+    expect(createCapture).not.toHaveBeenCalled();
+    expect(cap.started).toBe(false);
+    expect(ctrl.getState().state).toBe('idle');
+    expect(ctrl.getState().error).toBe('ApexCode was moved or deleted. Please restart it.');
+    expect(onError).toHaveBeenCalledWith('ApexCode was moved or deleted. Please restart it.');
+  });
 });

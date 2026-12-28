@@ -28,8 +28,10 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 #include "include/cef_api_hash.h"
@@ -552,9 +554,12 @@ typedef struct ref_obj {
  * Global state
  * ---------------------------------------------------------------------- */
 static cefhost_mutex_t g_mu;
+static cefhost_mutex_t g_launch_mu;
 static int g_mu_inited = 0;
 static cefhost_atomic_t g_initialized = 0;
 static cefhost_atomic_t g_shutting_down = 0;
+static cefhost_atomic_t g_cef_exited = 0;
+static cefhost_atomic_t g_child_breaker_tripped = 0;
 static cefhost_atomic_t g_open_browsers = 0;
 static double g_zoom_level = 0.0;
 static cefhost_config_t g_cfg;
@@ -615,6 +620,7 @@ static void ui_destroy_overlay_task(void* raw) {
 static void ensure_mu(void) {
     if (!g_mu_inited) {
         mtx_init(&g_mu);
+        mtx_init(&g_launch_mu);
         g_mu_inited = 1;
     }
 }
@@ -2809,7 +2815,7 @@ static int g_quit_attempts = 0;
 static void ui_wait_and_quit(void* arg) {
     (void)arg;
     int open = atomic_load(&g_open_browsers);
-    if (open <= 0 || g_quit_attempts >= 15) {
+    if (open <= 0 || g_quit_attempts >= 15 || atomic_load(&g_child_breaker_tripped)) {
         /* Release cached request contexts prior to cef_shutdown(). */
         mtx_lock(&g_mu);
         ctx_cache_entry_t* c = g_ctx_cache;
@@ -2920,6 +2926,312 @@ static int CEF_CALLBACK apex_bph_release(cef_base_ref_counted_t* self) {
     return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Child process launch logging & circuit breaker
+ *
+ * Chromium services (notably audio.mojom.AudioService) can enter an uncapped
+ * respawn loop (~1,500-2,700 spawns/sec) if the helper executable disappears
+ * while the app is running (e.g. bundle moved or deleted). CEF's
+ * on_before_child_process_launch cannot cancel an individual launch directly,
+ * so we log every launch, detect missing helpers or runaway spawn bursts in a
+ * sliding window, throttle off-UI retries, and trigger a clean shutdown with a
+ * hard watchdog failsafe.
+ * ---------------------------------------------------------------------- */
+#define CHILD_LAUNCH_WINDOW_MS      5000LL
+#define CHILD_LAUNCH_RING_CAP       64
+#define CHILD_MISSING_LIMIT         3
+#define CHILD_SAME_SERVICE_LIMIT    8
+#define CHILD_SAME_RENDERER_LIMIT   16
+#define CHILD_GLOBAL_LIMIT          25
+
+typedef struct child_launch_rec {
+    int64_t ts_ms;
+    int exists;
+    int valid;
+    char ptype[48];
+    char subtype[96];
+} child_launch_rec_t;
+
+static child_launch_rec_t g_launch_ring[CHILD_LAUNCH_RING_CAP];
+static int g_launch_ring_next = 0;
+static cefhost_atomic_t g_child_launch_seq = 0;
+static cefhost_atomic_t g_child_suppressed_count = 0;
+#define CHILD_BREAKER_FORCE_EXIT_SUPPRESSED 5
+
+static void post_breaker_quit_async(void) {
+    if (!atomic_load(&g_initialized)) return;
+    if (atomic_xchg(&g_shutting_down, 1)) return;
+    /* Always post asynchronously to TID_UI so we never re-enter window close from inside
+     * Chromium's ChildProcessLauncher stack frame. */
+    if (p_cef_post_task) {
+        apex_task_t* t = (apex_task_t*)calloc(1, sizeof(apex_task_t));
+        if (t) {
+            INIT_BASE_REF(t, cef_task_t, apex_task, ref_count);
+            t->base.execute = apex_task_execute;
+            t->fn = ui_begin_shutdown;
+            p_cef_post_task(TID_UI, &t->base);
+        }
+    }
+}
+
+static void force_breaker_exit(const char* why) {
+    fprintf(stderr, "apexcode: cefhost: %s; forcing exit\n", why);
+    fflush(stderr);
+#if defined(_WIN32)
+    ExitProcess(70);
+#else
+    _exit(70);
+#endif
+}
+
+static int64_t monotonic_ms(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000L);
+#endif
+}
+
+static void sleep_ms(int ms) {
+    if (ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec req;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&req, NULL);
+#endif
+}
+
+static int program_exists_on_disk(const char* path) {
+    if (!path || !*path) return 1;
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return 1;
+    wchar_t* wpath = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wpath) return 1;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode)) return 0;
+    return access(path, X_OK) == 0 ? 1 : 0;
+#endif
+}
+
+static void copy_cstr_bounded(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+CEFHOST_API void cefhost_reset_child_launch_tracker(void) {
+    ensure_mu();
+    mtx_lock(&g_launch_mu);
+    memset(g_launch_ring, 0, sizeof(g_launch_ring));
+    g_launch_ring_next = 0;
+    mtx_unlock(&g_launch_mu);
+    atomic_store(&g_child_launch_seq, 0);
+    atomic_store(&g_child_breaker_tripped, 0);
+    atomic_store(&g_child_suppressed_count, 0);
+}
+
+CEFHOST_API int cefhost_eval_child_launch(int64_t now_ms,
+                                          const char* ptype,
+                                          const char* subtype,
+                                          int program_exists,
+                                          char* reason_buf,
+                                          size_t reason_cap,
+                                          int* out_count) {
+    ensure_mu();
+    if (reason_buf && reason_cap > 0) reason_buf[0] = '\0';
+    if (out_count) *out_count = 0;
+
+    const char* norm_type = (ptype && *ptype) ? ptype : "(none)";
+    const char* norm_sub = (subtype && *subtype) ? subtype : "(none)";
+
+    mtx_lock(&g_launch_mu);
+    child_launch_rec_t* slot = &g_launch_ring[g_launch_ring_next];
+    g_launch_ring_next = (g_launch_ring_next + 1) % CHILD_LAUNCH_RING_CAP;
+    slot->ts_ms = now_ms;
+    slot->exists = program_exists ? 1 : 0;
+    slot->valid = 1;
+    copy_cstr_bounded(slot->ptype, sizeof(slot->ptype), norm_type);
+    copy_cstr_bounded(slot->subtype, sizeof(slot->subtype), norm_sub);
+
+    int total_in_window = 0;
+    int missing_in_window = 0;
+    int same_in_window = 0;
+    for (int i = 0; i < CHILD_LAUNCH_RING_CAP; i++) {
+        child_launch_rec_t* r = &g_launch_ring[i];
+        if (!r->valid) continue;
+        int64_t age = now_ms - r->ts_ms;
+        if (age < 0 || age > CHILD_LAUNCH_WINDOW_MS) continue;
+        total_in_window++;
+        if (!r->exists) missing_in_window++;
+        if (strcmp(r->ptype, norm_type) == 0 && strcmp(r->subtype, norm_sub) == 0) {
+            same_in_window++;
+        }
+    }
+    mtx_unlock(&g_launch_mu);
+
+    int same_limit = (strcmp(norm_type, "renderer") == 0)
+        ? CHILD_SAME_RENDERER_LIMIT
+        : CHILD_SAME_SERVICE_LIMIT;
+
+    if (!program_exists && missing_in_window >= CHILD_MISSING_LIMIT) {
+        copy_cstr_bounded(reason_buf, reason_cap, "missing-helper");
+        if (out_count) *out_count = missing_in_window;
+        return 1;
+    }
+    if (same_in_window >= same_limit) {
+        copy_cstr_bounded(reason_buf, reason_cap, "service-loop");
+        if (out_count) *out_count = same_in_window;
+        return 1;
+    }
+    if (total_in_window >= CHILD_GLOBAL_LIMIT) {
+        copy_cstr_bounded(reason_buf, reason_cap, "global-rate-limit");
+        if (out_count) *out_count = total_in_window;
+        return 1;
+    }
+    return 0;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI breaker_watchdog_main(LPVOID arg) {
+    (void)arg;
+    for (int i = 0; i < 30; i++) {
+        if (atomic_load(&g_cef_exited)) return 0;
+        sleep_ms(100);
+    }
+    if (!atomic_load(&g_cef_exited)) {
+        fprintf(stderr, "apexcode: cefhost: shutdown timed out after child launch circuit breaker; forcing exit\n");
+        fflush(stderr);
+        ExitProcess(70);
+    }
+    return 0;
+}
+#else
+static void* breaker_watchdog_main(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 30; i++) {
+        if (atomic_load(&g_cef_exited)) return NULL;
+        sleep_ms(100);
+    }
+    if (!atomic_load(&g_cef_exited)) {
+        fprintf(stderr, "apexcode: cefhost: shutdown timed out after child launch circuit breaker; forcing exit\n");
+        fflush(stderr);
+        _exit(70);
+    }
+    return NULL;
+}
+#endif
+
+static void start_breaker_watchdog(void) {
+#if defined(_WIN32)
+    HANDLE h = CreateThread(NULL, 0, breaker_watchdog_main, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+#else
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&tid, &attr, breaker_watchdog_main, NULL);
+        pthread_attr_destroy(&attr);
+    }
+#endif
+}
+
+static void CEF_CALLBACK apex_bph_on_before_child_process_launch(
+    cef_browser_process_handler_t* self,
+    cef_command_line_t* command_line) {
+    (void)self;
+    if (!command_line) return;
+
+    if (atomic_load(&g_child_breaker_tripped)) {
+        int sup = atomic_add(&g_child_suppressed_count, 1);
+        if (sup == 1) {
+            ceflog("cefhost: child launch breaker active (suppressed=%d); awaiting shutdown", sup);
+        }
+        cef_release(command_line);
+        if (sup >= CHILD_BREAKER_FORCE_EXIT_SUPPRESSED) {
+            force_breaker_exit("child launches continued after circuit breaker tripped");
+        }
+        /* Throttle off-UI retries so IO/launcher threads cannot flood PIDs while TID_UI exits. */
+        if (!p_cef_currently_on || !p_cef_currently_on(TID_UI)) {
+            sleep_ms(100);
+        }
+        return;
+    }
+
+    char* prog = command_line->get_program
+        ? userfree_to_cstr(command_line->get_program(command_line))
+        : dup_str("");
+    cef_string_t sw_type, sw_sub;
+    str_from_utf8("type", &sw_type);
+    str_from_utf8("utility-sub-type", &sw_sub);
+    char* ptype = command_line->get_switch_value
+        ? userfree_to_cstr(command_line->get_switch_value(command_line, &sw_type))
+        : dup_str("");
+    char* sub = command_line->get_switch_value
+        ? userfree_to_cstr(command_line->get_switch_value(command_line, &sw_sub))
+        : dup_str("");
+    str_clear(&sw_type);
+    str_clear(&sw_sub);
+
+    const char* type_str = (ptype && *ptype) ? ptype : "(none)";
+    const char* sub_str = (sub && *sub) ? sub : "(none)";
+    const char* prog_str = (prog && *prog) ? prog : "(empty)";
+    int exists = program_exists_on_disk(prog);
+    int seq = atomic_add(&g_child_launch_seq, 1);
+
+    ceflog("cefhost: child_launch #%d type=%s utility-sub-type=%s exists=%d program=%s",
+           seq, type_str, sub_str, exists, prog_str);
+    if (!exists) {
+        ceflog("cefhost: helper executable missing on disk (app bundle moved or deleted?): %s", prog_str);
+    }
+
+    char reason[32];
+    int count = 0;
+    int tripped = cefhost_eval_child_launch(
+        monotonic_ms(), type_str, sub_str, exists, reason, sizeof(reason), &count);
+
+    if (tripped) {
+        if (atomic_xchg(&g_child_breaker_tripped, 1) == 0) {
+            ceflog("cefhost: child process launch circuit breaker tripped "
+                   "(reason=%s type=%s utility-sub-type=%s count=%d/%lldms program=%s); exiting cleanly",
+                   reason, type_str, sub_str, count, (long long)CHILD_LAUNCH_WINDOW_MS, prog_str);
+            start_breaker_watchdog();
+            post_breaker_quit_async();
+        }
+    }
+
+    free(prog);
+    free(ptype);
+    free(sub);
+    cef_release(command_line);
+
+    if (tripped && (!p_cef_currently_on || !p_cef_currently_on(TID_UI))) {
+        sleep_ms(100);
+    }
+}
+
 static void CEF_CALLBACK apex_bph_on_context_initialized(cef_browser_process_handler_t* self) {
     (void)self;
     open_win_arg_t* a = (open_win_arg_t*)calloc(1, sizeof(open_win_arg_t));
@@ -2999,6 +3311,7 @@ static apex_app_t* new_apex_app(void) {
     }
     INIT_BASE_REF(b, cef_browser_process_handler_t, apex_bph, ref_count);
     b->base.on_context_initialized = apex_bph_on_context_initialized;
+    b->base.on_before_child_process_launch = apex_bph_on_before_child_process_launch;
 
     INIT_BASE_REF(a, cef_app_t, apex_app, ref_count);
     a->bph = b;
@@ -3144,6 +3457,8 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
     if (!cfg) return -1;
     ensure_mu();
     atomic_store(&g_shutting_down, 0);
+    atomic_store(&g_cef_exited, 0);
+    cefhost_reset_child_launch_tracker();
 
     g_cfg = *cfg;
     free(g_app_name); g_app_name = dup_str(cfg->app_name);
@@ -3332,10 +3647,13 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
     }
 
     atomic_store(&g_initialized, 1);
-    p_cef_run_message_loop();
+    if (!atomic_load(&g_child_breaker_tripped)) {
+        p_cef_run_message_loop();
+    }
     atomic_store(&g_initialized, 0);
 
     p_cef_shutdown();
+    atomic_store(&g_cef_exited, 1);
     apex_app_release((cef_base_ref_counted_t*)app);
 #if !defined(_WIN32)
     if (patched_argv) {
@@ -3343,7 +3661,7 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
         free(patched_argv);
     }
 #endif
-    return 0;
+    return atomic_load(&g_child_breaker_tripped) ? -2 : 0;
 }
 
 CEFHOST_API void cefhost_quit(void) {

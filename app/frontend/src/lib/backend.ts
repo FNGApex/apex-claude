@@ -146,6 +146,7 @@ import type {
   VaultOTPAuthParams,
   VaultStatus,
   VoiceConfig,
+  VoiceCaptureReadyResult,
   VoiceModelInfo,
   VoiceStatus,
   WindowInfo,
@@ -178,6 +179,7 @@ export const VOICE_SERVICE_FQN = 'apex/app/internal/shell.VoiceService';
 export const VOICE_METHODS = {
   status: `${VOICE_SERVICE_FQN}.Status`,
   updateConfig: `${VOICE_SERVICE_FQN}.UpdateConfig`,
+  checkCaptureReady: `${VOICE_SERVICE_FQN}.CheckCaptureReady`,
   installEngine: `${VOICE_SERVICE_FQN}.InstallEngine`,
   downloadModel: `${VOICE_SERVICE_FQN}.DownloadModel`,
   warmUp: `${VOICE_SERVICE_FQN}.WarmUp`,
@@ -645,6 +647,7 @@ export interface BackendClient {
   warmUpVoice(): Promise<VoiceStatus>;
   transcribeAudio(req: TranscribeAudioRequest): Promise<TranscriptResult>;
   onVoiceStatus(handler: (status: VoiceStatus) => void): () => void;
+  checkVoiceCaptureReady(): Promise<VoiceCaptureReadyResult>;
 
   // BrowserService (Phase 2: Chromium Agentic Browser & Built-in MCP)
   getBrowserStatus(): Promise<BrowserStatus>;
@@ -2806,6 +2809,17 @@ export function normalizeTranscriptResult(raw: unknown): TranscriptResult {
   const res: TranscriptResult = {
     text: asString(rec.text),
     durationMs: asNumber(rec.durationMs, 0),
+export function normalizeVoiceCaptureReady(raw: unknown): VoiceCaptureReadyResult {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const res: VoiceCaptureReadyResult = {
+    ready: rec.ready !== false,
+  };
+  if (typeof rec.error === 'string' && rec.error) res.error = rec.error;
+  if (typeof rec.missingPath === 'string' && rec.missingPath) res.missingPath = rec.missingPath;
+  return res;
+}
+
     modelId: asString(rec.modelId),
     engineKind: asString(rec.engineKind),
     isPreview: Boolean(rec.isPreview),
@@ -4817,6 +4831,11 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       });
     },
 
+    async checkVoiceCaptureReady(): Promise<VoiceCaptureReadyResult> {
+      const result = await adapter.callByName(VOICE_METHODS.checkCaptureReady);
+      return normalizeVoiceCaptureReady(result);
+    },
+
     // --- BrowserService ---
 
     async getBrowserStatus(): Promise<BrowserStatus> {
@@ -5342,5 +5361,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
 }
 
 export const createBackend = createWailsBackend;
+        case VOICE_METHODS.checkCaptureReady:
+          return { ready: true } satisfies VoiceCaptureReadyResult;
 
 export const backend: BackendClient = createWailsBackend();

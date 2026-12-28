@@ -136,6 +136,16 @@ void cefhost_platform_configure_window(void* hwnd);
 /* URL guard helper (exposed for unit tests too). */
 CEFHOST_API int cefhost_is_blocked_shell_url(const char* url, int shell_rpc_port);
 
+/* Child process launch circuit breaker helpers (exposed for unit tests). */
+CEFHOST_API void cefhost_reset_child_launch_tracker(void);
+CEFHOST_API int cefhost_eval_child_launch(int64_t now_ms,
+                                          const char* ptype,
+                                          const char* subtype,
+                                          int program_exists,
+                                          char* reason_buf,
+                                          size_t reason_cap,
+                                          int* out_count);
+
 #ifndef CEFHOST_BUILD_DLL
 /* Go callbacks (implemented via //export in cef_runtime.go; non-const matches cgo's _cgo_export.h). */
 extern void goCEFOnStarted(void);
