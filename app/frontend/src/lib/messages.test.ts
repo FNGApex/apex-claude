@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractMessagePreview,
+  formatMessageTimestamp,
   inferA2ASubtype,
   isOutgoingSwarmAgent,
   parseA2AMessageBlock,
@@ -350,5 +351,34 @@ describe('extractMessagePreview', () => {
   it('handles empty or whitespace-only text', () => {
     expect(extractMessagePreview('')).toBe('');
     expect(extractMessagePreview('   \n\t  ')).toBe('');
+  });
+});
+
+describe('formatMessageTimestamp', () => {
+  it('returns empty string for undefined, empty, or whitespace inputs', () => {
+    expect(formatMessageTimestamp(undefined)).toBe('');
+    expect(formatMessageTimestamp('')).toBe('');
+    expect(formatMessageTimestamp('   \n\t  ')).toBe('');
+  });
+
+  it('keeps compact HH:MM and H:MM:SS times verbatim after trimming', () => {
+    expect(formatMessageTimestamp('14:05')).toBe('14:05');
+    expect(formatMessageTimestamp('9:05:12')).toBe('9:05:12');
+    expect(formatMessageTimestamp('  08:30  ')).toBe('08:30');
+  });
+
+  it('formats ISO timestamps as 24-hour HH:MM matching toLocaleTimeString', () => {
+    const iso = '2026-12-28T14:05:00Z';
+    const expected = new Date(iso).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    expect(formatMessageTimestamp(iso)).toBe(expected);
+  });
+
+  it('returns invalid or unparseable strings verbatim after trimming', () => {
+    expect(formatMessageTimestamp('not-a-time')).toBe('not-a-time');
+    expect(formatMessageTimestamp('  2026-99-99  ')).toBe('2026-99-99');
   });
 });

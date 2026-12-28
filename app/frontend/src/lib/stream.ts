@@ -879,6 +879,40 @@ function applyToolEvent(blocks: StreamBlock[], ev: SessionEvent): StreamBlock[] 
   return nextBlocks;
 }
 
+function normalizeQueuedPrompts(
+  incoming: QueuedPromptItem[] | undefined,
+  previous: QueuedPromptItem[],
+  eventTimestamp?: string,
+): QueuedPromptItem[] {
+  if (!incoming || incoming.length === 0) {
+    return [];
+  }
+  const prevById = new Map<string, string>();
+  for (const item of previous) {
+    if (item.id && item.queuedAt?.trim()) {
+      prevById.set(item.id, item.queuedAt);
+    }
+  }
+  const stamp = eventTimestamp?.trim() ? eventTimestamp : undefined;
+  return incoming.map((item) => {
+    if (item.queuedAt?.trim()) {
+      return item;
+    }
+    const prevQueuedAt = item.id ? prevById.get(item.id) : undefined;
+    if (prevQueuedAt) {
+      return { ...item, queuedAt: prevQueuedAt };
+    }
+    if (stamp) {
+      return { ...item, queuedAt: stamp };
+    }
+    if (item.queuedAt !== undefined) {
+      const { queuedAt: _empty, ...rest } = item;
+      return rest;
+    }
+    return item;
+  });
+}
+
 export interface ApplyEventOptions {
   /**
    * True while replaying `snapshot.events` during hydration.
@@ -983,7 +1017,7 @@ export function applySessionEvent(
         recovering: Boolean(ev.recovering),
         crashCount: normalizeCrashCount(ev.crashCount),
         pendingPermissions: nextPending,
-        queuedPrompts: ev.queuedPrompts ?? [],
+        queuedPrompts: normalizeQueuedPrompts(ev.queuedPrompts, next.queuedPrompts, ev.timestamp),
         activeToolCount: normalizeTokenCount(ev.activeToolCount),
         queuePaused: Boolean(ev.queuePaused),
         hasEarlierHistory:
