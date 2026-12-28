@@ -27,60 +27,66 @@
   import {
     addWorkspaceTab,
     closeActiveInTabStrip,
+    closeTabInScreen,
     closeWorkspaceTab,
     createInitialTabStrip,
     cycleWorkspaceTab,
     deserializeTabStrip,
     findTabWithThread,
+    focusOrOpenThreadScreen,
     getActiveWorkspaceTab,
+    getScreenOwner,
+    isScreenEmpty,
+    openSubagentAsOwnScreen,
+    pruneThreadFromTabStrip,
     selectWorkspaceTab,
     serializeTabStrip,
     updateActiveTabLayout,
     updateAllTabLayouts,
     type TabStripState,
+    type WorkspaceTab,
   } from './tabs';
   import { resolveLayoutShortcut } from './commands';
   import { clearThreadDraft } from './drafts';
-  import {
-    applyRedockEvent,
-    detachedWindowByThreadId,
-    pruneDetachedFromLayout,
-  } from './detached';
+  import { detachedWindowByThreadId } from './detached';
   import {
     activateTab,
     browserTab,
     browserTabId,
     closePane,
     closeTab,
-    dropThreadOnPane,
     filesTab,
     findPaneContainingTab,
     focusDirection,
     focusOrOpenTab,
-    focusOrOpenThread,
     getActiveTab,
     getActiveThreadId,
+    getLayoutOwner,
     getVisibleThreadIds,
     ledgerTab,
+    listLayoutTabs,
     listLeaves,
-    openFileInRightPane,
+    moveTabToPane,
     openTabInPane,
     openTabInPaneBackground,
     openThreadInPane,
-    pruneThread,
     setActivePane,
     setSplitRatio,
     splitPane,
+    splitTabFromPane,
     subagentTab,
     swarmTab,
     swapActiveWithNext,
     swapPanes,
     toggleZoom,
+    uniqueBrowserTab,
     workerDiffTab,
     type DropZone,
     type LayoutState,
     type LeafNode,
+    type ScreenOwner,
     type SplitDirection,
+    type SubagentPaneTab,
   } from './layout';
   import PaneTree from './PaneTree.svelte';
   import ProjectOnboardingModal from './ProjectOnboardingModal.svelte';
@@ -194,6 +200,15 @@
   let tabStrip = $state<TabStripState>(createInitialTabStrip());
   let activeWorkspaceTab = $derived(getActiveWorkspaceTab(tabStrip));
   let layout = $derived(activeWorkspaceTab.layout);
+  let activeScreenOwner = $derived<ScreenOwner | null>(getScreenOwner(activeWorkspaceTab));
+  let activeScreenTabs = $derived(listLayoutTabs(layout));
+  let activeScreenOwnerThreadId = $derived(
+    activeScreenOwner?.kind === 'thread'
+      ? activeScreenOwner.threadId
+      : activeScreenOwner?.kind === 'subagent'
+        ? activeScreenOwner.parentThreadId
+        : null,
+  );
 
   let isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   let isLinux = typeof navigator !== 'undefined' && /Linux/i.test(navigator.platform || navigator.userAgent);
@@ -585,8 +600,68 @@
     };
   }
 
+  function resolveOwnerScreenId(preferredThreadId?: string): string | null {
+    if (preferredThreadId) {
+      const host = findTabWithThread(tabStrip, preferredThreadId);
+      if (host) return host.id;
+    }
+    if (getScreenOwner(activeWorkspaceTab) !== null) {
+      return activeWorkspaceTab.id;
+    }
+    const firstOwned = tabStrip.tabs.find((t) => getScreenOwner(t) !== null);
+    return firstOwned ? firstOwned.id : null;
+  }
+
+  function resolveOwnerRootPath(screenTab: WorkspaceTab): string {
+    const owner = getScreenOwner(screenTab);
+    const ownerThreadId =
+      owner?.kind === 'thread'
+        ? owner.threadId
+        : owner?.kind === 'subagent'
+          ? owner.parentThreadId
+          : '';
+    const ownerThread = ownerThreadId ? threads.byId[ownerThreadId] : undefined;
+    return (
+      ownerThread?.session.cwd ||
+      ownerThread?.info.cwd ||
+      workspaces.find((w) => w.id === ownerThread?.info.workspaceId)?.roots[0] ||
+      activeWorkspace?.repos[0]?.path ||
+      activeWorkspace?.roots[0] ||
+      ''
+    );
+  }
+
+  function ensureTargetOwnedScreen(
+    preferredThreadId?: string,
+    kindLabel = 'this window',
+  ): { screenId: string; paneId: string; rootPath: string } | null {
+    const screenId = resolveOwnerScreenId(preferredThreadId);
+    if (!screenId) {
+      globalError = `Start or select a thread before opening ${kindLabel}.`;
+      return null;
+    }
+    const targetScreen = tabStrip.tabs.find((t) => t.id === screenId);
+    if (!targetScreen) {
+      globalError = `Start or select a thread before opening ${kindLabel}.`;
+      return null;
+    }
+    if (screenId !== tabStrip.activeTabId) {
+      tabStrip = selectWorkspaceTab(tabStrip, screenId);
+    }
+    return {
+      screenId,
+      paneId: targetScreen.layout.activePaneId,
+      rootPath: resolveOwnerRootPath(targetScreen),
+    };
+  }
+
   function handleOpenFilesInPane(paneId: string, rootPath: string): void {
-    updateLayout((l) => openTabInPane(l, paneId, filesTab(rootPath)));
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const target = ensureTargetOwnedScreen(undefined, 'File Browser');
+    if (!target) return;
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
+    updateLayout((l) => openTabInPane(l, targetPaneId, filesTab(rootPath || target.rootPath)));
   }
 
   function handleOpenFileLink(
@@ -597,10 +672,14 @@
   ): void {
     const cleanPath = filePath.trim();
     if (!cleanPath) return;
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const target = ensureTargetOwnedScreen(undefined, 'File Browser');
+    if (!target) return;
     const { dir, baseName } = splitFilePath(cleanPath);
-    const fallbackRoot = activeWorkspace?.repos[0]?.path ?? activeWorkspace?.roots[0] ?? '';
-    const tab = filesTab(dir || fallbackRoot, baseName, cleanPath, lineStart, lineEnd);
-    updateLayout((l) => openFileInRightPane(l, sourcePaneId, tab));
+    const tab = filesTab(dir || target.rootPath, baseName, cleanPath, lineStart, lineEnd);
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && sourcePaneId ? sourcePaneId : target.paneId;
+    updateLayout((l) => openTabInPane(l, targetPaneId, tab));
   }
 
   const autoOpenedSwarms = new Set<string>();
@@ -658,11 +737,8 @@
               : ws,
           ),
         };
-        return;
       }
     }
-
-    updateLayout((l) => openTabInPaneBackground(l, l.activePaneId, tab));
   }
 
   function ensureApexSwarmTabForDetected(snap: ApexSwarmSnapshot, onlyIfLive = false): void {
@@ -716,30 +792,43 @@
                 : ws,
             ),
           };
-          return;
         }
       }
     }
-
-    updateLayout((l) => openTabInPaneBackground(l, l.activePaneId, tab));
   }
 
   function handleOpenSwarm(paneId?: string, rootThreadId?: string): void {
-    const matchedApex = rootThreadId
-      ? apexSwarmsById[rootThreadId] ??
-        Object.values(apexSwarmsById).find((s) => s.rootThreadId === rootThreadId)
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const preferred =
+      rootThreadId || (activeScreenOwner?.kind === 'thread' ? activeScreenOwner.threadId : '');
+    const target = ensureTargetOwnedScreen(preferred || undefined, 'Swarm');
+    if (!target) return;
+    const targetScreen = tabStrip.tabs.find((t) => t.id === target.screenId);
+    const targetOwner = targetScreen ? getScreenOwner(targetScreen) : null;
+    const targetOwnerThreadId =
+      targetOwner?.kind === 'thread'
+        ? targetOwner.threadId
+        : targetOwner?.kind === 'subagent'
+          ? targetOwner.parentThreadId
+          : '';
+    const finalRootId = preferred || targetOwnerThreadId || activeScreenOwnerThreadId || '';
+    const matchedApex = finalRootId
+      ? apexSwarmsById[finalRootId] ??
+        Object.values(apexSwarmsById).find((s) => s.rootThreadId === finalRootId)
       : Object.values(apexSwarmsById).find((s) => s.live) ?? Object.values(apexSwarmsById)[0];
     const label =
-      (rootThreadId && agySwarmsByThread[rootThreadId]?.title) ||
+      (finalRootId && agySwarmsByThread[finalRootId]?.title) ||
       matchedApex?.title ||
       'Swarm';
-    const tab = swarmTab(rootThreadId ?? '', label);
+    const tab = swarmTab(finalRootId, label);
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
     updateLayout((l) => {
       const existing = findPaneContainingTab(l.root, tab.id);
       if (existing) {
         return openTabInPane(l, existing.id, tab);
       }
-      return openTabInPane(l, paneId ?? l.activePaneId, tab);
+      return openTabInPane(l, targetPaneId, tab);
     });
   }
 
@@ -749,14 +838,34 @@
     label?: string,
   ): void {
     const tab = subagentTab(parentThreadId, subagentId, label || 'Subagent');
-    updateLayout((l) => {
-      const existing = findPaneContainingTab(l.root, tab.id);
-      if (existing) {
-        return openTabInPane(l, existing.id, tab);
-      }
-      const parentPane = findPaneContainingTab(l.root, parentThreadId);
-      return openTabInPane(l, parentPane?.id ?? l.activePaneId, tab);
-    });
+    const hostScreen = findTabWithThread(tabStrip, parentThreadId);
+    if (hostScreen) {
+      tabStrip = selectWorkspaceTab(tabStrip, hostScreen.id);
+      updateLayout((l) => {
+        const existing = findPaneContainingTab(l.root, tab.id);
+        if (existing) {
+          return openTabInPane(l, existing.id, tab);
+        }
+        const parentPane = findPaneContainingTab(l.root, parentThreadId);
+        return openTabInPane(l, parentPane?.id ?? l.activePaneId, tab);
+      });
+      return;
+    }
+    tabStrip = openSubagentAsOwnScreen(tabStrip, tab);
+  }
+
+  function handleOpenNativeSubagentInPane(
+    paneId: string,
+    parentThreadId: string,
+    subagentId: string,
+    label?: string,
+  ): void {
+    const tab = subagentTab(parentThreadId, subagentId, label || 'Subagent');
+    updateLayout((l) => openTabInPane(l, paneId, tab));
+  }
+
+  function handleOpenSubagentInOwnScreen(tab: SubagentPaneTab): void {
+    tabStrip = openSubagentAsOwnScreen(tabStrip, tab);
   }
 
   function handleOpenVault(): void {
@@ -765,16 +874,20 @@
 
   async function handleOpenBrowser(paneId?: string, url?: string): Promise<void> {
     globalError = null;
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const target = ensureTargetOwnedScreen(undefined, 'Browser');
+    if (!target) return;
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
     try {
       const info = await client.openTab(url ?? '', 'ephemeral');
       const label = info.title || info.committedUrl || info.url || 'Browser';
-      const tab = browserTab(info.tabId, label);
       updateLayout((l) => {
-        const existing = findPaneContainingTab(l.root, tab.id);
-        if (existing) {
-          return openTabInPane(l, existing.id, tab);
-        }
-        return openTabInPane(l, paneId ?? l.activePaneId, tab);
+        const baseKey = browserTabId(info.tabId);
+        const tab = l.tabsById?.[baseKey]
+          ? uniqueBrowserTab(info.tabId, label)
+          : browserTab(info.tabId, label);
+        return openTabInPane(l, targetPaneId, tab);
       });
     } catch (err) {
       globalError = formatError(err);
@@ -809,6 +922,7 @@
   }
 
   function applyTabStripMutation(next: TabStripState): void {
+    if (next === tabStrip) return;
     const prevIds = collectBrowserTabIds(tabStrip);
     const nextIds = collectBrowserTabIds(next);
     tabStrip = next;
@@ -907,7 +1021,7 @@
 
   function leafTabLabel(tabLayout: LayoutState, leaf: LeafNode): string {
     const activeId = leaf.activeTabId;
-    if (!activeId) return 'New Screen';
+    if (!activeId) return getLayoutOwner(tabLayout) ? 'Pick Window' : 'New Screen';
     const meta = tabLayout.tabsById?.[activeId];
     if (!meta || meta.kind === 'thread') {
       const tid = meta?.kind === 'thread' ? meta.threadId : activeId;
@@ -1236,6 +1350,15 @@
             if (repo.path) validWorkspaceRoots.add(repo.path);
           }
         }
+        const pruneDetachedFromStrip = (strip: TabStripState): TabStripState => {
+          let next = strip;
+          for (const win of otherWindows(winList)) {
+            if (win.kind === 'detached' && win.threadId) {
+              next = pruneThreadFromTabStrip(next, win.threadId);
+            }
+          }
+          return next;
+        };
         if (isPopout) {
           const savedPopoutJson = popout?.windowId
             ? (uiState?.windowLayouts?.[popout.windowId] ?? '')
@@ -1244,28 +1367,28 @@
             deserializeTabStrip(savedPopoutJson, validThreadIds, validWorkspaceRoots) ??
             createInitialTabStrip();
           if (popout?.initialThreadId && !findTabWithThread(initial, popout.initialThreadId)) {
-            initial = updateActiveTabLayout(initial, (l) =>
-              focusOrOpenThread(l, popout.initialThreadId!),
-            );
+            initial = focusOrOpenThreadScreen(initial, popout.initialThreadId);
           }
-          tabStrip = updateAllTabLayouts(initial, (l) =>
-            pruneDetachedFromLayout(l, otherWindows(winList)),
-          );
+          tabStrip = pruneDetachedFromStrip(initial);
         } else {
           const restored = deserializeTabStrip(
             uiState?.layoutJson ?? '',
             validThreadIds,
             validWorkspaceRoots,
           );
-          tabStrip = updateAllTabLayouts(restored ?? createInitialTabStrip(), (l) =>
-            pruneDetachedFromLayout(l, otherWindows(winList)),
-          );
+          tabStrip = pruneDetachedFromStrip(restored ?? createInitialTabStrip());
         }
       } else {
+        let nextStrip = tabStrip;
         for (const droppedId of applied.droppedIds) {
-          updateAllLayouts((l) => pruneThread(l, droppedId));
+          nextStrip = pruneThreadFromTabStrip(nextStrip, droppedId);
         }
-        updateAllLayouts((l) => pruneDetachedFromLayout(l, otherWindows(winList)));
+        for (const win of otherWindows(winList)) {
+          if (win.kind === 'detached' && win.threadId) {
+            nextStrip = pruneThreadFromTabStrip(nextStrip, win.threadId);
+          }
+        }
+        applyTabStripMutation(nextStrip);
       }
 
       if (isInitialHydration) {
@@ -1319,9 +1442,11 @@
       eventBatcher.flush();
       const applied = applyThreadRoster(threads, roster);
       threads = applied.state;
+      let nextStrip = tabStrip;
       for (const droppedId of applied.droppedIds) {
-        updateAllLayouts((l) => pruneThread(l, droppedId));
+        nextStrip = pruneThreadFromTabStrip(nextStrip, droppedId);
       }
+      applyTabStripMutation(nextStrip);
     });
     const offWorkspaces = client.onWorkspacesChanged((wsList) => {
       workspaces = wsList;
@@ -1335,11 +1460,17 @@
     });
     const offWindows = client.onWindowsChanged((winList) => {
       windows = winList;
-      updateAllLayouts((l) => pruneDetachedFromLayout(l, otherWindows(winList)));
+      let nextStrip = tabStrip;
+      for (const win of otherWindows(winList)) {
+        if (win.kind === 'detached' && win.threadId) {
+          nextStrip = pruneThreadFromTabStrip(nextStrip, win.threadId);
+        }
+      }
+      applyTabStripMutation(nextStrip);
     });
     const offRedocked = client.onWindowRedocked((ev) => {
-      if (!isPopout) {
-        updateLayout((l) => applyRedockEvent(l, threads, ev));
+      if (!isPopout && ev.reason === 'redock' && ev.threadId && ev.threadId in threads.byId) {
+        tabStrip = focusOrOpenThreadScreen(tabStrip, ev.threadId);
       }
     });
     const offApex = client.onApexChanged((ev) => {
@@ -1352,15 +1483,22 @@
     });
     const offOpenFile = client.onOpenFile((ev) => {
       if (isPopout) return;
+      const screenId = resolveOwnerScreenId(ev.threadId);
+      if (!screenId) return;
+      if (screenId !== tabStrip.activeTabId) {
+        tabStrip = selectWorkspaceTab(tabStrip, screenId);
+      }
+      const targetScreen = tabStrip.tabs.find((t) => t.id === screenId);
+      const fallbackRoot = targetScreen ? resolveOwnerRootPath(targetScreen) : '';
       const derived = ev.filePath ? splitFilePath(ev.filePath) : null;
-      const rootPath = ev.rootPath || derived?.dir || '';
+      const rootPath = ev.rootPath || derived?.dir || fallbackRoot;
       const label = ev.title || derived?.baseName;
       const tab = filesTab(rootPath, label, ev.filePath, ev.lineStart, ev.lineEnd);
       updateLayout((l) => {
         const sourcePaneId =
           (ev.threadId && findPaneContainingTab(l.root, ev.threadId)?.id) || l.activePaneId;
-        if (ev.filePath || ev.mode === 'split') {
-          return openFileInRightPane(l, sourcePaneId, tab);
+        if (ev.mode === 'split') {
+          return splitPane(l, sourcePaneId, 'horizontal', { tab, place: 'second' });
         }
         return openTabInPane(l, sourcePaneId, tab);
       });
@@ -1414,25 +1552,31 @@
     });
     const offBrowserOpen = client.onBrowserOpen((ev) => {
       if (isPopout || !ev.tabId) return;
+      const screenId = resolveOwnerScreenId();
+      if (!screenId) return;
+      if (screenId !== tabStrip.activeTabId) {
+        tabStrip = selectWorkspaceTab(tabStrip, screenId);
+      }
       const label = ev.title || ev.url || 'Browser';
       const tab = browserTab(ev.tabId, label);
       updateLayout((l) => focusOrOpenTab(l, tab));
     });
     const offBrowserChanged = client.onBrowserChanged((browserTabs) => {
       if (browserTabs.length === 0) return;
-      const byPaneTabId = new Map<string, string>();
+      const labelByBrowserTabId = new Map<string, string>();
       for (const bt of browserTabs) {
         if (!bt.tabId) continue;
-        byPaneTabId.set(browserTabId(bt.tabId), bt.title || bt.committedUrl || bt.url || 'Browser');
+        labelByBrowserTabId.set(bt.tabId, bt.title || bt.committedUrl || bt.url || 'Browser');
       }
-      if (byPaneTabId.size === 0) return;
+      if (labelByBrowserTabId.size === 0) return;
       updateAllLayouts((l) => {
         if (!l.tabsById) return l;
         let changed = false;
         let nextTabsById: Record<string, import('./layout').PaneTab> | null = null;
-        for (const [paneTabKey, nextLabel] of byPaneTabId.entries()) {
-          const existing = l.tabsById[paneTabKey];
-          if (existing && existing.kind === 'browser' && existing.label !== nextLabel) {
+        for (const [paneTabKey, existing] of Object.entries(l.tabsById)) {
+          if (existing.kind !== 'browser') continue;
+          const nextLabel = labelByBrowserTabId.get(existing.tabId);
+          if (nextLabel && existing.label !== nextLabel) {
             if (!nextTabsById) nextTabsById = { ...l.tabsById };
             nextTabsById[paneTabKey] = { ...existing, label: nextLabel };
             changed = true;
@@ -1443,6 +1587,11 @@
     });
     const offBrowserHuman = client.onBrowserHumanRequired((ev) => {
       if (isPopout || !ev.tabId) return;
+      const screenId = resolveOwnerScreenId();
+      if (!screenId) return;
+      if (screenId !== tabStrip.activeTabId) {
+        tabStrip = selectWorkspaceTab(tabStrip, screenId);
+      }
       const tab = browserTab(ev.tabId, ev.url || 'Browser');
       updateLayout((l) => focusOrOpenTab(l, tab));
     });
@@ -1570,7 +1719,7 @@
 
   async function handleLaunchThread(
     req: CreateThreadRequest,
-    mode: 'active' | 'split',
+    _mode: 'active' | 'split',
   ): Promise<boolean> {
     globalError = null;
     try {
@@ -1584,15 +1733,7 @@
       };
       const info = await client.createThread(resolvedReq);
       threads = upsertThreadInfo(threads, info);
-      if (mode === 'split') {
-        updateLayout((l) =>
-          splitPane(l, l.activePaneId, 'horizontal', {
-            threadId: info.threadId,
-          }),
-        );
-      } else {
-        updateLayout((l) => openThreadInPane(l, l.activePaneId, info.threadId));
-      }
+      tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
       void ensureHydrated(info.threadId);
       return true;
     } catch (err) {
@@ -1631,7 +1772,22 @@
         pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: opts.initialPrompt };
       }
       threads = upsertThreadInfo(threads, info);
-      updateLayout((l) => openThreadInPane(l, paneId, info.threadId));
+      if (isScreenEmpty(activeWorkspaceTab)) {
+        tabStrip = {
+          ...tabStrip,
+          tabs: tabStrip.tabs.map((t) =>
+            t.id === activeWorkspaceTab.id
+              ? {
+                  ...t,
+                  ownerThreadId: info.threadId,
+                  layout: openThreadInPane(t.layout, paneId, info.threadId),
+                }
+              : t,
+          ),
+        };
+      } else {
+        tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
+      }
       void ensureHydrated(info.threadId);
     } catch (err) {
       globalError = formatError(err);
@@ -1644,7 +1800,44 @@
       void handleFocusDetachedThread(threadId);
       return;
     }
-    updateLayout((l) => openThreadInPane(l, paneId, threadId));
+    if (!activeScreenOwner) {
+      tabStrip = {
+        ...tabStrip,
+        tabs: tabStrip.tabs.map((t) =>
+          t.id === activeWorkspaceTab.id
+            ? {
+                ...t,
+                ownerThreadId: threadId,
+                layout: openThreadInPane(t.layout, paneId, threadId),
+              }
+            : t,
+        ),
+      };
+    } else if (
+      activeScreenOwner.kind === 'thread' &&
+      (threadId === activeScreenOwner.threadId ||
+        threads.byId[threadId]?.info.parentThreadId === activeScreenOwner.threadId)
+    ) {
+      updateLayout((l) => openThreadInPane(l, paneId, threadId));
+    } else {
+      handleFocusThread(threadId);
+    }
+  }
+
+  function handleOpenChildThreadInPane(paneId: string, threadId: string): void {
+    if (detachedWindows.has(threadId)) {
+      void handleFocusDetachedThread(threadId);
+      return;
+    }
+    if (
+      activeScreenOwner?.kind === 'thread' &&
+      (threadId === activeScreenOwner.threadId ||
+        threads.byId[threadId]?.info.parentThreadId === activeScreenOwner.threadId)
+    ) {
+      updateLayout((l) => openThreadInPane(l, paneId, threadId));
+    } else {
+      handleFocusThread(threadId);
+    }
   }
 
   async function handleResumeThread(threadId: string): Promise<void> {
@@ -1669,7 +1862,7 @@
     globalError = null;
     try {
       await client.archiveThread(threadId);
-      updateAllLayouts((l) => pruneThread(l, threadId));
+      applyTabStripMutation(pruneThreadFromTabStrip(tabStrip, threadId));
     } catch (err) {
       globalError = formatError(err);
     }
@@ -1692,7 +1885,7 @@
       await client.closeThread(threadId);
       clearThreadDraft(threadId);
       threads = removeThread(threads, threadId);
-      updateAllLayouts((l) => pruneThread(l, threadId));
+      applyTabStripMutation(pruneThreadFromTabStrip(tabStrip, threadId));
     } catch (err) {
       globalError = formatError(err);
     }
@@ -1716,19 +1909,7 @@
       void handleFocusDetachedThread(threadId);
       return;
     }
-    const existingTab = findTabWithThread(tabStrip, threadId);
-    if (existingTab) {
-      tabStrip = selectWorkspaceTab(tabStrip, existingTab.id);
-    }
-    updateLayout((l) => focusOrOpenThread(l, threadId));
-  }
-
-  function handleSplitOpenThread(threadId: string): void {
-    if (detachedWindows.has(threadId)) {
-      void handleFocusDetachedThread(threadId);
-      return;
-    }
-    updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { threadId }));
+    tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
   }
 
   async function handleDetachThread(threadId: string): Promise<void> {
@@ -1738,7 +1919,7 @@
     try {
       await client.detachThread(threadId);
       // Prune only after DetachThread succeeds so a failed detach never drops the tab.
-      updateAllLayouts((l) => pruneThread(l, threadId));
+      applyTabStripMutation(pruneThreadFromTabStrip(tabStrip, threadId));
     } catch (err) {
       globalError = formatError(err);
     } finally {
@@ -1752,7 +1933,7 @@
     try {
       await client.redockThread(threadId);
       if (threadId in threads.byId) {
-        updateLayout((l) => focusOrOpenThread(l, threadId));
+        tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
       }
     } catch (err) {
       globalError = formatError(err);
@@ -1774,18 +1955,20 @@
   }
 
   function handleCloseTab(paneId: string, tabId: string): void {
-    const meta = layout.tabsById?.[tabId];
-    updateLayout((l) => closeTab(l, paneId, tabId));
-    if (meta?.kind === 'browser') {
-      void client.closeTab(meta.tabId).catch(() => {});
-    }
+    applyTabStripMutation(closeTabInScreen(tabStrip, activeWorkspaceTab.id, paneId, tabId));
   }
 
   function handleClosePane(paneId: string): void {
-    updateLayout((l) => closePane(l, paneId));
+    const nextLayout = closePane(layout, paneId);
+    if (activeScreenOwner !== null && getLayoutOwner(nextLayout) === null) {
+      applyTabStripMutation(closeWorkspaceTab(tabStrip, activeWorkspaceTab.id));
+    } else {
+      applyTabStripMutation(updateActiveTabLayout(tabStrip, () => nextLayout));
+    }
   }
 
   function handleSplitPane(paneId: string, direction: SplitDirection): void {
+    if (getScreenOwner(activeWorkspaceTab) === null) return;
     updateLayout((l) => splitPane(l, paneId, direction));
   }
 
@@ -1806,9 +1989,21 @@
     updateLayout((l) => toggleZoom(l, paneId));
   }
 
-  function handleDropThread(paneId: string, threadId: string, zone: DropZone): void {
-    if (detachedWindows.has(threadId)) return;
-    updateLayout((l) => dropThreadOnPane(l, paneId, threadId, zone));
+  function handleDropTab(
+    sourcePaneId: string,
+    tabId: string,
+    targetPaneId: string,
+    zone: DropZone,
+  ): void {
+    updateLayout((l) => moveTabToPane(l, sourcePaneId, tabId, targetPaneId, zone));
+  }
+
+  function handleSplitTab(paneId: string, tabId: string, direction: SplitDirection): void {
+    updateLayout((l) => splitTabFromPane(l, paneId, tabId, direction));
+  }
+
+  function handleMoveTabToPane(sourcePaneId: string, tabId: string, targetPaneId: string): void {
+    updateLayout((l) => moveTabToPane(l, sourcePaneId, tabId, targetPaneId, 'center'));
   }
 
   // --- Apex inspectable pane handlers (CP4) ---
@@ -1820,9 +2015,11 @@
     mode: 'active' | 'split',
     label?: string,
   ): void {
+    const target = ensureTargetOwnedScreen(undefined, 'Ledger');
+    if (!target) return;
     const tab = ledgerTab(repoRoot, agent, itemId, label);
     if (mode === 'split') {
-      updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { tab }));
+      updateLayout((l) => splitPane(l, target.paneId, 'horizontal', { tab }));
     } else {
       updateLayout((l) => focusOrOpenTab(l, tab));
     }
@@ -1834,9 +2031,11 @@
     mode: 'active' | 'split',
     label?: string,
   ): void {
+    const target = ensureTargetOwnedScreen(undefined, 'Worker Diff');
+    if (!target) return;
     const tab = workerDiffTab(repoRoot, workerId, label);
     if (mode === 'split') {
-      updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { tab }));
+      updateLayout((l) => splitPane(l, target.paneId, 'horizontal', { tab }));
     } else {
       updateLayout((l) => focusOrOpenTab(l, tab));
     }
@@ -2075,6 +2274,7 @@
       prefs: uiPrefs,
       windows: paletteWindows,
       tabs: paletteTabTargets.entries,
+      hasScreenOwner: activeScreenOwner !== null,
     }),
   );
 
@@ -2278,6 +2478,7 @@
         updateLayout((l) => focusDirection(l, shortcut.direction));
         return;
       case 'split':
+        if (getScreenOwner(activeWorkspaceTab) === null) return;
         updateLayout((l) => splitPane(l, l.activePaneId, shortcut.direction));
         return;
       case 'toggle_zoom':
@@ -2335,7 +2536,9 @@
       {
         label: 'Split Pane Right',
         shortcut: `${mod}D`,
+        disabled: getScreenOwner(tab) === null,
         action: () => {
+          if (getScreenOwner(tab) === null) return;
           tabStrip = selectWorkspaceTab(tabStrip, tabId);
           updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal'));
         },
@@ -2343,7 +2546,9 @@
       {
         label: 'Split Pane Down',
         shortcut: `⇧${mod}D`,
+        disabled: getScreenOwner(tab) === null,
         action: () => {
+          if (getScreenOwner(tab) === null) return;
           tabStrip = selectWorkspaceTab(tabStrip, tabId);
           updateLayout((l) => splitPane(l, l.activePaneId, 'vertical'));
         },
@@ -2644,7 +2849,8 @@
       onOpenUsageSettings={() => handleOpenSettingsTab('models')}
       onFocusThread={handleFocusThread}
       onOpenNativeSubagent={handleOpenNativeSubagent}
-      onSplitOpenThread={handleSplitOpenThread}
+      onOpenNativeSubagentInOwnScreen={(parentThreadId, subagentId, label) =>
+        handleOpenSubagentInOwnScreen(subagentTab(parentThreadId, subagentId, label || 'Subagent'))}
       onDetachThread={handleDetachThread}
       onRedockThread={handleRedockThread}
       onFocusDetachedThread={handleFocusDetachedThread}
@@ -2677,6 +2883,9 @@
         <PaneTree
           node={layout.root}
           tabsById={layout.tabsById ?? {}}
+          screenId={activeWorkspaceTab.id}
+          screenOwner={activeScreenOwner}
+          screenTabs={activeScreenTabs}
           activePaneId={layout.activePaneId}
           hotkeysEnabled={!paletteOpen && !projectModalOpen && !fallbackSettingsOpen}
           zoomedPaneId={layout.zoomedPaneId}
@@ -2711,7 +2920,12 @@
           onResizeSplit={handleResizeSplit}
           onSwapPane={handleSwapPane}
           onToggleZoom={handleToggleZoom}
-          onDropThread={handleDropThread}
+          onDropTab={handleDropTab}
+          onSplitTab={handleSplitTab}
+          onMoveTabToPane={handleMoveTabToPane}
+          onOpenSubagentInOwnScreen={handleOpenSubagentInOwnScreen}
+          onOpenNativeSubagentInPane={handleOpenNativeSubagentInPane}
+          onOpenChildThreadInPane={handleOpenChildThreadInPane}
           onUpdateSession={handleUpdateSession}
           onResumeThread={handleResumeThread}
           onRestartThread={handleRestartThread}
@@ -2824,6 +3038,12 @@
         <span class="status-mono">worker {activeTab.workerId}</span>
         <span class="status-sep" aria-hidden="true">·</span>
         <span class="status-path truncate" title={activeTab.repoPath}>{activeTab.repoPath}</span>
+      {:else if activeTab?.kind === 'files'}
+        <span class="status-harness">Files</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="status-path truncate" title={activeTab.filePath || activeTab.rootPath}>
+          {activeTab.label || activeTab.rootPath}
+        </span>
       {:else if activeTab?.kind === 'swarm'}
         <span class="status-harness">Swarm</span>
       {:else if activeTab?.kind === 'subagent'}

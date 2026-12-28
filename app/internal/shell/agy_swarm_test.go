@@ -375,11 +375,11 @@ func TestListAgySwarmsOrderAndArchiveFilter(t *testing.T) {
 	mk := func(tid, sid, createdAt string, live, archived bool) {
 		swarmDir := filepath.Join(appData, "brain", sid, ".system_generated", "swarm")
 		writeSwarmFile(t, swarmDir, "swarm.json", []byte(fmt.Sprintf(`{"swarm_id":%q,"created_at":%q}`, sid, createdAt)))
-		wake := "mentions"
+		members := `{"coordinator":{"conversation_id":"c","role":"coordinator","phase":"RUNNING","wake_mode":"mentions"}}`
 		if live {
-			wake = "working"
+			members = `{"coordinator":{"conversation_id":"c","role":"coordinator","phase":"RUNNING","wake_mode":"working"},"worker-1":{"conversation_id":"w1","role":"worker","phase":"RUNNING","wake_mode":"working"}}`
 		}
-		writeSwarmFile(t, swarmDir, "members.json", []byte(fmt.Sprintf(`{"title":%q,"members":{"coordinator":{"conversation_id":"c","role":"coordinator","phase":"RUNNING","wake_mode":%q}}}`, sid, wake)))
+		writeSwarmFile(t, swarmDir, "members.json", []byte(fmt.Sprintf(`{"title":%q,"members":%s}`, sid, members)))
 		attachTestThread(m, tid, "agy", sid, archived)
 	}
 	mk("t-old-done", "s-old", "2026-12-10T00:00:00Z", false, false)
@@ -396,6 +396,65 @@ func TestListAgySwarmsOrderAndArchiveFilter(t *testing.T) {
 	want := []string{"t-live", "t-new-done", "t-old-done"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ListAgySwarms mismatch: got %v want %v", got, want)
+	}
+}
+
+func TestGetAgySwarmAllWorkersKilledNotLive(t *testing.T) {
+	appData := t.TempDir()
+	em := newAgySwarmTestEmitter()
+	m := newTestSwarmManager(em, appData)
+
+	// a) Coordinator working and all non-coordinator workers killed -> Live == false.
+	writeSwarmFile(t, filepath.Join(appData, "brain", "sess-killed", ".system_generated", "swarm"), "members.json", []byte(`{
+		"title": "All Killed",
+		"members": {
+			"coordinator": { "conversation_id": "c1", "role": "coordinator", "phase": "RUNNING", "wake_mode": "working" },
+			"worker-1": { "conversation_id": "w1", "role": "worker", "phase": "KILLED", "killed": true, "wake_mode": "mentions" }
+		}
+	}`))
+	attachTestThread(m, "t-killed", "agy", "sess-killed", false)
+
+	snapKilled, err := m.GetAgySwarm("t-killed")
+	if err != nil {
+		t.Fatalf("GetAgySwarm(t-killed): %v", err)
+	}
+	if !snapKilled.Exists || snapKilled.WorkingCount != 1 || snapKilled.KilledCount < 1 || snapKilled.Live {
+		t.Fatalf("expected Exists=true WorkingCount=1 KilledCount>=1 Live=false, got %+v", snapKilled)
+	}
+
+	// b) Coordinator working with zero non-coordinator workers -> Live == false.
+	writeSwarmFile(t, filepath.Join(appData, "brain", "sess-coord-only", ".system_generated", "swarm"), "members.json", []byte(`{
+		"title": "Coord Only",
+		"members": {
+			"coordinator": { "conversation_id": "c2", "role": "coordinator", "phase": "RUNNING", "wake_mode": "working" }
+		}
+	}`))
+	attachTestThread(m, "t-coord-only", "agy", "sess-coord-only", false)
+
+	snapCoordOnly, err := m.GetAgySwarm("t-coord-only")
+	if err != nil {
+		t.Fatalf("GetAgySwarm(t-coord-only): %v", err)
+	}
+	if !snapCoordOnly.Exists || snapCoordOnly.Live {
+		t.Fatalf("expected Exists=true Live=false, got %+v", snapCoordOnly)
+	}
+
+	// c) Coordinator waiting with at least one alive non-coordinator worker -> Live == true.
+	writeSwarmFile(t, filepath.Join(appData, "brain", "sess-worker-alive", ".system_generated", "swarm"), "members.json", []byte(`{
+		"title": "Worker Alive",
+		"members": {
+			"coordinator": { "conversation_id": "c3", "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions" },
+			"worker-1": { "conversation_id": "w3", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions" }
+		}
+	}`))
+	attachTestThread(m, "t-worker-alive", "agy", "sess-worker-alive", false)
+
+	snapWorkerAlive, err := m.GetAgySwarm("t-worker-alive")
+	if err != nil {
+		t.Fatalf("GetAgySwarm(t-worker-alive): %v", err)
+	}
+	if !snapWorkerAlive.Exists || !snapWorkerAlive.Live {
+		t.Fatalf("expected Exists=true Live=true, got %+v", snapWorkerAlive)
 	}
 }
 

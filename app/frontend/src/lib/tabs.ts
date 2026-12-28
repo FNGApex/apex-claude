@@ -2,11 +2,21 @@ import {
   closePane,
   closeTab,
   createInitialLayout,
+  enforceSingleOwnerLayout,
+  focusOrOpenTab,
+  focusOrOpenThread,
   getActivePane,
+  getLayoutOwner,
+  getLayoutOwnerThreadId,
   hydrateLayout,
   listLeaves,
+  openTabInPane,
+  openThreadInPane,
+  pruneThread,
   serializeLayout,
   type LayoutState,
+  type ScreenOwner,
+  type SubagentPaneTab,
 } from './layout';
 
 /**
@@ -21,6 +31,7 @@ import {
 export interface WorkspaceTab {
   id: string;
   title?: string;
+  ownerThreadId?: string;
   layout: LayoutState;
 }
 
@@ -132,6 +143,181 @@ export function updateAllTabLayouts(
   return changed ? { ...state, tabs: nextTabs } : state;
 }
 
+export function getScreenOwner(tab: WorkspaceTab): ScreenOwner | null {
+  return getLayoutOwner(tab.layout);
+}
+
+export function getScreenOwnerThreadId(tab: WorkspaceTab): string | null {
+  return getLayoutOwnerThreadId(tab.layout);
+}
+
+export function isScreenEmpty(tab: WorkspaceTab): boolean {
+  return (
+    getLayoutOwner(tab.layout) === null &&
+    listLeaves(tab.layout.root).every((leaf) => leaf.tabs.length === 0)
+  );
+}
+
+export function findScreenWithTab(state: TabStripState, tabId: string): WorkspaceTab | null {
+  for (const tab of state.tabs) {
+    if (listLeaves(tab.layout.root).some((leaf) => leaf.tabs.includes(tabId))) {
+      return tab;
+    }
+  }
+  return null;
+}
+
+export function focusOrOpenThreadScreen(state: TabStripState, threadId: string): TabStripState {
+  const existing = findTabWithThread(state, threadId);
+  if (existing) {
+    const nextLayout = focusOrOpenThread(existing.layout, threadId);
+    const ownerThreadId = getLayoutOwnerThreadId(nextLayout) ?? undefined;
+    if (
+      state.activeTabId === existing.id &&
+      nextLayout === existing.layout &&
+      existing.ownerThreadId === ownerThreadId
+    ) {
+      return state;
+    }
+    return {
+      ...state,
+      activeTabId: existing.id,
+      tabs: state.tabs.map((t) =>
+        t.id === existing.id ? { ...t, ownerThreadId, layout: nextLayout } : t,
+      ),
+    };
+  }
+
+  const active = getActiveWorkspaceTab(state);
+  if (isScreenEmpty(active)) {
+    const nextLayout = openThreadInPane(active.layout, active.layout.activePaneId, threadId);
+    return {
+      ...state,
+      tabs: state.tabs.map((t) =>
+        t.id === active.id ? { ...t, ownerThreadId: threadId, layout: nextLayout } : t,
+      ),
+    };
+  }
+
+  const added = addWorkspaceTab(state, createInitialLayout(threadId));
+  const addedId = added.activeTabId;
+  return {
+    ...added,
+    tabs: added.tabs.map((t) => (t.id === addedId ? { ...t, ownerThreadId: threadId } : t)),
+  };
+}
+
+export function openSubagentAsOwnScreen(state: TabStripState, tab: SubagentPaneTab): TabStripState {
+  const existing = state.tabs.find((screen) => {
+    const owner = getLayoutOwner(screen.layout);
+    return owner?.kind === 'subagent' && owner.tabId === tab.id;
+  });
+  if (existing) {
+    const nextLayout = focusOrOpenTab(existing.layout, tab);
+    if (state.activeTabId === existing.id && nextLayout === existing.layout) {
+      return state;
+    }
+    return {
+      ...state,
+      activeTabId: existing.id,
+      tabs: state.tabs.map((t) => (t.id === existing.id ? { ...t, layout: nextLayout } : t)),
+    };
+  }
+
+  const active = getActiveWorkspaceTab(state);
+  if (isScreenEmpty(active)) {
+    const nextLayout = openTabInPane(active.layout, active.layout.activePaneId, tab);
+    return {
+      ...state,
+      tabs: state.tabs.map((t) =>
+        t.id === active.id ? { ...t, ownerThreadId: undefined, layout: nextLayout } : t,
+      ),
+    };
+  }
+
+  return addWorkspaceTab(state, openTabInPane(createInitialLayout(), 'p1', tab));
+}
+
+export function closeTabInScreen(
+  state: TabStripState,
+  screenId: string,
+  paneId: string,
+  tabId: string,
+): TabStripState {
+  const screen = state.tabs.find((t) => t.id === screenId);
+  if (!screen) {
+    return state;
+  }
+  const prevLayout = screen.layout;
+  const hadOwner = getLayoutOwner(prevLayout) !== null;
+  const nextLayout = closeTab(prevLayout, paneId, tabId);
+  if (nextLayout === prevLayout) {
+    return state;
+  }
+  if (hadOwner && getLayoutOwner(nextLayout) === null) {
+    return closeWorkspaceTab(state, screenId);
+  }
+  const ownerThreadId = getLayoutOwnerThreadId(nextLayout) ?? undefined;
+  return {
+    ...state,
+    tabs: state.tabs.map((t) =>
+      t.id === screenId ? { ...t, ownerThreadId, layout: nextLayout } : t,
+    ),
+  };
+}
+
+export function pruneThreadFromTabStrip(state: TabStripState, threadId: string): TabStripState {
+  if (!threadId) {
+    return state;
+  }
+  let changed = false;
+  const surviving: WorkspaceTab[] = [];
+  const activeIdx = state.tabs.findIndex((t) => t.id === state.activeTabId);
+  let removedActive = false;
+
+  for (let i = 0; i < state.tabs.length; i += 1) {
+    const tab = state.tabs[i];
+    const prevOwner = getLayoutOwner(tab.layout);
+    const nextLayout = pruneThread(tab.layout, threadId);
+    const nextOwner = getLayoutOwner(nextLayout);
+    if (prevOwner !== null && nextOwner === null) {
+      changed = true;
+      if (tab.id === state.activeTabId) {
+        removedActive = true;
+      }
+      continue;
+    }
+    const ownerThreadId = nextOwner?.kind === 'thread' ? nextOwner.threadId : undefined;
+    if (nextLayout !== tab.layout || ownerThreadId !== tab.ownerThreadId) {
+      changed = true;
+      surviving.push({ ...tab, ownerThreadId, layout: nextLayout });
+    } else {
+      surviving.push(tab);
+    }
+  }
+
+  if (!changed) {
+    return state;
+  }
+  if (surviving.length === 0) {
+    return {
+      ...state,
+      tabs: [{ id: state.tabs[0].id, layout: createInitialLayout() }],
+      activeTabId: state.tabs[0].id,
+    };
+  }
+  const nextActiveId = removedActive
+    ? surviving[Math.min(Math.max(activeIdx, 0), surviving.length - 1)].id
+    : surviving.some((t) => t.id === state.activeTabId)
+      ? state.activeTabId
+      : surviving[0].id;
+  return {
+    ...state,
+    tabs: surviving,
+    activeTabId: nextActiveId,
+  };
+}
+
 /**
  * Handles Cmd/Ctrl+W: closes the active subtab/tab inside the current Pane,
  * or closes the Pane if split, or closes the Screen itself when empty.
@@ -142,7 +328,7 @@ export function closeActiveInTabStrip(state: TabStripState): TabStripState {
   const panes = listLeaves(active.layout.root).length;
 
   if (pane.activeTabId) {
-    return updateActiveTabLayout(state, (l) => closeTab(l, pane.id, pane.activeTabId!));
+    return closeTabInScreen(state, active.id, pane.id, pane.activeTabId);
   }
   if (panes > 1) {
     return updateActiveTabLayout(state, (l) => closePane(l, pane.id));
@@ -173,6 +359,7 @@ export function serializeTabStrip(state: TabStripState): string {
     tabs: state.tabs.map((t) => ({
       id: t.id,
       title: t.title,
+      ownerThreadId: t.ownerThreadId,
       layout: JSON.parse(serializeLayout(t.layout)),
     })),
   });
@@ -203,9 +390,10 @@ export function deserializeTabStrip(
           validThreadIds,
           validWorkspaceRoots,
         );
-        const layout = hydrated.layout;
+        const layout = enforceSingleOwnerLayout(hydrated.layout);
+        const ownerThreadId = getLayoutOwnerThreadId(layout) ?? undefined;
         const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined;
-        tabs.push({ id, title, layout });
+        tabs.push({ id, title, ownerThreadId, layout });
       }
       if (tabs.length === 0) return null;
       const activeId =
@@ -222,7 +410,14 @@ export function deserializeTabStrip(
     // Legacy v1 single LayoutState upgrade: wrap into Screen 1.
     const legacy = hydrateLayout(trimmed, validThreadIds, validWorkspaceRoots);
     if (legacy.restored) {
-      return createInitialTabStrip(legacy.layout);
+      const layout = enforceSingleOwnerLayout(legacy.layout);
+      const ownerThreadId = getLayoutOwnerThreadId(layout) ?? undefined;
+      return {
+        version: 2,
+        tabs: [{ id: 'tab-1', ownerThreadId, layout }],
+        activeTabId: 'tab-1',
+        nextTabId: 2,
+      };
     }
     return null;
   } catch {
