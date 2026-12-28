@@ -834,3 +834,60 @@ export function formatWorkingTabTitle(opts: WorkingTabTooltipOptions): string {
   }
   return base;
 }
+
+export const SWARM_ZOOM_MIN = 0.7;
+export const SWARM_ZOOM_MAX = 1.5;
+export const SWARM_ZOOM_STEP = 0.1;
+export const SWARM_ZOOM_DEFAULT = 1;
+export const SWARM_ZOOM_STORAGE_KEY = 'apexcode.swarm.zoom';
+
+/**
+ * Snaps a Swarm pane zoom value to 2 decimal places and clamps it to `[0.7, 1.5]`.
+ * Non-finite inputs fall back to `SWARM_ZOOM_DEFAULT` (`1`).
+ */
+export function clampSwarmZoom(value: number): number {
+  if (!Number.isFinite(value)) return SWARM_ZOOM_DEFAULT;
+  const snapped = Math.round(value * 100) / 100;
+  return Math.min(SWARM_ZOOM_MAX, Math.max(SWARM_ZOOM_MIN, snapped));
+}
+
+/**
+ * Steps a Swarm pane zoom value by `delta`, rounding cleanly to the nearest 10% step
+ * without floating-point drift, and clamping to `[0.7, 1.5]`.
+ */
+export function stepSwarmZoom(current: number, delta: number): number {
+  const base = Number.isFinite(current) ? current : SWARM_ZOOM_DEFAULT;
+  if (!Number.isFinite(delta)) return clampSwarmZoom(base);
+  const stepped = Math.round((base + delta) / SWARM_ZOOM_STEP) * SWARM_ZOOM_STEP;
+  return clampSwarmZoom(stepped);
+}
+
+/**
+ * Loads the persisted Swarm pane zoom factor from `storage` (or `globalThis.localStorage`),
+ * falling back to `SWARM_ZOOM_DEFAULT` (`1`) when unavailable, invalid, or throwing.
+ */
+export function loadSwarmZoom(storage?: Pick<Storage, 'getItem'> | null): number {
+  try {
+    const store = storage === undefined ? globalThis.localStorage : storage;
+    if (!store) return SWARM_ZOOM_DEFAULT;
+    const raw = store.getItem(SWARM_ZOOM_STORAGE_KEY);
+    if (raw === null || raw === '') return SWARM_ZOOM_DEFAULT;
+    return clampSwarmZoom(Number.parseFloat(raw));
+  } catch {
+    return SWARM_ZOOM_DEFAULT;
+  }
+}
+
+/**
+ * Persists a clamped Swarm pane zoom factor to `storage` (or `globalThis.localStorage`),
+ * silently ignoring missing storage or quota/security errors.
+ */
+export function saveSwarmZoom(zoom: number, storage?: Pick<Storage, 'setItem'> | null): void {
+  try {
+    const store = storage === undefined ? globalThis.localStorage : storage;
+    if (!store) return;
+    store.setItem(SWARM_ZOOM_STORAGE_KEY, String(clampSwarmZoom(zoom)));
+  } catch {
+    // Ignore storage quota/security errors.
+  }
+}

@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  SWARM_ZOOM_DEFAULT,
+  SWARM_ZOOM_MAX,
+  SWARM_ZOOM_MIN,
+  SWARM_ZOOM_STEP,
+  SWARM_ZOOM_STORAGE_KEY,
   buildAgySwarmCommand,
   buildSwarmGraph,
+  clampSwarmZoom,
   filterSwarmPosts,
   formatElapsedTurn,
   formatSwarmIndicatorStatus,
@@ -13,12 +19,15 @@ import {
   isSwarmWorking,
   isThreadWorkingState,
   latestPostSnippet,
+  loadSwarmZoom,
   nonHealthyQuotaAccounts,
   normalizeApexSwarm,
   normalizeUnifiedSwarm,
   resolveSwarmTabWorkingCount,
   resolveThreadSwarm,
+  saveSwarmZoom,
   shouldShowContextBar,
+  stepSwarmZoom,
   swarmHarnessBadge,
   swarmPostDirection,
   swarmRoleGroupTitle,
@@ -865,5 +874,90 @@ describe('formatElapsedTurn and formatWorkingTabTitle', () => {
         elapsedSec: 12,
       }),
     ).toBe(`Running ${'a'.repeat(43)}… · 12s`);
+  });
+});
+
+describe('swarm zoom helpers', () => {
+  it('exports expected zoom constants', () => {
+    expect(SWARM_ZOOM_MIN).toBe(0.7);
+    expect(SWARM_ZOOM_MAX).toBe(1.5);
+    expect(SWARM_ZOOM_STEP).toBe(0.1);
+    expect(SWARM_ZOOM_DEFAULT).toBe(1);
+    expect(SWARM_ZOOM_STORAGE_KEY).toBe('apexcode.swarm.zoom');
+  });
+
+  it('clamps, rounds to 2 decimals, and handles non-finite inputs', () => {
+    expect(clampSwarmZoom(1)).toBe(1);
+    expect(clampSwarmZoom(0.7)).toBe(0.7);
+    expect(clampSwarmZoom(1.5)).toBe(1.5);
+    expect(clampSwarmZoom(0.5)).toBe(0.7);
+    expect(clampSwarmZoom(2.1)).toBe(1.5);
+    expect(clampSwarmZoom(1.124)).toBe(1.12);
+    expect(clampSwarmZoom(1.126)).toBe(1.13);
+    expect(clampSwarmZoom(Number.NaN)).toBe(1);
+    expect(clampSwarmZoom(Number.POSITIVE_INFINITY)).toBe(1);
+    expect(clampSwarmZoom(Number.NEGATIVE_INFINITY)).toBe(1);
+  });
+
+  it('steps zoom cleanly without floating-point drift and respects 70%-150% bounds', () => {
+    expect(stepSwarmZoom(1.0, 0.1)).toBe(1.1);
+    expect(stepSwarmZoom(1.1, 0.1)).toBe(1.2);
+    expect(stepSwarmZoom(1.2, -0.1)).toBe(1.1);
+    expect(stepSwarmZoom(0.7, 0.1)).toBe(0.8);
+    expect(stepSwarmZoom(0.8, 0.1)).toBe(0.9);
+    expect(stepSwarmZoom(1.4, 0.1)).toBe(1.5);
+    expect(stepSwarmZoom(1.5, 0.1)).toBe(1.5);
+    expect(stepSwarmZoom(0.7, -0.1)).toBe(0.7);
+    expect(stepSwarmZoom(Number.NaN, 0.1)).toBe(1.1);
+    expect(stepSwarmZoom(1.2, Number.NaN)).toBe(1.2);
+  });
+
+  it('loads and saves zoom safely across valid, invalid, missing, and throwing storage', () => {
+    const data = new Map<string, string>();
+    const memoryStorage = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        data.set(key, value);
+      },
+    };
+
+    expect(loadSwarmZoom(null)).toBe(1);
+    expect(loadSwarmZoom(memoryStorage)).toBe(1);
+
+    saveSwarmZoom(1.3, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('1.3');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1.3);
+
+    saveSwarmZoom(9, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('1.5');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1.5);
+
+    saveSwarmZoom(0.2, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('0.7');
+    expect(loadSwarmZoom(memoryStorage)).toBe(0.7);
+
+    saveSwarmZoom(Number.NaN, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('1');
+
+    data.set(SWARM_ZOOM_STORAGE_KEY, 'not-a-number');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1);
+
+    data.set(SWARM_ZOOM_STORAGE_KEY, '2.4');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1.5);
+
+    data.set(SWARM_ZOOM_STORAGE_KEY, '0.1');
+    expect(loadSwarmZoom(memoryStorage)).toBe(0.7);
+
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('security error');
+      },
+      setItem: () => {
+        throw new Error('quota exceeded');
+      },
+    };
+    expect(loadSwarmZoom(throwingStorage)).toBe(1);
+    expect(() => saveSwarmZoom(1.2, throwingStorage)).not.toThrow();
+    expect(() => saveSwarmZoom(1.2, null)).not.toThrow();
   });
 });
