@@ -2258,8 +2258,9 @@ func (t *thread) ResumePromptQueue() error {
 	return nil
 }
 
-// deliverIncoming delivers an incoming A2A message to t: waking immediately via session/prompt when idle (without
+// deliverIncoming delivers an incoming message to t: waking immediately via session/prompt when idle (without
 // emitting a user_message), or appending to t's bounded FIFO inbox when starting, running or waiting-permission.
+// Caller-supplied EvSystem events preserve their Kind and metadata; empty Kind defaults to EvA2AMessage (incoming).
 func (t *thread) deliverIncoming(ev SessionEvent, qt queuedTurn) (string, int, error) {
 	var (
 		err      error
@@ -2280,8 +2281,10 @@ func (t *thread) deliverIncoming(ev SessionEvent, qt queuedTurn) (string, int, e
 			t.resetTurnTrackingLocked()
 			client, sid, gen = t.client, t.sessionID, t.gen
 			delivery = "woken"
-			ev.Kind = EvA2AMessage
-			ev.A2ADirection = A2AIncoming
+			if ev.Kind == "" {
+				ev.Kind = EvA2AMessage
+				ev.A2ADirection = A2AIncoming
+			}
 			return []SessionEvent{ev, t.stateEventLocked()}
 		case StateRunning, StateWaitingPermission, StateStarting:
 			if len(t.inbox) >= maxA2AInbox {
@@ -2291,8 +2294,10 @@ func (t *thread) deliverIncoming(ev SessionEvent, qt queuedTurn) (string, int, e
 			t.inbox = append(t.inbox, qt)
 			depth = len(t.inbox)
 			delivery = "queued"
-			ev.Kind = EvA2AMessage
-			ev.A2ADirection = A2AIncoming
+			if ev.Kind == "" {
+				ev.Kind = EvA2AMessage
+				ev.A2ADirection = A2AIncoming
+			}
 			return []SessionEvent{ev}
 		case StateError:
 			if !t.recovering {
@@ -2306,8 +2311,10 @@ func (t *thread) deliverIncoming(ev SessionEvent, qt queuedTurn) (string, int, e
 			t.inbox = append(t.inbox, qt)
 			depth = len(t.inbox)
 			delivery = "queued"
-			ev.Kind = EvA2AMessage
-			ev.A2ADirection = A2AIncoming
+			if ev.Kind == "" {
+				ev.Kind = EvA2AMessage
+				ev.A2ADirection = A2AIncoming
+			}
 			return []SessionEvent{ev}
 		default:
 			err = fmt.Errorf("%w (thread %s is %s)", ErrNoSession, t.id, t.state)

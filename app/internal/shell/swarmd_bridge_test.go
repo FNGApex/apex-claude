@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"apex/app/internal/acp/acptest"
 	"apex/internal/reflection"
 	"apex/internal/swarm"
 )
@@ -27,6 +29,7 @@ type mockSwarmDaemon struct {
 	sseEvents chan swarm.DaemonEvent
 	done      chan struct{}
 	hitlAcked int
+	hitlMsgs  []swarm.HITLMessage
 	concluded bool
 	snap      swarm.SwarmSnapshot
 }
@@ -119,9 +122,15 @@ func newMockSwarmDaemon(t *testing.T, stateDir string) *mockSwarmDaemon {
 				},
 			}
 		case "swarm.hitl":
-			result = []swarm.HITLMessage{
-				{Seq: 3, SwarmID: m.snap.SwarmID, From: "swarm-orch", Kind: swarm.HITLKindUpdate, Summary: "Phase 1 done"},
+			m.mu.Lock()
+			if m.hitlMsgs != nil {
+				result = m.hitlMsgs
+			} else {
+				result = []swarm.HITLMessage{
+					{Seq: 3, SwarmID: m.snap.SwarmID, From: "swarm-orch", Kind: swarm.HITLKindUpdate, Summary: "Phase 1 done"},
+				}
 			}
+			m.mu.Unlock()
 		case "swarm.hitl.ack":
 			var p struct {
 				UpToSeq int `json:"upToSeq"`
@@ -314,11 +323,12 @@ func TestSwarmServiceLiveRPCAndSSE(t *testing.T) {
 	em.waitFor(t, EventSwarmHITL, 2*time.Second)
 
 	// Verify HITL notice surfaced on t1 with backwards-compatible Message and structured Swarm* fields.
+	// Filter specifically by SwarmSummary because async reconnect flush may also deliver seq=3 ("Phase 1 done").
 	var noticeEv *SessionEvent
 	noticeDeadline := time.Now().Add(2 * time.Second)
 	for noticeEv == nil && time.Now().Before(noticeDeadline) {
 		for _, ev := range t1.Snapshot().Events {
-			if ev.Kind == EvSystem && ev.Message != "" {
+			if ev.Kind == EvSystem && ev.SwarmSummary == "Checkpoint ready" {
 				cp := ev
 				noticeEv = &cp
 				break
@@ -459,5 +469,446 @@ func TestSwarmServiceReflections(t *testing.T) {
 	stats, err = svc.GetReflectionStats(repoDir)
 	if err != nil || stats.Pending != 0 || stats.Consumed != 1 {
 		t.Fatalf("GetReflectionStats after consume: %+v err=%v", stats, err)
+	}
+}
+
+func countSwarmHITLEvents(snap SessionSnapshot, swarmID string) (swarmSys, a2a, user int) {
+	for _, ev := range snap.Events {
+		switch ev.Kind {
+		case EvSystem:
+			if ev.SwarmID == swarmID {
+				swarmSys++
+			}
+		case EvA2AMessage:
+			a2a++
+		case EvUserMessage:
+			user++
+		}
+	}
+	return swarmSys, a2a, user
+}
+
+func TestSwarmHITLWakesIdleThread(t *testing.T) {
+	repoDir := initGitRepo(t, false)
+	m, _, _, rec := newCP5Env(t, repoDir)
+
+	parent := createThread(t, m, CreateThreadRequest{WorkspaceID: "w1", Harness: "fake", Title: "Parent HITL"})
+	waitThreadState(t, m, parent.ThreadID, StateIdle)
+
+	stateDir := t.TempDir()
+	mock := newMockSwarmDaemon(t, stateDir)
+	mock.mu.Lock()
+	mock.snap.SwarmID = "swarm-wake-1"
+	mock.snap.RootThreadID = parent.ThreadID
+	// Disable reconnect flush interference by returning an empty list on swarm.hitl.
+	mock.hitlMsgs = []swarm.HITLMessage{}
+	mock.mu.Unlock()
+
+	em := newCaptureEmitter()
+	svc := NewSwarmService(stateDir, em)
+	t.Cleanup(func() { _ = svc.ServiceShutdown() })
+	svc.SetSessionManager(m)
+
+	// Wait for SSE connection.
+	waitUntil(t, "sse connected", func() bool { return mock.sseConns.Load() >= 2 })
+
+	// Send HITL message via live SSE with seq=42.
+	msg := swarm.HITLMessage{
+		Seq:       42,
+		SwarmID:   "swarm-wake-1",
+		From:      "fo-feat-007",
+		Kind:      swarm.HITLKindUpdate,
+		FeatureID: "feat-007",
+		Summary:   "Part 1 ready for review",
+		Body:      "All unit tests passed under -race.",
+	}
+	hitlBytes, _ := json.Marshal(msg)
+	mock.sseEvents <- swarm.DaemonEvent{Type: "swarm.hitl", Data: hitlBytes}
+
+	// Idle thread must wake and run exactly 1 turn with the structured HITL prompt.
+	waitThreadTurns(t, m, &rec.recorder, parent.ThreadID, 1)
+
+	snap, err := m.Snapshot(parent.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := lastAgentChunk(snap)
+	for _, want := range []string{
+		"Swarm: swarm-wake-1",
+		"Kind: update",
+		"From: fo-feat-007",
+		"Feature: feat-007",
+		"Seq: 42",
+		"Summary: Part 1 ready for review",
+		"All unit tests passed under -race.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("woken turn missing %q in output %q", want, out)
+		}
+	}
+
+	swarmSys, a2a, user := countSwarmHITLEvents(snap, "swarm-wake-1")
+	if swarmSys != 1 || a2a != 0 || user != 0 {
+		t.Fatalf("expected 1 EvSystem Swarm bubble, 0 EvA2AMessage, 0 EvUserMessage; got sys=%d a2a=%d user=%d", swarmSys, a2a, user)
+	}
+
+	var found *SessionEvent
+	for _, ev := range snap.Events {
+		if ev.Kind == EvSystem && ev.SwarmID == "swarm-wake-1" {
+			cp := ev
+			found = &cp
+			break
+		}
+	}
+	if found == nil || found.SwarmFrom != "fo-feat-007" || found.SwarmFeatureID != "feat-007" || found.SwarmSummary != "Part 1 ready for review" || found.SwarmBody != "All unit tests passed under -race." {
+		t.Fatalf("unexpected Swarm* metadata on woken EvSystem event: %+v", found)
+	}
+
+	waitUntil(t, "hitl seq 42 acked", func() bool {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		return mock.hitlAcked >= 42
+	})
+}
+
+func TestSwarmHITLQueuesWhenBusy(t *testing.T) {
+	repoDir := initGitRepo(t, false)
+	m, _, _, rec := newCP5Env(t, repoDir)
+
+	parent := createThread(t, m, CreateThreadRequest{WorkspaceID: "w1", Harness: "fake", Title: "Busy HITL"})
+	waitThreadState(t, m, parent.ThreadID, StateIdle)
+
+	gate := filepath.Join(t.TempDir(), "busy-gate")
+	if err := m.SendPrompt(parent.ThreadID, acptest.PrefixWaitFile+gate+":busy-complete"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "parent running busy turn", func() bool {
+		s, _ := m.Snapshot(parent.ThreadID)
+		return s.State == StateRunning && strings.Contains(lastAgentChunk(s), "waiting")
+	})
+
+	posted := m.postSwarmHITLNotice(parent.ThreadID, swarm.HITLMessage{
+		Seq:       7,
+		SwarmID:   "swarm-busy-1",
+		From:      "swarm-orch",
+		Kind:      swarm.HITLKindEscalation,
+		FeatureID: "feat-007",
+		Summary:   "Need approval to merge",
+		Body:      "Merge conflict resolved locally.",
+	})
+	if !posted {
+		t.Fatal("expected postSwarmHITLNotice to return true on busy thread")
+	}
+
+	// Single Swarm EvSystem bubble should be visible immediately while busy.
+	midSnap, _ := m.Snapshot(parent.ThreadID)
+	swarmSys, a2a, _ := countSwarmHITLEvents(midSnap, "swarm-busy-1")
+	if swarmSys != 1 || a2a != 0 {
+		t.Fatalf("expected 1 EvSystem Swarm bubble and 0 EvA2AMessage while busy; got sys=%d a2a=%d", swarmSys, a2a)
+	}
+
+	// Release busy turn; queued HITL turn must run automatically as turn 2.
+	if err := os.WriteFile(gate, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, &rec.recorder, parent.ThreadID, 2)
+
+	afterSnap, _ := m.Snapshot(parent.ThreadID)
+	if !strings.Contains(allAgentText(afterSnap), "Need approval to merge") || !strings.Contains(allAgentText(afterSnap), "Merge conflict resolved locally.") {
+		t.Fatalf("queued HITL turn did not execute after busy turn: %q", allAgentText(afterSnap))
+	}
+	swarmSys, a2a, _ = countSwarmHITLEvents(afterSnap, "swarm-busy-1")
+	if swarmSys != 1 || a2a != 0 {
+		t.Fatalf("expected exactly 1 EvSystem Swarm bubble and 0 EvA2AMessage after drain; got sys=%d a2a=%d", swarmSys, a2a)
+	}
+}
+
+func TestSwarmHITLStoppedResumableAndFallbackAndClosed(t *testing.T) {
+	t.Run("resumable stopped thread auto-resumes and drains wakeup", func(t *testing.T) {
+		repoDir := initGitRepo(t, false)
+		m, _, _, rec := newCP5Env(t, repoDir)
+
+		th := createThread(t, m, CreateThreadRequest{WorkspaceID: "w1", Harness: "fake", Title: "Resumable HITL"})
+		waitThreadState(t, m, th.ThreadID, StateIdle)
+
+		if err := m.StopThread(th.ThreadID); err != nil {
+			t.Fatal(err)
+		}
+		waitThreadState(t, m, th.ThreadID, StateStopped)
+
+		posted := m.postSwarmHITLNotice(th.ThreadID, swarm.HITLMessage{
+			Seq:       11,
+			SwarmID:   "swarm-resume-1",
+			From:      "swarm-orch",
+			Kind:      swarm.HITLKindUpdate,
+			FeatureID: "feat-007",
+			Summary:   "Woke stopped thread",
+			Body:      "Resumed cleanly from HITL.",
+		})
+		if !posted {
+			t.Fatal("expected postSwarmHITLNotice to return true for resumable stopped thread")
+		}
+
+		waitThreadTurns(t, m, &rec.recorder, th.ThreadID, 1)
+		snap, _ := m.Snapshot(th.ThreadID)
+		if !strings.Contains(lastAgentChunk(snap), "Woke stopped thread") || !strings.Contains(lastAgentChunk(snap), "Resumed cleanly from HITL.") {
+			t.Fatalf("resumed thread did not drain HITL turn: %q", lastAgentChunk(snap))
+		}
+		swarmSys, a2a, _ := countSwarmHITLEvents(snap, "swarm-resume-1")
+		if swarmSys != 1 || a2a != 0 {
+			t.Fatalf("expected 1 EvSystem Swarm bubble and 0 EvA2AMessage after resume; got sys=%d a2a=%d", swarmSys, a2a)
+		}
+	})
+
+	t.Run("non-resumable stopped thread falls back to single bubble", func(t *testing.T) {
+		em := newCaptureEmitter()
+		ws := NewWorkspaceRegistry(em)
+		m := NewSessionManager(em, ws)
+		t1 := m.newThread("t-nonres", "", "No Harness")
+		m.regMu.Lock()
+		m.threads[t1.id] = t1
+		m.order = append(m.order, t1)
+		m.regMu.Unlock()
+
+		posted := m.postSwarmHITLNotice(t1.id, swarm.HITLMessage{
+			Seq:     1,
+			SwarmID: "swarm-fallback-1",
+			From:    "swarm-orch",
+			Kind:    swarm.HITLKindUpdate,
+			Summary: "Fallback notice",
+		})
+		if !posted {
+			t.Fatal("expected fallback postSwarmHITLNotice to return true on non-closed thread")
+		}
+		snap := t1.Snapshot()
+		swarmSys, a2a, _ := countSwarmHITLEvents(snap, "swarm-fallback-1")
+		if swarmSys != 1 || a2a != 0 {
+			t.Fatalf("expected 1 EvSystem Swarm bubble and 0 EvA2AMessage on fallback; got sys=%d a2a=%d", swarmSys, a2a)
+		}
+	})
+
+	t.Run("closed thread ignores safely without acking", func(t *testing.T) {
+		em := newCaptureEmitter()
+		ws := NewWorkspaceRegistry(em)
+		m := NewSessionManager(em, ws)
+		t1 := m.newThread("t-closed", "", "Closed Thread")
+		m.regMu.Lock()
+		m.threads[t1.id] = t1
+		m.order = append(m.order, t1)
+		m.regMu.Unlock()
+		if err := m.CloseThread(t1.id); err != nil {
+			t.Fatal(err)
+		}
+
+		posted := m.postSwarmHITLNotice(t1.id, swarm.HITLMessage{
+			Seq:     99,
+			SwarmID: "swarm-closed-1",
+			From:    "swarm-orch",
+			Kind:    swarm.HITLKindUpdate,
+			Summary: "Should be ignored",
+		})
+		if posted {
+			t.Fatal("expected postSwarmHITLNotice to return false for closed thread")
+		}
+
+		// Also verify deliverHITL unclaims and does not emit EventSwarmHITL on closed thread.
+		stateDir := t.TempDir()
+		svc := NewSwarmService(stateDir, em)
+		t.Cleanup(func() { _ = svc.ServiceShutdown() })
+		svc.SetSessionManager(m)
+		svc.mu.Lock()
+		svc.roots["swarm-closed-1"] = t1.id
+		svc.mu.Unlock()
+		svc.deliverHITL(swarm.HITLMessage{
+			Seq:     99,
+			SwarmID: "swarm-closed-1",
+			From:    "swarm-orch",
+			Kind:    swarm.HITLKindUpdate,
+			Summary: "Should unclaim",
+		})
+		svc.mu.RLock()
+		_, stillClaimed := svc.deliveredHITL["swarm-closed-1"][99]
+		svc.mu.RUnlock()
+		if stillClaimed {
+			t.Fatal("expected seq 99 to be unclaimed when thread is closed")
+		}
+	})
+}
+
+func TestSwarmHITLDedupeAndReconnectFlush(t *testing.T) {
+	stateDir := t.TempDir()
+	token := "dedupe-token-123"
+	var (
+		mu             sync.Mutex
+		hitlAllParams  []bool
+		ackedSeqs      []int
+		sseConns       atomic.Int32
+		sseEvents      = make(chan swarm.DaemonEvent, 16)
+		done           = make(chan struct{})
+		snap           = swarm.SwarmSnapshot{
+			SwarmID:      "swarm-dedupe-1",
+			Title:        "Dedupe Swarm",
+			RootThreadID: "t-dedupe",
+			Live:         true,
+		}
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rpc", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var result any
+		switch req.Method {
+		case "ping":
+			result = map[string]any{"ok": true, "version": "test-1.0", "pid": os.Getpid()}
+		case "swarm.list":
+			result = []swarm.SwarmSnapshot{snap}
+		case "swarm.hitl":
+			var p struct {
+				SwarmID string `json:"swarmId"`
+				All     bool   `json:"all"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			mu.Lock()
+			hitlAllParams = append(hitlAllParams, p.All)
+			mu.Unlock()
+			// Return intentionally unsorted unacked messages to verify ascending seq delivery.
+			result = []swarm.HITLMessage{
+				{Seq: 12, SwarmID: snap.SwarmID, From: "swarm-orch", Kind: swarm.HITLKindUpdate, Summary: "Msg twelve"},
+				{Seq: 10, SwarmID: snap.SwarmID, From: "swarm-orch", Kind: swarm.HITLKindUpdate, Summary: "Msg ten"},
+			}
+		case "swarm.hitl.ack":
+			var p struct {
+				UpToSeq int `json:"upToSeq"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			mu.Lock()
+			ackedSeqs = append(ackedSeqs, p.UpToSeq)
+			mu.Unlock()
+			result = map[string]any{"ok": true}
+		default:
+			result = map[string]any{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	})
+	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		n := sseConns.Add(1)
+		if n == 1 || n == 2 {
+			// Force reconnects to exercise flushUnackedHITL across multiple reconnects.
+			return
+		}
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-done:
+				return
+			case ev := <-sseEvents:
+				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, string(ev.Data))
+				flusher.Flush()
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		close(done)
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	if err := swarm.WriteDaemonInfo(stateDir, swarm.DaemonInfo{
+		PID:       os.Getpid(),
+		URL:       srv.URL,
+		Token:     token,
+		Version:   "test-1.0",
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	em := newCaptureEmitter()
+	ws := NewWorkspaceRegistry(em)
+	m := NewSessionManager(em, ws)
+	t1 := m.newThread("t-dedupe", "", "Dedupe Root")
+	m.regMu.Lock()
+	m.threads[t1.id] = t1
+	m.order = append(m.order, t1)
+	m.regMu.Unlock()
+
+	svc := NewSwarmService(stateDir, em)
+	t.Cleanup(func() { _ = svc.ServiceShutdown() })
+	svc.SetSessionManager(m)
+
+	// Wait until all 3 SSE connections have occurred (flush ran on each reconnect).
+	waitUntil(t, "3 sse conns", func() bool { return sseConns.Load() >= 3 })
+
+	// Also push duplicate live SSE events for seq=10 and seq=12.
+	for _, seq := range []int{10, 12, 10} {
+		b, _ := json.Marshal(swarm.HITLMessage{
+			Seq:     seq,
+			SwarmID: snap.SwarmID,
+			From:    "swarm-orch",
+			Kind:    swarm.HITLKindUpdate,
+			Summary: fmt.Sprintf("Dup seq %d", seq),
+		})
+		sseEvents <- swarm.DaemonEvent{Type: "swarm.hitl", Data: b}
+	}
+
+	// Wait for both messages to be flushed and acked.
+	waitUntil(t, "both hitl seqs delivered and acked", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(ackedSeqs) >= 2 && len(t1.Snapshot().Events) >= 2
+	})
+	// Give any stray duplicate SSE events time to arrive.
+	time.Sleep(150 * time.Millisecond)
+
+	// Verify swarm.hitl was called with all=false.
+	mu.Lock()
+	allFlags := append([]bool(nil), hitlAllParams...)
+	acks := append([]int(nil), ackedSeqs...)
+	mu.Unlock()
+	if len(allFlags) == 0 {
+		t.Fatal("expected swarm.hitl RPC to be called during reconnect flush")
+	}
+	for _, flag := range allFlags {
+		if flag {
+			t.Fatalf("expected flushUnackedHITL to call swarm.hitl with all=false, got %v", allFlags)
+		}
+	}
+	if len(acks) != 2 {
+		t.Fatalf("expected exactly 2 acks (seq 10 and 12), got %v", acks)
+	}
+
+	// Verify ascending delivery order (10 before 12) and exact dedupe (no duplicates).
+	var summaries []string
+	for _, ev := range t1.Snapshot().Events {
+		if ev.Kind == EvSystem && ev.SwarmID == snap.SwarmID {
+			summaries = append(summaries, ev.SwarmSummary)
+		}
+	}
+	if len(summaries) != 2 || summaries[0] != "Msg ten" || summaries[1] != "Msg twelve" {
+		t.Fatalf("expected [Msg ten, Msg twelve] in ascending order with zero duplicates, got %v", summaries)
+	}
+
+	// Verify EventSwarmHITL was emitted exactly twice.
+	em.mu.Lock()
+	hitlEmitCount := 0
+	for _, e := range em.events {
+		if e.name == EventSwarmHITL {
+			hitlEmitCount++
+		}
+	}
+	em.mu.Unlock()
+	if hitlEmitCount != 2 {
+		t.Fatalf("expected exactly 2 EventSwarmHITL emissions, got %d", hitlEmitCount)
 	}
 }
