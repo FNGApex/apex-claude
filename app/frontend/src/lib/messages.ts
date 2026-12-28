@@ -51,6 +51,17 @@ export function inferA2ASubtype(summary: string, from: string, body: string): A2
   return 'peer';
 }
 
+export function formatMessageTimestamp(timestamp?: string): string {
+  if (!timestamp) return '';
+  const trimmed = timestamp.trim();
+  if (!trimmed) return '';
+  // Keep already-compact times like "14:05" verbatim; format ISO dates as HH:MM.
+  if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(trimmed)) return trimmed;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return trimmed;
+  return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
 export function extractMessagePreview(text: string, maxLen = 120): string {
   if (!text) return '';
   const cleaned = text

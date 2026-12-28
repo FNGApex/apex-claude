@@ -1005,7 +1005,136 @@ describe('groupToolBlocks and nextDisplayBlockFocus', () => {
     expect(after.kind).toBe('user');
     if (after.kind === 'user') {
       expect(after.delivery).toBe('hard');
+      expect(after.timestamp).toBe('2026-12-24T22:56:18Z');
       expect(after.steerReadAt).toBe('2026-12-24T22:56:25Z');
     }
+  });
+
+  it('preserves assistant agent_chunk timestamps across creation, coalescing, and missing transcript timestamps', () => {
+    let state = createInitialSessionState();
+    state = applySessionEvent(
+      state,
+      ev({ seq: 1, kind: 'agent_chunk', text: 'Hello ', timestamp: '2026-12-28T10:00:01Z' }),
+    );
+    expect(state.blocks[0]).toMatchObject({
+      kind: 'assistant',
+      text: 'Hello ',
+      timestamp: '2026-12-28T10:00:01Z',
+    });
+
+    // Coalescing with an empty timestamp preserves the prior chunk timestamp.
+    state = applySessionEvent(
+      state,
+      ev({ seq: 2, kind: 'agent_chunk', text: 'middle ', timestamp: '' }),
+    );
+    expect(state.blocks[0]).toMatchObject({
+      kind: 'assistant',
+      text: 'Hello middle ',
+      timestamp: '2026-12-28T10:00:01Z',
+    });
+
+    // Coalescing with a newer timestamp updates to the newer timestamp.
+    state = applySessionEvent(
+      state,
+      ev({ seq: 3, kind: 'agent_chunk', text: 'world', timestamp: '2026-12-28T10:00:05Z' }),
+    );
+    expect(state.blocks[0]).toMatchObject({
+      kind: 'assistant',
+      text: 'Hello middle world',
+      timestamp: '2026-12-28T10:00:05Z',
+    });
+
+    // Separate assistant block created without a timestamp omits timestamp.
+    state = applySessionEvent(state, ev({ seq: 4, kind: 'user_message', text: 'next', timestamp: '' }));
+    state = applySessionEvent(state, ev({ seq: 5, kind: 'agent_chunk', text: 'legacy', timestamp: '' }));
+    expect(state.blocks[1]).toMatchObject({ kind: 'user', text: 'next', timestamp: '' });
+    expect(state.blocks[2]).toMatchObject({ kind: 'assistant', text: 'legacy', timestamp: '' });
+  });
+
+  it('normalizes queuedPrompt queuedAt deterministically across state updates and leaves hydrated snapshots untouched', () => {
+    let state = createInitialSessionState();
+
+    // Backend-provided queuedAt kept verbatim; missing queuedAt stamped from ev.timestamp.
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 1,
+        kind: 'state',
+        state: 'running',
+        timestamp: '2026-12-28T12:00:00Z',
+        queuedPrompts: [
+          { id: 'q1', text: 'backend stamped', mode: 'hard', queuedAt: '2026-12-28T11:55:00Z' },
+          { id: 'q2', text: 'event stamped', mode: 'soft' },
+        ],
+      }),
+    );
+    expect(state.queuedPrompts).toEqual([
+      { id: 'q1', text: 'backend stamped', mode: 'hard', queuedAt: '2026-12-28T11:55:00Z' },
+      { id: 'q2', text: 'event stamped', mode: 'soft', queuedAt: '2026-12-28T12:00:00Z' },
+    ]);
+
+    // Subsequent update omitting queuedAt preserves previous queuedAt by id; new id gets new ev.timestamp.
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 2,
+        kind: 'state',
+        state: 'running',
+        timestamp: '2026-12-28T12:01:00Z',
+        queuedPrompts: [
+          { id: 'q1', text: 'backend stamped', mode: 'hard' },
+          { id: 'q2', text: 'event stamped', mode: 'soft', queuedAt: '   ' },
+          { id: 'q3', text: 'newly queued', mode: 'interrupt' },
+        ],
+      }),
+    );
+    expect(state.queuedPrompts).toEqual([
+      { id: 'q1', text: 'backend stamped', mode: 'hard', queuedAt: '2026-12-28T11:55:00Z' },
+      { id: 'q2', text: 'event stamped', mode: 'soft', queuedAt: '2026-12-28T12:00:00Z' },
+      { id: 'q3', text: 'newly queued', mode: 'interrupt', queuedAt: '2026-12-28T12:01:00Z' },
+    ]);
+
+    // When both incoming queuedAt and event timestamp are missing/empty, omit queuedAt (no synthetic clock).
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 3,
+        kind: 'state',
+        state: 'running',
+        timestamp: '',
+        queuedPrompts: [
+          { id: 'q4', text: 'unstamped', mode: 'soft' },
+          { id: 'q5', text: 'blank stamped', mode: 'soft', queuedAt: '   ' },
+        ],
+      }),
+    );
+    expect(state.queuedPrompts).toEqual([
+      { id: 'q4', text: 'unstamped', mode: 'soft' },
+      { id: 'q5', text: 'blank stamped', mode: 'soft' },
+    ]);
+    expect('queuedAt' in state.queuedPrompts[0]).toBe(false);
+    expect('queuedAt' in state.queuedPrompts[1]).toBe(false);
+
+    // Hydrated snapshot does not synthesize queuedAt.
+    const snap: SessionSnapshot = {
+      threadId: 't1',
+      workspaceId: 'w1',
+      title: 'T1',
+      sessionId: 's1',
+      state: 'running',
+      harness: 'agy',
+      model: '',
+      branch: '',
+      cwd: '/repo',
+      permissionMode: 'turbo',
+      error: '',
+      lastSeq: 5,
+      truncated: false,
+      pendingPermissions: [],
+      queuedPrompts: [{ id: 'q9', text: 'hydrated prompt', mode: 'interrupt' }],
+      events: [],
+    };
+    const hydrated = hydrateSnapshot(snap);
+    expect(hydrated.queuedPrompts).toEqual([{ id: 'q9', text: 'hydrated prompt', mode: 'interrupt' }]);
   });
 });
