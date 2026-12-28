@@ -28,6 +28,8 @@ const (
 	EventBrowserHumanRequired = "browser:human-required"
 	// EventBrowserConfigChanged broadcasts updated BrowserMCPStatus (with externalToken redacted) after config changes.
 	EventBrowserConfigChanged = "browser:config-changed"
+	// EventBrowserDiagnosticsChanged broadcasts updated browser.TelemetrySnapshot when browser diagnostics change.
+	EventBrowserDiagnosticsChanged = "browser:diagnostics-changed"
 )
 
 const (
@@ -300,6 +302,10 @@ func (m *BrowserManager) handleBrowserEvent(ev browser.BrowserEvent) {
 		if ev.HumanRequired != nil {
 			m.emit(EventBrowserHumanRequired, *ev.HumanRequired)
 		}
+	case "diagnostics_changed":
+		if ev.Telemetry != nil {
+			m.emit(EventBrowserDiagnosticsChanged, *ev.Telemetry)
+		}
 	}
 }
 
@@ -525,12 +531,17 @@ func (m *BrowserManager) ListTabs() []browser.TabInfo {
 
 // OpenTab opens a new browser tab from the desktop UI (does not re-emit browser:open back to the caller).
 func (m *BrowserManager) OpenTab(rawURL, profile string) (browser.TabInfo, error) {
+	return m.OpenTabWithOptions(rawURL, profile, false)
+}
+
+// OpenTabWithOptions opens a new browser tab, optionally emitting browser:open so the UI opens a BrowserPane.
+func (m *BrowserManager) OpenTabWithOptions(rawURL, profile string, openPane bool) (browser.TabInfo, error) {
 	if m == nil || m.browser == nil {
 		return browser.TabInfo{}, errors.New("browser is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
-	openPane := false
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	return m.browser.Open(ctx, browser.OpenTabOptions{
 		URL:      strings.TrimSpace(rawURL),
 		Profile:  strings.TrimSpace(profile),
@@ -545,6 +556,7 @@ func (m *BrowserManager) CloseTab(tabID string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	return m.browser.CloseTab(ctx, strings.TrimSpace(tabID))
 }
 
@@ -559,6 +571,7 @@ func (m *BrowserManager) Navigate(tabID, action, rawURL string) (browser.Navigat
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	return m.browser.Navigate(ctx, browser.NavigateOptions{
 		TabID:     strings.TrimSpace(tabID),
 		Action:    act,
@@ -574,6 +587,7 @@ func (m *BrowserManager) GetSnapshot(tabID, mode string) (browser.SnapshotResult
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	res, err := m.browser.Snapshot(ctx, browser.SnapshotOptions{
 		TabID: strings.TrimSpace(tabID),
 		Mode:  strings.TrimSpace(mode),
@@ -651,6 +665,7 @@ func (m *BrowserManager) FillVaultLoginUI(tabID, credential string) (browser.Fil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	return m.browser.FillLoginUI(ctx, strings.TrimSpace(tabID), strings.TrimSpace(credential))
 }
 
@@ -661,6 +676,7 @@ func (m *BrowserManager) FillVaultAuthCodeUI(tabID, credential string) (browser.
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	return m.browser.FillAuthCodeUI(ctx, strings.TrimSpace(tabID), strings.TrimSpace(credential))
 }
 
@@ -671,6 +687,7 @@ func (m *BrowserManager) CaptureScreenshot(tabID string) (browser.ScreenshotResu
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
 	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
 	res, err := m.browser.Screenshot(ctx, browser.ScreenshotOptions{
 		TabID:       strings.TrimSpace(tabID),
 		MaskSecrets: true,
@@ -682,6 +699,62 @@ func (m *BrowserManager) CaptureScreenshot(tabID string) (browser.ScreenshotResu
 		res.DataBase64 = base64.StdEncoding.EncodeToString(res.PNG)
 	}
 	return res, nil
+}
+
+// GetBrowserTelemetry returns aggregate and per-tab browser telemetry.
+func (m *BrowserManager) GetBrowserTelemetry() browser.TelemetrySnapshot {
+	if m == nil {
+		var nilMgr *browser.Manager
+		return nilMgr.GetTelemetry()
+	}
+	return m.browser.GetTelemetry()
+}
+
+// GetBrowserErrorLogs returns recent secret-scrubbed browser error log entries.
+func (m *BrowserManager) GetBrowserErrorLogs(tabID string, limit int) []browser.ErrorLogEntry {
+	if m == nil {
+		return []browser.ErrorLogEntry{}
+	}
+	entries := m.browser.GetErrorLogs(strings.TrimSpace(tabID), limit)
+	if entries == nil {
+		return []browser.ErrorLogEntry{}
+	}
+	return entries
+}
+
+// ResetBrowserTelemetry resets browser telemetry counters while keeping open tabs tracked.
+func (m *BrowserManager) ResetBrowserTelemetry() error {
+	if m == nil || m.browser == nil {
+		return errors.New("browser is unavailable")
+	}
+	return m.browser.ResetTelemetry()
+}
+
+// ClearBrowserErrorLogs clears the in-memory browser error log buffer and truncates errors.jsonl.
+func (m *BrowserManager) ClearBrowserErrorLogs() error {
+	if m == nil || m.browser == nil {
+		return errors.New("browser is unavailable")
+	}
+	return m.browser.ClearErrorLogs()
+}
+
+// ExportBrowserDiagnostics returns a snapshot of telemetry and scrubbed error logs.
+func (m *BrowserManager) ExportBrowserDiagnostics() (browser.DiagnosticsExport, error) {
+	if m == nil || m.browser == nil {
+		return browser.DiagnosticsExport{}, errors.New("browser is unavailable")
+	}
+	return m.browser.ExportDiagnostics()
+}
+
+// DispatchHumanInput forwards direct human pointer/wheel/key input to the browser engine.
+func (m *BrowserManager) DispatchHumanInput(tabID string, ev browser.TrustedInputEvent) error {
+	if m == nil || m.browser == nil {
+		return errors.New("browser is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), browserRPCTimeout)
+	defer cancel()
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeHuman)
+	return m.browser.DispatchHumanInput(ctx, strings.TrimSpace(tabID), ev)
 }
 
 // SetNativeWindowVisible raises/focuses (visible=true) or minimizes (visible=false) the native Chromium/Gecko window for a tab.
@@ -827,6 +900,26 @@ func (s *BrowserService) SyncEmbeddedBounds(tabID string, windowID string, x int
 
 func (s *BrowserService) ToggleDevTools(tabID string) error {
 	return s.manager.ToggleDevTools(tabID)
+}
+
+func (s *BrowserService) GetBrowserTelemetry() browser.TelemetrySnapshot {
+	return s.manager.GetBrowserTelemetry()
+}
+
+func (s *BrowserService) GetBrowserErrorLogs(tabID string, limit int) []browser.ErrorLogEntry {
+	return s.manager.GetBrowserErrorLogs(tabID, limit)
+}
+
+func (s *BrowserService) ResetBrowserTelemetry() error {
+	return s.manager.ResetBrowserTelemetry()
+}
+
+func (s *BrowserService) ClearBrowserErrorLogs() error {
+	return s.manager.ClearBrowserErrorLogs()
+}
+
+func (s *BrowserService) ExportBrowserDiagnostics() (browser.DiagnosticsExport, error) {
+	return s.manager.ExportBrowserDiagnostics()
 }
 
 // ServiceShutdown stops browser MCP listeners and the browser engine when Wails exits; it is not bound to the frontend.

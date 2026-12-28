@@ -75,6 +75,7 @@ const (
 // Tool names exposed by apexcode-browser.
 const (
 	ToolBrowserOpen         = "browser_open"
+	ToolBrowserClose        = "browser_close"
 	ToolBrowserNavigate     = "browser_navigate"
 	ToolBrowserSnapshot     = "browser_snapshot"
 	ToolBrowserClick        = "browser_click"
@@ -117,6 +118,7 @@ var (
 // Backend defines the browser operations required by apexcode-browser (*browser.Manager satisfies this interface).
 type Backend interface {
 	Open(ctx context.Context, opts browser.OpenTabOptions) (browser.TabInfo, error)
+	CloseTab(ctx context.Context, tabID string) error
 	Navigate(ctx context.Context, opts browser.NavigateOptions) (browser.NavigateResult, error)
 	Snapshot(ctx context.Context, opts browser.SnapshotOptions) (browser.SnapshotResult, error)
 	Click(ctx context.Context, opts browser.ClickOptions) error
@@ -132,6 +134,11 @@ type Backend interface {
 
 var _ Backend = (*browser.Manager)(nil)
 
+type diagnosticsObserver interface {
+	RecordToolCall(tabID, action string, mode browser.TelemetryMode, duration time.Duration, err error, errCat browser.ErrorCategory, code, rawURL string)
+	RecordError(entry browser.ErrorLogEntry)
+}
+
 // Options configures a Server created with Start.
 type Options struct {
 	// InternalEnabled starts the ephemeral 127.0.0.1:0 internal listener immediately when true.
@@ -145,6 +152,11 @@ type BrowserOpenArgs struct {
 	Width    int    `json:"width,omitempty"`
 	Height   int    `json:"height,omitempty"`
 	OpenPane *bool  `json:"openPane,omitempty"`
+}
+
+// BrowserCloseArgs are the arguments to browser_close.
+type BrowserCloseArgs struct {
+	TabID string `json:"tabId"`
 }
 
 // BrowserNavigateArgs are the arguments to browser_navigate.
@@ -752,6 +764,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 	if trimmed[0] == '[' {
 		var batch []json.RawMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			s.recordToolError("parse", strconv.Itoa(codeParseError), "invalid JSON batch")
 			writeJSON(w, http.StatusOK, rpcErrResp(json.RawMessage("null"), codeParseError, "invalid JSON: "+err.Error()))
 			return
 		}
@@ -781,9 +794,30 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) recordToolCall(tabID, action string, duration time.Duration, err error, errCat browser.ErrorCategory, code, rawURL string) {
+	if obs, ok := s.backend.(diagnosticsObserver); ok {
+		obs.RecordToolCall(tabID, action, browser.TelemetryModeAgentic, duration, err, errCat, code, rawURL)
+	}
+}
+
+func (s *Server) recordToolError(action, code, msg string) {
+	if obs, ok := s.backend.(diagnosticsObserver); ok {
+		obs.RecordError(browser.ErrorLogEntry{
+			Category: browser.ErrCatToolError,
+			Severity: "error",
+			Source:   "browsermcp",
+			Mode:     string(browser.TelemetryModeAgentic),
+			Action:   action,
+			Code:     code,
+			Message:  browser.ScrubErrorText(msg, nil),
+		})
+	}
+}
+
 func (s *Server) processOne(ctx context.Context, callerID string, raw json.RawMessage) (rpcResponse, bool) {
 	var env rpcEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
+		s.recordToolError("parse", strconv.Itoa(codeParseError), "invalid JSON request")
 		return rpcErrResp(json.RawMessage("null"), codeParseError, "invalid JSON: "+err.Error()), true
 	}
 	if env.JSONRPC != "2.0" {
@@ -833,6 +867,7 @@ func (s *Server) dispatch(ctx context.Context, callerID, method string, params j
 		}
 		if len(params) > 0 && string(bytes.TrimSpace(params)) != "null" {
 			if err := json.Unmarshal(params, &req); err != nil {
+				s.recordToolError("initialize", strconv.Itoa(codeInvalidParams), "invalid initialize params")
 				return nil, &rpcError{Code: codeInvalidParams, Message: "initialize params: " + err.Error()}
 			}
 		}
@@ -867,19 +902,29 @@ func (s *Server) dispatch(ctx context.Context, callerID, method string, params j
 			Meta      json.RawMessage `json:"_meta,omitempty"`
 		}
 		if err := decodeStrict(params, &call); err != nil {
+			s.recordToolError("tools/call", strconv.Itoa(codeInvalidParams), "invalid tools/call params")
 			return nil, &rpcError{Code: codeInvalidParams, Message: "tools/call params: " + err.Error()}
 		}
 		if call.Name == "" {
+			s.recordToolError("tools/call", strconv.Itoa(codeInvalidParams), "tools/call requires name")
 			return nil, &rpcError{Code: codeInvalidParams, Message: "tools/call requires name"}
 		}
 		return s.callTool(ctx, callerID, call.Name, call.Arguments)
 
 	default:
+		s.recordToolError(method, strconv.Itoa(codeMethodNotFound), "method not found")
 		return nil, &rpcError{Code: codeMethodNotFound, Message: "method not found: " + method}
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs json.RawMessage) (any, *rpcError) {
+func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs json.RawMessage) (res any, rpcErr *rpcError) {
+	ctx = browser.WithActionMode(ctx, browser.TelemetryModeAgentic)
+	defer func() {
+		if rpcErr != nil {
+			s.recordToolError(name, strconv.Itoa(rpcErr.Code), rpcErr.Message)
+		}
+	}()
+
 	switch name {
 	case ToolBrowserOpen:
 		var args BrowserOpenArgs
@@ -908,6 +953,18 @@ func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs js
 			OpenPane: &openPane,
 		})
 		return toolOutcome("", res, err), nil
+
+	case ToolBrowserClose:
+		var args BrowserCloseArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "browser_close arguments: " + err.Error()}
+		}
+		tabID := strings.TrimSpace(args.TabID)
+		if tabID == "" {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "browser_close requires tabId"}
+		}
+		err := s.backend.CloseTab(ctx, tabID)
+		return toolOutcome(tabID, map[string]any{"ok": true, "tabId": tabID, "closed": true}, err), nil
 
 	case ToolBrowserNavigate:
 		var args BrowserNavigateArgs
@@ -1114,6 +1171,7 @@ func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs js
 		if limit == 0 {
 			limit = defaultConsoleLimit
 		}
+		start := time.Now()
 		entries, err := s.backend.Console(ctx, browser.ConsoleOptions{
 			TabID:    tabID,
 			Level:    level,
@@ -1121,6 +1179,7 @@ func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs js
 			Limit:    limit,
 			Clear:    args.Clear,
 		})
+		s.recordToolCall(tabID, "console", time.Since(start), err, browser.ErrCatToolError, "", "")
 		if err == nil && entries == nil {
 			entries = []browser.ConsoleEntry{}
 		}
@@ -1151,6 +1210,7 @@ func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs js
 		if limit == 0 {
 			limit = defaultNetworkLimit
 		}
+		start := time.Now()
 		res, err := s.backend.Network(ctx, browser.NetworkOptions{
 			TabID:     tabID,
 			Action:    action,
@@ -1159,6 +1219,7 @@ func (s *Server) callTool(ctx context.Context, callerID, name string, rawArgs js
 			Patterns:  args.Patterns,
 			Limit:     limit,
 		})
+		s.recordToolCall(tabID, "network", time.Since(start), err, browser.ErrCatToolError, "", "")
 		return toolOutcome(tabID, res, err), nil
 
 	case ToolBrowserEval:
@@ -1412,6 +1473,21 @@ func toolDefinitions() []toolDefinition {
 						"description": "Optional whether to open/focus BrowserPane in the IDE (default true).",
 					},
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolBrowserClose,
+			Description: "Close an open browser tab and release its engine resources.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tabId": map[string]any{
+						"type":        "string",
+						"description": "Target browser tab ID to close.",
+					},
+				},
+				"required":             []string{"tabId"},
 				"additionalProperties": false,
 			},
 		},
