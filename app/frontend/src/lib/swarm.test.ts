@@ -3,6 +3,7 @@ import {
   buildAgySwarmCommand,
   buildSwarmGraph,
   filterSwarmPosts,
+  formatSwarmMemberBadge,
   isApexSwarmSnapshot,
   isCrossAcpSwarmIntent,
   isSwarmBoardCommand,
@@ -11,6 +12,7 @@ import {
   normalizeApexSwarm,
   normalizeUnifiedSwarm,
   swarmHarnessBadge,
+  swarmPostDirection,
   swarmRoleGroupTitle,
   swarmRoleLabel,
   swarmRoleTone,
@@ -461,5 +463,43 @@ describe('cross-ACP apex-swarmd helpers', () => {
     expect(nonHealthy).toHaveLength(2);
     expect(worstQuotaStatus(nonHealthy)).toBe('cooldown');
     expect(worstQuotaStatus([nonHealthy[0]])).toBe('constrained');
+  });
+});
+
+describe('swarmPostDirection', () => {
+  it('marks HITL/operator/user/human agents as outgoing (case-insensitive) and swarm members as incoming', () => {
+    expect(swarmPostDirection('hitl')).toBe('outgoing');
+    expect(swarmPostDirection('HITL')).toBe('outgoing');
+    expect(swarmPostDirection('  Operator  ')).toBe('outgoing');
+    expect(swarmPostDirection('user')).toBe('outgoing');
+    expect(swarmPostDirection('Human')).toBe('outgoing');
+
+    expect(swarmPostDirection('coordinator')).toBe('incoming');
+    expect(swarmPostDirection('swarm-orchestrator')).toBe('incoming');
+    expect(swarmPostDirection('fo-feat-001')).toBe('incoming');
+    expect(swarmPostDirection('w-swarm-pane')).toBe('incoming');
+    expect(swarmPostDirection('hardware-watchdog')).toBe('incoming');
+    expect(swarmPostDirection('merge-resolver')).toBe('incoming');
+    expect(swarmPostDirection('')).toBe('incoming');
+  });
+});
+
+describe('formatSwarmMemberBadge', () => {
+  it('formats role, combines distinct kind, falls back to kind, and handles missing members', () => {
+    expect(formatSwarmMemberBadge({ role: 'coordinator', harness: 'agy' })).toBe('coordinator');
+    expect(formatSwarmMemberBadge({ role: 'feature-orchestrator', harness: 'claude' })).toBe(
+      'feature-orchestrator',
+    );
+    expect(formatSwarmMemberBadge({ role: 'swarm-worker', harness: 'codex' }, 'brief')).toBe(
+      'swarm-worker · brief',
+    );
+    expect(formatSwarmMemberBadge({ role: 'coordinator', harness: 'agy' }, 'coordinator')).toBe(
+      'coordinator',
+    );
+    expect(formatSwarmMemberBadge(undefined, 'brief')).toBe('brief');
+    expect(formatSwarmMemberBadge(undefined, 'needs_approval')).toBe('needs approval');
+    expect(formatSwarmMemberBadge({ role: '  ', harness: 'agy' }, 'update')).toBe('update');
+    expect(formatSwarmMemberBadge(undefined)).toBeUndefined();
+    expect(formatSwarmMemberBadge({ role: '', harness: 'agy' }, '')).toBeUndefined();
   });
 });
