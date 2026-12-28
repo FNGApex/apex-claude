@@ -2,7 +2,7 @@
   import { harnessBadge } from './backend';
   import { copyText, openContextMenu, type ContextMenuItem } from './contextMenu';
   import { isActiveSandboxMode, sandboxModeLabel } from './env';
-  import { subagentTabId, THREAD_DRAG_MIME } from './layout';
+  import { subagentTabId } from './layout';
   import { formatEnvBadge } from './onboarding';
   import {
     clampLeftSidebarWidth,
@@ -55,7 +55,11 @@
     onOpenUsageSettings?: () => void;
     onFocusThread: (threadId: string) => void;
     onOpenNativeSubagent?: (parentThreadId: string, subagentId: string, label?: string) => void;
-    onSplitOpenThread: (threadId: string) => void;
+    onOpenNativeSubagentInOwnScreen?: (
+      parentThreadId: string,
+      subagentId: string,
+      label?: string,
+    ) => void;
     onDetachThread: (threadId: string) => Promise<void>;
     onRedockThread: (threadId: string) => Promise<void>;
     onFocusDetachedThread: (threadId: string) => Promise<void>;
@@ -91,7 +95,7 @@
     onOpenUsageSettings,
     onFocusThread,
     onOpenNativeSubagent,
-    onSplitOpenThread,
+    onOpenNativeSubagentInOwnScreen,
     onDetachThread,
     onRedockThread,
     onFocusDetachedThread,
@@ -551,11 +555,25 @@
     }
   }
 
-  function handleThreadDragStart(event: DragEvent, threadId: string): void {
-    if (!event.dataTransfer) return;
-    event.dataTransfer.setData(THREAD_DRAG_MIME, threadId);
-    event.dataTransfer.setData('text/plain', threadId);
-    event.dataTransfer.effectAllowed = 'move';
+  function handleNativeSubagentContextMenu(
+    event: MouseEvent,
+    parentThreadId: string,
+    subagentId: string,
+    title: string,
+  ): void {
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Open in Parent Screen',
+        action: () => onOpenNativeSubagent?.(parentThreadId, subagentId, title),
+      },
+    ];
+    if (onOpenNativeSubagentInOwnScreen) {
+      items.push({
+        label: 'Open in Own Screen',
+        action: () => onOpenNativeSubagentInOwnScreen(parentThreadId, subagentId, title),
+      });
+    }
+    openContextMenu(event, items);
   }
 
   function handleThreadContextMenu(
@@ -569,7 +587,7 @@
   ): void {
     const items: ContextMenuItem[] = [
       {
-        label: isDetached ? 'Focus Floating Window' : 'Open in Active Pane',
+        label: isDetached ? 'Focus Floating Window' : 'Open Screen',
         action: () => {
           if (isDetached) {
             void onFocusDetachedThread(tid);
@@ -580,16 +598,10 @@
       },
     ];
     if (!isDetached) {
-      items.push(
-        {
-          label: 'Open in Split Pane',
-          action: () => onSplitOpenThread(tid),
-        },
-        {
-          label: 'Pop Out to External Window',
-          action: () => void onDetachThread(tid),
-        },
-      );
+      items.push({
+        label: 'Pop Out to External Window',
+        action: () => void onDetachThread(tid),
+      });
     } else {
       items.push({
         label: 'Re-dock to Main Window',
@@ -599,7 +611,7 @@
     if (workerId && workerRepoRoot) {
       items.push({
         label: `Open Worker ${workerId} Diff`,
-        action: () => onOpenWorkerDiff(workerRepoRoot, workerId, 'split', `w${workerId} ${title}`),
+        action: () => onOpenWorkerDiff(workerRepoRoot, workerId, 'active', `w${workerId} ${title}`),
       });
     }
     items.push(
@@ -785,10 +797,6 @@
                       class:unread-a2a={hasUnreadA2A}
                       data-slot="sidebar-row"
                       data-state={isActive ? 'active' : 'inactive'}
-                      draggable={!isDetached}
-                      ondragstart={(e) => {
-                        if (!isDetached) handleThreadDragStart(e, tid);
-                      }}
                       oncontextmenu={(e) =>
                         handleThreadContextMenu(
                           e,
@@ -812,7 +820,7 @@
                         }}
                         title={isDetached
                           ? `${rec.info.title} [${rec.info.harness}] (${stateHint}) — detached in ${detachedWin.id}; click to focus floating window`
-                          : `${rec.info.title} [${rec.info.harness}] (${stateHint})${workerId ? ` · worker ${workerId}` : ''}${branch ? ` (${branch})` : ''} — click to focus, drag onto pane to open/split`}
+                          : `${rec.info.title} [${rec.info.harness}] (${stateHint})${workerId ? ` · worker ${workerId}` : ''}${branch ? ` (${branch})` : ''} — click to focus`}
                       >
                         {#if row.depth > 0}
                           <span class="tree-prefix" aria-hidden="true">
@@ -914,7 +922,7 @@
                               onOpenWorkerDiff(
                                 workerRepoRoot,
                                 workerId,
-                                'split',
+                                'active',
                                 `w${workerId} ${rec.info.title}`,
                               )}
                           >
@@ -940,15 +948,6 @@
                             onclick={() => void onDetachThread(tid)}
                           >
                             ↗
-                          </button>
-                          <button
-                            type="button"
-                            class="icon-btn"
-                            title="Open in split pane"
-                            aria-label={`Split open ${rec.info.title}`}
-                            onclick={() => onSplitOpenThread(tid)}
-                          >
-                            ◫
                           </button>
                         {/if}
                         <button
@@ -1026,10 +1025,6 @@
                             class:unread-a2a={cUnreadA2A}
                             data-slot="sidebar-row"
                             data-state={cActive ? 'active' : 'inactive'}
-                            draggable={!cDetached}
-                            ondragstart={(e) => {
-                              if (!cDetached) handleThreadDragStart(e, cTid);
-                            }}
                             oncontextmenu={(e) =>
                               handleThreadContextMenu(
                                 e,
@@ -1087,22 +1082,13 @@
                                     onOpenWorkerDiff(
                                       cWorkerRepoRoot,
                                       cWorkerId,
-                                      'split',
+                                      'active',
                                       `w${cWorkerId} ${cRec.info.title}`,
                                     )}
                                 >
                                   ±
                                 </button>
                               {/if}
-                              <button
-                                type="button"
-                                class="icon-btn"
-                                title="Open in split pane"
-                                aria-label={`Split open ${cRec.info.title}`}
-                                onclick={() => onSplitOpenThread(cTid)}
-                              >
-                                ◫
-                              </button>
                               <button
                                 type="button"
                                 class="icon-btn danger"
@@ -1124,6 +1110,8 @@
                             class:active={nActive}
                             data-slot="sidebar-row"
                             data-state={nActive ? 'active' : 'inactive'}
+                            oncontextmenu={(e) =>
+                              handleNativeSubagentContextMenu(e, tid, native.id, native.title)}
                           >
                             <button
                               type="button"

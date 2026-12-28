@@ -95,6 +95,7 @@ export interface PaletteContext {
   prefs: UIPrefs;
   windows?: PaletteWindowEntry[];
   tabs?: PaletteTabEntry[];
+  hasScreenOwner?: boolean;
 }
 
 export interface FuzzyMatchResult {
@@ -395,24 +396,26 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     keywords: 'new window open external secondary spawn window',
     action: { kind: 'new-window' },
   });
-  items.push({
-    id: 'nav:files',
-    category: 'nav',
-    badge: 'FILES',
-    title: 'Files',
-    subtitle: 'Open File Browser subtab in active pane',
-    keywords: 'files file browser explorer directory folder open files subtab',
-    action: { kind: 'open-files' },
-  });
-  items.push({
-    id: 'nav:browser',
-    category: 'nav',
-    badge: 'WEB',
-    title: 'Browser',
-    subtitle: 'Open built-in Browser subtab in active pane',
-    keywords: 'browser web url open browser subtab',
-    action: { kind: 'open-browser' },
-  });
+  if (ctx.hasScreenOwner !== false) {
+    items.push({
+      id: 'nav:files',
+      category: 'nav',
+      badge: 'FILES',
+      title: 'Files',
+      subtitle: 'Open File Browser subtab in active pane',
+      keywords: 'files file browser explorer directory folder open files subtab',
+      action: { kind: 'open-files' },
+    });
+    items.push({
+      id: 'nav:browser',
+      category: 'nav',
+      badge: 'WEB',
+      title: 'Browser',
+      subtitle: 'Open built-in Browser subtab in active pane',
+      keywords: 'browser web url open browser subtab',
+      action: { kind: 'open-browser' },
+    });
+  }
   items.push({
     id: 'nav:vault',
     category: 'nav',
