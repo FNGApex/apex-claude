@@ -14,17 +14,25 @@
   import FilesPane from './FilesPane.svelte';
   import LauncherPane from './LauncherPane.svelte';
   import {
-    THREAD_DRAG_MIME,
+    PANE_TAB_DRAG_MIME,
+    getActiveTabDrag,
+    parseTabDragPayload,
+    serializeTabDragPayload,
+    setActiveTabDrag,
     threadTab,
     type DropZone,
     type LeafNode,
     type PaneTab,
+    type PaneTabDragPayload,
+    type ScreenOwner,
     type SplitDirection,
+    type SubagentPaneTab,
   } from './layout';
   import LedgerPane from './LedgerPane.svelte';
   import SubagentPane from './SubagentPane.svelte';
   import { extractNativeSubagents } from './subagents';
   import SwarmPane from './SwarmPane.svelte';
+  import WindowPicker from './WindowPicker.svelte';
   import type { SessionState } from './stream';
   import {
     countChildWorkers,
@@ -49,6 +57,9 @@
   interface Props {
     pane: LeafNode;
     tabsById: Record<string, PaneTab>;
+    screenId?: string;
+    screenOwner?: ScreenOwner | null;
+    screenTabs?: Array<{ paneId: string; tab: PaneTab }>;
     isActive: boolean;
     hotkeysEnabled?: boolean;
     windowId?: string;
@@ -84,7 +95,18 @@
     onSplit: (paneId: string, direction: SplitDirection) => void;
     onSwap: (paneId: string) => void;
     onToggleZoom: (paneId: string) => void;
-    onDropThread: (paneId: string, threadId: string, zone: DropZone) => void;
+    onDropThread?: (paneId: string, threadId: string, zone: DropZone) => void;
+    onDropTab?: (sourcePaneId: string, tabId: string, targetPaneId: string, zone: DropZone) => void;
+    onSplitTab?: (paneId: string, tabId: string, direction: SplitDirection) => void;
+    onMoveTabToPane?: (sourcePaneId: string, tabId: string, targetPaneId: string) => void;
+    onOpenSubagentInOwnScreen?: (tab: SubagentPaneTab) => void;
+    onOpenNativeSubagentInPane?: (
+      paneId: string,
+      parentThreadId: string,
+      subagentId: string,
+      label?: string,
+    ) => void;
+    onOpenChildThreadInPane?: (paneId: string, threadId: string) => void;
     onUpdateSession: (threadId: string, updater: (state: SessionState) => SessionState) => void;
     onResumeThread: (threadId: string) => Promise<void>;
     onRestartThread: (threadId: string) => Promise<void>;
@@ -117,6 +139,9 @@
   let {
     pane,
     tabsById,
+    screenId = 'screen-1',
+    screenOwner = null,
+    screenTabs = [],
     isActive,
     hotkeysEnabled = true,
     windowId,
@@ -152,7 +177,12 @@
     onSplit,
     onSwap,
     onToggleZoom,
-    onDropThread,
+    onDropTab,
+    onSplitTab,
+    onMoveTabToPane,
+    onOpenSubagentInOwnScreen,
+    onOpenNativeSubagentInPane,
+    onOpenChildThreadInPane,
     onUpdateSession,
     onResumeThread,
     onRestartThread,
@@ -244,13 +274,43 @@
     return 'center';
   }
 
-  function hasThreadPayload(dt: DataTransfer | null): boolean {
-    if (!dt) return false;
-    return dt.types.includes(THREAD_DRAG_MIME) || dt.types.includes('text/plain');
+  function resolveSameScreenDrag(
+    dt: DataTransfer | null,
+    allowGetData: boolean,
+  ): PaneTabDragPayload | null {
+    const hasMime = Boolean(dt?.types.includes(PANE_TAB_DRAG_MIME));
+    const inMemory = getActiveTabDrag();
+    if (!hasMime && !inMemory) {
+      return null;
+    }
+    let payload: PaneTabDragPayload | null = null;
+    if (allowGetData && dt && hasMime) {
+      payload = parseTabDragPayload(dt.getData(PANE_TAB_DRAG_MIME));
+    }
+    if (!payload) {
+      payload = inMemory;
+    }
+    if (!payload || payload.screenId !== screenId) {
+      return null;
+    }
+    if (
+      screenTabs.length > 0 &&
+      !screenTabs.some((e) => e.paneId === payload.sourcePaneId && e.tab.id === payload.tabId)
+    ) {
+      return null;
+    }
+    if (payload.sourcePaneId === pane.id && pane.tabs.length <= 1) {
+      return null;
+    }
+    return payload;
   }
 
   function handleDragOver(event: DragEvent): void {
-    if (!hasThreadPayload(event.dataTransfer)) return;
+    const payload = resolveSameScreenDrag(event.dataTransfer, false);
+    if (!payload) {
+      dropZone = null;
+      return;
+    }
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'move';
@@ -270,30 +330,39 @@
   }
 
   function handleDrop(event: DragEvent): void {
-    event.preventDefault();
     const zone = dropZone ?? computeDropZone(event);
     dropZone = null;
-    const threadId =
-      event.dataTransfer?.getData(THREAD_DRAG_MIME) ||
-      event.dataTransfer?.getData('text/plain') ||
-      '';
-    if (!threadId || !(threadId in threads.byId)) {
+    const payload = resolveSameScreenDrag(event.dataTransfer, true);
+    setActiveTabDrag(null);
+    if (!payload) {
       return;
     }
-    onDropThread(pane.id, threadId, zone);
+    event.preventDefault();
+    onDropTab?.(payload.sourcePaneId, payload.tabId, pane.id, zone);
   }
 
-  function handleTabDragStart(event: DragEvent, threadId: string): void {
-    if (!event.dataTransfer) return;
-    event.dataTransfer.setData(THREAD_DRAG_MIME, threadId);
-    event.dataTransfer.setData('text/plain', threadId);
-    event.dataTransfer.effectAllowed = 'move';
+  function handleTabDragStart(event: DragEvent, tabId: string): void {
+    const payload: PaneTabDragPayload = {
+      screenId,
+      sourcePaneId: pane.id,
+      tabId,
+    };
+    setActiveTabDrag(payload);
+    if (event.dataTransfer) {
+      event.dataTransfer.setData(PANE_TAB_DRAG_MIME, serializeTabDragPayload(payload));
+      event.dataTransfer.effectAllowed = 'move';
+    }
+  }
+
+  function handleTabDragEnd(): void {
+    setActiveTabDrag(null);
+    dropZone = null;
   }
 
   function dropLabel(zone: DropZone): string {
     switch (zone) {
       case 'center':
-        return 'open tab';
+        return 'move here';
       case 'left':
         return 'split left';
       case 'right':
@@ -423,14 +492,25 @@
       {
         label: 'Split Right',
         shortcut: `${mod}D`,
-        action: () => onSplit(pane.id, 'horizontal'),
+        action: () =>
+          onSplitTab ? onSplitTab(pane.id, tabId, 'horizontal') : onSplit(pane.id, 'horizontal'),
       },
       {
         label: 'Split Down',
         shortcut: `⇧${mod}D`,
-        action: () => onSplit(pane.id, 'vertical'),
+        action: () =>
+          onSplitTab ? onSplitTab(pane.id, tabId, 'vertical') : onSplit(pane.id, 'vertical'),
       },
     ];
+    if (tab.kind === 'subagent' && onOpenSubagentInOwnScreen) {
+      items.push(
+        { kind: 'separator' },
+        {
+          label: 'Open in Own Screen',
+          action: () => onOpenSubagentInOwnScreen(tab),
+        },
+      );
+    }
     if (tab.kind === 'thread') {
       items.push(
         { kind: 'separator' },
@@ -519,7 +599,7 @@
   <header class="pane-bar" data-slot="pane-bar">
     <div class="tabs" role="tablist" aria-label={`Subtabs in pane ${pane.id}`} data-slot="pane-tabs">
       {#if pane.tabs.length === 0}
-        <span class="pane-plain-title">New Pane</span>
+        <span class="pane-plain-title">{screenOwner ? 'Pick Window' : 'New Screen'}</span>
       {:else}
         {#each pane.tabs as tabId (tabId)}
           {@const tab = tabForId(tabId)}
@@ -539,7 +619,8 @@
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
               draggable="true"
-              ondragstart={(e) => handleTabDragStart(e, tab.threadId)}
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -580,6 +661,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -607,6 +691,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -640,6 +727,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -672,6 +762,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -715,6 +808,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -750,6 +846,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -883,7 +982,7 @@
               onOpenWorkerDiff(
                 activeWorkerRepoRoot,
                 activeWorkerId,
-                'split',
+                'active',
                 `w${activeWorkerId} ${activeThread.info.title}`,
               );
             }}
@@ -1009,6 +1108,26 @@
         onFocusParent={onFocusThread}
         onOpenSwarm={onOpenSwarm ? (tid) => onOpenSwarm(pane.id, tid) : undefined}
       />
+    {:else if screenOwner}
+      <WindowPicker
+        paneId={pane.id}
+        {screenOwner}
+        {screenTabs}
+        focused={isActive && hotkeysEnabled}
+        {threads}
+        {agySwarms}
+        {workspaces}
+        {activeWorkspaceId}
+        {agents}
+        {onOpenSwarm}
+        {onOpenFilesInPane}
+        {onOpenBrowser}
+        {onOpenNativeSubagentInPane}
+        {onOpenChildThreadInPane}
+        {onOpenWorkerDiff}
+        {onMoveTabToPane}
+        {onClosePane}
+      />
     {:else}
       <LauncherPane
         paneId={pane.id}
@@ -1028,9 +1147,9 @@
         {onOpenSettings}
         {onOpenVoiceSettings}
         {onOpenEnv}
-        {onOpenFilesInPane}
+        onOpenFilesInPane={undefined}
         onOpenVault={onOpenVault ? (pId) => onOpenVault(pId) : undefined}
-        onOpenBrowser={onOpenBrowser ? (pId, url) => onOpenBrowser(pId, url) : undefined}
+        onOpenBrowser={undefined}
         {onOpenThreadInPane}
         {onQuickLaunchInPane}
         {onArchiveThread}
