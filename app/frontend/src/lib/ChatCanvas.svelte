@@ -64,7 +64,6 @@
     buildAgySwarmCommand,
     isCrossAcpSwarmIntent,
     isSwarmBoardCommand,
-    latestPostSnippet,
     nonHealthyQuotaAccounts,
     worstQuotaStatus,
   } from './swarm';
@@ -903,75 +902,6 @@
   let isBusyForQueue = $derived(
     isTurnActive || session.runState === 'starting' || isRecovering,
   );
-  let isAgentWorking = $derived(
-    session.runState === 'running' ||
-      session.runState === 'starting' ||
-      session.runState === 'waiting-permission' ||
-      isRecovering,
-  );
-
-  // Scoped 1Hz elapsed turn timer — runs ONLY while this agent is actively working.
-  let workingElapsedSec = $state(0);
-  let workingTimerStartedAt = 0;
-  $effect(() => {
-    const active = isAgentWorking;
-    const tid = threadId;
-    void tid;
-    if (!active) {
-      workingElapsedSec = 0;
-      workingTimerStartedAt = 0;
-      return;
-    }
-    workingTimerStartedAt = Date.now();
-    workingElapsedSec = 0;
-    const handle = setInterval(() => {
-      workingElapsedSec = Math.max(0, Math.floor((Date.now() - workingTimerStartedAt) / 1000));
-    }, 1000);
-    return () => {
-      clearInterval(handle);
-    };
-  });
-
-  function formatElapsedTurn(sec: number): string {
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  }
-
-  let workingActivityLabel = $derived.by((): string => {
-    if (session.recovering) {
-      return session.runState === 'starting' ? 'Reconnecting…' : 'Recovering…';
-    }
-    if (session.runState === 'starting') {
-      return 'Starting session…';
-    }
-    if (session.runState === 'waiting-permission') {
-      return 'Waiting for approval…';
-    }
-    // Check latest in-progress tool call for contextual feedback.
-    if (session.activeToolCount > 0) {
-      for (let i = session.blocks.length - 1; i >= 0; i--) {
-        const blk = session.blocks[i];
-        if (blk.kind === 'tool_call' && (blk.status === 'in_progress' || blk.status === 'pending')) {
-          const title = (blk.title || blk.toolKind || 'tool').trim();
-          const shortTitle = title.length > 52 ? `${title.slice(0, 51)}…` : title;
-          if (session.activeToolCount > 1) {
-            return `Running ${session.activeToolCount} tools · ${shortTitle}`;
-          }
-          return `Running ${shortTitle}…`;
-        }
-      }
-      return session.activeToolCount === 1
-        ? 'Running tool…'
-        : `Running ${session.activeToolCount} tools…`;
-    }
-    const lastBlock = session.blocks[session.blocks.length - 1];
-    if (lastBlock?.kind === 'thought') {
-      return 'Thinking…';
-    }
-    return 'Working…';
-  });
   let defaultBusyDelivery = $derived<'soft' | 'hard'>(
     midRunDelivery === 'steer' ? 'hard' : 'soft',
   );
@@ -1042,27 +972,6 @@
     effectiveApexSwarm ?? (threadHarness === 'agy' && agySwarm?.exists ? agySwarm : null),
   );
   let swarmActiveCount = $derived(activeDisplaySwarm ? activeDisplaySwarm.workingCount : 0);
-  let swarmLatest = $derived(
-    activeDisplaySwarm ? latestPostSnippet(activeDisplaySwarm) : null,
-  );
-  let dismissedSwarmPostCount = $state<number | null>(null);
-  let dismissedSwarmThreadId = $state('');
-  let showSwarmStatusRow = $derived(
-    Boolean(activeDisplaySwarm) &&
-      (dismissedSwarmThreadId !== threadId ||
-        dismissedSwarmPostCount === null ||
-        (activeDisplaySwarm?.postCount ?? 0) > dismissedSwarmPostCount),
-  );
-  $effect(() => {
-    if (
-      dismissedSwarmThreadId === threadId &&
-      dismissedSwarmPostCount !== null &&
-      activeDisplaySwarm &&
-      activeDisplaySwarm.postCount > dismissedSwarmPostCount
-    ) {
-      dismissedSwarmPostCount = null;
-    }
-  });
 
   // Explicit user collapse/expand overrides for condensed tool_group blocks (`true` = collapsed).
   let groupCollapsedOverrides = $state<Record<string, boolean>>({});
@@ -3163,61 +3072,6 @@
         </div>
       {/if}
 
-      {#if showSwarmStatusRow && activeDisplaySwarm}
-        <div
-          class="swarm-status-row"
-          role="status"
-          aria-label={effectiveApexSwarm ? 'Persistent cross-ACP swarm status' : 'Antigravity swarm status'}
-        >
-          <div class="swarm-status-main">
-            {#if activeDisplaySwarm.live}
-              <span class="swarm-live-dot" title="Swarm live" aria-hidden="true"></span>
-            {/if}
-            <span class="swarm-status-tag">{effectiveApexSwarm ? 'Apex Swarm' : 'Swarm'}</span>
-            <span class="swarm-status-title truncate" title={activeDisplaySwarm.title || activeDisplaySwarm.swarmId}>
-              {activeDisplaySwarm.title || (effectiveApexSwarm ? 'Persistent Swarm' : 'Antigravity Swarm')}
-            </span>
-            <span class="swarm-status-meta">
-              {activeDisplaySwarm.workingCount > 0 ? `${activeDisplaySwarm.workingCount} working` : 'idle'}
-            </span>
-            <span class="swarm-status-sep" aria-hidden="true">·</span>
-            <span class="swarm-status-meta">#{activeDisplaySwarm.postCount} posts</span>
-            {#if swarmLatest}
-              <span class="swarm-status-sep" aria-hidden="true">·</span>
-              <span class="swarm-status-snippet truncate" title={`#${swarmLatest.seq} @${swarmLatest.agent}: ${swarmLatest.snippet}`}>
-                <span class="swarm-status-agent" translate="no">@{swarmLatest.agent}:</span> {swarmLatest.snippet}
-              </span>
-            {/if}
-          </div>
-          <div class="swarm-status-actions">
-            {#if onOpenSwarm}
-              <button
-                type="button"
-                class="swarm-status-btn"
-                onclick={() => onOpenSwarm(threadId)}
-              >
-                Board
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="ghost-icon-btn"
-              title="Dismiss until next post"
-              aria-label="Dismiss swarm status row"
-              onclick={() => {
-                dismissedSwarmThreadId = threadId;
-                dismissedSwarmPostCount = activeDisplaySwarm.postCount;
-              }}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18"></line>
-                <line x1="6" y1="6" x2="18" y2="18"></line>
-              </svg>
-            </button>
-          </div>
-        </div>
-      {/if}
-
       {#if session.queuedPrompts.length > 0}
         <div class="queue-tray" role="region" aria-label="Queued prompts">
           <div class="queue-tray-head">
@@ -3356,40 +3210,6 @@
                 <line x1="18" y1="6" x2="6" y2="18"></line>
                 <line x1="6" y1="6" x2="18" y2="18"></line>
               </svg>
-            </button>
-          {/if}
-        </div>
-      {/if}
-
-      {#if isAgentWorking}
-        <div
-          class="working-bar"
-          class:tone-warn={session.runState === 'waiting-permission' || isRecovering}
-          data-slot="agent-working-bar"
-          role="status"
-          aria-live="polite"
-        >
-          <div class="working-bar-main">
-            {#if session.runState === 'waiting-permission' || isRecovering}
-              <span class="working-warn-dot" aria-hidden="true"></span>
-            {:else}
-              <span class="working-spinner" aria-hidden="true"></span>
-            {/if}
-            <span class="working-label truncate">{workingActivityLabel}</span>
-            {#if workingElapsedSec > 0}
-              <span class="working-elapsed" aria-label={`Elapsed ${formatElapsedTurn(workingElapsedSec)}`}>
-                {formatElapsedTurn(workingElapsedSec)}
-              </span>
-            {/if}
-          </div>
-          {#if isTurnActive}
-            <button
-              type="button"
-              class="working-stop-btn"
-              title="Stop current turn (Esc / Ctrl+C)"
-              onclick={() => void handleCancelTurn()}
-            >
-              Stop <span class="working-stop-key">Esc</span>
             </button>
           {/if}
         </div>
@@ -4830,107 +4650,6 @@
     font-size: 11px;
   }
 
-  /* Swarm live status strip */
-  .swarm-status-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 5px 0;
-    border: none;
-    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: 0;
-    background: transparent;
-    font-size: 12px;
-    color: var(--fg);
-    min-width: 0;
-  }
-
-  .swarm-status-main {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-    flex: 1 1 auto;
-    overflow: hidden;
-  }
-
-  .swarm-status-tag {
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-    padding: 1px 7px;
-    border-radius: var(--radius-pill, 999px);
-    flex-shrink: 0;
-  }
-
-  .swarm-live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--ok);
-    flex-shrink: 0;
-  }
-
-  .swarm-status-title {
-    font-weight: 500;
-    color: var(--fg);
-    max-width: 180px;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-meta {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg-muted);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-sep {
-    color: var(--fg-dim);
-    flex-shrink: 0;
-  }
-
-  .swarm-status-snippet {
-    color: var(--fg-muted);
-    min-width: 0;
-    flex: 1 1 auto;
-  }
-
-  .swarm-status-agent {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--accent);
-    font-weight: 500;
-  }
-
-  .swarm-status-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-btn {
-    padding: 2px 9px;
-    font-size: 11px;
-    font-weight: 500;
-    border-radius: var(--radius-pill, 999px);
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-    border: 1px solid transparent;
-    cursor: pointer;
-    touch-action: manipulation;
-    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease);
-  }
-
-  .swarm-status-btn:hover {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    border-color: transparent;
-  }
-
   /* Queued prompts strip */
   .queue-tray {
     border: none;
@@ -5682,7 +5401,6 @@
   .copy-btn:focus-visible,
   .jump-bottom:focus-visible,
   .slash-item:focus-visible,
-  .swarm-status-btn:focus-visible,
   .queue-btn:focus-visible,
   .voice-mic-btn:focus-visible,
   .send-btn:focus-visible,
@@ -5702,109 +5420,6 @@
     color: var(--fg);
   }
 
-  .working-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 5px 10px;
-    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: transparent;
-    font-size: 11.5px;
-    color: var(--fg-muted);
-    min-width: 0;
-  }
-
-  .working-bar.tone-warn {
-    color: var(--warn);
-  }
-
-  .working-bar-main {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    flex: 1 1 auto;
-  }
-
-  .working-spinner {
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    border: 1.5px solid color-mix(in srgb, var(--accent) 26%, transparent);
-    border-top-color: var(--accent);
-    flex-shrink: 0;
-    animation: chat-working-spin 0.8s linear infinite;
-  }
-
-  @keyframes chat-working-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  .working-warn-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--warn);
-    flex-shrink: 0;
-    animation: status-pulse 1.4s ease-in-out infinite;
-  }
-
-  .working-label {
-    color: var(--fg);
-    font-weight: 500;
-    min-width: 0;
-  }
-
-  .working-bar.tone-warn .working-label {
-    color: var(--warn);
-  }
-
-  .working-elapsed {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
-    color: var(--fg-dim);
-    flex-shrink: 0;
-  }
-
-  .working-stop-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 7px;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-xs, 4px);
-    background: transparent;
-    color: var(--fg-muted);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition:
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .working-stop-btn:hover {
-    background: var(--bg-hover);
-    color: var(--fg);
-  }
-
-  .working-stop-btn:focus-visible {
-    outline: none;
-    box-shadow: none;
-    color: var(--fg);
-  }
-
-  .working-stop-key {
-    font-family: var(--font-mono);
-    font-size: 9.5px;
-    color: var(--fg-dim);
-  }
-
   .truncate {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -5818,8 +5433,6 @@
   @media (prefers-reduced-motion: reduce) {
     .dot.state-running,
     .dot.state-recovering,
-    .working-spinner,
-    .working-warn-dot,
     .voice-rec-dot,
     .mic-rec-dot {
       animation: none;
@@ -5835,7 +5448,6 @@
     .copy-btn,
     .jump-bottom,
     .slash-item,
-    .swarm-status-btn,
     .queue-btn,
     .voice-meter-fill,
     .composer-card,
