@@ -17,8 +17,11 @@ import type {
   ApexRepoOverview,
   ApexSwarmMember,
   ApexSwarmSnapshot,
+  BrowserActionCounts,
   BrowserConsoleEntry,
   BrowserDOMRef,
+  BrowserDiagnosticsExport,
+  BrowserErrorLogEntry,
   BrowserFileImportRequest,
   BrowserFillAuthCodeResult,
   BrowserFillLoginResult,
@@ -28,8 +31,10 @@ import type {
   BrowserImportRequest,
   BrowserImportResult,
   BrowserInputMode,
+  BrowserLatencyStats,
   BrowserMCPConfig,
   BrowserMCPStatus,
+  BrowserModeTelemetry,
   BrowserNavigateResult,
   BrowserNetworkEntry,
   BrowserOpenEvent,
@@ -38,6 +43,9 @@ import type {
   BrowserSnapshotResult,
   BrowserStatus,
   BrowserTabInfo,
+  BrowserTabTelemetry,
+  BrowserTelemetrySnapshot,
+  BrowserTelemetryStats,
   BrowserVaultMatch,
   BundledHelperBinary,
   ClearCooldownRequest,
@@ -279,6 +287,11 @@ export const BROWSER_METHODS = {
   setNativeWindowVisible: `${BROWSER_SERVICE_FQN}.SetNativeWindowVisible`,
   syncEmbeddedBounds: `${BROWSER_SERVICE_FQN}.SyncEmbeddedBounds`,
   toggleDevTools: `${BROWSER_SERVICE_FQN}.ToggleDevTools`,
+  getBrowserTelemetry: `${BROWSER_SERVICE_FQN}.GetBrowserTelemetry`,
+  getBrowserErrorLogs: `${BROWSER_SERVICE_FQN}.GetBrowserErrorLogs`,
+  resetBrowserTelemetry: `${BROWSER_SERVICE_FQN}.ResetBrowserTelemetry`,
+  clearBrowserErrorLogs: `${BROWSER_SERVICE_FQN}.ClearBrowserErrorLogs`,
+  exportBrowserDiagnostics: `${BROWSER_SERVICE_FQN}.ExportBrowserDiagnostics`,
 } as const;
 
 export const VAULT_METHODS = {
@@ -440,6 +453,7 @@ export const EVENT_BROWSER_CHANGED = 'browser:changed';
 export const EVENT_BROWSER_OPEN = 'browser:open';
 export const EVENT_BROWSER_HUMAN_REQUIRED = 'browser:human-required';
 export const EVENT_BROWSER_CONFIG_CHANGED = 'browser:config-changed';
+export const EVENT_BROWSER_DIAGNOSTICS_CHANGED = 'browser:diagnostics-changed';
 export const EVENT_ENVIRONMENT_CHANGED = 'env:changed';
 export const EVENT_VOICE_STATUS = 'voice:status';
 export const EVENT_SETTINGS_NAVIGATE = 'settings:navigate';
@@ -470,6 +484,7 @@ export const EVENTS = {
   browserOpen: EVENT_BROWSER_OPEN,
   browserHumanRequired: EVENT_BROWSER_HUMAN_REQUIRED,
   browserConfigChanged: EVENT_BROWSER_CONFIG_CHANGED,
+  browserDiagnosticsChanged: EVENT_BROWSER_DIAGNOSTICS_CHANGED,
   environmentChanged: EVENT_ENVIRONMENT_CHANGED,
   voiceStatus: EVENT_VOICE_STATUS,
 } as const;
@@ -745,10 +760,16 @@ export interface BackendClient {
     visible: boolean,
   ): Promise<void>;
   toggleDevTools(tabId: string): Promise<void>;
+  getBrowserTelemetry(): Promise<BrowserTelemetrySnapshot>;
+  getBrowserErrorLogs(tabId?: string, limit?: number): Promise<BrowserErrorLogEntry[]>;
+  resetBrowserTelemetry(): Promise<void>;
+  clearBrowserErrorLogs(): Promise<void>;
+  exportBrowserDiagnostics(): Promise<BrowserDiagnosticsExport>;
   onBrowserChanged(handler: (tabs: BrowserTabInfo[]) => void): () => void;
   onBrowserOpen(handler: (event: BrowserOpenEvent) => void): () => void;
   onBrowserHumanRequired(handler: (event: BrowserHumanEvent) => void): () => void;
   onBrowserConfigChanged(handler: (status: BrowserMCPStatus) => void): () => void;
+  onBrowserDiagnosticsChanged(handler: (snapshot: BrowserTelemetrySnapshot) => void): () => void;
 
   // EnvService (WSL, Tart, VM / Remote Project Environments)
   discoverEnvironments(): Promise<EnvironmentDiscovery>;
@@ -3852,6 +3873,178 @@ export function normalizeBrowserHumanEvent(raw: unknown): BrowserHumanEvent | nu
   };
 }
 
+function asNonNegInt(value: unknown): number {
+  const n = asNumber(value, 0);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.floor(n);
+}
+
+function asNonNegNumber(value: unknown): number {
+  const n = asNumber(value, 0);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return n;
+}
+
+function normalizeBrowserActionCounts(raw: unknown): BrowserActionCounts {
+  const rec = isRecord(raw) ? raw : {};
+  const navigations = asNonNegInt(rec.navigations);
+  const clicks = asNonNegInt(rec.clicks);
+  const types = asNonNegInt(rec.types);
+  const scrolls = asNonNegInt(rec.scrolls);
+  const screenshots = asNonNegInt(rec.screenshots);
+  const snapshots = asNonNegInt(rec.snapshots);
+  const evals = asNonNegInt(rec.evals);
+  const autofills = asNonNegInt(rec.autofills);
+  const other = asNonNegInt(rec.other);
+  const sum =
+    navigations + clicks + types + scrolls + screenshots + snapshots + evals + autofills + other;
+  const total =
+    typeof rec.total === 'number' && Number.isFinite(rec.total) && rec.total >= 0
+      ? Math.floor(rec.total)
+      : sum;
+  return {
+    navigations,
+    clicks,
+    types,
+    scrolls,
+    screenshots,
+    snapshots,
+    evals,
+    autofills,
+    other,
+    total,
+  };
+}
+
+function normalizeBrowserModeTelemetry(raw: unknown): BrowserModeTelemetry {
+  const rec = isRecord(raw) ? raw : {};
+  return {
+    actions: normalizeBrowserActionCounts(rec.actions),
+    successCount: asNonNegInt(rec.successCount),
+    failureCount: asNonNegInt(rec.failureCount),
+    turns: asNonNegInt(rec.turns),
+    durationMs: asNonNegNumber(rec.durationMs),
+  };
+}
+
+function normalizeBrowserLatencyStats(raw: unknown): BrowserLatencyStats {
+  const rec = isRecord(raw) ? raw : {};
+  return {
+    count: asNonNegInt(rec.count),
+    lastMs: asNonNegNumber(rec.lastMs),
+    avgMs: asNonNegNumber(rec.avgMs),
+    p50Ms: asNonNegNumber(rec.p50Ms),
+    maxMs: asNonNegNumber(rec.maxMs),
+  };
+}
+
+function normalizeBrowserTelemetryStats(raw: unknown): BrowserTelemetryStats {
+  const rec = isRecord(raw) ? raw : {};
+  const byMode: Record<string, BrowserModeTelemetry> = {};
+  if (isRecord(rec.byMode)) {
+    for (const [mode, val] of Object.entries(rec.byMode)) {
+      if (mode && isRecord(val)) {
+        byMode[mode] = normalizeBrowserModeTelemetry(val);
+      }
+    }
+  }
+  const errorsByCategory: Record<string, number> = {};
+  if (isRecord(rec.errorsByCategory)) {
+    for (const [cat, val] of Object.entries(rec.errorsByCategory)) {
+      if (cat && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        errorsByCategory[cat] = Math.floor(val);
+      }
+    }
+  }
+  return {
+    totalActions: asNonNegInt(rec.totalActions),
+    successCount: asNonNegInt(rec.successCount),
+    failureCount: asNonNegInt(rec.failureCount),
+    byMode,
+    modeSwitches: asNonNegInt(rec.modeSwitches),
+    awaitingHumanCount: asNonNegInt(rec.awaitingHumanCount),
+    errorsByCategory,
+    latency: normalizeBrowserLatencyStats(rec.latency),
+    navigationLatency: normalizeBrowserLatencyStats(rec.navigationLatency),
+  };
+}
+
+function normalizeBrowserTabTelemetry(
+  raw: unknown,
+  fallbackTabId = '',
+): BrowserTabTelemetry | null {
+  if (!isRecord(raw)) return null;
+  const tabId = asString(raw.tabId) || fallbackTabId;
+  if (!tabId) return null;
+  return {
+    tabId,
+    currentMode: asString(raw.currentMode) || 'agentic',
+    createdAt: asString(raw.createdAt),
+    updatedAt: asString(raw.updatedAt),
+    closed: raw.closed === true,
+    stats: normalizeBrowserTelemetryStats(raw.stats),
+  };
+}
+
+export function normalizeBrowserTelemetrySnapshot(raw: unknown): BrowserTelemetrySnapshot {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const tabs: Record<string, BrowserTabTelemetry> = {};
+  if (isRecord(rec.tabs)) {
+    for (const [key, val] of Object.entries(rec.tabs)) {
+      const normalized = normalizeBrowserTabTelemetry(val, key);
+      if (normalized) {
+        tabs[normalized.tabId] = normalized;
+      }
+    }
+  }
+  return {
+    version: asNonNegInt(rec.version),
+    updatedAt: asString(rec.updatedAt),
+    aggregate: normalizeBrowserTelemetryStats(rec.aggregate),
+    tabs,
+  };
+}
+
+function normalizeBrowserErrorLogEntry(raw: unknown): BrowserErrorLogEntry | null {
+  if (!isRecord(raw)) return null;
+  const message = asString(raw.message);
+  const code = asString(raw.code);
+  if (!message && !code) return null;
+  const entry: BrowserErrorLogEntry = {
+    id: asNonNegInt(raw.id),
+    timestamp: asString(raw.timestamp),
+    category: asString(raw.category) || 'tool_error',
+    severity: asString(raw.severity) || 'error',
+    source: asString(raw.source),
+    message,
+  };
+  if (typeof raw.tabId === 'string' && raw.tabId) entry.tabId = raw.tabId;
+  if (typeof raw.mode === 'string' && raw.mode) entry.mode = raw.mode;
+  if (typeof raw.action === 'string' && raw.action) entry.action = raw.action;
+  if (code) entry.code = code;
+  if (typeof raw.url === 'string' && raw.url) entry.url = raw.url;
+  return entry;
+}
+
+export function normalizeBrowserErrorLogList(raw: unknown): BrowserErrorLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return candidate
+    .map(normalizeBrowserErrorLogEntry)
+    .filter((entry): entry is BrowserErrorLogEntry => entry !== null);
+}
+
+export function normalizeBrowserDiagnosticsExport(raw: unknown): BrowserDiagnosticsExport {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  return {
+    exportedAt: asString(rec.exportedAt),
+    telemetry: normalizeBrowserTelemetrySnapshot(rec.telemetry),
+    errors: normalizeBrowserErrorLogList(rec.errors),
+  };
+}
+
 // --- EnvService & Workspace FS normalizers ---
 
 function isEnvironmentState(value: unknown): value is EnvironmentState {
@@ -5643,6 +5836,29 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       await adapter.callByName(BROWSER_METHODS.toggleDevTools, tabId);
     },
 
+    async getBrowserTelemetry(): Promise<BrowserTelemetrySnapshot> {
+      const result = await adapter.callByName(BROWSER_METHODS.getBrowserTelemetry);
+      return normalizeBrowserTelemetrySnapshot(result);
+    },
+
+    async getBrowserErrorLogs(tabId = '', limit = 200): Promise<BrowserErrorLogEntry[]> {
+      const result = await adapter.callByName(BROWSER_METHODS.getBrowserErrorLogs, tabId, limit);
+      return normalizeBrowserErrorLogList(result);
+    },
+
+    async resetBrowserTelemetry(): Promise<void> {
+      await adapter.callByName(BROWSER_METHODS.resetBrowserTelemetry);
+    },
+
+    async clearBrowserErrorLogs(): Promise<void> {
+      await adapter.callByName(BROWSER_METHODS.clearBrowserErrorLogs);
+    },
+
+    async exportBrowserDiagnostics(): Promise<BrowserDiagnosticsExport> {
+      const result = await adapter.callByName(BROWSER_METHODS.exportBrowserDiagnostics);
+      return normalizeBrowserDiagnosticsExport(result);
+    },
+
     onBrowserChanged(handler: (tabs: BrowserTabInfo[]) => void): () => void {
       return adapter.onEvent(EVENT_BROWSER_CHANGED, (event) => {
         handler(normalizeBrowserTabList(event.data));
@@ -5670,6 +5886,12 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
     onBrowserConfigChanged(handler: (status: BrowserMCPStatus) => void): () => void {
       return adapter.onEvent(EVENT_BROWSER_CONFIG_CHANGED, (event) => {
         handler(normalizeBrowserMCPStatus(event.data));
+      });
+    },
+
+    onBrowserDiagnosticsChanged(handler: (snapshot: BrowserTelemetrySnapshot) => void): () => void {
+      return adapter.onEvent(EVENT_BROWSER_DIAGNOSTICS_CHANGED, (event) => {
+        handler(normalizeBrowserTelemetrySnapshot(event.data));
       });
     },
 

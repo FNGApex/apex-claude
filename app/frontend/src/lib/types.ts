@@ -1714,6 +1714,97 @@ export interface BrowserHostContext {
   readonly uiScale: number;
 }
 
+// --- GA Agentic Browser Diagnostics, Telemetry & Error Logs ---
+
+export type BrowserErrorCategory =
+  | 'load'
+  | 'cdp'
+  | 'console'
+  | 'crash'
+  | 'policy_blocked'
+  | 'tool_error'
+  | 'input_error'
+  | string;
+
+export type BrowserTelemetryMode = 'agentic' | 'human';
+
+export interface BrowserErrorLogEntry {
+  id: number;
+  timestamp: string;
+  category: BrowserErrorCategory;
+  severity: 'error' | 'warn' | string;
+  source: string;
+  tabId?: string;
+  mode?: string;
+  action?: string;
+  code?: string;
+  url?: string;
+  message: string;
+}
+
+export interface BrowserActionCounts {
+  navigations: number;
+  clicks: number;
+  types: number;
+  scrolls: number;
+  screenshots: number;
+  snapshots: number;
+  evals: number;
+  autofills: number;
+  other: number;
+  total: number;
+}
+
+export interface BrowserModeTelemetry {
+  actions: BrowserActionCounts;
+  successCount: number;
+  failureCount: number;
+  turns: number;
+  durationMs: number;
+}
+
+export interface BrowserLatencyStats {
+  count: number;
+  lastMs: number;
+  avgMs: number;
+  p50Ms: number;
+  maxMs: number;
+}
+
+export interface BrowserTelemetryStats {
+  totalActions: number;
+  successCount: number;
+  failureCount: number;
+  byMode: Record<string, BrowserModeTelemetry>;
+  modeSwitches: number;
+  awaitingHumanCount: number;
+  errorsByCategory: Record<string, number>;
+  latency: BrowserLatencyStats;
+  navigationLatency: BrowserLatencyStats;
+}
+
+export interface BrowserTabTelemetry {
+  tabId: string;
+  currentMode: BrowserTelemetryMode | string;
+  createdAt: string;
+  updatedAt: string;
+  closed: boolean;
+  stats: BrowserTelemetryStats;
+}
+
+export interface BrowserTelemetrySnapshot {
+  version: number;
+  updatedAt: string;
+  aggregate: BrowserTelemetryStats;
+  tabs: Record<string, BrowserTabTelemetry>;
+}
+
+export interface BrowserDiagnosticsExport {
+  exportedAt: string;
+  telemetry: BrowserTelemetrySnapshot;
+  errors: BrowserErrorLogEntry[];
+}
+
 // --- Vault Browser CSV Import & Agent Entry Request Prompts ---
 
 export interface BrowserImportPreviewEntry {
