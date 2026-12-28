@@ -8,6 +8,7 @@
   import {
     HELP_TEXT,
     parseSlashCommand,
+    pickQueuedPromptForUpArrow,
     resolvePermissionKey,
     resolvePromptSubmitDelivery,
     shouldSubmitPrompt,
@@ -896,6 +897,75 @@
   let isBusyForQueue = $derived(
     isTurnActive || session.runState === 'starting' || isRecovering,
   );
+  let isAgentWorking = $derived(
+    session.runState === 'running' ||
+      session.runState === 'starting' ||
+      session.runState === 'waiting-permission' ||
+      isRecovering,
+  );
+
+  // Scoped 1Hz elapsed turn timer — runs ONLY while this agent is actively working.
+  let workingElapsedSec = $state(0);
+  let workingTimerStartedAt = 0;
+  $effect(() => {
+    const active = isAgentWorking;
+    const tid = threadId;
+    void tid;
+    if (!active) {
+      workingElapsedSec = 0;
+      workingTimerStartedAt = 0;
+      return;
+    }
+    workingTimerStartedAt = Date.now();
+    workingElapsedSec = 0;
+    const handle = setInterval(() => {
+      workingElapsedSec = Math.max(0, Math.floor((Date.now() - workingTimerStartedAt) / 1000));
+    }, 1000);
+    return () => {
+      clearInterval(handle);
+    };
+  });
+
+  function formatElapsedTurn(sec: number): string {
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  let workingActivityLabel = $derived.by((): string => {
+    if (session.recovering) {
+      return session.runState === 'starting' ? 'Reconnecting…' : 'Recovering…';
+    }
+    if (session.runState === 'starting') {
+      return 'Starting session…';
+    }
+    if (session.runState === 'waiting-permission') {
+      return 'Waiting for approval…';
+    }
+    // Check latest in-progress tool call for contextual feedback.
+    if (session.activeToolCount > 0) {
+      for (let i = session.blocks.length - 1; i >= 0; i--) {
+        const blk = session.blocks[i];
+        if (blk.kind === 'tool_call' && (blk.status === 'in_progress' || blk.status === 'pending')) {
+          const title = (blk.title || blk.toolKind || 'tool').trim();
+          const shortTitle = title.length > 52 ? `${title.slice(0, 51)}…` : title;
+          if (session.activeToolCount > 1) {
+            return `Running ${session.activeToolCount} tools · ${shortTitle}`;
+          }
+          return `Running ${shortTitle}…`;
+        }
+      }
+      return session.activeToolCount === 1
+        ? 'Running tool…'
+        : `Running ${session.activeToolCount} tools…`;
+    }
+    const lastBlock = session.blocks[session.blocks.length - 1];
+    if (lastBlock?.kind === 'thought') {
+      return 'Thinking…';
+    }
+    return 'Working…';
+  });
   let defaultBusyDelivery = $derived<'soft' | 'hard'>(
     midRunDelivery === 'steer' ? 'hard' : 'soft',
   );
@@ -1899,6 +1969,11 @@
     localError = null;
     try {
       const removed = await client.removeQueuedPrompt(threadId, queueId);
+      // Immediately clear the unsent item from the steer/queue bar without waiting for the next state event.
+      onUpdateSession(threadId, (s) => ({
+        ...s,
+        queuedPrompts: s.queuedPrompts.filter((q) => q.id !== queueId),
+      }));
       if (removed.text) {
         promptText = promptText.trim()
           ? `${removed.text}\n${promptText}`
@@ -2116,18 +2191,19 @@
       const selEnd = promptEl?.selectionEnd ?? selStart;
       if (selStart === selEnd) {
         if (event.key === 'ArrowUp') {
-          // Pressing Up in an empty prompt pops the most recently queued command for editing.
+          // Pressing Up while a steer/queued message is waiting in the steer bar unsends it for editing.
+          const waitingItem = pickQueuedPromptForUpArrow(session.queuedPrompts);
           if (
             !shellMode &&
-            session.queuedPrompts.length > 0 &&
-            promptText.length === 0 &&
+            waitingItem !== null &&
+            promptText.trim().length === 0 &&
             selectedSkills.length === 0 &&
             historyCursor.index === null &&
             !queueBusy
           ) {
             event.preventDefault();
-            const latest = session.queuedPrompts[session.queuedPrompts.length - 1];
-            void handleEditQueuedPrompt(latest.id);
+            event.stopPropagation();
+            void handleEditQueuedPrompt(waitingItem.id);
             return;
           }
           const atTop =
@@ -2276,6 +2352,16 @@
         }
       }
       return;
+    }
+
+    if (event.key === 'ArrowUp') {
+      const waitingItem = pickQueuedPromptForUpArrow(session.queuedPrompts);
+      if (waitingItem && waitingItem.mode === 'hard' && promptText.trim().length === 0 && !queueBusy) {
+        event.preventDefault();
+        event.stopPropagation();
+        void handleEditQueuedPrompt(waitingItem.id);
+        return;
+      }
     }
 
     if (event.key === 'k' || event.key === 'ArrowUp') {
@@ -3037,10 +3123,10 @@
               <span class="queue-status paused">Paused</span>
             {:else if hasWaitingSteer}
               <span class="queue-status steer">
-                Waiting for {session.activeToolCount} {session.activeToolCount === 1 ? 'tool' : 'tools'}…
+                Waiting for {session.activeToolCount} {session.activeToolCount === 1 ? 'tool' : 'tools'}… · ↑ edit
               </span>
             {:else}
-              <span class="queue-hint">Auto-sends in order when ready</span>
+              <span class="queue-hint">Auto-sends in order when ready · ↑ edit</span>
             {/if}
             <div class="queue-head-actions">
               {#if session.queuePaused || session.runState === 'idle'}
@@ -3167,6 +3253,40 @@
                 <line x1="18" y1="6" x2="6" y2="18"></line>
                 <line x1="6" y1="6" x2="18" y2="18"></line>
               </svg>
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if isAgentWorking}
+        <div
+          class="working-bar"
+          class:tone-warn={session.runState === 'waiting-permission' || isRecovering}
+          data-slot="agent-working-bar"
+          role="status"
+          aria-live="polite"
+        >
+          <div class="working-bar-main">
+            {#if session.runState === 'waiting-permission' || isRecovering}
+              <span class="working-warn-dot" aria-hidden="true"></span>
+            {:else}
+              <span class="working-spinner" aria-hidden="true"></span>
+            {/if}
+            <span class="working-label truncate">{workingActivityLabel}</span>
+            {#if workingElapsedSec > 0}
+              <span class="working-elapsed" aria-label={`Elapsed ${formatElapsedTurn(workingElapsedSec)}`}>
+                {formatElapsedTurn(workingElapsedSec)}
+              </span>
+            {/if}
+          </div>
+          {#if isTurnActive}
+            <button
+              type="button"
+              class="working-stop-btn"
+              title="Stop current turn (Esc / Ctrl+C)"
+              onclick={() => void handleCancelTurn()}
+            >
+              Stop <span class="working-stop-key">Esc</span>
             </button>
           {/if}
         </div>
@@ -5402,6 +5522,109 @@
     color: var(--fg);
   }
 
+  .working-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 10px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: transparent;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    min-width: 0;
+  }
+
+  .working-bar.tone-warn {
+    color: var(--warn);
+  }
+
+  .working-bar-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .working-spinner {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    border-top-color: var(--accent);
+    flex-shrink: 0;
+    animation: chat-working-spin 0.8s linear infinite;
+  }
+
+  @keyframes chat-working-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .working-warn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex-shrink: 0;
+    animation: status-pulse 1.4s ease-in-out infinite;
+  }
+
+  .working-label {
+    color: var(--fg);
+    font-weight: 500;
+    min-width: 0;
+  }
+
+  .working-bar.tone-warn .working-label {
+    color: var(--warn);
+  }
+
+  .working-elapsed {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    color: var(--fg-dim);
+    flex-shrink: 0;
+  }
+
+  .working-stop-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .working-stop-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .working-stop-btn:focus-visible {
+    outline: none;
+    box-shadow: none;
+    color: var(--fg);
+  }
+
+  .working-stop-key {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--fg-dim);
+  }
+
   .truncate {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -5415,6 +5638,8 @@
   @media (prefers-reduced-motion: reduce) {
     .dot.state-running,
     .dot.state-recovering,
+    .working-spinner,
+    .working-warn-dot,
     .voice-rec-dot,
     .mic-rec-dot {
       animation: none;

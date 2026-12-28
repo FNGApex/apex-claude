@@ -135,7 +135,7 @@ type WatchdogConfig struct {
 	MaxLoadPerCPU float64 `json:"maxLoadPerCpu,omitempty"`
 }
 
-// QuotaRoutingConfig configures cross-provider tier-equivalence quota routing for Swarm Mode.
+// QuotaRoutingConfig configures per-provider quota awareness and account selection for Swarm Mode.
 type QuotaRoutingConfig struct {
 	Enabled         *bool  `json:"enabled,omitempty"`
 	PreferHarness   string `json:"preferHarness,omitempty"`

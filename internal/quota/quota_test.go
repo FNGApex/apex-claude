@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -296,77 +297,60 @@ func TestClaudeOAuthProbe(t *testing.T) {
 	}
 }
 
-func TestTierEquivalenceFailover(t *testing.T) {
+func TestPerProviderTierSelectionAndMultiAccountFailover(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	s := NewStore("").WithClock(func() time.Time { return now })
 
-	// Standard: Sonnet throttled -> Gemini Helium.
+	// Claude security tier MUST map to fable (NOT enterprise-only mythos).
+	secDec, err := s.SelectForTier(RouteRequest{
+		Tier:    "security",
+		Harness: "claude",
+	})
+	if err != nil {
+		t.Fatalf("SelectForTier claude security: %v", err)
+	}
+	if secDec.Selected.Harness != HarnessClaude || secDec.Selected.ModelFamily != "fable" || secDec.Selected.Model != "fable" {
+		t.Fatalf("expected claude security -> fable, got %+v", secDec.Selected)
+	}
+
+	// Antigravity security tier maps to carbon.
+	agySec, err := s.SelectForTier(RouteRequest{
+		Tier:    "security",
+		Harness: "agy",
+	})
+	if err != nil {
+		t.Fatalf("SelectForTier agy security: %v", err)
+	}
+	if agySec.Selected.Harness != HarnessAgy || agySec.Selected.ModelFamily != "carbon" {
+		t.Fatalf("expected agy security -> carbon, got %+v", agySec.Selected)
+	}
+
+	// TOS isolation: rate-limiting Claude MUST NOT silently cross-failover to Antigravity or Codex.
 	s.RecordRateLimit("claude", "default", "claude-sonnet-4-6", 5*time.Minute, "429")
 	dec, err := s.SelectForTier(RouteRequest{
 		Tier:             "standard",
 		PreferredHarness: "claude",
 	})
 	if err != nil {
-		t.Fatalf("SelectForTier standard: %v", err)
+		t.Fatalf("SelectForTier claude standard under cooldown: %v", err)
 	}
-	if dec.Selected.Harness != "agy" || dec.Selected.ModelFamily != "helium" || !dec.FallbackUsed {
-		t.Fatalf("expected failover to agy/helium, got %+v", dec)
+	if dec.Selected.Harness != HarnessClaude {
+		t.Fatalf("must stay strictly within claude (no cross-provider failover), got %+v", dec)
+	}
+	if dec.Status != StatusCooldown {
+		t.Fatalf("expected cooldown status when single claude account is rate-limited, got %+v", dec)
 	}
 
-	// Reverse failover: agy/helium constrained & codex excluded -> claude/sonnet after cooldown clears.
-	if err := s.ClearCooldown("claude", "default", "sonnet"); err != nil {
-		t.Fatal(err)
-	}
-	s.UpdateWindows("agy", "default", "helium", []UsageWindow{
-		{Name: "5h", Utilization: 0.99, ResetsAt: now.Add(time.Hour), Source: "local"},
-	})
-	dec, err = s.SelectForTier(RouteRequest{
+	// RequireHealthy fails cleanly instead of hopping providers.
+	if _, err := s.SelectForTier(RouteRequest{
 		Tier:             "standard",
-		PreferredHarness: "agy",
-		ExcludeHarnesses: []string{"codex"},
-	})
-	if err != nil {
-		t.Fatalf("SelectForTier reverse: %v", err)
-	}
-	if dec.Selected.Harness != "claude" || dec.Selected.ModelFamily != "sonnet" || !dec.FallbackUsed {
-		t.Fatalf("expected failover to claude/sonnet, got %+v", dec)
-	}
-
-	// Deep: Opus throttled -> Gemini Neon.
-	s.UpdateWindows("claude", "default", "opus", []UsageWindow{
-		{Name: "7d", Utilization: 0.97, ResetsAt: now.Add(time.Hour), Source: "oauth"},
-	})
-	dec, err = s.SelectForTier(RouteRequest{
-		Tier:             "deep",
 		PreferredHarness: "claude",
-	})
-	if err != nil {
-		t.Fatalf("SelectForTier deep: %v", err)
-	}
-	if dec.Selected.Harness != "agy" || dec.Selected.ModelFamily != "neon" || !dec.FallbackUsed {
-		t.Fatalf("expected failover to agy/neon, got %+v", dec)
+		RequireHealthy:   true,
+	}); err == nil {
+		t.Fatal("expected error when RequireHealthy and claude is in cooldown")
 	}
 
-	// Audit & security: Fable / Mythos <-> Carbon.
-	s.RecordRateLimit("claude", "default", "claude-fable-5-2", 5*time.Minute, "capacity")
-	dec, err = s.SelectForTier(RouteRequest{Tier: "audit"})
-	if err != nil {
-		t.Fatalf("SelectForTier audit: %v", err)
-	}
-	if dec.Selected.Harness != "agy" || dec.Selected.ModelFamily != "carbon" || !dec.FallbackUsed {
-		t.Fatalf("expected audit failover to agy/carbon, got %+v", dec)
-	}
-
-	s.RecordRateLimit("claude", "default", "claude-mythos-5", 5*time.Minute, "capacity")
-	dec, err = s.SelectForTier(RouteRequest{Tier: "security"})
-	if err != nil {
-		t.Fatalf("SelectForTier security: %v", err)
-	}
-	if dec.Selected.Harness != "agy" || dec.Selected.ModelFamily != "carbon" || !dec.FallbackUsed {
-		t.Fatalf("expected security failover to agy/carbon, got %+v", dec)
-	}
-
-	// Multi-account failover on same provider.
+	// Multi-account failover WITHIN the same provider still works seamlessly.
 	s.RecordRateLimit("claude", "acc-1", "claude-sonnet-4-6", 5*time.Minute, "429")
 	dec, err = s.SelectForTier(RouteRequest{
 		Tier:             "standard",
@@ -374,13 +358,15 @@ func TestTierEquivalenceFailover(t *testing.T) {
 		Candidates: []TierCandidate{
 			{Harness: "claude", AccountID: "acc-1", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
 			{Harness: "claude", AccountID: "acc-2", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
+			// Even if another provider candidate is passed, it is strictly excluded when target is claude.
+			{Harness: "agy", AccountID: "acc-5", Model: "Gemini Helium (High)", ModelFamily: "helium", Available: true},
 		},
 	})
 	if err != nil {
 		t.Fatalf("SelectForTier multi-account: %v", err)
 	}
-	if dec.Selected.AccountID != "acc-2" || !dec.FallbackUsed {
-		t.Fatalf("expected multi-account failover to acc-2, got %+v", dec)
+	if dec.Selected.Harness != HarnessClaude || dec.Selected.AccountID != "acc-2" || !dec.FallbackUsed {
+		t.Fatalf("expected same-provider failover to claude/acc-2, got %+v", dec)
 	}
 
 	// Account-wide wildcard window affects every family of that account.
@@ -389,6 +375,7 @@ func TestTierEquivalenceFailover(t *testing.T) {
 	})
 	_, err = s.SelectForTier(RouteRequest{
 		Tier:           "standard",
+		Harness:        "claude",
 		RequireHealthy: true,
 		Candidates: []TierCandidate{
 			{Harness: "claude", AccountID: "acc-2", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
@@ -398,9 +385,10 @@ func TestTierEquivalenceFailover(t *testing.T) {
 		t.Fatalf("expected error when RequireHealthy and wildcard window exhausted")
 	}
 
-	// Fast tier selects haiku or helium (low effort).
+	// Fast tier selects low effort for agy.
 	dec, err = s.SelectForTier(RouteRequest{
-		Tier: "fast",
+		Tier:    "fast",
+		Harness: "agy",
 		Candidates: []TierCandidate{
 			{Harness: "agy", AccountID: "default", Model: "Gemini Helium (Low)", ModelFamily: "helium", Available: true},
 		},
@@ -413,56 +401,126 @@ func TestTierEquivalenceFailover(t *testing.T) {
 	}
 }
 
-func TestAllConstrainedCooldownRanking(t *testing.T) {
+func TestAllConstrainedSameProviderCooldownRanking(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
-	// 1. Preferred candidate in hard 429 cooldown must not beat non-cooldown throttled candidate.
+	cands := []TierCandidate{
+		{Harness: "claude", AccountID: "default", Model: "claude-opus-4-6", ModelFamily: "opus", Available: true},
+		{Harness: "claude", AccountID: "acc-2", Model: "claude-opus-4-6", ModelFamily: "opus", Available: true},
+	}
+
+	// 1. Default account in hard 429 cooldown must not beat non-cooldown throttled account on same provider.
 	s1 := NewStore("").WithClock(func() time.Time { return now })
 	s1.RecordRateLimit("claude", "default", "claude-opus-4-6", 10*time.Minute, "429")
-	s1.UpdateWindows("agy", "default", "neon", []UsageWindow{
+	s1.UpdateWindows("claude", "acc-2", "opus", []UsageWindow{
 		{Name: "5h", Utilization: 0.99, ResetsAt: now.Add(time.Hour), Source: "local"},
 	})
 	dec, err := s1.SelectForTier(RouteRequest{
-		Tier:             "deep",
-		PreferredHarness: "claude",
+		Tier:       "deep",
+		Harness:    "claude",
+		Candidates: cands,
 	})
 	if err != nil {
 		t.Fatalf("SelectForTier throttled vs cooldown: %v", err)
 	}
-	if dec.Selected.Harness != "agy" || dec.Status != StatusThrottled || !dec.FallbackUsed {
-		t.Fatalf("expected non-cooldown throttled agy/neon, got %+v", dec)
+	if dec.Selected.AccountID != "acc-2" || dec.Status != StatusThrottled || !dec.FallbackUsed {
+		t.Fatalf("expected non-cooldown throttled claude/acc-2, got %+v", dec)
 	}
 
-	// 2. Non-cooldown candidate at 0.00 headroom (soft limit) still beats primary in hard cooldown.
+	// 2. Non-cooldown account at 0.00 headroom (soft limit) still beats default account in hard cooldown.
 	s2 := NewStore("").WithClock(func() time.Time { return now })
 	s2.RecordRateLimit("claude", "default", "claude-opus-4-6", 10*time.Minute, "429")
-	if err := s2.SetSoftLimit("agy", "default", "neon", 100, 0); err != nil {
+	if err := s2.SetSoftLimit("claude", "acc-2", "opus", 100, 0); err != nil {
 		t.Fatal(err)
 	}
-	s2.RecordUsage("agy", "default", "gemini-4-neon", 100, 0, 0.01)
+	s2.RecordUsage("claude", "acc-2", "claude-opus-4-6", 100, 0, 0.01)
 	dec, err = s2.SelectForTier(RouteRequest{
-		Tier:             "deep",
-		PreferredHarness: "claude",
+		Tier:       "deep",
+		Harness:    "claude",
+		Candidates: cands,
 	})
 	if err != nil {
 		t.Fatalf("SelectForTier zero-headroom throttled vs cooldown: %v", err)
 	}
-	if dec.Selected.Harness != "agy" || dec.Status != StatusThrottled {
-		t.Fatalf("expected non-cooldown agy/neon at 0.00 headroom, got %+v", dec)
+	if dec.Selected.AccountID != "acc-2" || dec.Status != StatusThrottled {
+		t.Fatalf("expected non-cooldown claude/acc-2 at 0.00 headroom, got %+v", dec)
 	}
 
-	// 3. When all candidates are in hard cooldown, soonest expiry wins over preferredBonus.
+	// 3. When all accounts are in hard cooldown, soonest expiry wins over preferredBonus.
 	s3 := NewStore("").WithClock(func() time.Time { return now })
 	s3.RecordRateLimit("claude", "default", "claude-opus-4-6", 10*time.Minute, "429")
-	s3.RecordRateLimit("agy", "default", "gemini-4-neon", 1*time.Minute, "429")
+	s3.RecordRateLimit("claude", "acc-2", "claude-opus-4-6", 1*time.Minute, "429")
 	dec, err = s3.SelectForTier(RouteRequest{
-		Tier:             "deep",
-		PreferredHarness: "claude",
+		Tier:       "deep",
+		Harness:    "claude",
+		Candidates: cands,
 	})
 	if err != nil {
 		t.Fatalf("SelectForTier all-cooldown: %v", err)
 	}
-	if dec.Selected.Harness != "agy" || dec.Status != StatusCooldown || !dec.FallbackUsed {
-		t.Fatalf("expected soonest-expiring cooldown agy/neon, got %+v", dec)
+	if dec.Selected.AccountID != "acc-2" || dec.Status != StatusCooldown || !dec.FallbackUsed {
+		t.Fatalf("expected soonest-expiring cooldown claude/acc-2, got %+v", dec)
+	}
+}
+
+func TestAgyAndCodexUsageProbes(t *testing.T) {
+	now := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	s := NewStore("").WithClock(func() time.Time { return now })
+
+	// Antigravity `agy usage --json` probe parses remaining_fraction -> utilization for 5h & weekly (7d).
+	agyProbe := &AgyUsageProbe{
+		BinPath: "agy",
+		Run: func(_ context.Context, _ string, _ []string, _ []string) ([]byte, error) {
+			return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.41,"reset_time":"2026-12-29T08:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.87,"reset_time":"2026-12-28T22:30:00Z"}]}]}}}`), nil
+		},
+	}
+	wins, err := agyProbe.Probe(context.Background(), s, "acc-5")
+	if err != nil {
+		t.Fatalf("AgyUsageProbe: %v", err)
+	}
+	if len(wins) != 2 {
+		t.Fatalf("expected 2 agy windows, got %+v", wins)
+	}
+	snap := s.Snapshot()
+	if len(snap.Accounts) != 1 || snap.Accounts[0].Harness != HarnessAgy {
+		t.Fatalf("expected agy wildcard usage bucket, got %+v", snap.Accounts)
+	}
+	byName := map[string]UsageWindow{}
+	for _, w := range snap.Accounts[0].Windows {
+		byName[w.Name] = w
+	}
+	if math.Abs(byName["5h"].Utilization-0.13) > 0.001 {
+		t.Fatalf("expected agy 5h utilization ~0.13, got %+v", byName["5h"])
+	}
+	if math.Abs(byName["7d"].Utilization-0.59) > 0.001 {
+		t.Fatalf("expected agy 7d utilization ~0.59, got %+v", byName["7d"])
+	}
+
+	// Codex OAuth usage probe parses primary (5h) & secondary (7d) windows.
+	codexDir := t.TempDir()
+	authJSON := `{"tokens":{"access_token":"secret-codex-tok","account_id":"cgpt-1"}}`
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(authJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-codex-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":24,"limit_window_seconds":18000,"reset_at":1798498800},"secondary_window":{"used_percent":52,"limit_window_seconds":604800,"reset_at":1799017200}}}`))
+	}))
+	defer srv.Close()
+
+	codexProbe := &CodexUsageProbe{
+		CodexHome: codexDir,
+		Endpoint:  srv.URL,
+		Now:       func() time.Time { return now },
+	}
+	cWins, err := codexProbe.Probe(context.Background(), s, "default")
+	if err != nil {
+		t.Fatalf("CodexUsageProbe: %v", err)
+	}
+	if len(cWins) != 2 || math.Abs(cWins[0].Utilization-0.24) > 0.001 || math.Abs(cWins[1].Utilization-0.52) > 0.001 {
+		t.Fatalf("unexpected codex windows: %+v", cWins)
 	}
 }

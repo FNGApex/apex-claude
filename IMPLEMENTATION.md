@@ -35,7 +35,7 @@ an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 | Credential Vault & Dual MCP | `app/internal/vault/`, `app/internal/vaultmcp/`, `app/internal/shell/vault_service.go` | AES-256-GCM + OS Keychain 4-type vault (`secret`, `password`, `auth_code` TOTP, host-only `ssh_key`), echo scrubbing, scoped internal `ResolveEnvCredential`, audit log, and togglable internal/external `apexcode-vault` MCP |
 | Chromium Agentic Browser & MCP | `app/internal/browser/`, `app/internal/browsermcp/`, `app/internal/shell/browser_service.go` | Pure-Go browser control plane (`ChromiumCEFDriver` in-pane via CEF Views + in-process CDP, plus optional `ChromiumCDPDriver`/`GeckoBiDiDriver` fallbacks), 5-layer zero-leak Vault autofill, CAPTCHA handoff, DevTools, and 12-tool `apexcode-browser` MCP |
 | Persistent Cross-ACP Swarm Daemon & Bridge | `internal/swarm/`, `internal/reflection/`, `app/cmd/apex-swarmd/`, `app/internal/swarmd/`, `app/internal/shell/swarmd_bridge.go` | TUI-agnostic standalone daemon (`apex-swarmd`, zero CEF/GUI deps), 5-tier worktree topology with strict server-side MCP RBAC, deterministic + on-demand Hardware Watchdog, sequential per-repo DevOps Merge Resolver, buffered HITL inbox across reconnects, `SwarmService` RPC/SSE bridge, and sign-off reflection ledger |
-| Cross-Provider Usage Limits & Tier Routing | `internal/quota/`, `cmd/apex/quota.go`, `app/internal/shell/usage_service.go` | Live per-`(harness, accountId, modelFamily)` headroom tracking (`usage_limits.json`), Claude OAuth 5h/7d probes, ACP `usage_update`/429 cooldown ingestion, soft token/cost limits, equivalence-group failover (`SelectForTier`), and `UsageService` RPC |
+| Per-ACP Usage Limits & Capability Tiers | `internal/quota/`, `cmd/apex/quota.go`, `app/internal/shell/usage_service.go` | Live per-`(harness, accountId, modelFamily)` 5-hour & weekly probes (`agy usage --json`, Claude OAuth + macOS Keychain, Codex OAuth), ACP `usage_update`/429 cooldown ingestion, soft budgets, strictly same-provider tier/account selection (`SelectForTier`), and `UsageService` RPC |
 
 ---
 
@@ -283,11 +283,12 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   auto-conclude when workers finish; opt-in per orchestrator via `metadata.swarm: true` or `.apex/config.json`
   `orchestration.mode: "swarm"`. Native Antigravity (`agy`) swarms remain intact; Claude Ultracode / Agent Teams and
   Codex native swarm hooks are removed.
-- **Usage-Limit Tracking & Cross-Provider Equivalence (`internal/quota`, `UsageService`, `apex quota`):** Tracks live
-  headroom per `(harness, accountId, modelFamily)` from Claude OAuth 5h/7d probes, ACP `usage_update` deltas, 429
-  cooldown windows, and optional soft token/cost budgets; routes requests across equivalent families (`standard`: Sonnet
-  ↔ Helium ↔ Codex; `deep`: Opus ↔ Neon; `audit`/`security`: Fable/Mythos ↔ Carbon; `fast`: Haiku ↔ Helium Low) in both
-  `apex-swarmd` and ApexCode Settings → Models + constrained-only statusline pill.
+- **Per-ACP Usage-Limit Tracking (`internal/quota`, `UsageService`, `apex quota`):** Tracks live 5-hour and weekly
+  headroom per `(harness, accountId, modelFamily)` via live `agy usage --json`, Claude OAuth (+ macOS Keychain
+  fallback), and Codex OAuth probes, ACP `usage_update` deltas, 429 cooldown windows, and optional soft token/cost
+  budgets; selects accounts/models strictly within one provider (no cross-provider pooling; Claude `security` uses
+  `fable`) and surfaces live 5h/weekly limits in a configurable bottom-right Threads sidebar widget
+  (`UIPrefs.usageDisplay`) and under **Settings → Models**.
 - **Sign-Off Self-Reflections & Improvement Cycles (`internal/reflection`, `apex reflect`, `/improve`, `skills/improve-cycle`):**
   Stores structured LF-only Markdown+YAML reflections under `<state>/reflections/` (isolated from `.apex/ledger/`) when
   workers finish, features close, or swarms conclude, staying tucked away (`pending`) until the operator triggers an

@@ -190,6 +190,51 @@ func normalizeACPPrefs(raw map[string]ACPUIPrefs) map[string]ACPUIPrefs {
 	return out
 }
 
+// ThreadsUsagePrefs configures the compact per-ACP 5h/weekly usage widget in the bottom-right of the Threads box.
+type ThreadsUsagePrefs struct {
+	Enabled    *bool    `json:"enabled,omitempty"`
+	Show5h     *bool    `json:"show5h,omitempty"`
+	ShowWeekly *bool    `json:"showWeekly,omitempty"`
+	Harnesses  []string `json:"harnesses,omitempty"`
+}
+
+func normalizeThreadsUsagePrefs(raw *ThreadsUsagePrefs) *ThreadsUsagePrefs {
+	if raw == nil {
+		return nil
+	}
+	out := &ThreadsUsagePrefs{}
+	if raw.Enabled != nil {
+		b := *raw.Enabled
+		out.Enabled = &b
+	}
+	if raw.Show5h != nil {
+		b := *raw.Show5h
+		out.Show5h = &b
+	}
+	if raw.ShowWeekly != nil {
+		b := *raw.ShowWeekly
+		out.ShowWeekly = &b
+	}
+	if len(raw.Harnesses) > 0 {
+		seen := make(map[string]bool, len(raw.Harnesses))
+		for _, h := range raw.Harnesses {
+			id := strings.ToLower(strings.TrimSpace(h))
+			if id == "" || seen[id] {
+				continue
+			}
+			switch id {
+			case "agy", "claude", "codex":
+				seen[id] = true
+				out.Harnesses = append(out.Harnesses, id)
+			}
+		}
+	}
+	if out.Enabled == nil && out.Show5h == nil && out.ShowWeekly == nil && len(out.Harnesses) == 0 {
+		return nil
+	}
+	return out
+}
+
 // UIPrefs holds user theme, typography, sidebar layout, and TUI behavior settings shared across windows.
 type UIPrefs struct {
 	Theme                 string                `json:"theme"`
@@ -202,6 +247,7 @@ type UIPrefs struct {
 	RightSidebarCollapsed bool                  `json:"rightSidebarCollapsed,omitempty"`
 	SidebarPlacement      SidebarPlacement      `json:"sidebarPlacement,omitempty"`
 	ACPPrefs              map[string]ACPUIPrefs `json:"acpPrefs,omitempty"`
+	UsageDisplay          *ThreadsUsagePrefs    `json:"usageDisplay,omitempty"`
 	DefaultProjectsDir    string                `json:"defaultProjectsDir,omitempty"`
 	DefaultOffloadRoot    string                `json:"defaultOffloadRoot,omitempty"`
 }
@@ -280,6 +326,7 @@ func normalizeUIPrefs(p UIPrefs) UIPrefs {
 	out.RightSidebarCollapsed = p.RightSidebarCollapsed
 	out.SidebarPlacement = normalizeSidebarPlacement(p.SidebarPlacement)
 	out.ACPPrefs = normalizeACPPrefs(p.ACPPrefs)
+	out.UsageDisplay = normalizeThreadsUsagePrefs(p.UsageDisplay)
 	if dir, ok := normalizeOptionalDirPref(p.DefaultProjectsDir); ok {
 		out.DefaultProjectsDir = dir
 	}

@@ -2,13 +2,17 @@ package quota
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -186,9 +190,14 @@ func readClaudeAccessToken(configDir string, now time.Time) (string, error) {
 	data, err := os.ReadFile(credPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", ErrNoCredentials
+			if kcData, ok := readClaudeKeychainCredentials(dir); ok {
+				data = kcData
+			} else {
+				return "", ErrNoCredentials
+			}
+		} else {
+			return "", fmt.Errorf("quota: read claude credentials: %w", err)
 		}
-		return "", fmt.Errorf("quota: read claude credentials: %w", err)
 	}
 
 	var creds claudeCredentialsFile
@@ -202,6 +211,41 @@ func readClaudeAccessToken(configDir string, now time.Time) (string, error) {
 		return "", ErrCredentialsExpired
 	}
 	return strings.TrimSpace(creds.ClaudeAIOAuth.AccessToken), nil
+}
+
+// readClaudeKeychainCredentials attempts a best-effort macOS Keychain lookup
+// for Claude Code OAuth credentials when .credentials.json is absent.
+// Secrets are never logged or written to disk.
+func readClaudeKeychainCredentials(configDir string) ([]byte, bool) {
+	if runtime.GOOS != "darwin" {
+		return nil, false
+	}
+	cleanDir := filepath.Clean(configDir)
+	home, _ := os.UserHomeDir()
+	defaultDir := ""
+	if home != "" {
+		defaultDir = filepath.Clean(filepath.Join(home, ".claude"))
+	}
+
+	services := make([]string, 0, 2)
+	if cleanDir != "" && cleanDir != defaultDir {
+		sum := sha256.Sum256([]byte(cleanDir))
+		services = append(services, "Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8])
+	}
+	if cleanDir == "" || cleanDir == defaultDir {
+		services = append(services, "Claude Code-credentials")
+	}
+
+	for _, svc := range services {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, "security", "find-generic-password", "-s", svc, "-w").Output()
+		cancel()
+		trimmed := strings.TrimSpace(string(out))
+		if err == nil && strings.HasPrefix(trimmed, "{") {
+			return []byte(trimmed), true
+		}
+	}
+	return nil, false
 }
 
 func parseClaudeOAuthWindows(r claudeOAuthUsageResponse) (account, sonnet, opus []UsageWindow) {

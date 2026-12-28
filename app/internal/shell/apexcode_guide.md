@@ -181,7 +181,7 @@ Never ask the user to paste API keys, passwords, or 2FA seeds into chat. Direct 
 | `list_sessions` / `send_message` | Discover active threads and message peers/children directly | Direct A2A delivery (self-messaging blocked). |
 | `delegate_worker` / `worker_status` | Git-worktree-isolated Apex workers (requires `.apex/workers/`) | Auto-reports with branch/ahead/dirty status. |
 | `swarm_start` / `swarm_request` / `swarm_status` / `swarm_post` / `swarm_read` / `swarm_conclude` | Persistent cross-ACP swarms hosted by TUI-agnostic `apex-swarmd` (5-tier worktree topology + Hardware Watchdog + sequential Merge Resolver) | Survives TUI disconnects; elastic lifecycle buffers HITL updates until reconnect. Native AGY `/swarm` remains supported alongside it. |
-| `quota_status` / `quota_select` | Cross-provider usage limits and tier equivalence routing (`Sonnet ↔ Helium ↔ Codex`, `Opus ↔ Neon`, `Fable/Mythos ↔ Carbon`) | Quota-aware provider/account selection and failover. |
+| `quota_status` / `quota_select` | Per-ACP 5-hour & weekly usage limits and same-provider capability tier selection (Claude `security` = `fable`, zero cross-provider pooling) | Quota-aware account selection within the requested provider. |
 | `reflection_list` / `reflection_digest` | Tucked-away sign-off self-reflections (`<state>/reflections/`) | Used by `/improve` Improvement Cycles to audit tooling and inconsistencies. |
 
 ---

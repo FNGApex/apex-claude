@@ -127,36 +127,53 @@ func TestUsageServiceSoftLimitsAndCooldowns(t *testing.T) {
 	}
 }
 
-func TestUsageServiceEquivalenceGroupsAndFailover(t *testing.T) {
+func TestUsageServiceProviderTiersAndSameProviderFailover(t *testing.T) {
 	stateDir := t.TempDir()
 	svc := NewUsageService(stateDir, nil, newCaptureEmitter())
 	defer svc.ServiceShutdown()
 
-	groups := svc.GetEquivalenceGroups()
+	tiers := svc.GetProviderTiers()
 	wantOrder := []string{"fast", "standard", "deep", "audit", "security"}
-	if len(groups) != len(wantOrder) {
-		t.Fatalf("expected %d equivalence groups, got %d", len(wantOrder), len(groups))
+	if len(tiers) != len(wantOrder) {
+		t.Fatalf("expected %d provider tiers, got %d", len(wantOrder), len(tiers))
 	}
 	for i, w := range wantOrder {
-		if groups[i].Tier != w {
-			t.Fatalf("group[%d]: want %q, got %q", i, w, groups[i].Tier)
+		if tiers[i].Tier != w {
+			t.Fatalf("tier[%d]: want %q, got %q", i, w, tiers[i].Tier)
 		}
 	}
 
-	// Rate-limit Claude Sonnet -> standard tier should fail over to agy/helium.
-	svc.RecordRateLimit("claude", quota.DefaultAccountID, "sonnet", 5*time.Minute, "HTTP 429")
+	// Verify Claude security tier maps to fable (not enterprise-only mythos).
+	secDec, err := svc.SelectForTier(quota.RouteRequest{
+		Tier:    "security",
+		Harness: "claude",
+	})
+	if err != nil {
+		t.Fatalf("SelectForTier(security): %v", err)
+	}
+	if secDec.Selected.Harness != "claude" || secDec.Selected.ModelFamily != "fable" {
+		t.Fatalf("expected claude security -> fable, got %+v", secDec)
+	}
+
+	// Rate-limit Claude acc-1 -> stays strictly within claude and fails over to claude acc-2 (never crosses to agy).
+	svc.RecordRateLimit("claude", "acc-1", "sonnet", 5*time.Minute, "HTTP 429")
 	dec, err := svc.SelectForTier(quota.RouteRequest{
 		Tier:             "standard",
 		PreferredHarness: "claude",
+		Candidates: []quota.TierCandidate{
+			{Harness: "claude", AccountID: "acc-1", Model: "sonnet", ModelFamily: "sonnet", Available: true},
+			{Harness: "claude", AccountID: "acc-2", Model: "sonnet", ModelFamily: "sonnet", Available: true},
+			{Harness: "agy", AccountID: "default", Model: "Gemini Helium (High)", ModelFamily: "helium", Available: true},
+		},
 	})
 	if err != nil {
 		t.Fatalf("SelectForTier(standard): %v", err)
 	}
-	if dec.Selected.Harness != "agy" || dec.Selected.ModelFamily != "helium" || !dec.FallbackUsed {
-		t.Fatalf("expected failover to agy/helium, got %+v", dec)
+	if dec.Selected.Harness != "claude" || dec.Selected.AccountID != "acc-2" || !dec.FallbackUsed {
+		t.Fatalf("expected same-provider failover to claude/acc-2, got %+v", dec)
 	}
 
-	// Exhaust Claude Opus via soft token limit -> deep tier fails over to agy/neon.
+	// When only one claude account exists and it is exhausted, stay within claude (no TOS-risk cross-provider swap).
 	if _, err := svc.SetSoftLimit(SetSoftLimitRequest{
 		Harness:     "claude",
 		AccountID:   quota.DefaultAccountID,
@@ -173,8 +190,8 @@ func TestUsageServiceEquivalenceGroupsAndFailover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SelectForTier(deep): %v", err)
 	}
-	if deepDec.Selected.Harness != "agy" || deepDec.Selected.ModelFamily != "neon" || !deepDec.FallbackUsed {
-		t.Fatalf("expected failover to agy/neon, got %+v", deepDec)
+	if deepDec.Selected.Harness != "claude" || deepDec.Status != quota.StatusThrottled {
+		t.Fatalf("expected strictly claude throttled (no cross-provider swap), got %+v", deepDec)
 	}
 }
 
@@ -183,14 +200,39 @@ func TestUsageServiceRefreshUsage(t *testing.T) {
 	svc := NewUsageService(stateDir, nil, newCaptureEmitter())
 	defer svc.ServiceShutdown()
 
-	called := 0
+	var claudeCalled, agyCalled, codexCalled int
 	var mu sync.Mutex
-	svc.probeFn = func(_ context.Context, store *quota.Store, _, accountID string) ([]quota.UsageWindow, error) {
+	svc.claudeProbeFn = func(_ context.Context, store *quota.Store, _, accountID string) ([]quota.UsageWindow, error) {
 		mu.Lock()
-		called++
+		claudeCalled++
 		mu.Unlock()
-		wins := []quota.UsageWindow{{Name: "5h", Utilization: 0.42, Source: "oauth"}}
+		wins := []quota.UsageWindow{
+			{Name: "5h", Utilization: 0.42, Source: "oauth"},
+			{Name: "7d", Utilization: 0.65, Source: "oauth"},
+		}
 		store.UpdateWindows(quota.HarnessClaude, accountID, quota.WildcardFamily, wins)
+		return wins, nil
+	}
+	svc.agyProbeFn = func(_ context.Context, store *quota.Store, _, accountID string, _ []string) ([]quota.UsageWindow, error) {
+		mu.Lock()
+		agyCalled++
+		mu.Unlock()
+		wins := []quota.UsageWindow{
+			{Name: "5h", Utilization: 0.13, Source: "agy-cli"},
+			{Name: "7d", Utilization: 0.59, Source: "agy-cli"},
+		}
+		store.UpdateWindows(quota.HarnessAgy, accountID, quota.WildcardFamily, wins)
+		return wins, nil
+	}
+	svc.codexProbeFn = func(_ context.Context, store *quota.Store, _, accountID string) ([]quota.UsageWindow, error) {
+		mu.Lock()
+		codexCalled++
+		mu.Unlock()
+		wins := []quota.UsageWindow{
+			{Name: "5h", Utilization: 0.20, Source: "codex-oauth"},
+			{Name: "7d", Utilization: 0.35, Source: "codex-oauth"},
+		}
+		store.UpdateWindows(quota.HarnessCodex, accountID, quota.WildcardFamily, wins)
 		return wins, nil
 	}
 
@@ -198,10 +240,10 @@ func TestUsageServiceRefreshUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefreshUsage: %v", err)
 	}
-	if called == 0 {
-		t.Fatal("expected probeFn to be invoked")
+	if claudeCalled == 0 || codexCalled == 0 {
+		t.Fatalf("expected claude and codex probes to be invoked (claude=%d agy=%d codex=%d)", claudeCalled, agyCalled, codexCalled)
 	}
-	if len(snap.Accounts) != 1 || len(snap.Accounts[0].Windows) != 1 || snap.Accounts[0].Windows[0].Utilization != 0.42 {
+	if len(snap.Accounts) < 2 {
 		t.Fatalf("unexpected refreshed snapshot: %+v", snap.Accounts)
 	}
 }

@@ -54,17 +54,13 @@ flowchart TB
 - If the TUI closes, crashes, or hot-swaps, `apex-swarmd` keeps every ACP agent running and buffers HITL updates until any TUI or CLI (`apex swarm`) reconnects.
 - Native swarm support for **Claude Code (`ultracode` / `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`)** and **Codex** is removed; **Antigravity (`agy`)** native swarm support remains intact alongside ApexCode's default cross-ACP swarm daemon.
 
-## Usage-Limit Tracking & Cross-Provider Tier Equivalence
+## Per-ACP Usage-Limit Tracking (5h & Weekly)
 
-Shared package `internal/quota` tracks live usage and rate-limit headroom per `(harness, accountId, modelFamily)` across both `apex-swarmd` and the ApexCode TUI:
+Shared package `internal/quota` tracks live usage and rate-limit headroom per `(harness, accountId, modelFamily)` across both `apex-swarmd` and the ApexCode TUI while keeping every ACP provider strictly isolated (no cross-provider pooling or automatic cross-provider failover):
 
-- **Equivalence groups** let swarm dispatch and TUI requests target a capability tier rather than a single provider:
-  - `standard`: Claude Sonnet family ↔ Antigravity Gemini Helium family ↔ Codex default
-  - `deep`: Claude Opus family ↔ Antigravity Gemini Neon family
-  - `audit` / `security`: Claude Fable/Mythos family ↔ Antigravity Gemini Carbon family
-  - `fast`: Claude Haiku family ↔ Antigravity Gemini Helium (low effort)
-- **Signals tracked:** live Claude OAuth 5h/7d utilization windows (when credentials exist), ACP `usage_update` token/cost accumulation, `429`/capacity cooldown windows with automatic reset, and optional per-account soft limits.
-- **Routing:** `SelectForTier` scores eligible accounts/models by remaining headroom (`0.0`–`1.0`), skipping cooled-down or exhausted providers and failing over seamlessly between equivalent families.
+- **Per-provider capability tiers:** Each ACP maps capability tiers within its own models only (Claude: `fast` → Haiku, `standard` → Sonnet, `deep` → Opus, `audit`/`security` → Fable; Antigravity: `fast` → Helium Low, `standard` → Helium High, `deep` → Neon High, `audit`/`security` → Carbon; Codex: `fast`/`standard`/`deep` → Codex).
+- **Live 5h & weekly probes:** Antigravity (`agy usage --json` 5h/weekly remaining fractions), Claude OAuth (`/api/oauth/usage` via `.credentials.json` or macOS Keychain fallback), Codex OAuth (`$CODEX_HOME/auth.json` 5h/weekly windows), ACP `usage_update` token/cost accumulation, `429` cooldown windows, and optional per-account soft caps.
+- **Same-provider selection & TUI visibility:** `SelectForTier` scores eligible accounts/models strictly within one provider by remaining headroom (`0.0`–`1.0`). ApexCode surfaces live 5-hour and weekly limits per ACP in a configurable bottom-right **Usage** box inside the Threads sidebar (`UIPrefs.usageDisplay`) and under **Settings → Models**.
 
 ## Sign-Off Self-Reflection Ledger & Improvement Cycles
 

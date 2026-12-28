@@ -63,7 +63,7 @@ import type {
   EnvironmentState,
   EnvironmentStatus,
   EnvPathMapResult,
-  EquivalenceGroup,
+  ProviderTier,
   FamilyRef,
   FileEntryKind,
   FileMatch,
@@ -227,7 +227,7 @@ export const SWARM_METHODS = {
 
 export const USAGE_METHODS = {
   getUsageSnapshot: `${USAGE_SERVICE_FQN}.GetUsageSnapshot`,
-  getEquivalenceGroups: `${USAGE_SERVICE_FQN}.GetEquivalenceGroups`,
+  getProviderTiers: `${USAGE_SERVICE_FQN}.GetProviderTiers`,
   selectForTier: `${USAGE_SERVICE_FQN}.SelectForTier`,
   setSoftLimit: `${USAGE_SERVICE_FQN}.SetSoftLimit`,
   clearCooldown: `${USAGE_SERVICE_FQN}.ClearCooldown`,
@@ -805,9 +805,9 @@ export interface BackendClient {
   onSwarmWatchdog(handler: (snap: SwarmHardwareSnapshot) => void): () => void;
   onSwarmHITL(handler: (msg: SwarmHITLMessage) => void): () => void;
 
-  // UsageService (Cross-Provider Quota & Tier Equivalence Routing)
+  // UsageService (Per-ACP Usage Limits & Capability Tiers)
   getUsageSnapshot(): Promise<UsageSnapshot>;
-  getEquivalenceGroups(): Promise<EquivalenceGroup[]>;
+  getProviderTiers(): Promise<ProviderTier[]>;
   selectForTier(req: QuotaRouteRequest): Promise<QuotaRouteDecision>;
   setSoftLimit(req: SetSoftLimitRequest): Promise<UsageSnapshot>;
   clearCooldown(req: ClearCooldownRequest): Promise<UsageSnapshot>;
@@ -2877,7 +2877,7 @@ function normalizeFamilyRef(raw: unknown): FamilyRef | null {
   return out;
 }
 
-export function normalizeEquivalenceGroup(raw: unknown): EquivalenceGroup | null {
+export function normalizeProviderTier(raw: unknown): ProviderTier | null {
   if (!isRecord(raw) || typeof raw.tier !== 'string' || !raw.tier) return null;
   const members = Array.isArray(raw.members)
     ? raw.members.map(normalizeFamilyRef).filter((m): m is FamilyRef => m !== null)
@@ -2888,12 +2888,12 @@ export function normalizeEquivalenceGroup(raw: unknown): EquivalenceGroup | null
   };
 }
 
-export function normalizeEquivalenceGroupList(raw: unknown): EquivalenceGroup[] {
+export function normalizeProviderTierList(raw: unknown): ProviderTier[] {
   if (!Array.isArray(raw)) return [];
   const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
   return candidate
-    .map(normalizeEquivalenceGroup)
-    .filter((g): g is EquivalenceGroup => g !== null);
+    .map(normalizeProviderTier)
+    .filter((g): g is ProviderTier => g !== null);
 }
 
 function normalizeTierCandidate(raw: unknown): TierCandidate {
@@ -5887,16 +5887,16 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       });
     },
 
-    // --- UsageService (Cross-Provider Quota & Tier Equivalence Routing) ---
+    // --- UsageService (Per-ACP Usage Limits & Capability Tiers) ---
 
     async getUsageSnapshot(): Promise<UsageSnapshot> {
       const result = await adapter.callByName(USAGE_METHODS.getUsageSnapshot);
       return normalizeUsageSnapshot(result);
     },
 
-    async getEquivalenceGroups(): Promise<EquivalenceGroup[]> {
-      const result = await adapter.callByName(USAGE_METHODS.getEquivalenceGroups);
-      return normalizeEquivalenceGroupList(result);
+    async getProviderTiers(): Promise<ProviderTier[]> {
+      const result = await adapter.callByName(USAGE_METHODS.getProviderTiers);
+      return normalizeProviderTierList(result);
     },
 
     async selectForTier(req: QuotaRouteRequest): Promise<QuotaRouteDecision> {
@@ -6338,13 +6338,14 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             updatedAt: new Date().toISOString(),
             accounts: [],
           } satisfies UsageSnapshot;
-        case USAGE_METHODS.getEquivalenceGroups:
+        case USAGE_METHODS.getProviderTiers:
           return [
             {
               tier: 'fast',
               members: [
                 { harness: 'claude', modelFamily: 'haiku', effort: 'low' },
                 { harness: 'agy', modelFamily: 'helium', effort: 'low' },
+                { harness: 'codex', modelFamily: 'codex', effort: 'low' },
               ],
             },
             {
@@ -6360,6 +6361,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
               members: [
                 { harness: 'claude', modelFamily: 'opus' },
                 { harness: 'agy', modelFamily: 'neon' },
+                { harness: 'codex', modelFamily: 'codex' },
               ],
             },
             {
@@ -6372,11 +6374,11 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             {
               tier: 'security',
               members: [
-                { harness: 'claude', modelFamily: 'mythos' },
+                { harness: 'claude', modelFamily: 'fable' },
                 { harness: 'agy', modelFamily: 'carbon' },
               ],
             },
-          ] satisfies EquivalenceGroup[];
+          ] satisfies ProviderTier[];
         case USAGE_METHODS.selectForTier: {
           const req = (args[0] as QuotaRouteRequest | undefined) ?? { tier: 'standard' };
           return {

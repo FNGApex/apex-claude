@@ -526,9 +526,13 @@
           {@const isSelected = pane.activeTabId === tabId}
           {#if tab.kind === 'thread'}
             {@const rec = threads.byId[tab.threadId]}
+            {@const tabRunState = rec?.session.runState ?? rec?.info.state ?? 'stopped'}
+            {@const tabRecovering = Boolean(rec?.session.recovering || rec?.info.recovering)}
+            {@const tabWorking = !tabRecovering && (tabRunState === 'running' || tabRunState === 'starting')}
             <div
               class="tab"
               class:selected={isSelected}
+              class:working={tabWorking}
               data-slot="pane-tab"
               data-state={isSelected ? 'active' : 'inactive'}
               role="tab"
@@ -540,10 +544,14 @@
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
             >
-              <span
-                class="dot state-{rec?.session.runState ?? rec?.info.state ?? 'stopped'}"
-                aria-hidden="true"
-              ></span>
+              {#if tabWorking}
+                <span class="tab-spinner" title={tabRunState === 'starting' ? 'Agent starting' : 'Agent working'} aria-hidden="true"></span>
+              {:else}
+                <span
+                  class="dot state-{tabRecovering ? 'recovering' : tabRunState}"
+                  aria-hidden="true"
+                ></span>
+              {/if}
               <span class="tab-badge">
                 {harnessBadge(rec?.info.harness ?? 'agy', agents)}
               </span>
@@ -658,6 +666,7 @@
             <div
               class="tab tab-inspector"
               class:selected={isSelected}
+              class:working={tabWorkingCount > 0}
               data-slot="pane-tab"
               data-state={isSelected ? 'active' : 'inactive'}
               role="tab"
@@ -667,6 +676,9 @@
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
             >
+              {#if tabWorkingCount > 0}
+                <span class="tab-spinner" title={`${tabWorkingCount} working`} aria-hidden="true"></span>
+              {/if}
               {#if swarmLabel !== 'Swarm'}
                 <span class="tab-badge badge-swarm">Swarm</span>
               {/if}
@@ -697,6 +709,7 @@
             <div
               class="tab tab-inspector"
               class:selected={isSelected}
+              class:working={nativeItem?.status === 'running'}
               data-slot="pane-tab"
               data-state={isSelected ? 'active' : 'inactive'}
               role="tab"
@@ -706,14 +719,14 @@
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
             >
-              <span
-                class="dot state-{nativeItem?.status === 'running'
-                  ? 'running'
-                  : nativeItem?.status === 'failed'
-                    ? 'error'
-                    : 'idle'}"
-                aria-hidden="true"
-              ></span>
+              {#if nativeItem?.status === 'running'}
+                <span class="tab-spinner" title="Subagent working" aria-hidden="true"></span>
+              {:else}
+                <span
+                  class="dot state-{nativeItem?.status === 'failed' ? 'error' : 'idle'}"
+                  aria-hidden="true"
+                ></span>
+              {/if}
               <span class="tab-badge badge-subagent">Sub</span>
               <span class="tab-title" title={subTitle}>{subTitle}</span>
               <button
@@ -1132,6 +1145,61 @@
     opacity: 1;
   }
 
+  .tab.working {
+    position: relative;
+    color: var(--fg);
+    opacity: 1;
+  }
+
+  .tab.working::after {
+    content: '';
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 1px;
+    height: 1.5px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      var(--accent) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    animation: pane-tab-shimmer 1.6s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  @keyframes pane-tab-shimmer {
+    0% {
+      background-position: 100% 0;
+      opacity: 0.45;
+    }
+    50% {
+      opacity: 1;
+    }
+    100% {
+      background-position: -100% 0;
+      opacity: 0.45;
+    }
+  }
+
+  .tab-spinner {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    border-top-color: var(--accent);
+    flex-shrink: 0;
+    animation: pane-tab-spin 0.8s linear infinite;
+  }
+
+  @keyframes pane-tab-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   .tab-badge {
     font-family: var(--font-mono);
     font-size: 9.5px;
@@ -1304,12 +1372,33 @@
     background: var(--accent);
   }
 
-  .dot.state-waiting-permission {
+  .dot.state-waiting-permission,
+  .dot.state-recovering {
     background: var(--warn);
+    animation: pane-dot-pulse 1.4s ease-in-out infinite;
+  }
+
+  @keyframes pane-dot-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
   }
 
   .dot.state-error {
     background: var(--err);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tab-spinner,
+    .tab.working::after,
+    .dot.state-waiting-permission,
+    .dot.state-recovering {
+      animation: none;
+    }
   }
 
   .unread-dot {

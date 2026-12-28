@@ -536,10 +536,15 @@ func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, mode
 		if t == "" {
 			t = "standard"
 		}
+		targetH := h
+		if targetH == "" {
+			targetH = preferredHarness
+		}
 		decision, err := r.quota.SelectForTier(quota.RouteRequest{
 			Tier:             t,
 			Effort:           eff,
-			PreferredHarness: preferredHarness,
+			Harness:          targetH,
+			PreferredHarness: targetH,
 		})
 		if err != nil {
 			return quota.TierCandidate{}, err

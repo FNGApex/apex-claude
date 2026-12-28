@@ -3,9 +3,60 @@ import type {
   SidebarPlacement,
   SidebarSectionId,
   SidebarSide,
+  ThreadsUsagePrefs,
   UIPrefs,
   UITheme,
 } from './types';
+
+export const USAGE_HARNESS_IDS = ['agy', 'claude', 'codex'] as const;
+
+export function normalizeThreadsUsagePrefs(raw: unknown): ThreadsUsagePrefs | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const src = raw as Record<string, unknown>;
+  const out: ThreadsUsagePrefs = {};
+  if (typeof src.enabled === 'boolean') {
+    out.enabled = src.enabled;
+  }
+  if (typeof src.show5h === 'boolean') {
+    out.show5h = src.show5h;
+  }
+  if (typeof src.showWeekly === 'boolean') {
+    out.showWeekly = src.showWeekly;
+  }
+  if (Array.isArray(src.harnesses)) {
+    const allowed = new Set<string>(USAGE_HARNESS_IDS);
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of src.harnesses) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim().toLowerCase();
+      if (allowed.has(id) && !seen.has(id)) {
+        seen.add(id);
+        list.push(id);
+      }
+    }
+    if (list.length > 0) {
+      out.harnesses = list;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function resolveThreadsUsagePrefs(raw?: ThreadsUsagePrefs): {
+  enabled: boolean;
+  show5h: boolean;
+  showWeekly: boolean;
+  harnesses: string[];
+} {
+  return {
+    enabled: raw?.enabled !== false,
+    show5h: raw?.show5h !== false,
+    showWeekly: raw?.showWeekly !== false,
+    harnesses: raw?.harnesses && raw.harnesses.length > 0 ? [...raw.harnesses] : [...USAGE_HARNESS_IDS],
+  };
+}
 
 export const SIDEBAR_SECTIONS: readonly SidebarSectionId[] = [
   'workspaces',
@@ -229,6 +280,7 @@ export function normalizeUIPrefsValue(raw: unknown): UIPrefs {
   }
   const src = raw as Record<string, unknown>;
   const acpPrefs = normalizeACPPrefs(src.acpPrefs);
+  const usageDisplay = normalizeThreadsUsagePrefs(src.usageDisplay);
   const out: UIPrefs = {
     theme: isUITheme(src.theme) ? src.theme : DEFAULT_THEME,
     fontSize: clampFontSize(src.fontSize),
@@ -248,6 +300,9 @@ export function normalizeUIPrefsValue(raw: unknown): UIPrefs {
   }
   if (acpPrefs) {
     out.acpPrefs = acpPrefs;
+  }
+  if (usageDisplay) {
+    out.usageDisplay = usageDisplay;
   }
   return out;
 }

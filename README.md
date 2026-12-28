@@ -37,10 +37,11 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
 - **Supported ACP backends, Model Repository & Usage Limits:** Antigravity (`agy`), Claude Code
   (`@anthropic-ai/claude-agent-sdk` with embedded Claude ACP bridge), and Codex (`@agentclientprotocol/codex-acp`),
   managed under **Settings → Models** with user-approved installs, isolated multi-account profiles, per-account live ACP
-  model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), live **Usage Limits &
-  Cross-Provider Tier Routing** (`usage_limits.json`, `UsageService`, Claude OAuth 5h/7d probes, 429 cooldowns, soft
-  token/cost budgets, and automatic failover across equivalent families: Sonnet ↔ Helium ↔ Codex, Opus ↔ Neon,
-  Fable/Mythos ↔ Carbon, Haiku ↔ Helium Low), and per-ACP TUI defaults (**Settings → TUI → Per-ACP Settings**).
+  model discovery (`models.json` from `availableModels` and `configOptions` with drift tracking), live **Per-ACP Usage
+  Limits (5-hour & weekly)** (`usage_limits.json`, `UsageService`, live `agy usage --json`, Claude OAuth + Keychain, and
+  Codex OAuth probes, 429 cooldowns, soft budgets, and a configurable bottom-right **Usage** footer in the Threads
+  sidebar — keeping each provider strictly isolated with no cross-provider pooling), and per-ACP TUI defaults
+  (**Settings → TUI → Per-ACP Settings**).
 - **Screen, pane & media UX:** Ghostty-style topbar **Screen** strip (`Cmd+1`–`9`), per-screen **Pane** splitting (`Cmd+D` /
   `Cmd+Shift+D`) where each Pane hosts a streamlined, separator-based In-TUI thread (minimal inner chrome, flat
   cardless turns/tool rows, zero distracting focus rings) and its child **subtabs** (Files, Browser, Swarm, Subagent,
@@ -230,7 +231,7 @@ fail-closed state locking, and optional dual-drive scratch environment injection
 | `config show \| init \| check \| offload` | static per-repo config (`.apex/config.json`) validation and state offloading |
 | `env status \| check \| map` | project environment (`local`, `wsl`, `tart`, `vm`, `remote`) inspection and path mapping |
 | `swarm status \| list \| board \| features \| merges \| watchdog \| hitl \| start \| request \| conclude` | inspect and control persistent `apex-swarmd` swarms, Hardware Watchdog telemetry, feature combs, sequential merge queues, and buffered HITL updates |
-| `quota status \| select \| set-limit \| clear-cooldown` | inspect cross-provider usage limits, test tier-equivalence routing (`Sonnet ↔ Helium ↔ Codex`, `Opus ↔ Neon`, `Fable/Mythos ↔ Carbon`), and manage soft limits/cooldowns |
+| `quota status \| select \| set-limit \| clear-cooldown` | inspect per-ACP 5-hour/weekly usage limits, test same-provider tier/account selection, and manage soft limits/cooldowns |
 | `reflect write \| list \| show \| stats \| digest \| consume` | manage tucked-away sign-off self-reflections under `<state>/reflections/` and generate Improvement Cycle digests |
 
 ### Exit Codes

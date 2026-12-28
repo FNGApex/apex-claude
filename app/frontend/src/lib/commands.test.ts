@@ -4,6 +4,7 @@ import {
   isQuickConsoleShortcut,
   parseSlashCommand,
   permissionOptionHotkey,
+  pickQueuedPromptForUpArrow,
   resolveDetachedShortcut,
   resolveLayoutShortcut,
   resolvePermissionKey,
@@ -352,5 +353,27 @@ describe('resolveDetachedShortcut', () => {
       resolveDetachedShortcut({ ...base, metaKey: true, shiftKey: true, altKey: true, key: 'W' }),
     ).toBeNull();
     expect(resolveDetachedShortcut({ ...base, shiftKey: true, key: 'W' })).toBeNull();
+  });
+});
+
+describe('pickQueuedPromptForUpArrow', () => {
+  it('prefers the most recent waiting steer prompt ahead of trailing soft items', () => {
+    expect(pickQueuedPromptForUpArrow([])).toBeNull();
+    expect(
+      pickQueuedPromptForUpArrow([
+        { id: 'q1', text: 'steer one', mode: 'hard' },
+        { id: 'q2', text: 'steer two', mode: 'hard' },
+        { id: 'q3', text: 'soft tail', mode: 'soft' },
+      ])?.id,
+    ).toBe('q2');
+  });
+
+  it('falls back to the most recent queued prompt when no steer item is waiting', () => {
+    expect(
+      pickQueuedPromptForUpArrow([
+        { id: 'q1', text: 'soft one', mode: 'soft' },
+        { id: 'q2', text: 'soft two', mode: 'soft' },
+      ])?.id,
+    ).toBe('q2');
   });
 });

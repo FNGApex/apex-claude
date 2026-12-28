@@ -771,14 +771,15 @@ func TestQuotaTierFailoverAnd429Feedback(t *testing.T) {
 	ff := newFakeFactory()
 	d, client, _ := newTestDaemon(t, ff)
 
-	// Record 429 cooldown on claude/sonnet -> next standard worker fails over to agy/helium.
+	// Record 429 cooldown on claude/sonnet and claude/opus.
+	// Per TOS isolation, quota routing MUST stay strictly within the requested provider (claude)
+	// and never silently swap to agy/codex.
 	d.Quota().RecordRateLimit(quota.HarnessClaude, quota.DefaultAccountID, "sonnet", 5*time.Minute, "429 rate limit")
-	// Exhaust claude/opus -> next deep member fails over to agy/neon.
 	d.Quota().RecordRateLimit(quota.HarnessClaude, quota.DefaultAccountID, "opus", 5*time.Minute, "429 overloaded")
 
 	var snap swarm.SwarmSnapshot
 	if err := client.Call(context.Background(), "swarm.create", map[string]any{
-		"title":            "Quota Failover",
+		"title":            "Per-Provider Quota",
 		"preferredHarness": "claude",
 	}, &snap); err != nil {
 		t.Fatal(err)
@@ -794,22 +795,39 @@ func TestQuotaTierFailoverAnd429Feedback(t *testing.T) {
 	}, &stdWorker); err != nil {
 		t.Fatal(err)
 	}
-	if stdWorker.Harness != quota.HarnessAgy || quota.NormalizeModelFamily(stdWorker.Harness, stdWorker.Model) != "helium" {
-		t.Fatalf("expected standard failover to agy/helium, got %s/%s", stdWorker.Harness, stdWorker.Model)
+	if stdWorker.Harness != quota.HarnessClaude || quota.NormalizeModelFamily(stdWorker.Harness, stdWorker.Model) != "sonnet" {
+		t.Fatalf("expected standard member to stay strictly on claude/sonnet (no cross-provider swap), got %s/%s", stdWorker.Harness, stdWorker.Model)
 	}
 
-	var deepMember swarm.Member
+	// Explicit security tier on claude MUST resolve to fable (not mythos).
+	var secMember swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "fo-sec",
+		"role":    swarm.RoleFeatureOrchestrator,
+		"tier":    "security",
+		"brief":   "run security review",
+	}, &secMember); err != nil {
+		t.Fatal(err)
+	}
+	if secMember.Harness != quota.HarnessClaude || quota.NormalizeModelFamily(secMember.Harness, secMember.Model) != "fable" {
+		t.Fatalf("expected claude security -> fable, got %s/%s", secMember.Harness, secMember.Model)
+	}
+
+	// Explicit agy harness stays on agy/neon for deep tier.
+	var deepAgy swarm.Member
 	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
 		"swarmId": snap.SwarmID,
 		"name":    "fo-deep",
 		"role":    swarm.RoleFeatureOrchestrator,
+		"harness": "agy",
 		"tier":    "deep",
-		"brief":   "run deep task",
-	}, &deepMember); err != nil {
+		"brief":   "run deep task on agy",
+	}, &deepAgy); err != nil {
 		t.Fatal(err)
 	}
-	if deepMember.Harness != quota.HarnessAgy || quota.NormalizeModelFamily(deepMember.Harness, deepMember.Model) != "neon" {
-		t.Fatalf("expected deep failover to agy/neon, got %s/%s", deepMember.Harness, deepMember.Model)
+	if deepAgy.Harness != quota.HarnessAgy || quota.NormalizeModelFamily(deepAgy.Harness, deepAgy.Model) != "neon" {
+		t.Fatalf("expected agy deep -> agy/neon, got %s/%s", deepAgy.Harness, deepAgy.Model)
 	}
 
 	// Verify 429 error returned by session Prompt automatically feeds back into quota.Store cooldown.

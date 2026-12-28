@@ -33,11 +33,13 @@
     MIN_FONT_SIZE,
     MIN_LEFT_SIDEBAR_WIDTH,
     MIN_UI_SCALE,
+    resolveThreadsUsagePrefs,
     stepUIScale,
     UI_SCALE_PRESETS,
     UI_THEME_LABELS,
     UI_THEME_META,
     UI_THEMES,
+    USAGE_HARNESS_IDS,
   } from './prefs';
   import {
     buildSettingsCommandCompletions,
@@ -52,7 +54,8 @@
     ApexChangedEvent,
     BrowserMCPConfig,
     BrowserMCPStatus,
-    EquivalenceGroup,
+    ProviderTier,
+    ThreadsUsagePrefs,
     GlobalMCPServer,
     ManagedHarnessStatus,
     MCPTransport,
@@ -79,7 +82,7 @@
     workspaces?: Workspace[];
     activeWorkspaceId?: string;
     usageSnapshot?: UsageSnapshot | null;
-    equivalenceGroups?: EquivalenceGroup[];
+    providerTiers?: ProviderTier[];
     tabRequest?: { tab: SettingsTab; seq: number } | null;
     onUpdatePrefs: (next: UIPrefs) => void;
     onClose: () => void;
@@ -111,7 +114,7 @@
     workspaces = [],
     activeWorkspaceId = '',
     usageSnapshot = null,
-    equivalenceGroups = [],
+    providerTiers = [],
     tabRequest = null,
     onUpdatePrefs,
     onClose,
@@ -185,15 +188,39 @@
   let newModelId = $state('');
   let newModelName = $state('');
 
-  // Cross-provider quota & usage limits state (Models tab)
+  // Per-ACP usage limits & capability tiers state (Models tab)
   let localUsageSnapshot = $state<UsageSnapshot | null>(null);
-  let localEquivalenceGroups = $state<EquivalenceGroup[]>([]);
+  let localProviderTiers = $state<ProviderTier[]>([]);
   let effectiveUsageSnapshot = $derived<UsageSnapshot | null>(
     localUsageSnapshot ?? usageSnapshot ?? null,
   );
-  let effectiveEquivalenceGroups = $derived<EquivalenceGroup[]>(
-    localEquivalenceGroups.length > 0 ? localEquivalenceGroups : equivalenceGroups,
+  let effectiveProviderTiers = $derived<ProviderTier[]>(
+    localProviderTiers.length > 0 ? localProviderTiers : providerTiers,
   );
+  let resolvedUsageDisplay = $derived(resolveThreadsUsagePrefs(prefs.usageDisplay));
+
+  function updateUsageDisplay(patch: Partial<ThreadsUsagePrefs>): void {
+    const cur = resolvedUsageDisplay;
+    onUpdatePrefs({
+      ...prefs,
+      usageDisplay: {
+        enabled: patch.enabled ?? cur.enabled,
+        show5h: patch.show5h ?? cur.show5h,
+        showWeekly: patch.showWeekly ?? cur.showWeekly,
+        harnesses: patch.harnesses ?? cur.harnesses,
+      },
+    });
+  }
+
+  function toggleUsageDisplayHarness(harnessId: string): void {
+    const cur = resolvedUsageDisplay.harnesses;
+    const has = cur.includes(harnessId);
+    if (has && cur.length <= 1) return;
+    const next = has
+      ? cur.filter((h) => h !== harnessId)
+      : USAGE_HARNESS_IDS.filter((h) => cur.includes(h) || h === harnessId);
+    updateUsageDisplay({ harnesses: [...next] });
+  }
   let usageRefreshing = $state(false);
   let usageError = $state<string | null>(null);
   let editingLimitKey = $state<string | null>(null);
@@ -227,13 +254,13 @@
     usageRefreshing = true;
     usageError = null;
     try {
-      const [snap, groups] = await Promise.all([
+      const [snap, tiers] = await Promise.all([
         client.refreshUsage(),
-        client.getEquivalenceGroups().catch(() => localEquivalenceGroups),
+        client.getProviderTiers().catch(() => localProviderTiers),
       ]);
       localUsageSnapshot = snap;
-      if (groups.length > 0) {
-        localEquivalenceGroups = groups;
+      if (tiers.length > 0) {
+        localProviderTiers = tiers;
       }
     } catch (err) {
       usageError = formatError(err);
@@ -976,7 +1003,7 @@
         client.getBrowserMCPStatus().catch(() => null),
         client.getVoiceStatus().catch(() => null),
         client.getUsageSnapshot().catch(() => null),
-        client.getEquivalenceGroups().catch(() => [] as EquivalenceGroup[]),
+        client.getProviderTiers().catch(() => [] as ProviderTier[]),
       ]);
       harnesses = hList;
       modelRepo = mRepo;
@@ -995,7 +1022,7 @@
         localUsageSnapshot = uSnap;
       }
       if (eqGroups.length > 0) {
-        localEquivalenceGroups = eqGroups;
+        localProviderTiers = eqGroups;
       }
       hasLoaded = true;
     } catch (err) {
@@ -2505,6 +2532,22 @@
                           <span>{prefs.showSystemLogs ? 'All' : 'Errors only'}</span>
                         </button>
                       </div>
+
+                      <div class="pref-row">
+                        <div class="pref-meta">
+                          <span class="pref-label">Threads Usage Box</span>
+                          <span class="pref-desc">Show 5-hour and weekly ACP limits in the bottom-right of the Threads sidebar</span>
+                        </div>
+                        <button
+                          type="button"
+                          class="pill-toggle"
+                          class:selected={resolvedUsageDisplay.enabled}
+                          onclick={() => updateUsageDisplay({ enabled: !resolvedUsageDisplay.enabled })}
+                        >
+                          <span class="toggle-dot" aria-hidden="true"></span>
+                          <span>{resolvedUsageDisplay.enabled ? 'Shown' : 'Hidden'}</span>
+                        </button>
+                      </div>
                     </div>
                   </section>
                 {:else}
@@ -3097,12 +3140,12 @@
                   {/if}
                 </section>
 
-                <section class="section" aria-label="Usage Limits and Cross-Provider Routing">
+                <section class="section" aria-label="Usage Limits and Threads Display">
                   <div class="section-head-row">
                     <div class="section-header">
-                      <h3 class="section-title">Usage Limits &amp; Cross-Provider Routing</h3>
+                      <h3 class="section-title">Usage Limits (5h &amp; Weekly)</h3>
                       <p class="hint">
-                        Live provider headroom, soft budgets, cooldowns, and capability-tier equivalence groups for swarm failover.
+                        Live per-ACP 5-hour and weekly quota windows, soft budgets, and cooldown status. Each provider stays isolated (no cross-provider pooling).
                       </p>
                     </div>
                     <button
@@ -3121,21 +3164,79 @@
 
                   <div class="settings-card">
                     <div class="quota-subhead">
-                      <span class="sub-section-title">Cross-Provider Tier Equivalence</span>
-                      <span class="meta-chip">{effectiveEquivalenceGroups.length} tiers</span>
+                      <span class="sub-section-title">Threads Box Usage Display</span>
+                      <button
+                        type="button"
+                        class="pill-toggle"
+                        class:selected={resolvedUsageDisplay.enabled}
+                        onclick={() => updateUsageDisplay({ enabled: !resolvedUsageDisplay.enabled })}
+                      >
+                        <span class="toggle-dot" aria-hidden="true"></span>
+                        <span>{resolvedUsageDisplay.enabled ? 'Shown' : 'Hidden'}</span>
+                      </button>
                     </div>
-                    {#if effectiveEquivalenceGroups.length === 0}
-                      <div class="quota-empty">No equivalence groups loaded yet.</div>
+                    <div class="pref-row">
+                      <div class="pref-meta">
+                        <span class="pref-label">Windows</span>
+                        <span class="pref-desc">Choose which limit windows appear in the bottom-right of the Threads box</span>
+                      </div>
+                      <div class="btn-group">
+                        <button
+                          type="button"
+                          class="pill-toggle"
+                          class:selected={resolvedUsageDisplay.show5h}
+                          onclick={() => updateUsageDisplay({ show5h: !resolvedUsageDisplay.show5h })}
+                        >
+                          <span class="toggle-dot" aria-hidden="true"></span>
+                          <span>5-hour</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="pill-toggle"
+                          class:selected={resolvedUsageDisplay.showWeekly}
+                          onclick={() => updateUsageDisplay({ showWeekly: !resolvedUsageDisplay.showWeekly })}
+                        >
+                          <span class="toggle-dot" aria-hidden="true"></span>
+                          <span>Weekly</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div class="pref-row">
+                      <div class="pref-meta">
+                        <span class="pref-label">Displayed ACPs</span>
+                        <span class="pref-desc">Select which ACP providers to show in the Threads usage footer</span>
+                      </div>
+                      <div class="btn-group">
+                        {#each USAGE_HARNESS_IDS as hid (hid)}
+                          {@const active = resolvedUsageDisplay.harnesses.includes(hid)}
+                          <button
+                            type="button"
+                            class="pill-toggle"
+                            class:selected={active}
+                            onclick={() => toggleUsageDisplayHarness(hid)}
+                          >
+                            <span class="toggle-dot" aria-hidden="true"></span>
+                            <span translate="no">{swarmHarnessBadge(hid)}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="settings-card">
+                    <div class="quota-subhead">
+                      <span class="sub-section-title">Per-Provider Capability Tiers</span>
+                      <span class="meta-chip">{effectiveProviderTiers.length} tiers</span>
+                    </div>
+                    {#if effectiveProviderTiers.length === 0}
+                      <div class="quota-empty">No capability tiers loaded yet.</div>
                     {:else}
-                      <div class="eq-table" role="table" aria-label="Cross-provider capability tier equivalence">
-                        {#each effectiveEquivalenceGroups as grp (grp.tier)}
+                      <div class="eq-table" role="table" aria-label="Per-provider capability tiers">
+                        {#each effectiveProviderTiers as grp (grp.tier)}
                           <div class="eq-row" role="row">
                             <span class="eq-tier" role="cell" translate="no">{grp.tier}</span>
                             <div class="eq-members" role="cell">
-                              {#each grp.members as mem, mIdx (`${mem.harness}:${mem.modelFamily}:${mem.effort ?? ''}`)}
-                                {#if mIdx > 0}
-                                  <span class="eq-arrow" aria-hidden="true">↔</span>
-                                {/if}
+                              {#each grp.members as mem (`${mem.harness}:${mem.modelFamily}:${mem.effort ?? ''}`)}
                                 <span class="eq-chip" translate="no">
                                   <span class="eq-harness">{swarmHarnessBadge(mem.harness)}</span>
                                   <span>{formatFamilyLabel(mem.modelFamily, mem.effort)}</span>

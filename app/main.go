@@ -155,6 +155,7 @@ func main() {
 	}
 	envMgr := envexec.NewManager(stateDir, envCreds, host)
 	usageService := shell.NewUsageService(stateDir, harnesses, host)
+	usageService.StartAutoRefresh(5 * time.Minute)
 	swarmService := shell.NewSwarmService(stateDir, host)
 
 	sessions := shell.NewSessionManager(host, workspaces)

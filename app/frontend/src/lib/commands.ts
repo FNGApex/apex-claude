@@ -1,5 +1,5 @@
 import type { FocusDirection, SplitDirection } from './layout';
-import type { PermissionOption, PermissionRequest, PermissionResponse } from './types';
+import type { PermissionOption, PermissionRequest, PermissionResponse, QueuedPromptItem } from './types';
 
 export type SlashCommand =
   | { kind: 'resume' }
@@ -400,6 +400,25 @@ export function resolveDetachedShortcut(
     return closeMod ? { kind: 'terminate' } : null;
   }
   return null;
+}
+
+/**
+ * Selects which waiting queued prompt pressing ArrowUp should unsend from the
+ * queue/steer bar back into the composer for editing:
+ * - Prefers the most recently queued waiting `steer` (`mode === 'hard'`) item
+ *   (since steer items sit ahead of soft items in the queue).
+ * - Otherwise returns the most recently queued item (LIFO).
+ */
+export function pickQueuedPromptForUpArrow(
+  queued: readonly QueuedPromptItem[],
+): QueuedPromptItem | null {
+  if (!queued || queued.length === 0) return null;
+  for (let i = queued.length - 1; i >= 0; i--) {
+    if (queued[i].mode === 'hard') {
+      return queued[i];
+    }
+  }
+  return queued[queued.length - 1] ?? null;
 }
 
 export const HELP_TEXT = [

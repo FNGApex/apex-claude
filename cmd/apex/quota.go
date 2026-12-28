@@ -36,6 +36,7 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		asJSON = fs.Bool("json", false, "")
 	case "select":
 		tier = fs.String("tier", "", "")
+		harness = fs.String("harness", "", "")
 		prefer = fs.String("prefer", "", "")
 		exclude = fs.String("exclude", "", "")
 		requireHealthy = fs.Bool("require-healthy", false, "")
@@ -94,10 +95,15 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 				excl = append(excl, h)
 			}
 		}
-		cands := candidatesForCLI(store, *tier)
+		targetHarness := strings.TrimSpace(*harness)
+		if targetHarness == "" {
+			targetHarness = strings.TrimSpace(*prefer)
+		}
+		cands := candidatesForCLI(store, targetHarness, *tier)
 		decision, err := store.SelectForTier(quota.RouteRequest{
 			Tier:             *tier,
-			PreferredHarness: *prefer,
+			Harness:          targetHarness,
+			PreferredHarness: targetHarness,
 			ExcludeHarnesses: excl,
 			RequireHealthy:   *requireHealthy,
 			Candidates:       cands,
@@ -171,8 +177,13 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 	return 0, nil
 }
 
-func candidatesForCLI(store *quota.Store, tier string) []quota.TierCandidate {
-	defaults := quota.DefaultCandidatesForTier(tier)
+func candidatesForCLI(store *quota.Store, harness, tier string) []quota.TierCandidate {
+	var defaults []quota.TierCandidate
+	if strings.TrimSpace(harness) != "" {
+		defaults = quota.DefaultCandidatesForHarnessTier(harness, tier)
+	} else {
+		defaults = quota.DefaultCandidatesForTier(tier)
+	}
 	if len(defaults) == 0 {
 		return nil
 	}

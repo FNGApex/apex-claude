@@ -9,15 +9,17 @@ import (
 
 const preferredBonus = 0.02
 
-// FamilyRef identifies a provider/model-family pair in an equivalence group.
+// FamilyRef identifies a model-family entry for a single ACP provider.
 type FamilyRef struct {
 	Harness     string `json:"harness"`
 	ModelFamily string `json:"modelFamily"`
 	Effort      string `json:"effort,omitempty"`
 }
 
-// EquivalenceGroup maps a capability tier to interchangeable provider families.
-type EquivalenceGroup struct {
+// ProviderTier lists the model families configured for a capability tier across
+// independent ACP providers. Selection stays strictly within one explicitly
+// chosen provider (never automatically crossing providers).
+type ProviderTier struct {
 	Tier    string      `json:"tier"`
 	Members []FamilyRef `json:"members"`
 }
@@ -32,15 +34,18 @@ type TierCandidate struct {
 	Available   bool   `json:"available"`
 }
 
-// RouteRequest asks the store to pick the best candidate for a capability tier.
+// RouteRequest asks the store to pick the best available account/model within
+// ONE provider for a capability tier. Cross-provider failover is intentionally
+// never performed automatically.
 type RouteRequest struct {
 	Tier             string                 `json:"tier"`
 	Effort           string                 `json:"effort,omitempty"`
+	Harness          string                 `json:"harness,omitempty"`
 	PreferredHarness string                 `json:"preferredHarness,omitempty"`
 	ExcludeHarnesses []string               `json:"excludeHarnesses,omitempty"`
 	RequireHealthy   bool                   `json:"requireHealthy,omitempty"`
 	Candidates       []TierCandidate        `json:"candidates,omitempty"`
-	CustomGroups     map[string][]FamilyRef `json:"customGroups,omitempty"`
+	CustomTiers      map[string][]FamilyRef `json:"customTiers,omitempty"`
 }
 
 // ScoredCandidate captures the live quota score for one evaluated candidate.
@@ -55,7 +60,7 @@ type ScoredCandidate struct {
 	groupRank int
 }
 
-// RouteDecision reports the chosen candidate, live headroom, and alternates.
+// RouteDecision reports the chosen candidate, live headroom, and same-provider alternates.
 type RouteDecision struct {
 	Selected     TierCandidate     `json:"selected"`
 	Tier         string            `json:"tier"`
@@ -66,9 +71,19 @@ type RouteDecision struct {
 	Alternates   []ScoredCandidate `json:"alternates,omitempty"`
 }
 
-// DefaultEquivalenceGroups returns the built-in cross-provider tier mappings.
-func DefaultEquivalenceGroups() map[string]EquivalenceGroup {
-	return map[string]EquivalenceGroup{
+// DefaultProviderTiers returns the per-provider capability tier catalog.
+// Claude security uses Fable (Mythos is enterprise Project Red Team only).
+// Providers are independent and never automatically pooled across one another.
+func DefaultProviderTiers() map[string]ProviderTier {
+	return map[string]ProviderTier{
+		"fast": {
+			Tier: "fast",
+			Members: []FamilyRef{
+				{Harness: HarnessClaude, ModelFamily: "haiku", Effort: "low"},
+				{Harness: HarnessAgy, ModelFamily: "helium", Effort: "low"},
+				{Harness: HarnessCodex, ModelFamily: "codex", Effort: "low"},
+			},
+		},
 		"standard": {
 			Tier: "standard",
 			Members: []FamilyRef{
@@ -82,6 +97,7 @@ func DefaultEquivalenceGroups() map[string]EquivalenceGroup {
 			Members: []FamilyRef{
 				{Harness: HarnessClaude, ModelFamily: "opus"},
 				{Harness: HarnessAgy, ModelFamily: "neon"},
+				{Harness: HarnessCodex, ModelFamily: "codex"},
 			},
 		},
 		"audit": {
@@ -94,27 +110,22 @@ func DefaultEquivalenceGroups() map[string]EquivalenceGroup {
 		"security": {
 			Tier: "security",
 			Members: []FamilyRef{
-				{Harness: HarnessClaude, ModelFamily: "mythos"},
+				{Harness: HarnessClaude, ModelFamily: "fable"},
 				{Harness: HarnessAgy, ModelFamily: "carbon"},
-			},
-		},
-		"fast": {
-			Tier: "fast",
-			Members: []FamilyRef{
-				{Harness: HarnessClaude, ModelFamily: "haiku", Effort: "low"},
-				{Harness: HarnessAgy, ModelFamily: "helium", Effort: "low"},
 			},
 		},
 	}
 }
 
 // DefaultCandidatesForTier returns canonical default candidates for a built-in tier.
+// When harness is non-empty, only candidates for that single provider are returned.
 func DefaultCandidatesForTier(tier string) []TierCandidate {
 	switch strings.ToLower(strings.TrimSpace(tier)) {
 	case "fast":
 		return []TierCandidate{
 			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "haiku", ModelFamily: "haiku", Effort: "low", Available: true},
 			{Harness: HarnessAgy, AccountID: DefaultAccountID, Model: "Gemini Helium (Low)", ModelFamily: "helium", Effort: "low", Available: true},
+			{Harness: HarnessCodex, AccountID: DefaultAccountID, Model: "default", ModelFamily: "codex", Effort: "low", Available: true},
 		}
 	case "standard":
 		return []TierCandidate{
@@ -126,6 +137,7 @@ func DefaultCandidatesForTier(tier string) []TierCandidate {
 		return []TierCandidate{
 			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "opus", ModelFamily: "opus", Effort: "high", Available: true},
 			{Harness: HarnessAgy, AccountID: DefaultAccountID, Model: "Gemini Neon (High)", ModelFamily: "neon", Effort: "high", Available: true},
+			{Harness: HarnessCodex, AccountID: DefaultAccountID, Model: "default", ModelFamily: "codex", Effort: "high", Available: true},
 		}
 	case "audit":
 		return []TierCandidate{
@@ -134,7 +146,7 @@ func DefaultCandidatesForTier(tier string) []TierCandidate {
 		}
 	case "security":
 		return []TierCandidate{
-			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "mythos", ModelFamily: "mythos", Effort: "high", Available: true},
+			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "fable", ModelFamily: "fable", Effort: "high", Available: true},
 			{Harness: HarnessAgy, AccountID: DefaultAccountID, Model: "Gemini Carbon (High)", ModelFamily: "carbon", Effort: "high", Available: true},
 		}
 	default:
@@ -142,15 +154,32 @@ func DefaultCandidatesForTier(tier string) []TierCandidate {
 	}
 }
 
-// SelectForTier chooses the best available candidate for req.Tier using live
-// headroom, active cooldowns, soft limits, and equivalence groups.
+// DefaultCandidatesForHarnessTier returns canonical defaults strictly scoped to one harness.
+func DefaultCandidatesForHarnessTier(harness, tier string) []TierCandidate {
+	nh := NormalizeHarness(harness)
+	all := DefaultCandidatesForTier(tier)
+	if nh == "" {
+		return all
+	}
+	var out []TierCandidate
+	for _, c := range all {
+		if NormalizeHarness(c.Harness) == nh {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// SelectForTier chooses the best available account/model for req.Tier strictly
+// within a single ACP provider using live headroom, active cooldowns, and soft
+// limits. It never automatically fails over across distinct providers.
 func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	tier := strings.ToLower(strings.TrimSpace(req.Tier))
 	if tier == "" {
 		return RouteDecision{}, fmt.Errorf("quota: tier is required")
 	}
 
-	members, err := resolveGroupMembers(tier, req.CustomGroups)
+	members, err := resolveTierMembers(tier, req.CustomTiers)
 	if err != nil {
 		return RouteDecision{}, err
 	}
@@ -161,15 +190,49 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			excluded[nh] = true
 		}
 	}
-	preferred := NormalizeHarness(req.PreferredHarness)
+
+	// Pin strictly to ONE provider harness: explicit Harness, else PreferredHarness,
+	// else first available candidate's harness, else first non-excluded member's harness.
+	targetHarness := NormalizeHarness(req.Harness)
+	if targetHarness == "" {
+		targetHarness = NormalizeHarness(req.PreferredHarness)
+	}
+	if targetHarness == "" {
+		for _, raw := range req.Candidates {
+			if !raw.Available {
+				continue
+			}
+			nh := NormalizeHarness(raw.Harness)
+			if nh != "" && !excluded[nh] {
+				targetHarness = nh
+				break
+			}
+		}
+	}
+	if targetHarness == "" {
+		for _, m := range members {
+			nh := NormalizeHarness(m.Harness)
+			if nh != "" && !excluded[nh] {
+				targetHarness = nh
+				break
+			}
+		}
+	}
+	if targetHarness == "" || excluded[targetHarness] {
+		return RouteDecision{}, fmt.Errorf("quota: no eligible provider harness for tier %q", tier)
+	}
 
 	candidates := req.Candidates
 	if len(candidates) == 0 {
-		candidates = DefaultCandidatesForTier(tier)
+		candidates = DefaultCandidatesForHarnessTier(targetHarness, tier)
 		if len(candidates) == 0 {
 			for _, m := range members {
+				nh := NormalizeHarness(m.Harness)
+				if nh != targetHarness {
+					continue
+				}
 				candidates = append(candidates, TierCandidate{
-					Harness:     NormalizeHarness(m.Harness),
+					Harness:     nh,
 					AccountID:   DefaultAccountID,
 					Model:       m.ModelFamily,
 					ModelFamily: m.ModelFamily,
@@ -193,6 +256,9 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	groupIndex := make(map[string]memberMeta, len(members))
 	for i, m := range members {
 		nh := NormalizeHarness(m.Harness)
+		if nh != targetHarness {
+			continue
+		}
 		nf := NormalizeModelFamily(nh, m.ModelFamily)
 		key := nh + "/" + nf
 		if _, exists := groupIndex[key]; !exists {
@@ -206,7 +272,7 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			continue
 		}
 		nh := NormalizeHarness(raw.Harness)
-		if excluded[nh] {
+		if nh != targetHarness || excluded[nh] {
 			continue
 		}
 		na := NormalizeAccountID(raw.AccountID)
@@ -236,8 +302,8 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 		}
 
 		headroom, status, cooldownUntil, cooldownReason := effectiveQuota(byKey, nh, na, nf)
-		isPreferred := preferred != "" && nh == preferred
 		score := headroom
+		isPreferred := na == DefaultAccountID
 		if isPreferred && status != StatusCooldown {
 			score += preferredBonus
 		}
@@ -260,7 +326,7 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	}
 
 	if len(matched) == 0 {
-		return RouteDecision{}, fmt.Errorf("quota: no available candidates match tier %q", tier)
+		return RouteDecision{}, fmt.Errorf("quota: no available %s candidates match tier %q", targetHarness, tier)
 	}
 
 	var eligible []ScoredCandidate
@@ -272,7 +338,7 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			}
 		}
 		if len(eligible) == 0 {
-			return RouteDecision{}, fmt.Errorf("quota: no healthy candidates available for tier %q", tier)
+			return RouteDecision{}, fmt.Errorf("quota: no healthy %s candidates available for tier %q", targetHarness, tier)
 		}
 	} else {
 		for _, sc := range matched {
@@ -281,7 +347,6 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			}
 		}
 		if len(eligible) == 0 {
-			// All candidates are exhausted or cooled down: pick the best remaining one.
 			allConstrained = true
 			eligible = make([]ScoredCandidate, len(matched))
 			copy(eligible, matched)
@@ -295,12 +360,11 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 		if aCool != bCool {
 			return !aCool
 		}
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
-		// When both are in cooldown, prefer soonest expiry.
 		if aCool && bCool && !a.cooldown.Equal(b.cooldown) {
 			return a.cooldown.Before(b.cooldown)
+		}
+		if a.Score != b.Score {
+			return a.Score > b.Score
 		}
 		if a.groupRank != b.groupRank {
 			return a.groupRank < b.groupRank
@@ -313,44 +377,18 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 
 	chosen := eligible[0]
 
-	// Determine whether failover occurred compared to the preferred harness or
-	// primary equivalence-group member (or a bypassed constrained account).
+	// Flag fallback only if another account/model on the SAME provider was bypassed due to cooldown/exhaustion.
 	fallbackUsed := false
 	var bypassedDesc string
-	primaryHarness := NormalizeHarness(members[0].Harness)
-	if preferred != "" && chosen.Candidate.Harness != preferred {
-		fallbackUsed = true
-		bypassedDesc = fmt.Sprintf("preferred %s", preferred)
-		for _, sc := range matched {
-			if sc.Candidate.Harness == preferred {
-				bypassedDesc = fmt.Sprintf("%s/%s (%s)", sc.Candidate.Harness, sc.Candidate.ModelFamily, sc.Status)
-				break
-			}
-		}
-	} else if preferred == "" && chosen.Candidate.Harness != primaryHarness {
-		fallbackUsed = true
-		bypassedDesc = fmt.Sprintf("primary %s", primaryHarness)
-		for _, sc := range matched {
-			if sc.Candidate.Harness == primaryHarness {
-				bypassedDesc = fmt.Sprintf("%s/%s (%s)", sc.Candidate.Harness, sc.Candidate.ModelFamily, sc.Status)
-				break
-			}
-		}
-	} else {
-		// Same harness: flag failover if an account of the same harness/family was cooled down or exhausted.
-		for _, sc := range matched {
-			if sc.Candidate.Harness == chosen.Candidate.Harness &&
-				sc.Candidate.ModelFamily == chosen.Candidate.ModelFamily &&
-				sc.Candidate.AccountID != chosen.Candidate.AccountID &&
-				(sc.Status == StatusCooldown || sc.Headroom <= ExhaustedHeadroom) {
-				fallbackUsed = true
-				bypassedDesc = fmt.Sprintf("%s/%s/%s (%s)", sc.Candidate.Harness, sc.Candidate.AccountID, sc.Candidate.ModelFamily, sc.Status)
-				break
-			}
+	for _, sc := range matched {
+		if (sc.Candidate.AccountID != chosen.Candidate.AccountID || sc.Candidate.Model != chosen.Candidate.Model) &&
+			(sc.Status == StatusCooldown || sc.Headroom <= ExhaustedHeadroom) {
+			fallbackUsed = true
+			bypassedDesc = fmt.Sprintf("%s/%s/%s (%s)", sc.Candidate.Harness, sc.Candidate.AccountID, sc.Candidate.ModelFamily, sc.Status)
+			break
 		}
 	}
 
-	// Build alternates list excluding the exact selected candidate.
 	alternates := make([]ScoredCandidate, 0, len(matched)-1)
 	for _, sc := range matched {
 		if sc.Candidate.Harness == chosen.Candidate.Harness &&
@@ -368,11 +406,11 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 		if aCool != bCool {
 			return !aCool
 		}
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
 		if aCool && bCool && !a.cooldown.Equal(b.cooldown) {
 			return a.cooldown.Before(b.cooldown)
+		}
+		if a.Score != b.Score {
+			return a.Score > b.Score
 		}
 		return a.groupRank < b.groupRank
 	})
@@ -380,9 +418,9 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	reason := fmt.Sprintf("selected %s/%s/%s (headroom=%.2f, %s)",
 		chosen.Candidate.Harness, chosen.Candidate.AccountID, chosen.Candidate.Model, chosen.Headroom, chosen.Status)
 	if fallbackUsed && bypassedDesc != "" {
-		reason += "; failover from " + bypassedDesc
+		reason += "; same-provider fallback from " + bypassedDesc
 	} else if allConstrained {
-		reason += "; all candidates constrained"
+		reason += "; provider constrained"
 	}
 
 	return RouteDecision{
@@ -396,7 +434,7 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	}, nil
 }
 
-func resolveGroupMembers(tier string, custom map[string][]FamilyRef) ([]FamilyRef, error) {
+func resolveTierMembers(tier string, custom map[string][]FamilyRef) ([]FamilyRef, error) {
 	if custom != nil {
 		for k, v := range custom {
 			if strings.ToLower(strings.TrimSpace(k)) == tier && len(v) > 0 {
@@ -404,7 +442,7 @@ func resolveGroupMembers(tier string, custom map[string][]FamilyRef) ([]FamilyRe
 			}
 		}
 	}
-	defaults := DefaultEquivalenceGroups()
+	defaults := DefaultProviderTiers()
 	g, ok := defaults[tier]
 	if !ok || len(g.Members) == 0 {
 		return nil, fmt.Errorf("quota: unknown capability tier %q", tier)

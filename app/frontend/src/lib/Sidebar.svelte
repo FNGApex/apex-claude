@@ -9,6 +9,8 @@
     DEFAULT_LEFT_SIDEBAR_WIDTH,
     MAX_LEFT_SIDEBAR_WIDTH,
     MIN_LEFT_SIDEBAR_WIDTH,
+    resolveThreadsUsagePrefs,
+    USAGE_HARNESS_IDS,
   } from './prefs';
   import {
     extractNativeSubagents,
@@ -21,7 +23,16 @@
     type ThreadsState,
     type ThreadTreeRow,
   } from './threads';
-  import type { AgentInfo, AgySwarmSnapshot, WindowInfo, Workspace } from './types';
+  import type {
+    AccountUsage,
+    AgentInfo,
+    AgySwarmSnapshot,
+    ThreadsUsagePrefs,
+    UsageSnapshot,
+    UsageWindow,
+    WindowInfo,
+    Workspace,
+  } from './types';
 
   interface Props {
     width?: number;
@@ -37,6 +48,11 @@
     activeTabId?: string | null;
     agySwarms?: Record<string, AgySwarmSnapshot>;
     agents: AgentInfo[];
+    usageSnapshot?: UsageSnapshot | null;
+    usageDisplay?: ThreadsUsagePrefs;
+    onUpdateUsageDisplay?: (next: ThreadsUsagePrefs) => void;
+    onRefreshUsage?: () => Promise<void> | void;
+    onOpenUsageSettings?: () => void;
     onFocusThread: (threadId: string) => void;
     onOpenNativeSubagent?: (parentThreadId: string, subagentId: string, label?: string) => void;
     onSplitOpenThread: (threadId: string) => void;
@@ -68,6 +84,11 @@
     activeTabId = null,
     agySwarms = {},
     agents,
+    usageSnapshot = null,
+    usageDisplay,
+    onUpdateUsageDisplay,
+    onRefreshUsage,
+    onOpenUsageSettings,
     onFocusThread,
     onOpenNativeSubagent,
     onSplitOpenThread,
@@ -342,6 +363,194 @@
     projectThreadGroups.reduce((sum, g) => sum + g.roots.length, 0),
   );
 
+  function isThreadWorkingState(runState: string, recovering: boolean): boolean {
+    return !recovering && (runState === 'running' || runState === 'starting');
+  }
+
+  function countGroupWorking(group: ProjectThreadGroup): number {
+    let count = 0;
+    for (const row of group.roots) {
+      const rec = row.record;
+      const recovering = Boolean(rec.session.recovering || rec.info.recovering);
+      if (isThreadWorkingState(rec.session.runState, recovering)) {
+        count += 1;
+      }
+      const tid = rec.info.threadId;
+      for (const child of group.childrenByParent[tid] ?? []) {
+        const cRec = child.record;
+        const cRecov = Boolean(cRec.session.recovering || cRec.info.recovering);
+        if (isThreadWorkingState(cRec.session.runState, cRecov)) {
+          count += 1;
+        }
+      }
+      for (const nat of group.nativeByParent[tid] ?? []) {
+        if (nat.status === 'running') {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }
+
+  let totalWorkingThreads = $derived(
+    projectThreadGroups.reduce((sum, g) => sum + countGroupWorking(g), 0),
+  );
+
+  // --- Configurable bottom-right ACP Usage widget (5h & Weekly limits) ---
+  let resolvedUsage = $derived(resolveThreadsUsagePrefs(usageDisplay));
+  let usageConfigOpen = $state(false);
+  let usageRefreshing = $state(false);
+
+  interface ACPUsageSummary {
+    harness: string;
+    badge: string;
+    name: string;
+    win5h: UsageWindow | null;
+    winWeekly: UsageWindow | null;
+    pct5hUsed: number | null;
+    pctWeeklyUsed: number | null;
+    cooldown: boolean;
+    cooldownReason: string;
+    totalTokens: number;
+    costUsd: number;
+  }
+
+  function pickUsageWindow(accounts: AccountUsage[], matchNames: string[]): UsageWindow | null {
+    let wildcardMatch: UsageWindow | null = null;
+    let maxFamilyMatch: UsageWindow | null = null;
+    for (const acc of accounts) {
+      for (const w of acc.windows ?? []) {
+        const wn = w.name.toLowerCase();
+        if (!matchNames.includes(wn)) continue;
+        if (acc.modelFamily === '*') {
+          if (!wildcardMatch || w.utilization > wildcardMatch.utilization) {
+            wildcardMatch = w;
+          }
+        } else if (!maxFamilyMatch || w.utilization > maxFamilyMatch.utilization) {
+          maxFamilyMatch = w;
+        }
+      }
+    }
+    return wildcardMatch ?? maxFamilyMatch;
+  }
+
+  function formatResetRelative(iso?: string): string {
+    if (!iso) return '';
+    const ms = Date.parse(iso) - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const totalMin = Math.round(ms / 60000);
+    if (totalMin < 60) return `resets in ${totalMin}m`;
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    if (hours < 24) return mins > 0 ? `resets in ${hours}h ${mins}m` : `resets in ${hours}h`;
+    const days = Math.floor(hours / 24);
+    const remH = hours % 24;
+    return remH > 0 ? `resets in ${days}d ${remH}h` : `resets in ${days}d`;
+  }
+
+  function usageToneClass(pctUsed: number | null, cooldown: boolean): string {
+    if (cooldown) return 'tone-err';
+    if (pctUsed === null) return 'tone-none';
+    if (pctUsed >= 90) return 'tone-err';
+    if (pctUsed >= 70) return 'tone-warn';
+    return 'tone-ok';
+  }
+
+  function formatUsageRowTooltip(row: ACPUsageSummary): string {
+    const lines = [`${row.name} (${row.badge})`];
+    if (row.cooldown) {
+      lines.push(`Cooldown: ${row.cooldownReason || 'rate limited'}`);
+    }
+    if (row.pct5hUsed !== null) {
+      const reset = formatResetRelative(row.win5h?.resetsAt);
+      lines.push(
+        `5-hour limit: ${row.pct5hUsed}% used (${100 - row.pct5hUsed}% left)${reset ? ` · ${reset}` : ''}`,
+      );
+    } else {
+      lines.push('5-hour limit: no live window yet');
+    }
+    if (row.pctWeeklyUsed !== null) {
+      const reset = formatResetRelative(row.winWeekly?.resetsAt);
+      lines.push(
+        `Weekly limit: ${row.pctWeeklyUsed}% used (${100 - row.pctWeeklyUsed}% left)${reset ? ` · ${reset}` : ''}`,
+      );
+    } else {
+      lines.push('Weekly limit: no live window yet');
+    }
+    if (row.totalTokens > 0 || row.costUsd > 0) {
+      const tokStr =
+        row.totalTokens >= 1_000_000
+          ? `${(row.totalTokens / 1_000_000).toFixed(1)}M`
+          : row.totalTokens >= 1_000
+            ? `${(row.totalTokens / 1_000).toFixed(1)}k`
+            : `${row.totalTokens}`;
+      lines.push(`Tracked locally: ${tokStr} tok${row.costUsd > 0 ? ` · $${row.costUsd.toFixed(2)}` : ''}`);
+    }
+    return lines.join('\n');
+  }
+
+  let acpUsageRows = $derived.by((): ACPUsageSummary[] => {
+    const allAccounts = usageSnapshot?.accounts ?? [];
+    const nameMap: Record<string, string> = {
+      agy: 'Antigravity',
+      claude: 'Claude Code',
+      codex: 'Codex',
+    };
+    return resolvedUsage.harnesses.map((h) => {
+      const matching = allAccounts.filter((a) => a.harness.toLowerCase() === h);
+      const win5h = pickUsageWindow(matching, ['5h', 'five_hour', '5_hour']);
+      const winWeekly = pickUsageWindow(matching, ['7d', 'weekly', 'seven_day', '7_day']);
+      const cooldownAcc = matching.find((a) => a.status === 'cooldown');
+      const totalTokens = matching.reduce((acc, a) => acc + (a.totalTokens || 0), 0);
+      const costUsd = matching.reduce((acc, a) => acc + (a.costUsd || 0), 0);
+      return {
+        harness: h,
+        badge: harnessBadge(h, agents),
+        name: agents.find((a) => a.id === h)?.name ?? nameMap[h] ?? h,
+        win5h,
+        winWeekly,
+        pct5hUsed: win5h ? Math.round(Math.max(0, Math.min(1, win5h.utilization)) * 100) : null,
+        pctWeeklyUsed: winWeekly
+          ? Math.round(Math.max(0, Math.min(1, winWeekly.utilization)) * 100)
+          : null,
+        cooldown: Boolean(cooldownAcc),
+        cooldownReason: cooldownAcc?.cooldownReason ?? '',
+        totalTokens,
+        costUsd,
+      };
+    });
+  });
+
+  function patchUsageDisplay(patch: Partial<ThreadsUsagePrefs>): void {
+    const cur = resolvedUsage;
+    onUpdateUsageDisplay?.({
+      enabled: patch.enabled ?? cur.enabled,
+      show5h: patch.show5h ?? cur.show5h,
+      showWeekly: patch.showWeekly ?? cur.showWeekly,
+      harnesses: patch.harnesses ?? cur.harnesses,
+    });
+  }
+
+  function toggleUsageHarness(harnessId: string): void {
+    const cur = resolvedUsage.harnesses;
+    const has = cur.includes(harnessId);
+    if (has && cur.length <= 1) return;
+    const next = has
+      ? cur.filter((h) => h !== harnessId)
+      : USAGE_HARNESS_IDS.filter((h) => cur.includes(h) || h === harnessId);
+    patchUsageDisplay({ harnesses: [...next] });
+  }
+
+  async function triggerRefreshUsage(): Promise<void> {
+    if (usageRefreshing || !onRefreshUsage) return;
+    usageRefreshing = true;
+    try {
+      await onRefreshUsage();
+    } finally {
+      usageRefreshing = false;
+    }
+  }
+
   function handleThreadDragStart(event: DragEvent, threadId: string): void {
     if (!event.dataTransfer) return;
     event.dataTransfer.setData(THREAD_DRAG_MIME, threadId);
@@ -469,9 +678,20 @@
     <section class="panel threads-panel" data-slot="sidebar-section">
       <div class="section-head">
         <span class="section-title">Threads</span>
-        {#if totalRootThreads > 0}
-          <span class="section-count">{totalRootThreads}</span>
-        {/if}
+        <span class="section-head-meta">
+          {#if totalWorkingThreads > 0}
+            <span
+              class="working-count-pill"
+              title={`${totalWorkingThreads} active ${totalWorkingThreads === 1 ? 'agent' : 'agents'} working`}
+            >
+              <span class="sb-spinner" aria-hidden="true"></span>
+              <span>{totalWorkingThreads}</span>
+            </span>
+          {/if}
+          {#if totalRootThreads > 0}
+            <span class="section-count">{totalRootThreads}</span>
+          {/if}
+        </span>
       </div>
 
       {#if projectThreadGroups.length === 0}
@@ -481,6 +701,7 @@
           {#each projectThreadGroups as group (group.key)}
             {@const groupExpanded = !collapsedThreadGroups[group.key]}
             {@const isActiveProject = group.workspaceId !== null && group.workspaceId === activeWorkspaceId}
+            {@const groupWorking = countGroupWorking(group)}
             <div
               class="thread-group"
               class:active-project={isActiveProject}
@@ -499,6 +720,15 @@
                   <span class="tg-active-dot" aria-hidden="true"></span>
                 {/if}
                 <span class="tg-name truncate">{group.label}</span>
+                {#if groupWorking > 0}
+                  <span
+                    class="tg-working-pill"
+                    title={`${groupWorking} active in ${group.label}`}
+                  >
+                    <span class="sb-spinner sm" aria-hidden="true"></span>
+                    <span>{groupWorking}</span>
+                  </span>
+                {/if}
                 <span class="tg-count">{group.roots.length}</span>
               </button>
 
@@ -526,6 +756,7 @@
                     {@const isRecovering = Boolean(rec.session.recovering || rec.info.recovering)}
                     {@const crashCount = rec.session.crashCount || rec.info.crashCount || 0}
                     {@const dotState = isRecovering ? 'recovering' : runState}
+                    {@const isWorking = isThreadWorkingState(runState, isRecovering)}
                     {@const isVisible = visibleThreadIds.has(tid)}
                     {@const isActive = activeThreadId === tid}
                     {@const detachedWin = detachedWindows.get(tid) ?? null}
@@ -545,6 +776,7 @@
                     <li
                       class="thread-item"
                       class:active={isActive}
+                      class:working={isWorking}
                       class:visible={isVisible && !isActive}
                       class:detached={isDetached}
                       class:recovering={isRecovering}
@@ -587,7 +819,11 @@
                             {#each row.guides as guide, idx (idx)}<span class="tree-guide">{guide}</span>{/each}{row.connector}
                           </span>
                         {/if}
-                        <span class="dot state-{dotState}" aria-hidden="true"></span>
+                        {#if isWorking}
+                          <span class="sb-spinner" title={runState === 'starting' ? 'Starting' : 'Working'} aria-hidden="true"></span>
+                        {:else}
+                          <span class="dot state-{dotState}" aria-hidden="true"></span>
+                        {/if}
                         <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
                         <span class="thread-meta">
                           <span class="thread-title truncate">{rec.info.title}</span>
@@ -622,6 +858,14 @@
                             </span>
                           {/if}
                         </span>
+                        {#if isWorking}
+                          <span
+                            class="working-tag"
+                            title={runState === 'starting' ? 'Agent starting' : 'Agent working'}
+                          >
+                            {runState === 'starting' ? 'init' : 'live'}
+                          </span>
+                        {/if}
                         {#if isDetached}
                           <span
                             class="detached-badge"
@@ -743,7 +987,7 @@
                         >
                           <span class="sa-caret" aria-hidden="true">{subagentsOpen ? '▾' : '▸'}</span>
                           {#if runningSubagents > 0}
-                            <span class="dot state-running" aria-hidden="true"></span>
+                            <span class="sb-spinner sm" aria-hidden="true"></span>
                           {/if}
                           <span class="sa-group-label">
                             Subagents <span class="sa-count">({totalSubagents})</span>
@@ -764,6 +1008,7 @@
                           {@const cRunState = cRec.session.runState}
                           {@const cRecovering = Boolean(cRec.session.recovering || cRec.info.recovering)}
                           {@const cDotState = cRecovering ? 'recovering' : cRunState}
+                          {@const cWorking = isThreadWorkingState(cRunState, cRecovering)}
                           {@const cVisible = visibleThreadIds.has(cTid)}
                           {@const cActive = activeThreadId === cTid}
                           {@const cDetachedWin = detachedWindows.get(cTid) ?? null}
@@ -774,6 +1019,7 @@
                           <li
                             class="thread-item child-row subagent-child-row"
                             class:active={cActive}
+                            class:working={cWorking}
                             class:visible={cVisible && !cActive}
                             class:detached={cDetached}
                             class:recovering={cRecovering}
@@ -807,7 +1053,11 @@
                               }}
                               title={`${cRec.info.title} [${cRec.info.harness}] (${cRunState}) — click to open subagent thread`}
                             >
-                              <span class="dot state-{cDotState}" aria-hidden="true"></span>
+                              {#if cWorking}
+                                <span class="sb-spinner" aria-hidden="true"></span>
+                              {:else}
+                                <span class="dot state-{cDotState}" aria-hidden="true"></span>
+                              {/if}
                               <span class="thread-badge">{harnessBadge(cRec.info.harness, agents)}</span>
                               <span class="thread-meta">
                                 <span class="thread-title truncate">{cRec.info.title}</span>
@@ -881,14 +1131,14 @@
                               onclick={() => onOpenNativeSubagent?.(tid, native.id, native.title)}
                               title={`${native.title} [${nativeSubagentBadge(native.source)}] (${native.status}) — click to view live native subagent tab`}
                             >
-                              <span
-                                class="dot state-{native.status === 'running'
-                                  ? 'running'
-                                  : native.status === 'failed'
-                                    ? 'error'
-                                    : 'idle'}"
-                                aria-hidden="true"
-                              ></span>
+                              {#if native.status === 'running'}
+                                <span class="sb-spinner" aria-hidden="true"></span>
+                              {:else}
+                                <span
+                                  class="dot state-{native.status === 'failed' ? 'error' : 'idle'}"
+                                  aria-hidden="true"
+                                ></span>
+                              {/if}
                               <span class="thread-badge native-badge">{nativeSubagentBadge(native.source)}</span>
                               <span class="thread-meta">
                                 <span class="thread-title truncate">{native.title}</span>
@@ -979,6 +1229,146 @@
               {/each}
             </ul>
           {/if}
+        </div>
+      {/if}
+
+      {#if resolvedUsage.enabled}
+        <div class="threads-usage-footer" data-slot="threads-usage-box" aria-label="ACP usage limits">
+          {#if usageConfigOpen}
+            <div class="usage-cfg-popover" role="region" aria-label="Configure threads usage display">
+              <div class="usage-cfg-row">
+                <label class="usage-cfg-check">
+                  <input
+                    type="checkbox"
+                    checked={resolvedUsage.show5h}
+                    onchange={(e) =>
+                      patchUsageDisplay({ show5h: (e.currentTarget as HTMLInputElement).checked })}
+                  />
+                  <span>5h limit</span>
+                </label>
+                <label class="usage-cfg-check">
+                  <input
+                    type="checkbox"
+                    checked={resolvedUsage.showWeekly}
+                    onchange={(e) =>
+                      patchUsageDisplay({
+                        showWeekly: (e.currentTarget as HTMLInputElement).checked,
+                      })}
+                  />
+                  <span>Weekly</span>
+                </label>
+              </div>
+              <div class="usage-cfg-acps">
+                {#each USAGE_HARNESS_IDS as hid (hid)}
+                  {@const active = resolvedUsage.harnesses.includes(hid)}
+                  <button
+                    type="button"
+                    class="usage-acp-chip"
+                    class:selected={active}
+                    aria-pressed={active}
+                    onclick={() => toggleUsageHarness(hid)}
+                  >
+                    {harnessBadge(hid, agents)}
+                  </button>
+                {/each}
+              </div>
+              <div class="usage-cfg-actions">
+                {#if onOpenUsageSettings}
+                  <button
+                    type="button"
+                    class="usage-cfg-link"
+                    onclick={() => {
+                      usageConfigOpen = false;
+                      onOpenUsageSettings();
+                    }}
+                  >
+                    Settings…
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="usage-cfg-link"
+                  onclick={() => {
+                    usageConfigOpen = false;
+                    patchUsageDisplay({ enabled: false });
+                  }}
+                >
+                  Hide
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          <div class="usage-foot-head">
+            <span class="usage-foot-title">Usage</span>
+            <div class="usage-foot-btns">
+              {#if onRefreshUsage}
+                <button
+                  type="button"
+                  class="usage-foot-btn"
+                  disabled={usageRefreshing}
+                  title="Refresh 5h and weekly ACP usage limits"
+                  aria-label="Refresh ACP usage limits"
+                  onclick={() => void triggerRefreshUsage()}
+                >
+                  <span class:spinning={usageRefreshing} aria-hidden="true">↻</span>
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="usage-foot-btn"
+                class:active={usageConfigOpen}
+                title="Configure usage display (5h, weekly, ACPs)"
+                aria-label="Configure usage display"
+                aria-expanded={usageConfigOpen}
+                onclick={() => (usageConfigOpen = !usageConfigOpen)}
+              >
+                ⚙
+              </button>
+            </div>
+          </div>
+
+          <div class="usage-rows">
+            {#each acpUsageRows as row (row.harness)}
+              <div class="usage-row" title={formatUsageRowTooltip(row)}>
+                <span class="usage-acp-badge" translate="no">{row.badge}</span>
+                <div class="usage-windows">
+                  {#if resolvedUsage.show5h}
+                    {@const tone5h = usageToneClass(row.pct5hUsed, row.cooldown)}
+                    <span class="usage-win {tone5h}">
+                      <span class="usage-win-lbl">5h</span>
+                      {#if row.cooldown}
+                        <span class="usage-win-val">429</span>
+                      {:else if row.pct5hUsed !== null}
+                        <span class="usage-bar" aria-hidden="true">
+                          <span class="usage-bar-fill" style:width={`${row.pct5hUsed}%`}></span>
+                        </span>
+                        <span class="usage-win-val">{row.pct5hUsed}%</span>
+                      {:else}
+                        <span class="usage-win-val dim">—</span>
+                      {/if}
+                    </span>
+                  {/if}
+                  {#if resolvedUsage.showWeekly}
+                    {@const toneWk = usageToneClass(row.pctWeeklyUsed, row.cooldown)}
+                    <span class="usage-win {toneWk}">
+                      <span class="usage-win-lbl">wk</span>
+                      {#if row.cooldown && !resolvedUsage.show5h}
+                        <span class="usage-win-val">429</span>
+                      {:else if row.pctWeeklyUsed !== null}
+                        <span class="usage-bar" aria-hidden="true">
+                          <span class="usage-bar-fill" style:width={`${row.pctWeeklyUsed}%`}></span>
+                        </span>
+                        <span class="usage-win-val">{row.pctWeeklyUsed}%</span>
+                      {:else}
+                        <span class="usage-win-val dim">—</span>
+                      {/if}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
         </div>
       {/if}
     </section>
@@ -1132,6 +1522,304 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .section-head-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .working-count-pill,
+  .tg-working-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    padding: 1px 5px;
+    border-radius: var(--radius-pill, 999px);
+    line-height: 1.3;
+    flex-shrink: 0;
+  }
+
+  .working-tag {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border-radius: var(--radius-pill, 999px);
+    padding: 0 5px;
+    line-height: 1.4;
+    flex-shrink: 0;
+  }
+
+  .thread-item.working .thread-title {
+    color: var(--fg);
+  }
+
+  .sb-spinner {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    border-top-color: var(--accent);
+    flex-shrink: 0;
+    animation: sidebar-spin 0.8s linear infinite;
+  }
+
+  .sb-spinner.sm {
+    width: 8px;
+    height: 8px;
+    border-width: 1.4px;
+  }
+
+  @keyframes sidebar-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* Bottom-right configurable ACP usage footer inside Threads panel */
+  .threads-usage-footer {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 5px;
+    flex-shrink: 0;
+    position: relative;
+  }
+
+  .usage-foot-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .usage-foot-title {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--fg-dim);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  .usage-foot-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .usage-foot-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: var(--fg-dim);
+    font-size: 11px;
+    cursor: pointer;
+    transition:
+      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .usage-foot-btn:hover,
+  .usage-foot-btn.active {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .usage-foot-btn .spinning {
+    display: inline-block;
+    animation: sidebar-spin 0.8s linear infinite;
+  }
+
+  .usage-rows {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    padding: 0 2px;
+  }
+
+  .usage-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    font-size: 10.5px;
+    min-width: 0;
+  }
+
+  .usage-acp-badge {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    padding: 1px 4px;
+    border-radius: var(--radius-xs, 4px);
+    flex-shrink: 0;
+    margin-right: auto;
+  }
+
+  .usage-windows {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .usage-win {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    color: var(--fg-muted);
+  }
+
+  .usage-win-lbl {
+    color: var(--fg-dim);
+    font-size: 9.5px;
+  }
+
+  .usage-bar {
+    width: 24px;
+    height: 3px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--fg) 12%, transparent);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .usage-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+
+  .usage-win.tone-warn {
+    color: var(--warn);
+  }
+
+  .usage-win.tone-warn .usage-bar-fill {
+    background: var(--warn);
+  }
+
+  .usage-win.tone-err {
+    color: var(--err);
+  }
+
+  .usage-win.tone-err .usage-bar-fill {
+    background: var(--err);
+  }
+
+  .usage-win-val {
+    min-width: 22px;
+    text-align: right;
+  }
+
+  .usage-win-val.dim {
+    color: var(--fg-dim);
+  }
+
+  .usage-cfg-popover {
+    width: 100%;
+    padding: 7px 8px;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 65%, transparent));
+    border-radius: var(--radius-sm, 6px);
+    background: var(--bg-surface, var(--bg-elevated));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .usage-cfg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .usage-cfg-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--fg-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .usage-cfg-acps {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .usage-acp-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs, 4px);
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 60%, transparent));
+    background: transparent;
+    color: var(--fg-dim);
+    cursor: pointer;
+  }
+
+  .usage-acp-chip.selected {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .usage-cfg-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 45%, transparent));
+    padding-top: 5px;
+  }
+
+  .usage-cfg-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--fg-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  .usage-cfg-link:hover {
+    color: var(--fg);
   }
 
   .section-count {
@@ -1761,6 +2449,8 @@
     }
 
     .a2a-pulse,
+    .sb-spinner,
+    .usage-foot-btn .spinning,
     .dot.state-recovering {
       animation: none;
     }

@@ -1084,6 +1084,13 @@ export interface ACPUIPrefs {
   midRunDelivery?: 'queue' | 'steer';
 }
 
+export interface ThreadsUsagePrefs {
+  enabled?: boolean;
+  show5h?: boolean;
+  showWeekly?: boolean;
+  harnesses?: string[];
+}
+
 export interface UIPrefs {
   theme: UITheme;
   fontSize: number;
@@ -1097,6 +1104,7 @@ export interface UIPrefs {
   rightSidebarCollapsed?: boolean;
   sidebarPlacement?: SidebarPlacement;
   acpPrefs?: Record<string, ACPUIPrefs>;
+  usageDisplay?: ThreadsUsagePrefs;
 }
 
 export interface UIState {
@@ -2207,7 +2215,7 @@ export interface SwarmReflectionStats {
   newestPending?: string;
 }
 
-// --- Cross-Provider Usage Limits & Tier Equivalence (`UsageService`) ---
+// --- Per-ACP Usage Limits & Capability Tiers (`UsageService`) ---
 
 export type QuotaStatus = 'healthy' | 'constrained' | 'throttled' | 'cooldown' | string;
 
@@ -2251,7 +2259,7 @@ export interface FamilyRef {
   effort?: string;
 }
 
-export interface EquivalenceGroup {
+export interface ProviderTier {
   tier: string;
   members: FamilyRef[];
 }
@@ -2268,11 +2276,12 @@ export interface TierCandidate {
 export interface QuotaRouteRequest {
   tier: string;
   effort?: string;
+  harness?: string;
   preferredHarness?: string;
   excludeHarnesses?: string[];
   requireHealthy?: boolean;
   candidates?: TierCandidate[];
-  customGroups?: Record<string, FamilyRef[]>;
+  customTiers?: Record<string, FamilyRef[]>;
 }
 
 export interface ScoredCandidate {
@@ -2313,7 +2322,7 @@ export interface SwarmQuotaHostContext {
   readonly daemonStatus: SwarmDaemonStatus | null;
   readonly watchdog: SwarmHardwareSnapshot | null;
   readonly usageSnapshot: UsageSnapshot | null;
-  readonly equivalenceGroups: EquivalenceGroup[];
+  readonly providerTiers: ProviderTier[];
   readonly onApexSwarmSnapshot: (snap: ApexSwarmSnapshot) => void;
   readonly onDaemonStatus: (status: SwarmDaemonStatus) => void;
   readonly onOpenSettingsModels: () => void;

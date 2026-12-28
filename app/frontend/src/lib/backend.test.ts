@@ -52,7 +52,7 @@ import {
   normalizeBrowserTabInfo,
   normalizeEnvironmentProbeResult,
   normalizeEnvironmentStatus,
-  normalizeEquivalenceGroupList,
+  normalizeProviderTierList,
   normalizeHarnessHealthList,
   normalizeHelperBootstrapResult,
   normalizeHelperBundleInfo,
@@ -3344,8 +3344,8 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(USAGE_METHODS.getUsageSnapshot).toBe(
       'apex/app/internal/shell.UsageService.GetUsageSnapshot',
     );
-    expect(USAGE_METHODS.getEquivalenceGroups).toBe(
-      'apex/app/internal/shell.UsageService.GetEquivalenceGroups',
+    expect(USAGE_METHODS.getProviderTiers).toBe(
+      'apex/app/internal/shell.UsageService.GetProviderTiers',
     );
     expect(USAGE_METHODS.selectForTier).toBe('apex/app/internal/shell.UsageService.SelectForTier');
     expect(USAGE_METHODS.setSoftLimit).toBe('apex/app/internal/shell.UsageService.SetSoftLimit');
@@ -3390,16 +3390,16 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     ];
     const decision = {
       selected: {
-        harness: 'agy',
-        accountId: 'default',
-        model: 'Gemini Helium (High)',
-        modelFamily: 'helium',
+        harness: 'claude',
+        accountId: 'work-2',
+        model: 'sonnet',
+        modelFamily: 'sonnet',
         available: true,
       },
       tier: 'standard',
       headroom: 0.95,
       status: 'healthy',
-      reason: 'selected agy/default/Gemini Helium (High); failover from claude/sonnet (constrained)',
+      reason: 'selected claude/work-2/sonnet; same-provider fallback from claude/work/sonnet (constrained)',
       fallbackUsed: true,
     };
 
@@ -3421,13 +3421,13 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     });
     expect(snap.accounts[0].windows?.[0]).toMatchObject({ name: '5h', utilization: 0.78 });
 
-    const eq = await client.getEquivalenceGroups();
-    expect(eq).toHaveLength(1);
-    expect(eq[0].members).toHaveLength(3);
+    const tiers = await client.getProviderTiers();
+    expect(tiers).toHaveLength(1);
+    expect(tiers[0].members).toHaveLength(3);
 
-    const routed = await client.selectForTier({ tier: 'standard', preferredHarness: 'claude' });
+    const routed = await client.selectForTier({ tier: 'standard', harness: 'claude' });
     expect(routed.fallbackUsed).toBe(true);
-    expect(routed.selected.harness).toBe('agy');
+    expect(routed.selected.harness).toBe('claude');
 
     await client.setSoftLimit({
       harness: 'claude',
@@ -3452,7 +3452,7 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(listenerCount(EVENT_USAGE_CHANGED)).toBe(0);
 
     expect(normalizeUsageSnapshot(null)).toEqual({ updatedAt: '', accounts: [] });
-    expect(normalizeEquivalenceGroupList(null)).toEqual([]);
+    expect(normalizeProviderTierList(null)).toEqual([]);
     expect(normalizeQuotaRouteDecision(null)).toMatchObject({ tier: '', fallbackUsed: false });
 
     // In-memory client provides safe defaults for SwarmService and UsageService
@@ -3460,7 +3460,9 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     await expect(mem.getSwarmDaemonStatus()).resolves.toMatchObject({ running: true });
     await expect(mem.listApexSwarms()).resolves.toEqual([]);
     await expect(mem.getUsageSnapshot()).resolves.toMatchObject({ accounts: [] });
-    const memGroups = await mem.getEquivalenceGroups();
-    expect(memGroups.map((g) => g.tier)).toEqual(['fast', 'standard', 'deep', 'audit', 'security']);
+    const memTiers = await mem.getProviderTiers();
+    expect(memTiers.map((g) => g.tier)).toEqual(['fast', 'standard', 'deep', 'audit', 'security']);
+    const secTier = memTiers.find((g) => g.tier === 'security');
+    expect(secTier?.members.find((m) => m.harness === 'claude')?.modelFamily).toBe('fable');
   });
 });

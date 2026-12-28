@@ -126,7 +126,8 @@
     BrowserTabInfo,
     CreateThreadRequest,
     EnvironmentStatus,
-    EquivalenceGroup,
+    ProviderTier,
+    ThreadsUsagePrefs,
     ModelRepositorySnapshot,
     OnboardProjectResult,
     QuickLaunchOptions,
@@ -186,7 +187,7 @@
   let swarmDaemonStatus = $state<SwarmDaemonStatus | null>(null);
   let swarmWatchdog = $state<SwarmHardwareSnapshot | null>(null);
   let usageSnapshot = $state<UsageSnapshot | null>(null);
-  let equivalenceGroups = $state<EquivalenceGroup[]>([]);
+  let providerTiers = $state<ProviderTier[]>([]);
   let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(usageSnapshot));
   let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
   let threads = $state<ThreadsState>(createInitialThreadsState());
@@ -441,8 +442,8 @@
     get usageSnapshot() {
       return usageSnapshot;
     },
-    get equivalenceGroups() {
-      return equivalenceGroups;
+    get providerTiers() {
+      return providerTiers;
     },
     onApexSwarmSnapshot(snap: ApexSwarmSnapshot) {
       if (!snap.swarmId) return;
@@ -826,6 +827,84 @@
     tabStrip = updateAllTabLayouts(tabStrip, updater);
   }
 
+  type TabWorkState = 'waiting-permission' | 'working' | 'recovering' | 'error' | null;
+
+  function mergeTabWorkState(a: TabWorkState, b: TabWorkState): TabWorkState {
+    const rank = (s: TabWorkState): number => {
+      switch (s) {
+        case 'waiting-permission':
+          return 4;
+        case 'working':
+          return 3;
+        case 'recovering':
+          return 2;
+        case 'error':
+          return 1;
+        default:
+          return 0;
+      }
+    };
+    return rank(b) > rank(a) ? b : a;
+  }
+
+  function leafWorkState(tabLayout: LayoutState, leaf: LeafNode): TabWorkState {
+    let state: TabWorkState = null;
+    for (const tabId of leaf.tabs) {
+      const meta = tabLayout.tabsById?.[tabId];
+      if (!meta || meta.kind === 'thread') {
+        const tid = meta?.kind === 'thread' ? meta.threadId : tabId;
+        const rec = threads.byId[tid];
+        if (!rec) continue;
+        if (rec.session.recovering || rec.info.recovering) {
+          state = mergeTabWorkState(state, 'recovering');
+        } else if (rec.session.runState === 'waiting-permission') {
+          state = mergeTabWorkState(state, 'waiting-permission');
+        } else if (rec.session.runState === 'running' || rec.session.runState === 'starting') {
+          state = mergeTabWorkState(state, 'working');
+        } else if (rec.session.runState === 'error') {
+          state = mergeTabWorkState(state, 'error');
+        }
+      } else if (meta.kind === 'swarm') {
+        const agySnap = meta.rootThreadId ? agySwarmsByThread[meta.rootThreadId] : null;
+        if (agySnap?.exists && agySnap.live && agySnap.workingCount > 0) {
+          state = mergeTabWorkState(state, 'working');
+        } else {
+          const apexWorking = Object.values(apexSwarmsById).some(
+            (s) =>
+              s.live &&
+              s.workingCount > 0 &&
+              (!meta.rootThreadId || s.rootThreadId === meta.rootThreadId || s.swarmId === meta.rootThreadId),
+          );
+          if (apexWorking) {
+            state = mergeTabWorkState(state, 'working');
+          }
+        }
+      }
+    }
+    return state;
+  }
+
+  function screenWorkState(wsTab: { layout: LayoutState }): TabWorkState {
+    let state: TabWorkState = null;
+    for (const leaf of listLeaves(wsTab.layout.root)) {
+      state = mergeTabWorkState(state, leafWorkState(wsTab.layout, leaf));
+    }
+    return state;
+  }
+
+  function handleUpdateUsageDisplay(next: ThreadsUsagePrefs): void {
+    handleUpdateUIPrefs({ ...uiPrefs, usageDisplay: next });
+  }
+
+  async function handleRefreshUsage(): Promise<void> {
+    try {
+      const snap = await client.refreshUsage();
+      usageSnapshot = snap;
+    } catch {
+      // Best-effort refresh; keep previous snapshot intact.
+    }
+  }
+
   function leafTabLabel(tabLayout: LayoutState, leaf: LeafNode): string {
     const activeId = leaf.activeTabId;
     if (!activeId) return 'New Screen';
@@ -1079,7 +1158,7 @@
         client.listApexSwarms().catch(() => [] as ApexSwarmSnapshot[]),
         client.getWatchdogStatus('').catch(() => null),
         client.getUsageSnapshot().catch(() => null),
-        client.getEquivalenceGroups().catch(() => [] as EquivalenceGroup[]),
+        client.getProviderTiers().catch(() => [] as ProviderTier[]),
       ]);
       if (daemonSt) {
         swarmDaemonStatus = daemonSt;
@@ -1091,7 +1170,7 @@
         usageSnapshot = usageSnap;
       }
       if (eqGroups.length > 0) {
-        equivalenceGroups = eqGroups;
+        providerTiers = eqGroups;
       }
       if (apexSwarmList.length > 0) {
         const nextApex: Record<string, ApexSwarmSnapshot> = { ...apexSwarmsById };
@@ -2387,10 +2466,12 @@
         {@const leaves = listLeaves(tab.layout.root)}
         {@const singleLeaf = leaves[0]}
         {@const singleLabel = singleLeaf ? leafTabLabel(tab.layout, singleLeaf) : 'New Screen'}
+        {@const tabWork = screenWorkState(tab)}
         <div
           class="ghostty-tab"
           class:selected={pageSelected}
           class:has-divider={showDivider}
+          class:working={tabWork === 'working'}
           data-slot="workspace-tab"
           data-state={pageSelected ? 'active' : 'inactive'}
           role="tab"
@@ -2431,6 +2512,7 @@
             <div class="ghostty-tab-splits">
               {#each leaves as leaf, leafIdx (leaf.id)}
                 {@const paneSelected = pageSelected && tab.layout.activePaneId === leaf.id}
+                {@const segWork = leafWorkState(tab.layout, leaf)}
                 {#if leafIdx > 0}
                   <span class="ghostty-split-sep" aria-hidden="true">/</span>
                 {/if}
@@ -2443,12 +2525,24 @@
                     handleSelectPagePane(tab.id, leaf.id);
                   }}
                 >
+                  {#if segWork === 'working'}
+                    <span class="screen-spinner" title="Agent working" aria-hidden="true"></span>
+                  {:else if segWork}
+                    <span class="screen-state-dot state-{segWork}" aria-hidden="true"></span>
+                  {/if}
                   <span class="truncate">{leafTabLabel(tab.layout, leaf)}</span>
                 </button>
               {/each}
             </div>
           {:else}
-            <span class="ghostty-tab-label truncate">{singleLabel}</span>
+            <span class="ghostty-tab-label-wrap">
+              {#if tabWork === 'working'}
+                <span class="screen-spinner" title="Agent working" aria-hidden="true"></span>
+              {:else if tabWork}
+                <span class="screen-state-dot state-{tabWork}" aria-hidden="true"></span>
+              {/if}
+              <span class="ghostty-tab-label truncate">{singleLabel}</span>
+            </span>
           {/if}
 
           <span class="ghostty-tab-shortcut" aria-hidden="true">
@@ -2543,6 +2637,11 @@
       activeTabId={activeTab?.id ?? null}
       agySwarms={agySwarmsByThread}
       {agents}
+      {usageSnapshot}
+      usageDisplay={uiPrefs.usageDisplay}
+      onUpdateUsageDisplay={handleUpdateUsageDisplay}
+      onRefreshUsage={handleRefreshUsage}
+      onOpenUsageSettings={() => handleOpenSettingsTab('models')}
       onFocusThread={handleFocusThread}
       onOpenNativeSubagent={handleOpenNativeSubagent}
       onSplitOpenThread={handleSplitOpenThread}
@@ -2841,7 +2940,7 @@
     {workspaces}
     {activeWorkspaceId}
     {usageSnapshot}
-    {equivalenceGroups}
+    {providerTiers}
     tabRequest={fallbackSettingsTabRequest}
     onUpdatePrefs={handleUpdateUIPrefs}
     onSelectWorkspace={handleSelectWorkspace}
@@ -2987,8 +3086,17 @@
     pointer-events: none;
   }
 
-  .ghostty-tab-label {
+  .ghostty-tab-label-wrap {
     flex: 1 1 auto;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .ghostty-tab-label {
     min-width: 0;
     text-align: center;
     overflow: hidden;
@@ -3009,6 +3117,7 @@
   .ghostty-split-seg {
     display: inline-flex;
     align-items: center;
+    gap: 5px;
     flex: 0 1 auto;
     min-width: 0;
     padding: 1px 6px;
@@ -3024,6 +3133,57 @@
     transition:
       opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .screen-spinner {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    border-top-color: var(--accent);
+    flex-shrink: 0;
+    animation: screen-tab-spin 0.8s linear infinite;
+  }
+
+  @keyframes screen-tab-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .screen-state-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .screen-state-dot.state-waiting-permission,
+  .screen-state-dot.state-recovering {
+    background: var(--warn);
+    animation: screen-dot-pulse 1.4s ease-in-out infinite;
+  }
+
+  .screen-state-dot.state-error {
+    background: var(--err);
+  }
+
+  @keyframes screen-dot-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .screen-spinner,
+    .screen-state-dot.state-waiting-permission,
+    .screen-state-dot.state-recovering {
+      animation: none;
+    }
   }
 
   .ghostty-split-seg.pane-selected {
