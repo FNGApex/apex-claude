@@ -27,6 +27,7 @@ export type SwarmEdgeKind =
 export interface RadialGraphOptions {
   maxSeq?: number;
   hideKilled?: boolean;
+  showFinished?: boolean;
   toolRequests?: readonly SwarmHardwareToolRequest[];
 }
 
@@ -71,6 +72,7 @@ export interface SwarmRadialGraph {
   hubNames: string[];
   maxDepth: number;
   hiddenKilledCount: number;
+  hiddenFinishedFeatureCount: number;
 }
 
 export interface PositionedRadialNode extends RadialGraphNode {
@@ -293,11 +295,85 @@ function recordSeq(map: Map<string, SeqRange>, name: string, seq: number): void 
   if (seq > existing.last) existing.last = seq;
 }
 
+const COMPLETION_TEXT_RE = /\b(completed|complete|merged)\b/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesFeatureBranchPrefix(branch: string | undefined, featureId: string): boolean {
+  if (!branch || !featureId) return false;
+  const cleanBranch = branch.trim();
+  const prefix = `swarm/${featureId.trim()}`;
+  return (
+    cleanBranch === prefix ||
+    cleanBranch.startsWith(`${prefix}/`) ||
+    cleanBranch.startsWith(`${prefix}--`)
+  );
+}
+
+function findFeatureCompletionSeq(
+  feat: SwarmFeatureTask,
+  allSortedPosts: readonly SwarmBoardPost[],
+  coreNodes: ReadonlyMap<string, RadialGraphNode>,
+  kind: 'apex' | 'agy',
+): number | undefined {
+  const cleanId = feat.id.trim();
+  const idPattern = cleanId ? new RegExp(`\\b${escapeRegExp(cleanId)}\\b`, 'i') : null;
+  const foName = feat.orchestratorName ? normalizeGraphActorName(feat.orchestratorName, kind) : '';
+
+  // (a) Prefer structured feature_completed posts matching feat.id in text,
+  //     falling back to matching the feature's orchestrator name.
+  let foCompletedSeq: number | undefined;
+  for (const post of allSortedPosts) {
+    if ((post.kind ?? '').trim().toLowerCase() !== 'feature_completed') continue;
+    if (idPattern && idPattern.test(post.text)) {
+      return post.seq;
+    }
+    if (foCompletedSeq === undefined && foName) {
+      const normAuthor = normalizeGraphActorName(post.agent, kind);
+      if (normAuthor && normAuthor === foName) {
+        foCompletedSeq = post.seq;
+      }
+    }
+  }
+  if (foCompletedSeq !== undefined) {
+    return foCompletedSeq;
+  }
+
+  // (b) Fallback: text matches feat.id and completed/complete/merged,
+  //     preferring posts authored by the feature orchestrator, core orchestrator, or merge resolver.
+  if (!idPattern) return undefined;
+  let fallbackSeq: number | undefined;
+  for (const post of allSortedPosts) {
+    if (!idPattern.test(post.text) || !COMPLETION_TEXT_RE.test(post.text)) continue;
+    const normAuthor = normalizeGraphActorName(post.agent, kind);
+    const authorCoreRole =
+      coreNodes.get(normAuthor)?.coreRole ?? detectCoreRole(normAuthor, undefined, kind);
+    const isPreferred =
+      (Boolean(foName) && normAuthor === foName) ||
+      authorCoreRole === 'swarm-orchestrator' ||
+      authorCoreRole === 'merge-resolver';
+    if (isPreferred) {
+      return post.seq;
+    }
+    if (fallbackSeq === undefined) {
+      fallbackSeq = post.seq;
+    }
+  }
+  return fallbackSeq;
+}
+
 /**
  * Builds a radial interaction-tree graph from either an `ApexSwarmSnapshot` or an `AgySwarmSnapshot`.
  *
  * When `opts.maxSeq` is provided (replay mode), non-core nodes only appear once they have authored
  * or been mentioned in at least one post with `seq <= opts.maxSeq`, while Core Hub nodes stay visible.
+ *
+ * By default (`showFinished: false`), Live mode hides completed apex features (and their non-core
+ * members/edges) as well as killed non-core nodes; Replay mode keeps features visible while active
+ * and removes them once their completion post passes (`maxSeq >= completionSeq`). Passing
+ * `showFinished: true` restores completed features and retired workers.
  *
  * Edge merging keeps `mentionCount` equal to the number of board `@mention` interactions; when a
  * structural edge (`delegation`, `merge-submit`, `merge-verdict`, `watchdog`) shares `(from, to)`
@@ -322,9 +398,12 @@ export function buildSwarmRadialGraph(
   }
 
   const replayMode = opts.maxSeq !== undefined;
-  const filteredPosts = (
-    replayMode ? posts.filter((post) => post.seq <= opts.maxSeq!) : [...posts]
-  ).sort((a, b) => a.seq - b.seq);
+  const showFinished = Boolean(opts.showFinished);
+  const hideKilled = opts.hideKilled !== undefined ? opts.hideKilled : !showFinished && !replayMode;
+  const allSortedPosts = [...posts].sort((a, b) => a.seq - b.seq);
+  const filteredPosts = replayMode
+    ? allSortedPosts.filter((post) => post.seq <= opts.maxSeq!)
+    : allSortedPosts;
 
   const featureById = new Map<string, SwarmFeatureTask>();
   for (const feat of features) {
@@ -597,7 +676,59 @@ export function buildSwarmRadialGraph(
     }
   }
 
-  // Assemble non-core nodes respecting replay mode (maxSeq) and hideKilled.
+  // Identify finished features to hide in apex mode.
+  const hiddenFinishedFeatureIds = new Set<string>();
+  const hiddenFinishedNodeNames = new Set<string>();
+
+  if (isApex && !showFinished) {
+    for (const feat of features) {
+      if (feat.status !== 'completed') continue;
+      let shouldHide = false;
+      if (!replayMode) {
+        shouldHide = true;
+      } else {
+        const completionSeq = findFeatureCompletionSeq(feat, allSortedPosts, coreNodes, kind);
+        shouldHide = completionSeq !== undefined && opts.maxSeq! >= completionSeq;
+      }
+      if (!shouldHide) continue;
+      if (feat.id) hiddenFinishedFeatureIds.add(feat.id);
+      if (feat.orchestratorName) {
+        const foName = normalizeGraphActorName(feat.orchestratorName, kind);
+        if (foName && !coreNodes.has(foName)) {
+          hiddenFinishedNodeNames.add(foName);
+        }
+      }
+      for (const rawWorker of feat.workerNames ?? []) {
+        const wName = normalizeGraphActorName(rawWorker, kind);
+        if (wName && !coreNodes.has(wName)) {
+          hiddenFinishedNodeNames.add(wName);
+        }
+      }
+    }
+  }
+
+  const hiddenFinishedFeatureCount = hiddenFinishedFeatureIds.size;
+
+  const isNodeInHiddenFinishedFeature = (node: {
+    name: string;
+    featureId?: string;
+    branch?: string;
+  }): boolean => {
+    if (hiddenFinishedFeatureIds.size === 0 && hiddenFinishedNodeNames.size === 0) {
+      return false;
+    }
+    if (coreNodes.has(node.name)) return false;
+    if (node.featureId && hiddenFinishedFeatureIds.has(node.featureId)) return true;
+    if (hiddenFinishedNodeNames.has(node.name)) return true;
+    if (node.branch) {
+      for (const featId of hiddenFinishedFeatureIds) {
+        if (matchesFeatureBranchPrefix(node.branch, featId)) return true;
+      }
+    }
+    return false;
+  };
+
+  // Assemble non-core nodes respecting replay mode (maxSeq), finished features, and hideKilled.
   const nonCoreCandidates = new Map<string, RadialGraphNode>();
   const includeNonCore = (node: RadialGraphNode): void => {
     if (coreNodes.has(node.name)) return;
@@ -617,6 +748,9 @@ export function buildSwarmRadialGraph(
   if (!replayMode) {
     for (const [name, meta] of featureNodeCandidates) {
       if (nonCoreCandidates.has(name) || coreNodes.has(name)) continue;
+      if (hiddenFinishedFeatureIds.has(meta.featureId) || hiddenFinishedNodeNames.has(name)) {
+        continue;
+      }
       includeNonCore({
         name,
         role: meta.role,
@@ -638,6 +772,16 @@ export function buildSwarmRadialGraph(
   for (const actor of filteredPostActors) {
     if (coreNodes.has(actor) || nonCoreCandidates.has(actor)) continue;
     const meta = featureNodeCandidates.get(actor);
+    if (
+      hiddenFinishedNodeNames.has(actor) ||
+      (meta?.featureId && hiddenFinishedFeatureIds.has(meta.featureId))
+    ) {
+      continue;
+    }
+    const memberFallback = nonCoreMemberMap.get(actor);
+    if (memberFallback && isNodeInHiddenFinishedFeature(memberFallback)) {
+      continue;
+    }
     includeNonCore({
       name: actor,
       role: meta?.role ?? (isApex ? 'swarm-worker' : 'worker'),
@@ -663,14 +807,17 @@ export function buildSwarmRadialGraph(
     }
   }
 
-  // Filter killed non-core nodes when requested.
+  // Filter hidden finished-feature nodes and killed non-core nodes when requested.
   let hiddenKilledCount = 0;
   const visibleNodeMap = new Map<string, RadialGraphNode>();
   for (const coreNode of coreNodes.values()) {
     visibleNodeMap.set(coreNode.name, coreNode);
   }
   for (const node of nonCoreCandidates.values()) {
-    if (opts.hideKilled && node.killed) {
+    if (isNodeInHiddenFinishedFeature(node)) {
+      continue;
+    }
+    if (hideKilled && node.killed) {
       hiddenKilledCount += 1;
       continue;
     }
@@ -1015,6 +1162,7 @@ export function buildSwarmRadialGraph(
     hubNames,
     maxDepth,
     hiddenKilledCount,
+    hiddenFinishedFeatureCount,
   };
 }
 
