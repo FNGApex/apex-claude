@@ -182,9 +182,11 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   in the background reaper (every `6h`), while preserving any persisted `projectless/<threadId>` folders; active threads
   are never auto-pruned. `CloseThread` permanently deletes a thread and its transcript archive while preserving its
   projectless directory on disk.
-- **Idle subprocess reaping:** `SessionManager.StartIdleReaper` / `ReapIdle` stops idle ACP subprocesses after
-  `$APEXCODE_IDLE_TIMEOUT` (default `30m`, `0` to disable) while retaining scrollback and `lastSessionID` for seamless
-  resume.
+- **Idle subprocess reaping & transparent auto-resume:** `SessionManager.StartIdleReaper` runs 6-month archived-thread
+  pruning in the background and optionally stops idle ACP subprocesses after `$APEXCODE_IDLE_TIMEOUT` (default `0` /
+  disabled so live sessions stay warm in the background). Sending any prompt to a stopped or errored thread via
+  `SessionManager.SubmitPrompt` transparently auto-resumes (`session/load` with `session/new` fallback, preserving
+  scrollback) and runs the prompt immediately with no manual Resume UI.
 
 ### 5. Encrypted Credential Vault & Dual MCP (`internal/vault/`, `internal/vaultmcp/`, `vault_service.go`, `VaultPane.svelte`)
 - **Encrypted Store (`<stateDir>/vault.enc`):** Pure Go stdlib AES-256-GCM envelope (fresh random 12-byte nonce per write + AAD, atomic `0600`) with master key in macOS Keychain (`dev.apex.apexcode.vault.{active|canary}`), Windows DPAPI, or Linux `secret-tool`/`0600` fallback, plus a 500-entry `vault_audit.jsonl` audit log.

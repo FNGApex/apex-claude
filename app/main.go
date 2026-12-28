@@ -167,9 +167,7 @@ func main() {
 	shell.InstallCommsSkill()
 	shell.InstallAppGuide(stateDir)
 	sessions.SetCommsInstructions(shell.CommsSessionPreamble())
-	if idleTimeout := initialIdleTimeout(); idleTimeout > 0 {
-		sessions.StartIdleReaper(idleTimeout, time.Minute)
-	}
+	sessions.StartIdleReaper(initialIdleTimeout(), time.Minute)
 	sessions.StartSwarmWatcher(time.Second)
 	if err := sessions.StartMCPBroker(); err != nil {
 		log.Fatal(err)
@@ -316,7 +314,8 @@ func initialUIScale(persisted float64) float64 {
 	return shell.DefaultUIScale
 }
 
-// initialIdleTimeout returns $APEXCODE_IDLE_TIMEOUT when set (e.g. "15m", "0" to disable), else 30m.
+// initialIdleTimeout returns $APEXCODE_IDLE_TIMEOUT when explicitly set (e.g. "30m"), else 0 (disabled by default
+// so live ACP sessions are never paused in the background unexpectedly).
 func initialIdleTimeout() time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("APEXCODE_IDLE_TIMEOUT")); raw != "" {
 		if raw == "0" || strings.EqualFold(raw, "off") || strings.EqualFold(raw, "false") {
@@ -326,7 +325,7 @@ func initialIdleTimeout() time.Duration {
 			return d
 		}
 	}
-	return 30 * time.Minute
+	return 0
 }
 
 // initialModelDiscoveryInterval returns $APEXCODE_MODEL_DISCOVERY_INTERVAL when set (e.g. "10m", "0" to disable), else 15m.

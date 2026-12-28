@@ -350,7 +350,6 @@
     }
     if (activeThread) {
       const tid = activeThread.info.threadId;
-      const runState = activeThread.session.runState;
       items.push(
         { kind: 'separator' },
         {
@@ -359,13 +358,9 @@
           action: () => onDetachThread(tid),
         },
         {
-          label: runState === 'stopped' || runState === 'error' ? 'Resume Thread' : 'Restart Thread',
+          label: 'Restart Thread',
           action: () => {
-            if (runState === 'stopped' || runState === 'error') {
-              void onResumeThread(tid);
-            } else {
-              void onRestartThread(tid);
-            }
+            void onRestartThread(tid);
           },
         },
         {

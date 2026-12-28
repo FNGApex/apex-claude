@@ -888,9 +888,6 @@
     session.activeToolCount > 0 && session.queuedPrompts.some((q) => q.mode === 'hard'),
   );
   let queueBusy = $state(false);
-  let canRestart = $derived(
-    !session.recovering && (session.runState === 'stopped' || session.runState === 'error'),
-  );
   let displayStateLabel = $derived.by(() => {
     if (session.recovering) {
       return session.runState === 'starting' ? 'Reconnecting' : 'Recovering';
@@ -1721,17 +1718,7 @@
             onOpenSwarm?.(threadId);
             return;
           }
-          if (isRecovering) {
-            localError =
-              'Agent is recovering automatically. Click Resume now (/resume) to reconnect immediately or Stop (/stop) to cancel.';
-            return;
-          }
-          if (session.runState === 'stopped' || session.runState === 'error') {
-            localError =
-              'Thread is stopped. Click Resume (/resume) to continue or Restart (/restart) for fresh session.';
-            return;
-          }
-          if (session.runState !== 'idle') {
+          if (session.runState !== 'idle' && session.runState !== 'stopped' && session.runState !== 'error') {
             localError = `Thread is ${session.runState}. Press Esc or Ctrl+C to cancel.`;
             return;
           }
@@ -1743,11 +1730,7 @@
           localError = null;
           pinnedToBottom = true;
           try {
-            if (filesToSend.length > 0) {
-              await client.sendPromptWithFiles(threadId, swarmPrompt, filesToSend);
-            } else {
-              await client.sendPrompt(threadId, swarmPrompt);
-            }
+            await client.submitPrompt(threadId, swarmPrompt, filesToSend, 'soft');
             localNotice = 'Antigravity /swarm started';
           } catch (err) {
             promptText = raw;
@@ -1790,11 +1773,6 @@
           localNotice = HELP_TEXT;
           return;
       }
-    }
-
-    if (session.runState === 'stopped' || (session.runState === 'error' && !isRecovering)) {
-      localError = 'Thread is stopped. Click Resume (/resume) to continue or Restart (/restart) for fresh session.';
-      return;
     }
 
     const filesToSend = [...attachedFiles];
@@ -2597,15 +2575,15 @@
                 Starting session…
               {:else if isRecoveryExhausted}
                 Session crashed
-              {:else if session.runState === 'stopped' || session.runState === 'error'}
-                Session {session.runState}
+              {:else if session.runState === 'error'}
+                Session error
               {:else}
                 Ready when you are
               {/if}
             </div>
             <div class="empty-sub">
-              {#if isRecoveryExhausted || session.runState === 'stopped' || session.runState === 'error'}
-                Run <code translate="no">/resume</code> to continue or <code translate="no">/restart</code> for a fresh session
+              {#if isRecoveryExhausted || session.runState === 'error'}
+                Send a message to reconnect automatically, or run <code translate="no">/restart</code> for a fresh session
               {:else if !isRecovering && session.runState !== 'starting'}
                 Ask a question, mention <code translate="no">@file</code>, or type <code translate="no">/</code> for commands
               {/if}
@@ -2801,36 +2779,6 @@
               ></div>
             {/if}
           </div>
-
-          {#if canRestart}
-            <div class="resume-bar">
-              <span class="muted">
-                {#if isRecoveryExhausted}
-                  Auto-recovery stopped after {session.crashCount} {session.crashCount === 1 ? 'crash' : 'crashes'}. Resume to retry or start a fresh session.
-                {:else}
-                  Session is {session.runState} (conversation history preserved).
-                {/if}
-              </span>
-              <div class="resume-actions">
-                <button
-                  type="button"
-                  class="pill-btn ok"
-                  disabled={actionBusy}
-                  onclick={() => void handleResume()}
-                >
-                  Resume
-                </button>
-                <button
-                  type="button"
-                  class="pill-btn"
-                  disabled={actionBusy}
-                  onclick={() => void handleRestart()}
-                >
-                  Restart fresh
-                </button>
-              </div>
-            </div>
-          {/if}
         {/if}
       {/if}
     </div>
@@ -3336,7 +3284,7 @@
                     : 'Send prompt (Enter)'}
                 disabled={shellMode
                   ? !promptText.trim()
-                  : (!promptText.trim() && selectedSkills.length === 0) || canRestart}
+                  : !promptText.trim() && selectedSkills.length === 0}
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="12" y1="19" x2="12" y2="5"></line>
@@ -4313,30 +4261,6 @@
     word-break: break-word;
     line-height: 1.48;
     min-width: 0;
-  }
-
-  /* Resume bar */
-  .resume-bar {
-    width: 100%;
-    margin: 6px 0 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 6px 0;
-    border: none;
-    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: 0;
-    background: transparent;
-    font-size: 12px;
-    flex-wrap: wrap;
-  }
-
-  .resume-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
   }
 
   /* Jump to bottom floating pill */

@@ -1603,9 +1603,9 @@ func (t *thread) watch(gen uint64, c *acp.Client) {
 // the agent process. The history stays until the next Start or ClearEvents. Stopping a stopped session does nothing.
 func (t *thread) Stop() { t.stop(false, "session stopped") }
 
-// StopIdle stops an idle session due to the idle reaper with an explanatory notice, preserving scrollback and
-// lastSessionID so the thread can resume seamlessly.
-func (t *thread) StopIdle() { t.stop(false, "idle session stopped; resume to continue") }
+// StopIdle stops an idle session due to the idle reaper while preserving scrollback and lastSessionID so the
+// next sent prompt auto-resumes seamlessly.
+func (t *thread) StopIdle() { t.stop(false, "idle session stopped") }
 
 // close stops the thread for good: it never starts again.
 func (t *thread) close() { t.stop(true, "session stopped") }
