@@ -650,7 +650,7 @@ func readAgySwarmSnapshot(threadID, sessionID, appDataDir, swarmDir string) AgyS
 		memberByName[snap.Members[i].Name] = i
 	}
 
-	snap.Live = snap.WorkingCount > 0 || hasNonCoordAlive
+	snap.Live = hasNonCoordAlive
 
 	allPosts := readAgyBoardPosts(filepath.Join(swarmDir, "board.jsonl"), knownNames, groupPrefixes)
 	snap.PostCount = len(allPosts)
