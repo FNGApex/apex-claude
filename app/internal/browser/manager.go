@@ -65,6 +65,8 @@ type Manager struct {
 	driver      EngineDriver
 	driverOwn   bool // true if Manager created driver and should replace it on Configure
 	eventCancel context.CancelFunc
+	eventDone   chan struct{}
+	pumpWG      sync.WaitGroup
 	tabs        map[string]*managedTab
 	tabOrder    []string
 	lastErr     string
@@ -264,11 +266,14 @@ func (m *Manager) Configure(engine, customBinary string) error {
 	m.cfg.CustomBinary = strings.TrimSpace(customBinary)
 	var oldDriver EngineDriver
 	var cancel context.CancelFunc
+	var done chan struct{}
 	if changed && m.driverOwn && m.driver != nil {
 		oldDriver = m.driver
 		cancel = m.eventCancel
+		done = m.eventDone
 		m.driver = nil
 		m.eventCancel = nil
+		m.eventDone = nil
 	}
 	m.mu.Unlock()
 
@@ -277,6 +282,9 @@ func (m *Manager) Configure(engine, customBinary string) error {
 	}
 	if oldDriver != nil {
 		_ = oldDriver.Close()
+	}
+	if done != nil {
+		<-done
 	}
 	return nil
 }
@@ -356,15 +364,23 @@ func (m *Manager) ensureDriver() (EngineDriver, error) {
 
 func (m *Manager) startEventPump(drv EngineDriver) {
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	m.eventCancel = cancel
+	m.eventDone = done
 	ch := drv.Events()
+	m.pumpWG.Add(1)
 	go func() {
+		defer m.pumpWG.Done()
+		defer close(done)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case ev, ok := <-ch:
 				if !ok {
+					return
+				}
+				if m.closed.Load() {
 					return
 				}
 				m.handleEngineEvent(ev)
@@ -374,6 +390,9 @@ func (m *Manager) startEventPump(drv EngineDriver) {
 }
 
 func (m *Manager) handleEngineEvent(ev EngineEvent) {
+	if m.closed.Load() {
+		return
+	}
 	if ev.Kind == "crash" {
 		m.handleWorkerCrash(ev.TabID, ev.Reason)
 		return
@@ -639,6 +658,7 @@ func (m *Manager) handleWorkerCrash(tabID, reason string) {
 		if m.eventCancel != nil {
 			m.eventCancel()
 			m.eventCancel = nil
+			m.eventDone = nil
 		}
 		if old != nil {
 			go func() { _ = old.Close() }()
@@ -1934,6 +1954,7 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	cancel := m.eventCancel
 	m.eventCancel = nil
+	m.eventDone = nil
 	drv := m.driver
 	own := m.driverOwn
 	m.driver = nil
@@ -1945,6 +1966,9 @@ func (m *Manager) Close() error {
 	if drv != nil && own {
 		_ = drv.Close()
 	}
+	// Wait for all event pump goroutines to exit before closing DiagnosticsStore so no
+	// in-flight engine event can write errors.jsonl or telemetry.json after Close returns.
+	m.pumpWG.Wait()
 	if m.diag != nil {
 		_ = m.diag.Close()
 	}

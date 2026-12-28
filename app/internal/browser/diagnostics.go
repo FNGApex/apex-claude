@@ -709,6 +709,10 @@ func (s *DiagnosticsStore) RecordAction(
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.aggStats.TotalActions++
 	if err != nil {
 		s.aggStats.FailureCount++
@@ -788,6 +792,10 @@ func (s *DiagnosticsStore) RecordError(entry ErrorLogEntry, taint *TabTaintSet) 
 		now = time.Now().UTC()
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.recordErrorLocked(entry, taint, now)
 	s.updatedAt = now
 	s.schedulePersistLocked()
@@ -831,7 +839,7 @@ func (s *DiagnosticsStore) recordErrorLocked(entry ErrorLogEntry, taint *TabTain
 }
 
 func (s *DiagnosticsStore) appendErrorJSONLLocked(entry ErrorLogEntry) {
-	if s.errorsPath == "" {
+	if s.errorsPath == "" || s.closed {
 		return
 	}
 	line, err := json.Marshal(entry)
@@ -961,6 +969,10 @@ func (s *DiagnosticsStore) Errors(tabID string, limit int) []ErrorLogEntry {
 func (s *DiagnosticsStore) ResetTelemetry(openTabs map[string]TelemetryMode) error {
 	now := time.Now().UTC()
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.aggStats = newTelemetryStats()
 	s.aggLat = latencyAccumulator{}
 	s.aggNavLat = latencyAccumulator{}
@@ -988,6 +1000,10 @@ func (s *DiagnosticsStore) ResetTelemetry(openTabs map[string]TelemetryMode) err
 // ClearErrors empties the in-memory ring buffer and truncates errors.jsonl.
 func (s *DiagnosticsStore) ClearErrors() error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.errors = nil
 	s.logBytes = 0
 	s.logLines = 0
@@ -1120,6 +1136,9 @@ func (s *DiagnosticsStore) writeTelemetryLocked(now time.Time) error {
 func (s *DiagnosticsStore) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	if s.persistTimer != nil {
 		s.persistTimer.Stop()
 		s.persistTimer = nil
@@ -1134,6 +1153,10 @@ func (s *DiagnosticsStore) Flush() error {
 // Close stops timers, flushes telemetry to disk, and closes errors.jsonl.
 func (s *DiagnosticsStore) Close() error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	s.closed = true
 	if s.persistTimer != nil {
 		s.persistTimer.Stop()

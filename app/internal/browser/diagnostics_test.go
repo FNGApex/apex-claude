@@ -403,3 +403,36 @@ func TestManagerDiagnosticsAndDispatchHumanInput(t *testing.T) {
 		t.Fatal("expected at least one diagnostics_changed event")
 	}
 }
+
+func TestDiagnosticsStoreNoWritesAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	store := NewDiagnosticsStore(dir, nil)
+	store.RecordError(ErrorLogEntry{
+		Category: ErrCatLoad,
+		Message:  "initial error",
+	}, nil)
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Remove the browser diagnostics dir, then attempt post-close writes;
+	// none may recreate errors.jsonl or telemetry.json.
+	bdir := filepath.Join(dir, "browser")
+	if err := os.RemoveAll(bdir); err != nil {
+		t.Fatalf("RemoveAll(%s): %v", bdir, err)
+	}
+	store.RecordError(ErrorLogEntry{
+		Category: ErrCatPolicyBlocked,
+		Message:  "late error after close",
+	}, nil)
+	store.RecordAction("tab-1", "click", TelemetryModeAgentic, time.Millisecond, errors.New("late err"), ErrCatToolError, "", "", nil)
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush after Close: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := os.Stat(bdir); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be recreated after Close, stat err=%v", bdir, err)
+	}
+}
