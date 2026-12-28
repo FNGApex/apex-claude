@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"apex/app/internal/browser"
 )
 
 type fakeJSExec struct {
@@ -139,5 +141,162 @@ func TestCanaryHooksAuthRESTAndExternalMCP(t *testing.T) {
 	hooks.Close()
 	if _, err := os.Stat(manifestPath); !os.IsNotExist(err) {
 		t.Fatalf("manifest still exists after Close: %v", err)
+	}
+}
+
+func TestCanaryHooksBrowserActions(t *testing.T) {
+	stateDir := t.TempDir()
+	em := &fakeEmitter{}
+	driver := browser.NewMockEngineDriver()
+	driver.RegisterPage(browser.MockPage{
+		URL:   "https://canary-test.example.com/",
+		Title: "Canary Test",
+		Nodes: []browser.RawDOMNode{
+			{BackendNodeID: 1, Tag: "button", Label: "Click Me", Visible: true, Interactive: true, Rect: browser.Rect{X: 20, Y: 20, Width: 100, Height: 30}},
+		},
+	})
+	driver.RegisterPage(browser.MockPage{
+		URL:          "https://canary-test.example.com/challenge",
+		Title:        "Verify Human",
+		HasTurnstile: true,
+	})
+	bm := newTestBrowserManager(t, stateDir, nil, driver, em)
+
+	hooks, err := StartCanaryHooks(CanaryHooksConfig{
+		StateDir: stateDir,
+		Browser:  bm,
+	})
+	if err != nil {
+		t.Fatalf("StartCanaryHooks: %v", err)
+	}
+	t.Cleanup(hooks.Close)
+
+	postAction := func(action string, params map[string]any) map[string]any {
+		t.Helper()
+		payload := map[string]any{"action": action}
+		if params != nil {
+			payload["params"] = params
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, hooks.URL()+"/action", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+hooks.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s response: %v", action, err)
+		}
+		if resp.StatusCode != http.StatusOK || out["ok"] != true {
+			t.Fatalf("action %s failed (status=%d): %+v", action, resp.StatusCode, out)
+		}
+		return out
+	}
+
+	// /state includes browserTelemetry.
+	req, _ := http.NewRequest(http.MethodGet, hooks.URL()+"/state", nil)
+	req.Header.Set("Authorization", "Bearer "+hooks.Token())
+	stateResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	_ = json.NewDecoder(stateResp.Body).Decode(&state)
+	stateResp.Body.Close()
+	if _, ok := state["browserTelemetry"]; !ok {
+		t.Fatalf("/state missing browserTelemetry: %+v", state)
+	}
+
+	// browser_open (openPane=true emits EventBrowserOpen).
+	openRes := postAction("browser_open", map[string]any{
+		"url": "https://canary-test.example.com/", "profile": "ephemeral", "openPane": true,
+	})
+	tabID := openRes["result"].(map[string]any)["tabId"].(string)
+	if tabID == "" {
+		t.Fatalf("expected non-empty tabId: %+v", openRes)
+	}
+	if _, ok := em.last(EventBrowserOpen); !ok {
+		t.Fatalf("expected %s event from browser_open hook", EventBrowserOpen)
+	}
+
+	// browser_set_mode -> human.
+	modeRes := postAction("browser_set_mode", map[string]any{"tabId": tabID, "mode": "human"})
+	if modeRes["result"].(map[string]any)["inputMode"] != "human" {
+		t.Fatalf("unexpected browser_set_mode result: %+v", modeRes)
+	}
+
+	// browser_focus.
+	postAction("browser_focus", map[string]any{"tabId": tabID, "visible": true})
+
+	// browser_human_input.
+	postAction("browser_human_input", map[string]any{
+		"tabId": tabID, "kind": "click", "x": 50, "y": 35, "button": "left", "clickCount": 1,
+	})
+
+	// browser_navigate to challenge -> human_required, then browser_resume.
+	navRes := postAction("browser_navigate", map[string]any{
+		"tabId": tabID, "action": "goto", "url": "https://canary-test.example.com/challenge",
+	})
+	if navRes["result"].(map[string]any)["status"] != "human_required" {
+		t.Fatalf("expected human_required on challenge, got %+v", navRes)
+	}
+	resumeRes := postAction("browser_resume", map[string]any{"tabId": tabID})
+	if resumeRes["result"].(map[string]any)["state"] != "active" {
+		t.Fatalf("expected active after browser_resume, got %+v", resumeRes)
+	}
+
+	// Trigger error log entry and query diagnostics hooks.
+	driver.EmitEvent(browser.EngineEvent{
+		Kind:  "console",
+		TabID: tabID,
+		Level: "error",
+		Text:  "canary-hook-console-err",
+	})
+	bm.browser.RecordError(browser.ErrorLogEntry{
+		Category: browser.ErrCatToolError,
+		Severity: "error",
+		Source:   "test",
+		TabID:    tabID,
+		Message:  "canary-hook-tool-err",
+	})
+
+	telRes := postAction("browser_telemetry", nil)
+	agg := telRes["result"].(map[string]any)["aggregate"].(map[string]any)
+	if agg["totalActions"].(float64) < 2 {
+		t.Fatalf("expected totalActions >= 2, got %+v", agg)
+	}
+	errRes := postAction("browser_errors", map[string]any{"tabId": tabID, "limit": 20})
+	if len(errRes["result"].([]any)) < 1 {
+		t.Fatalf("expected >= 1 error log entry, got %+v", errRes)
+	}
+	expRes := postAction("browser_export_diagnostics", nil)
+	if expRes["result"].(map[string]any)["telemetry"] == nil {
+		t.Fatalf("expected telemetry in export: %+v", expRes)
+	}
+
+	postAction("browser_reset_telemetry", nil)
+	telAfter := postAction("browser_telemetry", nil)
+	if telAfter["result"].(map[string]any)["aggregate"].(map[string]any)["totalActions"].(float64) != 0 {
+		t.Fatalf("expected totalActions=0 after reset: %+v", telAfter)
+	}
+	postAction("browser_clear_errors", nil)
+	errAfter := postAction("browser_errors", map[string]any{"tabId": tabID, "limit": 20})
+	if len(errAfter["result"].([]any)) != 0 {
+		t.Fatalf("expected empty errors after clear: %+v", errAfter)
+	}
+
+	// browser_close.
+	postAction("browser_close", map[string]any{"tabId": tabID})
+	if got := bm.ListTabs(); len(got) != 0 {
+		t.Fatalf("expected 0 open tabs after browser_close, got %+v", got)
 	}
 }

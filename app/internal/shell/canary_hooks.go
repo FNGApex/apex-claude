@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"apex/app/internal/browser"
 	"apex/app/internal/mcpbroker"
 )
 
@@ -297,6 +298,7 @@ func (h *CanaryHooks) statePayload() map[string]any {
 	if h.cfg.Browser != nil {
 		payload["browserStatus"] = h.cfg.Browser.GetBrowserStatus()
 		payload["browserTabs"] = h.cfg.Browser.ListTabs()
+		payload["browserTelemetry"] = h.cfg.Browser.GetBrowserTelemetry()
 	}
 	return payload
 }
@@ -478,6 +480,180 @@ func (h *CanaryHooks) executeAction(ctx context.Context, action string, raw json
 			return nil, err
 		}
 		return map[string]any{"executed": true, "windowId": winID}, nil
+
+	case "browser_open":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			URL      string `json:"url"`
+			Profile  string `json:"profile"`
+			OpenPane *bool  `json:"openPane"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		openPane := true
+		if req.OpenPane != nil {
+			openPane = *req.OpenPane
+		}
+		return h.cfg.Browser.OpenTabWithOptions(req.URL, req.Profile, openPane)
+
+	case "browser_close":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := h.cfg.Browser.CloseTab(req.TabID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "closed": true}, nil
+
+	case "browser_navigate":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID  string `json:"tabId"`
+			Action string `json:"action"`
+			URL    string `json:"url"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.Navigate(req.TabID, req.Action, req.URL)
+
+	case "browser_set_mode":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+			Mode  string `json:"mode"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.SetInputMode(req.TabID, req.Mode)
+
+	case "browser_resume":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.ResumeAgent(req.TabID)
+
+	case "browser_focus":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID   string `json:"tabId"`
+			Visible *bool  `json:"visible"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		visible := true
+		if req.Visible != nil {
+			visible = *req.Visible
+		}
+		if err := h.cfg.Browser.SetNativeWindowVisible(req.TabID, visible); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "visible": visible}, nil
+
+	case "browser_human_input":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID      string   `json:"tabId"`
+			Kind       string   `json:"kind"`
+			X          float64  `json:"x"`
+			Y          float64  `json:"y"`
+			Button     string   `json:"button"`
+			ClickCount int      `json:"clickCount"`
+			Modifiers  []string `json:"modifiers"`
+			Text       string   `json:"text"`
+			Key        string   `json:"key"`
+			DeltaX     float64  `json:"deltaX"`
+			DeltaY     float64  `json:"deltaY"`
+			NodeID     uint64   `json:"nodeId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		ev := browser.TrustedInputEvent{
+			Kind:       req.Kind,
+			X:          req.X,
+			Y:          req.Y,
+			Button:     req.Button,
+			ClickCount: req.ClickCount,
+			Modifiers:  req.Modifiers,
+			Text:       req.Text,
+			Key:        req.Key,
+			DeltaX:     req.DeltaX,
+			DeltaY:     req.DeltaY,
+			NodeID:     req.NodeID,
+		}
+		if err := h.cfg.Browser.DispatchHumanInput(req.TabID, ev); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "kind": req.Kind}, nil
+
+	case "browser_telemetry":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		return h.cfg.Browser.GetBrowserTelemetry(), nil
+
+	case "browser_errors":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+			Limit int    `json:"limit"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.GetBrowserErrorLogs(req.TabID, req.Limit), nil
+
+	case "browser_reset_telemetry":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		if err := h.cfg.Browser.ResetBrowserTelemetry(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "browser_clear_errors":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		if err := h.cfg.Browser.ClearBrowserErrorLogs(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "browser_export_diagnostics":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		return h.cfg.Browser.ExportBrowserDiagnostics()
 
 	case "quit":
 		if h.cfg.Quit != nil {

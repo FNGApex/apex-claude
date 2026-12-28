@@ -60,8 +60,8 @@ func TestWindowsStructABILayout(t *testing.T) {
 	}
 
 	var cbs cCefhostCallbacks
-	if got := unsafe.Sizeof(cbs); got != 64 {
-		t.Fatalf("sizeof(cCefhostCallbacks) = %d, want 64", got)
+	if got := unsafe.Sizeof(cbs); got != 80 {
+		t.Fatalf("sizeof(cCefhostCallbacks) = %d, want 80", got)
 	}
 }
 

@@ -100,6 +100,8 @@ type cCefhostCallbacks struct {
 	onTabClosed          uintptr
 	onBeforeResourceLoad uintptr
 	onLog                uintptr
+	onLoadError          uintptr
+	onRenderProcessTerm  uintptr
 }
 
 func loadDLLPath(path string) (syscall.Handle, error) {
@@ -240,6 +242,8 @@ func ensureBridge() error {
 			onTabClosed:          syscall.NewCallback(cbOnTabClosed),
 			onBeforeResourceLoad: syscall.NewCallback(cbOnBeforeResourceLoad),
 			onLog:                syscall.NewCallback(cbOnLog),
+			onLoadError:          syscall.NewCallback(cbOnLoadError),
+			onRenderProcessTerm:  syscall.NewCallback(cbOnRenderProcessTerminated),
 		}
 		_, _, _ = pSetCallbacks.Call(uintptr(unsafe.Pointer(&winCallbacksRef)))
 		bridgeDLL = dll
@@ -800,5 +804,28 @@ func cbOnLog(msg uintptr) uintptr {
 		return 0
 	}
 	log.Printf("apexcode: %s", text)
+	return 0
+}
+
+func cbOnLoadError(tabID, errorCode, errorText, failedURL uintptr) uintptr {
+	id := goStringFromPtr(tabID)
+	code := int(int32(errorCode))
+	errStr := goStringFromPtr(errorText)
+	urlStr := goStringFromPtr(failedURL)
+	cb := currentCallbacks()
+	if cb.OnLoadError != nil {
+		go cb.OnLoadError(id, code, errStr, urlStr)
+	}
+	return 0
+}
+
+func cbOnRenderProcessTerminated(tabID, status, reason uintptr) uintptr {
+	id := goStringFromPtr(tabID)
+	st := int(int32(status))
+	r := goStringFromPtr(reason)
+	cb := currentCallbacks()
+	if cb.OnRenderProcessTerminated != nil {
+		go cb.OnRenderProcessTerminated(id, st, r)
+	}
 	return 0
 }
