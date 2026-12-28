@@ -421,6 +421,61 @@ export function pickQueuedPromptForUpArrow(
   return queued[queued.length - 1] ?? null;
 }
 
+export type ComposerUpArrowAction =
+  | { kind: 'edit_queued'; queueId: string }
+  | { kind: 'wait_queue' }
+  | { kind: 'history' }
+  | { kind: 'none' };
+
+export interface ComposerUpArrowInput {
+  queuedPrompts: readonly QueuedPromptItem[];
+  promptText: string;
+  pulledQueuedText: string | null;
+  shellMode: boolean;
+  hasSelectedSkills: boolean;
+  queueBusy: boolean;
+  atTop: boolean;
+}
+
+/**
+ * Decides what pressing ArrowUp should do in the composer:
+ * - While not in shell mode and queued/steered items exist:
+ *   - If composer is empty or still holds unedited text pulled from the queue:
+ *     returns `'edit_queued'` (or `'wait_queue'` while a queue RPC is in flight
+ *     so ArrowUp never leaks into sent prompt history).
+ *   - If the user has edited a non-empty draft (or selected skills):
+ *     returns `'wait_queue'` when busy at top, otherwise `'none'` so their
+ *     edit is never clobbered by prompt history.
+ * - Otherwise (shell mode or empty queue): returns `'history'` when `atTop`,
+ *   else `'none'` for normal multiline caret navigation.
+ */
+export function resolveComposerUpArrowAction(
+  input: ComposerUpArrowInput,
+): ComposerUpArrowAction {
+  const waitingItem = pickQueuedPromptForUpArrow(input.queuedPrompts);
+  const trimmed = input.promptText.trim();
+  const isEmpty = trimmed.length === 0 && !input.hasSelectedSkills;
+  const isUneditedPulled =
+    input.pulledQueuedText !== null &&
+    !input.hasSelectedSkills &&
+    trimmed === input.pulledQueuedText;
+
+  if (!input.shellMode && waitingItem !== null) {
+    if (isEmpty || isUneditedPulled) {
+      if (input.queueBusy) {
+        return { kind: 'wait_queue' };
+      }
+      return { kind: 'edit_queued', queueId: waitingItem.id };
+    }
+    if (input.atTop && input.queueBusy) {
+      return { kind: 'wait_queue' };
+    }
+    return { kind: 'none' };
+  }
+
+  return input.atTop ? { kind: 'history' } : { kind: 'none' };
+}
+
 export const HELP_TEXT = [
   'commands: /mode <id> · /model <id> · /effort <level> · /swarm [task|board] · /improve [filter] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
   'prompt: Enter send (mid-run uses Per-ACP Queue or Steer) · Ctrl/Cmd+Enter interrupt & clear backlog · Shift+Enter newline · / command & skill menu · Esc/Ctrl+C cancel turn',
