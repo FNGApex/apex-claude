@@ -321,4 +321,76 @@ describe('virtualized TUI scrollback', () => {
     const jump = resolveOffscreenJumpTarget(expanded, metrics, 'tool:2', 0, 400, 'center');
     expect(jump?.index).toBe(1);
   });
+
+  it('estimates phone-bubble heights for a2a_message, legacy A2A envelopes, and swarm system notices', () => {
+    const a2aCollapsedNoPreview: StreamBlock = {
+      id: 'a2a:1',
+      kind: 'a2a_message',
+      from: 'fo-feat-001',
+      direction: 'incoming',
+      summary: 'Status check',
+      body: 'Status check',
+      collapsed: true,
+    };
+    const a2aCollapsedWithPreview: StreamBlock = {
+      id: 'a2a:2',
+      kind: 'a2a_message',
+      from: 'w-worker',
+      direction: 'incoming',
+      summary: 'Build completed',
+      body: 'All unit tests passed.\nBundle size is unchanged.\nReady for review.',
+      collapsed: true,
+    };
+    const a2aExpanded: StreamBlock = { ...a2aCollapsedWithPreview, collapsed: false };
+
+    const collapsedNoPreviewH = estimateBlockHeight(a2aCollapsedNoPreview);
+    const collapsedWithPreviewH = estimateBlockHeight(a2aCollapsedWithPreview);
+    const expandedH = estimateBlockHeight(a2aExpanded);
+
+    expect(collapsedNoPreviewH).toBeGreaterThanOrEqual(40);
+    expect(collapsedWithPreviewH).toBeGreaterThan(collapsedNoPreviewH);
+    expect(expandedH).toBeGreaterThan(collapsedWithPreviewH);
+
+    const plainSys: StreamBlock = {
+      id: 'sys:plain',
+      kind: 'system',
+      level: 'info',
+      message: 'Session checkpoint saved',
+    };
+    const swarmMetaSys: StreamBlock = {
+      id: 'sys:swarm-meta',
+      kind: 'system',
+      level: 'info',
+      message: 'Swarm update',
+      swarm: {
+        swarmId: 'swarm-1',
+        from: 'fo-feat-001',
+        kind: 'status',
+        summary: 'Phase 2 started',
+        body: 'Workers are implementing Phase 2A and 2B in parallel.\nETA: 5 minutes.',
+      },
+    };
+    const swarmLegacySys: StreamBlock = {
+      id: 'sys:swarm-legacy',
+      kind: 'system',
+      level: 'info',
+      message: 'Swarm swarm-1 [note from w-chat-align]: Ready\nChecks passed and committed.',
+    };
+
+    expect(estimateBlockHeight(swarmMetaSys)).toBeGreaterThan(estimateBlockHeight(plainSys));
+    expect(estimateBlockHeight(swarmLegacySys)).toBeGreaterThan(estimateBlockHeight(plainSys));
+
+    const plainUser: StreamBlock = {
+      id: 'user:plain',
+      kind: 'user',
+      text: 'Hello',
+    };
+    const legacyA2AUser: StreamBlock = {
+      id: 'user:legacy-a2a',
+      kind: 'user',
+      text: '[A2A message from fo-feat-001]: Phase 2 brief\nPlease implement ChatCanvas alignment.',
+    };
+
+    expect(estimateBlockHeight(legacyA2AUser)).toBeGreaterThan(estimateBlockHeight(plainUser));
+  });
 });

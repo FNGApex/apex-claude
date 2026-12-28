@@ -33,7 +33,13 @@
   import ChatMarkdown from './ChatMarkdown.svelte';
   import HighlightedCode from './HighlightedCode.svelte';
   import HighlightedText from './HighlightedText.svelte';
+  import MessageBubble from './MessageBubble.svelte';
   import { parseMessageSegments, type MessageSegment } from './markdown';
+  import {
+    parseA2AMessageBlock,
+    parseLegacyA2AEnvelope,
+    parseSwarmSystemBlock,
+  } from './messages';
   import PermissionPrompt from './PermissionPrompt.svelte';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
   import {
@@ -1063,11 +1069,29 @@
 
   let filteredBlocks = $derived(
     session.blocks.filter((b) => {
-      if (!showSystemLogs && b.kind === 'system' && b.level !== 'error') return false;
+      if (!showSystemLogs && b.kind === 'system' && b.level !== 'error' && !parseSwarmSystemBlock(b)) {
+        return false;
+      }
       if (!showThoughts && b.kind === 'thought') return false;
       return true;
     }),
   );
+
+  function blockSpeakerKey(block: DisplayBlock): string {
+    if (block.kind === 'user') {
+      const legacy = parseLegacyA2AEnvelope(block.text, block.timestamp);
+      return legacy ? `a2a:${legacy.direction}:${legacy.from}` : 'user';
+    }
+    if (block.kind === 'a2a_message') {
+      const parsed = parseA2AMessageBlock(block);
+      return `a2a:${parsed.direction}:${parsed.from}`;
+    }
+    if (block.kind === 'system') {
+      const swarmMsg = parseSwarmSystemBlock(block);
+      return swarmMsg ? `swarm:${swarmMsg.direction}:${swarmMsg.from}` : 'system';
+    }
+    return 'assistant';
+  }
 
   let displayBlocks = $derived(
     groupToolBlocks(filteredBlocks, groupCollapsedOverrides, !autoExpandTools),
@@ -1568,9 +1592,13 @@
     }
     await tick();
     if (!streamEl) return;
-    const button = streamEl.querySelector<HTMLButtonElement>(
-      `button[data-block-id="${CSS.escape(blockId)}"]`,
-    );
+    const button =
+      streamEl.querySelector<HTMLButtonElement>(
+        `button[data-block-id="${CSS.escape(blockId)}"]`,
+      ) ??
+      streamEl.querySelector<HTMLButtonElement>(
+        `[data-block-id="${CSS.escape(blockId)}"] button[data-slot="collapsible-trigger"]`,
+      );
     if (button) {
       button.focus();
       button.scrollIntoView({ block: 'nearest' });
@@ -2798,20 +2826,48 @@
             {#each visibleBlocks as block, offsetIdx (block.id)}
               {@const blockIndex = virtualWindow.startIndex + offsetIdx}
               {@const prevBlock = blockIndex > 0 ? displayBlocks[blockIndex - 1] : null}
+              {@const legacyA2A = block.kind === 'user' ? parseLegacyA2AEnvelope(block.text, block.timestamp) : null}
+              {@const parsedA2A = block.kind === 'a2a_message' ? parseA2AMessageBlock(block) : null}
+              {@const swarmMsg = block.kind === 'system' ? parseSwarmSystemBlock(block) : null}
+              {@const isMessageBubble = Boolean(legacyA2A || parsedA2A || swarmMsg)}
+              {@const isActualUser = block.kind === 'user' && !legacyA2A}
+              {@const isOutgoing = isActualUser || parsedA2A?.direction === 'outgoing' || swarmMsg?.direction === 'outgoing'}
               {@const isCollapsible = block.kind !== 'user' && block.kind !== 'assistant' && block.kind !== 'plan' && block.kind !== 'system'}
-              {@const prevIsCollapsible = Boolean(prevBlock && prevBlock.kind !== 'user' && prevBlock.kind !== 'assistant' && prevBlock.kind !== 'plan' && prevBlock.kind !== 'system')}
-              {@const showSeparator = blockIndex > 0 && !(isCollapsible && prevIsCollapsible) && !(block.kind === 'system' && prevBlock?.kind === 'system')}
+              {@const isTurnSwitch = Boolean(prevBlock && blockSpeakerKey(prevBlock) !== blockSpeakerKey(block))}
               {@const blockOffset = searchResult.blockOffsets[block.id] ?? 0}
               {@const blockCount = searchResult.blockMatchCounts[block.id] ?? 0}
               <div
                 class="virtual-row"
-                class:is-user={block.kind === 'user'}
-                class:is-collapsible={isCollapsible}
-                class:has-sep={showSeparator}
+                class:is-user={isActualUser}
+                class:is-outgoing={isOutgoing}
+                class:is-message-bubble={isMessageBubble}
+                class:is-collapsible={isCollapsible && !parsedA2A}
+                class:is-turn-switch={isTurnSwitch}
                 data-block-index={blockIndex}
+                data-block-id={block.id}
                 use:measureBlock={{ key: blockMeasureKey(block), index: blockIndex, block }}
               >
                 {#if block.kind === 'user'}
+                  {#if legacyA2A}
+                    <MessageBubble
+                      variant="a2a"
+                      direction={legacyA2A.direction}
+                      sender={legacyA2A.from}
+                      target={legacyA2A.to}
+                      sourceId={legacyA2A.fromThreadId}
+                      badge={legacyA2A.subtype}
+                      summary={legacyA2A.summary}
+                      body={legacyA2A.body}
+                      timestamp={legacyA2A.timestamp}
+                      collapsible={false}
+                      searchQuery={activeSearchQuery}
+                      matchOffset={blockOffset}
+                      activeMatchIndex={activeMatchIdx}
+                      {client}
+                      cwd={effectiveCwd}
+                      {onOpenFileLink}
+                    />
+                  {:else}
                   <div class="user-bubble" class:is-steer={block.delivery === 'hard'} data-slot="user-turn">
                     <div class="user-row">
                       <span class="user-prompt-mark" aria-hidden="true">›</span>
@@ -2863,6 +2919,32 @@
                       </div>
                     </div>
                   </div>
+                  {/if}
+                {:else if block.kind === 'a2a_message'}
+                  {@const parsed = parsedA2A ?? parseA2AMessageBlock(block)}
+                  <MessageBubble
+                    variant="a2a"
+                    direction={parsed.direction}
+                    sender={parsed.from}
+                    target={parsed.to}
+                    sourceId={parsed.fromThreadId}
+                    badge={parsed.subtype}
+                    summary={parsed.summary}
+                    body={parsed.body}
+                    timestamp={parsed.timestamp}
+                    collapsible={true}
+                    collapsed={block.collapsed}
+                    focused={focused && session.focusedBlockId === block.id}
+                    searchQuery={activeSearchQuery}
+                    matchOffset={blockOffset}
+                    matchCount={blockCount}
+                    activeMatchIndex={activeMatchIdx}
+                    {client}
+                    cwd={effectiveCwd}
+                    {onOpenFileLink}
+                    onToggle={() => handleToggleBlock(block.id)}
+                    onFocus={() => handleFocusBlock(block.id)}
+                  />
                 {:else if block.kind === 'assistant'}
                   {@const segments = parseMessageSegments(block.text)}
                   {@const segOffsets = segmentOffsets(segments, blockOffset, activeSearchQuery)}
@@ -2942,15 +3024,36 @@
                     </ul>
                   </div>
                 {:else if block.kind === 'system'}
-                  <div class="sys-line {block.level}">
-                    <span class="sys-dot" aria-hidden="true"></span>
-                    <div class="sys-body"><HighlightedText
-                        text={block.message}
-                        query={activeSearchQuery}
-                        baseMatchIndex={blockOffset}
-                        activeMatchIndex={activeMatchIdx}
-                      /></div>
-                  </div>
+                  {#if swarmMsg}
+                    <MessageBubble
+                      variant="swarm"
+                      direction={swarmMsg.direction}
+                      sender={swarmMsg.from}
+                      sourceId={swarmMsg.swarmId}
+                      badge={swarmMsg.kind}
+                      featureId={swarmMsg.featureId}
+                      summary={swarmMsg.summary}
+                      body={swarmMsg.body}
+                      timestamp={swarmMsg.timestamp}
+                      collapsible={false}
+                      searchQuery={activeSearchQuery}
+                      matchOffset={blockOffset}
+                      activeMatchIndex={activeMatchIdx}
+                      {client}
+                      cwd={effectiveCwd}
+                      {onOpenFileLink}
+                    />
+                  {:else}
+                    <div class="sys-line {block.level}">
+                      <span class="sys-dot" aria-hidden="true"></span>
+                      <div class="sys-body"><HighlightedText
+                          text={block.message}
+                          query={activeSearchQuery}
+                          baseMatchIndex={blockOffset}
+                          activeMatchIndex={activeMatchIdx}
+                        /></div>
+                    </div>
+                  {/if}
                 {:else}
                   <CollapsibleBlock
                     {block}
@@ -4094,11 +4197,12 @@
     flex-shrink: 0;
   }
 
-  /* ── Full-width left-aligned TUI conversation stream ────────────────── */
+  /* ── Phone-conversation message board stream (75% max bubble width) ─── */
   .stream-wrap {
     position: relative;
     flex: 1;
     min-height: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
   }
@@ -4106,9 +4210,11 @@
   .stream {
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 8px 14px 12px;
+    padding: 10px 14px 14px;
     display: flex;
     flex-direction: column;
     gap: 0;
@@ -4116,9 +4222,10 @@
 
   .virtual-list {
     width: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 0;
+    gap: 2px;
     flex-shrink: 0;
   }
 
@@ -4129,16 +4236,22 @@
 
   .virtual-row {
     box-sizing: border-box;
-    padding: 5px 0;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 4px 0;
     flex-shrink: 0;
   }
 
-  .virtual-row.has-sep {
-    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  .virtual-row.is-turn-switch {
+    margin-top: 6px;
   }
 
   .virtual-row[data-block-index='0'] {
-    border-top: none;
+    margin-top: 0;
     padding-top: 0;
   }
 
@@ -4146,11 +4259,29 @@
     padding: 2px 0;
   }
 
-  .virtual-row.is-user {
-    padding: 5px 0;
+  .virtual-row.is-collapsible > :global(.block) {
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
   }
 
-  .virtual-row[data-block-index='0'].is-user {
+  .virtual-row.is-user {
+    align-items: flex-end;
+    padding: 4px 0;
+  }
+
+  .virtual-row.is-outgoing {
+    align-items: flex-end;
+  }
+
+  .virtual-row.is-message-bubble {
+    width: 100%;
+    align-items: stretch;
+    padding: 4px 0;
+  }
+
+  .virtual-row[data-block-index='0'].is-user,
+  .virtual-row[data-block-index='0'].is-message-bubble {
     padding-top: 0;
   }
 
@@ -4266,12 +4397,20 @@
     border-radius: var(--radius-xs, 4px);
   }
 
-  /* Flat TUI user prompt row */
+  /* Outgoing user / operator bubble */
   .user-bubble {
-    background: transparent;
-    border: none;
-    border-radius: 0;
-    padding: 2px 0;
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent)));
+    border-radius: 12px 12px 3px 12px;
+    padding: 8px 12px;
+  }
+
+  .user-bubble.is-steer {
+    border-color: color-mix(in srgb, var(--accent) 44%, var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent)));
   }
 
   .user-row {
@@ -4279,6 +4418,7 @@
     align-items: flex-start;
     gap: 8px;
     min-width: 0;
+    max-width: 100%;
   }
 
   .user-prompt-mark {
@@ -4295,19 +4435,23 @@
   .user-content {
     flex: 1 1 auto;
     min-width: 0;
+    max-width: 100%;
   }
 
   .user-text {
     color: var(--fg);
     font-weight: 500;
     line-height: 1.55;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .steer-receipt {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    margin-top: 3px;
+    margin-top: 4px;
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.2;
@@ -4333,18 +4477,42 @@
     opacity: 0.8;
   }
 
-  /* Open editorial assistant turn */
+  /* Incoming assistant / agent bubble */
   .assistant-block {
-    padding: 0;
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 12px 12px 12px 3px;
+    padding: 9px 13px;
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
 
+  .assistant-block :global(.prose-block) {
+    max-width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .assistant-block :global(.prose-table-wrap),
+  .assistant-block :global(pre),
+  .assistant-block :global(table) {
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+  }
+
   .text-body {
     margin: 0;
+    max-width: 100%;
+    min-width: 0;
     white-space: pre-wrap;
     word-break: break-word;
+    overflow-wrap: anywhere;
     font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif);
     font-size: calc(var(--tui-font-size, 13px) * 1.05);
     line-height: 1.62;
@@ -4353,6 +4521,8 @@
 
   /* Code blocks */
   .code-block {
+    max-width: 100%;
+    min-width: 0;
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     border-radius: var(--radius-sm, 6px);
     background: var(--bg-code);
@@ -4409,6 +4579,8 @@
   .code-pre {
     margin: 0;
     padding: 8px 10px;
+    max-width: 100%;
+    min-width: 0;
     overflow-x: auto;
     white-space: pre;
     font-family: var(--font-mono);
@@ -4423,6 +4595,10 @@
 
   /* Plan block */
   .plan-block {
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
     border: none;
     border-left: 2px solid var(--border);
     border-radius: 0;
@@ -4495,6 +4671,10 @@
 
   /* System lines */
   .sys-line {
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: flex;
     align-items: flex-start;
     gap: 8px;
