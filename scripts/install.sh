@@ -64,7 +64,7 @@ APP_DEST=$APP_DIR/ApexCode.app
 HOST_OS=${APEX_UNAME_S:-$(uname -s 2>/dev/null)}
 HOST_ARCH=${APEX_UNAME_M:-$(uname -m 2>/dev/null)}
 [ -n "$(conf_skills t3)" ] && [ -n "$(conf_skills apexcode)" ] || die 1 "$APEX_CONF must list both t3 and apexcode skill sets"
-[ -z "$INTEGRATION" ] || INTEGRATION=$(normalize_integration "$INTEGRATION")
+if [ -n "$INTEGRATION" ]; then INTEGRATION=$(normalize_integration "$INTEGRATION") || exit $?; fi
 
 ask() { printf '%s' "$1"; IFS= read -r REPLY || REPLY=; }
 
@@ -79,7 +79,7 @@ pick_integration() {
     1) INTEGRATION=t3 ;;
     2) INTEGRATION=apexcode ;;
     3) INTEGRATION=both ;;
-    *) INTEGRATION=$(normalize_integration "$REPLY") ;;
+    *) INTEGRATION=$(normalize_integration "$REPLY") || exit $? ;;
   esac
 }
 
