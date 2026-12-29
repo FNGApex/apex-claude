@@ -18,7 +18,7 @@ const EXEMPT = new Set(['MIGRATION.md'])
 
 const T3_ONLY = /\b(delegate_task|orchestrator_capabilities|t3_thread_\w+|t3_worktree_\w+|pull_request_review|T3 Code)\b|\.t3\//
 const APEXCODE_ONLY = /\b(launch_thread|spawn_subagent|spawn_internal_subagent|delegate_worker|worker_status|list_sessions|apexcode-comms|ApexCode)\b/
-const REMOVED = /\b(apex channel|mono-harness|multi-agent|ListAgents|SendMessage|token-spend|usage-footer|output-styles|--with-claude-mods|--with-output-style|--check-ponytail)\b/i
+const REMOVED = /\b(apex channel|mono-harness|multi-agent|ListAgents|SendMessage|token-spend|usage-footer|output-styles|--with-claude-mods|--with-output-style|--check-ponytail|ponytail)\b/i
 const MODEL_NAMES = /\b(sonnet|opus|fable|mythos|haiku)\b/i
 
 const errors = []

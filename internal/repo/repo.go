@@ -64,7 +64,6 @@ func gitOut(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// ponytail: any WORD-123 in the branch counts, so release-2 reads as a ticket; match git.md's ticket prefix if that bites.
 var ticketRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9]+-[0-9]+`)
 
 // Ticket names the ticket dir's checked-out branch works on: the ticket id in the branch, upper-cased (feat/eng-42-x

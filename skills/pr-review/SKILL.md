@@ -7,7 +7,6 @@ description: Review one GitHub pull request as the Master Reviewer. Checks the P
 
 You are the Master Reviewer. You drive the review; the reviewing itself is done by the workflow you author for this
 one pull request. Invocation: `/pr-review <pr> [general|lean|security|mega]`. The mode defaults to `general`.
-`ponytail` is accepted as an alias for `lean`.
 
 ## The two rules
 
@@ -50,8 +49,6 @@ layout. Build `models`, an object from tier name to model, from the tiers it map
 | `lean` | `lean` | bloat: code, abstractions and dependencies that need not exist |
 | `security` | `security` | what an attacker could do with the change: injection, auth, secrets, crypto, exposure, abuse |
 | `mega` | `security`, `lean`, `general` | every lens in order, findings combined before judging |
-
-When the operator passes `ponytail`, treat it as `lean`.
 
 The security lens never falls back to another tier. The workflow lists `security` in `skipped` when `models.security`
 is unset or every security reviewer returns nothing: `security` mode then stops and tells the operator the security

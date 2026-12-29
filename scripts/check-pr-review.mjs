@@ -74,11 +74,6 @@ assert.deepEqual(result.existing.map(e => [e.id, e.status]), [['x-1', 'refuted']
 assert.deepEqual(result.missed, ['m'])
 assert.ok(!result.document.includes('lean-3'), 'refuted findings stay out of the findings document')
 
-// The old lens name still works and yields the same lens.
-const alias = await run(scripts[0], { ...args, lenses: ['ponytail', 'general'] }, answers)
-assert.ok(alias.calls.some(c => c.label === 'review:lean:s0') && !alias.calls.some(c => c.label.includes('ponytail')))
-assert.deepEqual(ids(alias.result.final), ['lean-1', 'lean-4'], 'ponytail is read as lean')
-
 // A tier without a model passes none, so the agent inherits the session's.
 for (const none of [undefined, {}, { standard: '', deep: '', audit: '' }]) {
   const bare = await run(scripts[0], { ...args, models: none }, answers)
