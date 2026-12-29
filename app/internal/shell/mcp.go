@@ -359,6 +359,7 @@ func (m *SessionManager) LaunchThread(ctx context.Context, callerThreadID string
 		child.titleSource = TitleSourceUser
 	}
 	child.setAccountID(accountID)
+	child.agentStarted = true
 	child.setModelAndEffort(model, effort)
 	m.threads[child.id] = child
 	m.order = append(m.order, child)
@@ -540,6 +541,7 @@ func (m *SessionManager) spawnSubagent(ctx context.Context, callerThreadID strin
 	child.role = RoleSubagent
 	child.titleSource = TitleSourceUser
 	child.setAccountID(accountID)
+	child.agentStarted = true
 	child.setModelAndEffort(model, effort)
 	m.threads[child.id] = child
 	m.order = append(m.order, child)
@@ -841,6 +843,7 @@ func (m *SessionManager) delegateWorker(ctx context.Context, callerThreadID stri
 	child.workerRepoPath = root
 	child.workerSlug = mf.Slug
 	child.role = RoleWorker
+	child.agentStarted = true
 	child.setModelAndEffort(model, effort)
 	m.threads[child.id] = child
 	m.order = append(m.order, child)
