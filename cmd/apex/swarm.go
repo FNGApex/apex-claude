@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -15,25 +17,76 @@ import (
 	"apex/internal/swarm"
 )
 
+const swarmVerbs = "status, list, board, features, merges, watchdog, hitl, start, request, archive, conclude, sleep, wake, lock or host-info"
+
+// swarmCmd runs an "apex swarm" verb, keeping bearer tokens out of any error it returns.
 func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) {
+	secrets := []string{strings.TrimSpace(os.Getenv("APEX_SWARM_TOKEN"))}
+	for i, a := range args {
+		name, val, hasVal := strings.Cut(a, "=")
+		if name != "--token" && name != "-token" {
+			continue
+		}
+		if !hasVal && i+1 < len(args) {
+			val = args[i+1]
+		}
+		secrets = append(secrets, strings.TrimSpace(val))
+	}
+	rc, err := runSwarm(dir, args, stdout, &secrets)
+	if err == nil {
+		return rc, nil
+	}
+	msg := err.Error()
+	for _, secret := range secrets {
+		if secret != "" {
+			msg = strings.ReplaceAll(msg, secret, "[redacted]")
+		}
+	}
+	if msg != err.Error() {
+		err = &redactedError{msg: msg, err: err}
+	}
+	return rc, err
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (int, error) {
+	// --host, --token and --json are also accepted ahead of the verb.
+	global := flag.NewFlagSet("swarm", flag.ContinueOnError)
+	global.SetOutput(io.Discard)
+	hostFlag := global.String("host", "", "")
+	tokenFlag := global.String("token", "", "")
+	asJSON := global.Bool("json", false, "")
+	if err := global.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, err
+		}
+		return 64, usageErr("%v", err)
+	}
+	args = global.Args()
 	if len(args) == 0 {
-		return 64, usageErr("swarm needs a verb: status, list, board, features, merges, watchdog, hitl, start, request, archive or conclude")
+		return 64, usageErr("swarm needs a verb: %s", swarmVerbs)
 	}
 	sub, rest := args[0], args[1:]
-	if sub == "-h" || sub == "--help" {
-		return 0, flag.ErrHelp
-	}
 
 	fs := flag.NewFlagSet("swarm "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	asJSON := fs.Bool("json", false, "")
+	fs.BoolVar(asJSON, "json", *asJSON, "")
+	fs.StringVar(hostFlag, "host", *hostFlag, "")
+	fs.StringVar(tokenFlag, "token", *tokenFlag, "")
 
-	var since, limit *int
-	var title, repoFlag, rootThread, reflection *string
-	var showAll, archivedFlag *bool
+	var since, limit, ttl *int
+	var title, repoFlag, rootThread, reflection, reason, lockID, clientID, label *string
+	var showAll, archivedFlag, acquire, release, lockStatus, force *bool
 
 	switch sub {
-	case "status", "watchdog":
+	case "status", "watchdog", "host-info":
 	case "list":
 		archivedFlag = fs.Bool("archived", false, "")
 	case "board":
@@ -50,8 +103,22 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 	case "archive":
 	case "conclude":
 		reflection = fs.String("reflection", "", "")
+	case "sleep":
+		reason = fs.String("reason", "", "")
+		lockID = fs.String("lock", "", "")
+	case "wake":
+		lockID = fs.String("lock", "", "")
+	case "lock":
+		acquire = fs.Bool("acquire", false, "")
+		release = fs.Bool("release", false, "")
+		lockStatus = fs.Bool("status", false, "")
+		force = fs.Bool("force", false, "")
+		clientID = fs.String("client", "", "")
+		label = fs.String("label", "", "")
+		ttl = fs.Int("ttl", 0, "")
+		lockID = fs.String("lock", "", "")
 	default:
-		return 64, usageErr("unknown swarm verb %q", sub)
+		return 64, usageErr("unknown swarm verb %q (want %s)", sub, swarmVerbs)
 	}
 
 	pos, err := parseInterleaved(fs, rest)
@@ -62,10 +129,83 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		return 64, usageErr("%v", err)
 	}
 
-	root, stateDir := resolveSwarmPaths(dir)
-	st := swarm.NewStore(stateDir)
-	client := tryLiveSwarmClient(stateDir)
+	// Validate the new verbs before any connection is made.
+	switch sub {
+	case "sleep", "wake":
+		if len(pos) != 1 {
+			return 64, usageErr("swarm %s requires <swarmId>", sub)
+		}
+	case "host-info":
+		if len(pos) != 0 {
+			return 64, usageErr("swarm host-info takes no positional arguments")
+		}
+	case "lock":
+		if len(pos) != 1 {
+			return 64, usageErr("swarm lock requires <swarmId>")
+		}
+		if *acquire && *release || *lockStatus && (*acquire || *release || *force) {
+			return 64, usageErr("swarm lock takes one of --acquire, --release or --status (--force modifies --acquire or --release)")
+		}
+		if *ttl < 0 {
+			return 64, usageErr("--ttl must not be negative")
+		}
+		if *release && !*force && strings.TrimSpace(*lockID) == "" {
+			return 64, usageErr("swarm lock --release requires --lock <lockId> or --force")
+		}
+	}
+
+	host, hostSet := strings.TrimSpace(*hostFlag), false
+	tokenSet := false
+	for _, set := range []*flag.FlagSet{global, fs} {
+		set.Visit(func(f *flag.Flag) {
+			hostSet = hostSet || f.Name == "host"
+			tokenSet = tokenSet || f.Name == "token"
+		})
+	}
+	if hostSet && host == "" {
+		return 64, usageErr("--host needs a URL")
+	}
+	if !hostSet {
+		host = strings.TrimSpace(os.Getenv("APEX_SWARM_URL"))
+	}
+	token := strings.TrimSpace(*tokenFlag)
+	if !tokenSet {
+		token = strings.TrimSpace(os.Getenv("APEX_SWARM_TOKEN"))
+	}
+
 	ctx := context.Background()
+	// With a host, nothing below may read local daemon metadata, state or repository: st stays nil.
+	var b swarmBackend
+	if host != "" {
+		client, err := remoteSwarmClient(host, token)
+		if err != nil {
+			return 64, err
+		}
+		b = swarmBackend{client: client, remote: true}
+	} else {
+		b.root, b.stateDir = resolveSwarmPaths(dir)
+		b.st = swarm.NewStore(b.stateDir)
+		var pingErr error
+		b.client, pingErr = tryLiveSwarmClient(b.stateDir)
+		if b.client != nil {
+			*secrets = append(*secrets, b.client.Info().Token)
+		}
+		if pingErr != nil {
+			*secrets = append(*secrets, daemonToken(b.stateDir))
+			mutates := false
+			switch sub {
+			case "start", "request", "archive", "conclude", "sleep", "wake":
+				mutates = true
+			case "lock":
+				mutates = *acquire || *release || *force
+			}
+			// A daemon that is listening but unwell still owns the state: never write beneath it.
+			if mutates || sub == "host-info" {
+				return 2, fmt.Errorf("apex-swarmd is listening but did not answer: %w", pingErr)
+			}
+		}
+	}
+	client, st := b.client, b.st
 
 	switch sub {
 	case "status":
@@ -73,10 +213,15 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			return 64, usageErr("swarm status takes no positional arguments")
 		}
 		var swarms []swarm.SwarmSnapshot
+		var wdSnap swarm.HardwareSnapshot
 		daemonUp := false
 		if client != nil {
-			if err := client.Call(ctx, "swarm.list", nil, &swarms); err == nil {
+			err := client.Call(ctx, "swarm.list", nil, &swarms)
+			switch {
+			case err == nil:
 				daemonUp = true
+			case b.remote || !isMethodNotFound(err):
+				return 0, err
 			}
 		}
 		if !daemonUp {
@@ -85,15 +230,28 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 				return 0, err
 			}
 		}
-		wdSnap := swarm.NewWatchdog(swarm.DefaultWatchdogPolicy()).Snapshot(root)
+		if b.remote {
+			if err := client.Call(ctx, "watchdog.status", nil, &wdSnap); err != nil {
+				return 0, err
+			}
+		} else {
+			wdSnap = swarm.NewWatchdog(swarm.DefaultWatchdogPolicy()).Snapshot(b.root)
+		}
+		defaultPowerState(swarms)
+		var remoteURL string
+		if b.remote {
+			remoteURL = client.Info().URL
+		}
 		payload := struct {
-			DaemonRunning bool                  `json:"daemonRunning"`
-			StateDir      string                `json:"stateDir"`
-			Swarms        []swarm.SwarmSnapshot `json:"swarms"`
+			DaemonRunning bool                   `json:"daemonRunning"`
+			Host          string                 `json:"host,omitempty"`
+			StateDir      string                 `json:"stateDir,omitempty"`
+			Swarms        []swarm.SwarmSnapshot  `json:"swarms"`
 			Watchdog      swarm.HardwareSnapshot `json:"watchdog"`
 		}{
 			DaemonRunning: daemonUp,
-			StateDir:      stateDir,
+			Host:          remoteURL,
+			StateDir:      b.stateDir,
 			Swarms:        swarms,
 			Watchdog:      wdSnap,
 		}
@@ -104,7 +262,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if daemonUp {
 			daemonLabel = "running (" + client.Info().URL + ")"
 		}
-		fmt.Fprintf(stdout, "apex-swarmd: %s | state: %s | swarms: %d\n", daemonLabel, stateDir, len(swarms))
+		where := "state: " + b.stateDir
+		if b.remote {
+			where = "remote"
+		}
+		fmt.Fprintf(stdout, "apex-swarmd: %s | %s | swarms: %d\n", daemonLabel, where, len(swarms))
 		fmt.Fprintf(stdout, "host: %d CPU (load/cpu %.2f) | RAM %.1f/%.1f GB (%.1f%%) | disk %.1f GB free | leases %d (waiters %d)\n",
 			wdSnap.CPUCount, wdSnap.LoadPerCPU, wdSnap.RAMTotalGB-wdSnap.RAMFreeGB, wdSnap.RAMTotalGB,
 			wdSnap.RAMUsedPercent, wdSnap.DiskFreeGB, wdSnap.ActiveLeases, wdSnap.QueuedWaiters)
@@ -113,9 +275,9 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			if sw.Live {
 				liveStr = "live"
 			}
-			fmt.Fprintf(stdout, "  %-28s  %-9s  %dw/%dwait/%dk  posts=%d  feats=%d  hitl=%d  %s\n",
+			fmt.Fprintf(stdout, "  %-28s  %-9s  %dw/%dwait/%dk  posts=%d  feats=%d  hitl=%d  %s%s\n",
 				sw.SwarmID, liveStr, sw.WorkingCount, sw.WaitingCount, sw.KilledCount,
-				sw.PostCount, len(sw.Features), sw.PendingHITLCount, sw.Title)
+				sw.PostCount, len(sw.Features), sw.PendingHITLCount, sw.Title, powerAndLock(sw))
 		}
 		return 0, nil
 
@@ -124,21 +286,17 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			return 64, usageErr("swarm list takes no positional arguments")
 		}
 		var swarms []swarm.SwarmSnapshot
-		if archivedFlag != nil && *archivedFlag {
-			if client == nil || client.Call(ctx, "swarm.archived.list", nil, &swarms) != nil {
-				swarms, err = st.ListArchivedSwarms()
-				if err != nil {
-					return 0, err
-				}
-			}
-		} else {
-			if client == nil || client.Call(ctx, "swarm.list", nil, &swarms) != nil {
-				swarms, err = st.ListSwarms()
-				if err != nil {
-					return 0, err
-				}
-			}
+		method, fromDisk := "swarm.list", (*swarm.Store).ListSwarms
+		if *archivedFlag {
+			method, fromDisk = "swarm.archived.list", (*swarm.Store).ListArchivedSwarms
 		}
+		if err := b.call(func() error { return client.Call(ctx, method, nil, &swarms) }, func() error {
+			swarms, err = fromDisk(st)
+			return err
+		}); err != nil {
+			return 0, err
+		}
+		defaultPowerState(swarms)
 		if *asJSON {
 			return 0, printJSON(stdout, swarms)
 		}
@@ -159,8 +317,8 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			if !sw.Live && sw.ArchivePath != "" {
 				extra = "  [" + sw.ArchivePath + "]"
 			}
-			fmt.Fprintf(stdout, "%s  %-9s  members=%d  posts=%d  %s%s\n",
-				sw.SwarmID, liveStr, len(sw.Members), sw.PostCount, sw.Title, extra)
+			fmt.Fprintf(stdout, "%s  %-9s  members=%d  posts=%d  %s%s%s\n",
+				sw.SwarmID, liveStr, len(sw.Members), sw.PostCount, sw.Title, extra, powerAndLock(sw))
 		}
 		return 0, nil
 
@@ -171,11 +329,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		swarmID := pos[0]
 		var posts []swarm.BoardPost
 		rpcParams := map[string]any{"swarmId": swarmID, "since": *since, "limit": *limit}
-		if client == nil || client.Call(ctx, "swarm.board", rpcParams, &posts) != nil {
+		if err := b.call(func() error { return client.Call(ctx, "swarm.board", rpcParams, &posts) }, func() error {
 			posts, err = st.ReadBoard(swarmID, *since, *limit, nil)
-			if err != nil {
-				return 0, err
-			}
+			return err
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, posts)
@@ -193,7 +351,7 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if len(pos) != 1 {
 			return 64, usageErr("swarm features requires <swarmId>")
 		}
-		snap, err := loadSwarmSnapshot(ctx, client, st, pos[0])
+		snap, err := loadSwarmSnapshot(ctx, b, pos[0])
 		if err != nil {
 			return 0, err
 		}
@@ -214,7 +372,7 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if len(pos) != 1 {
 			return 64, usageErr("swarm merges requires <swarmId>")
 		}
-		snap, err := loadSwarmSnapshot(ctx, client, st, pos[0])
+		snap, err := loadSwarmSnapshot(ctx, b, pos[0])
 		if err != nil {
 			return 0, err
 		}
@@ -236,9 +394,15 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			return 64, usageErr("swarm watchdog takes no positional arguments")
 		}
 		var wdSnap swarm.HardwareSnapshot
-		if client == nil || client.Call(ctx, "watchdog.status", map[string]any{"repoPath": root}, &wdSnap) != nil {
-			wd := swarm.NewWatchdog(swarm.DefaultWatchdogPolicy())
-			wdSnap = wd.Snapshot(root)
+		var params any
+		if !b.remote {
+			params = map[string]any{"repoPath": b.root}
+		}
+		if err := b.call(func() error { return client.Call(ctx, "watchdog.status", params, &wdSnap) }, func() error {
+			wdSnap = swarm.NewWatchdog(swarm.DefaultWatchdogPolicy()).Snapshot(b.root)
+			return nil
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, wdSnap)
@@ -264,11 +428,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		swarmID := pos[0]
 		var msgs []swarm.HITLMessage
 		rpcParams := map[string]any{"swarmId": swarmID, "all": *showAll}
-		if client == nil || client.Call(ctx, "swarm.hitl", rpcParams, &msgs) != nil {
+		if err := b.call(func() error { return client.Call(ctx, "swarm.hitl", rpcParams, &msgs) }, func() error {
 			msgs, err = st.ListHITL(swarmID, *showAll)
-			if err != nil {
-				return 0, err
-			}
+			return err
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, msgs)
@@ -293,7 +457,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if strings.TrimSpace(*title) == "" {
 			return 64, usageErr("swarm start requires --title <title>")
 		}
-		repos := []string{root}
+		// A remote host picks its own default repository; the local path means nothing there.
+		var repos []string
+		if !b.remote {
+			repos = []string{b.root}
+		}
 		if strings.TrimSpace(*repoFlag) != "" {
 			repos = []string{strings.TrimSpace(*repoFlag)}
 		}
@@ -303,11 +471,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			RepoPaths:    repos,
 		}
 		var meta swarm.SwarmMeta
-		if client == nil || client.Call(ctx, "swarm.create", opts, &meta) != nil {
+		if err := b.call(func() error { return client.Call(ctx, "swarm.create", opts, &meta) }, func() error {
 			meta, err = st.CreateSwarm(opts)
-			if err != nil {
-				return 0, err
-			}
+			return err
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, meta)
@@ -323,16 +491,19 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		prompt := strings.Join(pos[1:], " ")
 		var ft swarm.FeatureTask
 		rpcParams := map[string]any{"swarmId": swarmID, "prompt": prompt}
-		if client == nil || client.Call(ctx, "swarm.request", rpcParams, &ft) != nil {
+		if err := b.call(func() error { return client.Call(ctx, "swarm.request", rpcParams, &ft) }, func() error {
 			ft, err = st.CreateFeature(swarmID, swarm.CreateFeatureOpts{
 				Title:    prompt,
 				Prompt:   prompt,
-				RepoPath: root,
+				RepoPath: b.root,
 			})
 			if err != nil {
-				return 0, err
+				return err
 			}
 			_, _ = st.PostMessage(swarmID, swarm.RoleHITL, prompt, "requests")
+			return nil
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, ft)
@@ -347,25 +518,21 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		swarmID := pos[0]
 		var cp swarm.ArchiveCheckpoint
 		archived := false
-		if client != nil {
+		if err := b.call(func() error {
 			var resp struct {
 				Archived   bool                    `json:"archived"`
 				Checkpoint swarm.ArchiveCheckpoint `json:"checkpoint"`
 			}
-			if cErr := client.Call(ctx, "swarm.archive.checkpoint", map[string]any{"swarmId": swarmID, "force": true}, &resp); cErr == nil {
-				cp = resp.Checkpoint
-				archived = resp.Archived
-			} else {
-				cp, archived, err = st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
-				if err != nil {
-					return 0, err
-				}
+			if err := client.Call(ctx, "swarm.archive.checkpoint", map[string]any{"swarmId": swarmID, "force": true}, &resp); err != nil {
+				return err
 			}
-		} else {
+			cp, archived = resp.Checkpoint, resp.Archived
+			return nil
+		}, func() error {
 			cp, archived, err = st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
-			if err != nil {
-				return 0, err
-			}
+			return err
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, map[string]any{"archived": archived, "checkpoint": cp})
@@ -385,11 +552,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		swarmID := pos[0]
 		var meta swarm.SwarmMeta
 		rpcParams := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(*reflection)}
-		if client == nil || client.Call(ctx, "swarm.conclude", rpcParams, &meta) != nil {
+		if err := b.call(func() error { return client.Call(ctx, "swarm.conclude", rpcParams, &meta) }, func() error {
 			meta, err = st.ConcludeSwarm(swarmID, strings.TrimSpace(*reflection))
-			if err != nil {
-				return 0, err
-			}
+			return err
+		}); err != nil {
+			return 0, err
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, meta)
@@ -400,8 +567,187 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			fmt.Fprintf(stdout, "concluded %s\n", meta.SwarmID)
 		}
 		return 0, nil
+
+	case "sleep", "wake":
+		swarmID := pos[0]
+		lock := strings.TrimSpace(*lockID)
+		var meta swarm.SwarmMeta
+		// New verbs never fall back beneath a live daemon, even one too old to know them.
+		if client != nil {
+			if sub == "sleep" {
+				meta, err = client.SleepSwarm(ctx, swarmID, strings.TrimSpace(*reason), lock)
+			} else {
+				meta, err = client.WakeSwarm(ctx, swarmID, lock)
+			}
+		} else if err = st.ValidateLock(swarmID, lock); err == nil {
+			if sub == "sleep" {
+				meta, err = st.SleepSwarm(swarmID, strings.TrimSpace(*reason))
+			} else {
+				meta, err = st.WakeSwarm(swarmID)
+			}
+		}
+		if err != nil {
+			return 0, err
+		}
+		if *asJSON {
+			return 0, printJSON(stdout, meta)
+		}
+		state := meta.PowerState
+		if state == "" {
+			state = swarm.PowerStateAwake
+		}
+		fmt.Fprintf(stdout, "%s is %s\n", meta.SwarmID, state)
+		return 0, nil
+
+	case "lock":
+		swarmID := pos[0]
+		holder, lock := strings.TrimSpace(*clientID), strings.TrimSpace(*lockID)
+		switch {
+		case *release:
+			if client != nil {
+				err = client.ReleaseLock(ctx, swarmID, lock, holder, *force)
+			} else {
+				err = st.ReleaseLock(swarmID, lock, holder, *force)
+			}
+			if err != nil {
+				return 0, err
+			}
+			if *asJSON {
+				return 0, printJSON(stdout, map[string]any{"released": true, "swarmId": swarmID})
+			}
+			fmt.Fprintf(stdout, "released %s\n", swarmID)
+		case *acquire || *force:
+			if holder == "" {
+				holder = defaultLockClient()
+			}
+			var l swarm.SwarmLock
+			if client != nil {
+				l, err = client.AcquireLock(ctx, swarmID, holder, strings.TrimSpace(*label), "", *ttl, *force)
+			} else {
+				l, err = st.AcquireLock(swarmID, holder, strings.TrimSpace(*label), "", *ttl, *force)
+			}
+			if err != nil {
+				return 0, err
+			}
+			if *asJSON {
+				return 0, printJSON(stdout, l)
+			}
+			printLock(stdout, swarmID, &l)
+		default:
+			var l *swarm.SwarmLock
+			if client != nil {
+				l, err = client.GetLock(ctx, swarmID)
+			} else {
+				l, err = st.GetLock(swarmID)
+			}
+			if err != nil {
+				return 0, err
+			}
+			if *asJSON {
+				return 0, printJSON(stdout, l)
+			}
+			printLock(stdout, swarmID, l)
+		}
+		return 0, nil
+
+	case "host-info":
+		if client == nil {
+			return 0, errors.New("swarm host-info needs a running apex-swarmd (or --host)")
+		}
+		info, err := client.PingInfo(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if *asJSON {
+			return 0, printJSON(stdout, info)
+		}
+		fmt.Fprintf(stdout, "host: %s (%s/%s)\nversion: %s  pid: %d\nurl: %s  advertise: %s  mode: %s\nswarms: %d\ncapabilities: %s\n",
+			info.HostName, info.OS, info.Arch, info.Version, info.PID,
+			info.URL, info.AdvertiseURL, info.NetworkMode, info.SwarmCount, strings.Join(info.Capabilities, ", "))
+		return 0, nil
 	}
 	return 0, nil
+}
+
+// swarmBackend is where a swarm verb is served from: a remote host, the local daemon or the local store.
+type swarmBackend struct {
+	client         *swarm.Client
+	remote         bool
+	st             *swarm.Store // nil when remote
+	root, stateDir string       // empty when remote
+}
+
+// call runs rpc against the daemon, if any. disk runs only with no daemon, or when a local daemon
+// predates the method; every other daemon error is the answer.
+func (b swarmBackend) call(rpc, disk func() error) error {
+	if b.client != nil {
+		if err := rpc(); err == nil || b.remote || !isMethodNotFound(err) {
+			return err
+		}
+	}
+	return disk()
+}
+
+func isMethodNotFound(err error) bool {
+	var rpcErr *swarm.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == -32601
+}
+
+func remoteSwarmClient(host, token string) (*swarm.Client, error) {
+	const bad = "invalid --host / APEX_SWARM_URL: want http(s)://host[:port] without credentials (use --token)"
+	if u, err := url.Parse(host); err != nil || u.User != nil {
+		return nil, usageErr(bad)
+	}
+	info, err := swarm.ResolveRemoteInfo(host, token)
+	if err != nil {
+		return nil, usageErr(bad)
+	}
+	return swarm.NewClient(info), nil
+}
+
+func defaultPowerState(swarms []swarm.SwarmSnapshot) {
+	for i := range swarms {
+		if swarms[i].Live && swarms[i].PowerState == "" {
+			swarms[i].PowerState = swarm.PowerStateAwake
+		}
+	}
+}
+
+// powerAndLock is the suffix status and list put after a swarm's title.
+func powerAndLock(sw swarm.SwarmSnapshot) string {
+	var out string
+	if sw.PowerState != "" {
+		out = "  " + sw.PowerState
+	}
+	if sw.Lock != nil {
+		out += "  locked by " + lockHolder(sw.Lock)
+	}
+	return out
+}
+
+func lockHolder(l *swarm.SwarmLock) string {
+	if l.ClientLabel != "" {
+		return l.ClientLabel
+	}
+	return l.ClientID
+}
+
+func printLock(w io.Writer, swarmID string, l *swarm.SwarmLock) {
+	if l == nil {
+		fmt.Fprintf(w, "%s is unlocked\n", swarmID)
+		return
+	}
+	fmt.Fprintf(w, "%s locked by %s  lock=%s  token=%d  expires=%s\n",
+		swarmID, lockHolder(l), l.LockID, l.FencingToken, l.ExpiresAt)
+}
+
+// defaultLockClient is stable per machine, so repeating --acquire renews rather than conflicts.
+func defaultLockClient() string {
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		name = "local"
+	}
+	return "apex-cli@" + name
 }
 
 func resolveSwarmPaths(dir string) (root, stateDir string) {
@@ -415,26 +761,44 @@ func resolveSwarmPaths(dir string) (root, stateDir string) {
 	return root, layout.ForRepo(root).StateDir(root)
 }
 
-func tryLiveSwarmClient(stateDir string) *swarm.Client {
+// tryLiveSwarmClient returns the local daemon's client. A nil client with a nil error means no daemon
+// is there; an error means something is listening at its address but did not answer the ping.
+func tryLiveSwarmClient(stateDir string) (*swarm.Client, error) {
 	info, err := swarm.ReadDaemonInfo(stateDir)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	c := swarm.NewClient(info)
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if err := c.Ping(ctx); err != nil {
-		return nil
+	pingErr := c.Ping(ctx)
+	if pingErr == nil {
+		return c, nil
 	}
-	return c
+	u, err := url.Parse(info.URL)
+	if err != nil {
+		return nil, nil
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 500*time.Millisecond)
+	if err != nil {
+		return nil, nil
+	}
+	_ = conn.Close()
+	return nil, pingErr
 }
 
-func loadSwarmSnapshot(ctx context.Context, client *swarm.Client, st *swarm.Store, swarmID string) (swarm.SwarmSnapshot, error) {
-	if client != nil {
-		var snap swarm.SwarmSnapshot
-		if err := client.Call(ctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap); err == nil {
-			return snap, nil
-		}
-	}
-	return st.LoadSwarm(swarmID)
+func daemonToken(stateDir string) string {
+	info, _ := swarm.ReadDaemonInfo(stateDir)
+	return info.Token
+}
+
+func loadSwarmSnapshot(ctx context.Context, b swarmBackend, swarmID string) (swarm.SwarmSnapshot, error) {
+	var snap swarm.SwarmSnapshot
+	err := b.call(func() error {
+		return b.client.Call(ctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap)
+	}, func() (err error) {
+		snap, err = b.st.LoadSwarm(swarmID)
+		return err
+	})
+	return snap, err
 }

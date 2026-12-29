@@ -54,6 +54,53 @@ flowchart TB
 - If the TUI closes, crashes, or hot-swaps, `apex-swarmd` keeps every ACP agent running and buffers HITL updates until any TUI or CLI (`apex swarm`) reconnects.
 - Native swarm support for **Claude Code (`ultracode` / `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`)** and **Codex** is removed; **Antigravity (`agy`)** native swarm support remains intact alongside ApexCode's default cross-ACP swarm daemon.
 
+## Host-Owned Swarms and Host ACP Sessions
+
+A swarm belongs to the host that stores it. That host's `apex-swarmd` owns the swarm state, worktrees and ACP agent
+processes; a TUI or CLI on the same or another machine is an attached client, and detaching it stops nothing. Host ACP
+sessions follow the same rule: the host runs the session and streams its events and pending permissions to clients,
+which share the wire types in `internal/swarm/types.go`.
+
+Wave 1 delivers the shared types, store, client and CLI. The daemon side below (listening beyond loopback, peer
+filtering, serving the new RPC methods and running host ACP sessions) is the contract for the following waves, not
+something `apex-swarmd` does yet.
+
+### Networking and Security Boundary
+
+Network mode is `local` (loopback, the default), `lan` (private network) or `tunnel` (reached through an operator-run
+tunnel).
+
+- `/mcp` is loopback-only: agents are always on the host.
+- `/rpc` and `/events` require the bearer token and accept only loopback or private-range peers: RFC 1918, CGNAT /
+  Tailscale `100.64.0.0/10`, IPv6 ULA and link-local. A private address alone grants nothing.
+- The transport may be plain HTTP. Use it beyond loopback only on a trusted network, or through a tunnel or proxy that
+  encrypts it.
+
+`apex swarm` takes `--host <url>` and `--token <token>` before or after the verb, falling back to `APEX_SWARM_URL` and
+`APEX_SWARM_TOKEN`. Prefer the environment variable for the token, which keeps it out of process listings and shell
+history. With a host set, the CLI never reads local daemon metadata or swarm state and never falls back to them, even
+when the remote call fails. The token is never printed.
+
+Without a host, a local daemon's errors (a held lock included) are final. The CLI reads or writes the store directly
+when no daemon is listening, or when the daemon predates a legacy verb's RPC method. `sleep`, `wake` and `lock` never
+write beneath a running daemon.
+
+### Exclusive Attachment Locks
+
+One client at a time holds a swarm's attachment lock (`lock.json`). It expires after its TTL (10 to 600 seconds,
+default 60) unless its holder heartbeats it. `--force` takes over a held lock and increments the fencing token, so the
+previous holder can be told apart from the new one.
+
+`apex swarm lock <swarmId>` shows the lock; `--acquire`, `--release --lock <lockId>` and `--force` change it. The CLI
+does not heartbeat, so a lock it acquires lapses after its TTL.
+
+### Sleep and Wake
+
+A swarm is `awake`, `sleeping` or `waking`. `apex swarm sleep` marks members that were not killed as `stopped` and keeps
+all state, worktrees, board posts and HITL messages; `apex swarm wake` returns those members to `waiting`. Sleeping is
+not concluding. `apex swarm status` and `list` show the power state and the lock holder, and `apex swarm host-info`
+describes the host serving the request.
+
 ## Per-ACP Usage-Limit Tracking (5h & Weekly)
 
 Shared package `internal/quota` tracks live usage and rate-limit headroom per `(harness, accountId, modelFamily)` across both `apex-swarmd` and the ApexCode TUI while keeping every ACP provider strictly isolated (no cross-provider pooling or automatic cross-provider failover):
