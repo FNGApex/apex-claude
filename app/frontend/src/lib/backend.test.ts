@@ -13,6 +13,7 @@ import {
   EVENT_ENVIRONMENT_CHANGED,
   EVENT_SWARM_CHANGED,
   EVENT_SWARM_HITL,
+  EVENT_SWARM_HOSTS_CHANGED,
   EVENT_SWARM_WATCHDOG,
   EVENT_USAGE_CHANGED,
   EVENT_VAULT_CHANGED,
@@ -56,6 +57,7 @@ import {
   normalizeHarnessHealthList,
   normalizeHelperBootstrapResult,
   normalizeHelperBundleInfo,
+  normalizeLocalPairingInfo,
   normalizeMergeWorkerResult,
   normalizeOffloadApexStateResult,
   normalizeOnboardProjectResult,
@@ -74,6 +76,9 @@ import {
   normalizeSwarmDaemonStatus,
   normalizeSwarmHardwareSnapshot,
   normalizeSwarmHITLMessageList,
+  normalizeSwarmHostInfo,
+  normalizeSwarmHostStatus,
+  normalizeSwarmLock,
   normalizeSwarmReflectionList,
   normalizeSwarmReflectionStats,
   normalizeThreadInfo,
@@ -145,6 +150,225 @@ function makeMockAdapter(): {
     },
   };
 }
+
+describe('SwarmService host and attachment contract', () => {
+  const request = {
+    name: 'Build', url: 'http://build:48910', token: 'example-token',
+    mode: 'lan' as const, defaultRepoPath: '/repo',
+  };
+  const now = '2026-12-28T09:30:00Z';
+  const profile = {
+    id: 'h1', name: request.name, url: request.url, mode: request.mode,
+    createdAt: now, lastSeenAt: now, hasToken: true, defaultRepoPath: '/repo',
+  };
+  const info = {
+    version: 'v1', pid: 23, hostName: 'desk', os: 'linux', arch: 'amd64',
+    url: request.url, advertiseUrl: request.url, listenAddr: ':48910', networkMode: 'lan',
+    startedAt: now, capabilities: ['locks'], defaultRepoPath: '/repo', swarmCount: 2,
+    watchdog: { cpuPercent: 15, ramTotalGb: 32 },
+  };
+  const host = { profile, connected: true, hostInfo: info, swarmCount: 2 };
+  const pairing = {
+    running: true, networkMode: 'local', url: 'http://localhost:48910', token: request.token,
+    hostName: 'local', listenAddr: ':48910', advertiseUrl: request.url, commandHint: 'apex-swarmd --lan',
+  };
+  const lock = {
+    lockId: 'lock1', swarmId: 'sw1', clientId: 'client1', clientLabel: 'Desk', sessionId: 's1',
+    acquiredAt: now, heartbeatAt: now, expiresAt: '2026-12-28T09:31:00Z',
+    ttlSeconds: 60, fencingToken: 7,
+  };
+  const swarm = {
+    swarmId: 'sw1', hostId: 'h1', hostName: 'Build', powerState: 'sleeping',
+    sleepingAt: now, sleepReason: 'idle', lastActivityAt: now, autoSleepAfterSec: 0,
+    hostSessionId: 's1', lock,
+  };
+  const thread = {
+    threadId: 't1', remoteHostId: 'h1', remoteHostName: 'Build', remoteSwarmId: 'sw1',
+    remoteNetworkMode: 'tunnel', swarmPowerState: 'waking', swarmLock: lock,
+    lockOwned: false, lockHolderLabel: 'Desk',
+  };
+
+  it('normalizes wrapped and direct responses including optional metadata and explicit clears', () => {
+    expect(normalizeSwarmHostStatus([host])).toMatchObject(host);
+    expect(normalizeSwarmHostStatus({
+      profile: { ...profile, hasToken: false }, hostInfo: null, error: 'offline',
+    })).toMatchObject({ connected: false, profile: { hasToken: false }, hostInfo: null, error: 'offline' });
+    expect(normalizeSwarmHostInfo([info])).toMatchObject(info);
+    expect(normalizeSwarmHostInfo({ watchdog: null }).watchdog).toBeNull();
+    expect(normalizeLocalPairingInfo([pairing])).toEqual(pairing);
+    expect(normalizeSwarmLock([lock])).toEqual(lock);
+    expect(normalizeApexSwarmSnapshot([swarm])).toMatchObject(swarm);
+    expect(normalizeApexSwarmSnapshot({ ...swarm, lock: null }).lock).toBeNull();
+    expect(normalizeThreadInfo(thread)).toMatchObject(thread);
+    expect(normalizeSessionSnapshot([thread])).toMatchObject(thread);
+    const cleared = { ...thread, swarmLock: null, lockHolderLabel: '', lockOwned: false };
+    expect(normalizeThreadRoster({ version: 2, threads: [cleared] })?.threads[0]).toMatchObject(cleared);
+    expect(normalizeSessionSnapshot(cleared)).toMatchObject(cleared);
+    const daemon = {
+      clientId: 'client1', networkMode: 'tunnel', hostName: 'Build', advertiseUrl: request.url,
+    };
+    expect(normalizeSwarmDaemonStatus([daemon])).toMatchObject(daemon);
+  });
+
+  it('filters malformed metadata and retains legacy defaults', () => {
+    expect(normalizeSwarmLock(null)).toBeNull();
+    expect(normalizeSwarmLock({ ...lock, clientId: '' })).toBeNull();
+    expect(normalizeSwarmLock({ ...lock, ttlSeconds: -1, fencingToken: Infinity }))
+      .toMatchObject({ ttlSeconds: 0, fencingToken: 0 });
+    expect(normalizeSwarmHostInfo({ pid: -2, swarmCount: NaN, capabilities: ['ok', 1] }))
+      .toEqual({ pid: 0, swarmCount: 0, version: '', capabilities: ['ok'] });
+    expect(normalizeLocalPairingInfo(null)).toEqual({
+      running: false, networkMode: 'local', url: '', token: '',
+    });
+    expect(normalizeSwarmHostStatus({ connected: 'false' }).connected).toBe(false);
+    expect(normalizeSwarmDaemonStatus({ networkMode: 'bad' }).networkMode).toBeUndefined();
+    expect(normalizeApexSwarmSnapshot({ powerState: 'bad' }).powerState).toBeUndefined();
+    expect(normalizeApexSwarmSnapshot({ autoSleepAfterSec: -15 }).autoSleepAfterSec).toBe(0);
+    const raw = { threadId: 't', remoteNetworkMode: 'bad', swarmPowerState: 1, lockOwned: 'false' };
+    for (const result of [normalizeThreadInfo(raw), normalizeSessionSnapshot(raw)]) {
+      expect(result?.remoteNetworkMode).toBeUndefined();
+      expect(result?.swarmPowerState).toBeUndefined();
+      expect(result?.lockOwned).toBeUndefined();
+      expect(result?.swarmLock).toBeUndefined();
+    }
+  });
+
+  it('dispatches exact service names and arguments and normalizes each result', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const create = { title: 'new', repoPaths: ['/repo'], preferredHarness: 'codex' };
+    const attach = {
+      hostId: 'h1', swarmId: 'sw1', forceTakeover: true, harness: 'codex', model: 'm',
+      effort: 'high', cwd: '/repo', title: 'Title', autoApprove: false,
+    };
+    callByName.mockResolvedValueOnce([[host, null, {}]]);
+    expect(await client.listHosts()).toMatchObject([host]);
+    callByName.mockResolvedValueOnce([host]).mockResolvedValueOnce(host).mockResolvedValueOnce(info);
+    expect(await client.testHost(request)).toMatchObject(host);
+    expect(await client.addHost(request)).toMatchObject(host);
+    expect(await client.getHostInfo('h1')).toMatchObject(info);
+    callByName.mockResolvedValueOnce(pairing).mockResolvedValueOnce([swarm]);
+    expect(await client.getLocalPairingInfo()).toEqual(pairing);
+    expect(await client.listHostSwarms('h1')).toMatchObject([swarm]);
+    callByName.mockResolvedValue([swarm]);
+    expect(await client.createSwarmOnHost('h1', create)).toMatchObject(swarm);
+    expect(await client.sleepSwarm('h1', 'sw1')).toMatchObject(swarm);
+    expect(await client.wakeSwarm('h1', 'sw1')).toMatchObject(swarm);
+    expect(await client.setAutoSleep('h1', 'sw1', 0)).toMatchObject(swarm);
+    callByName.mockResolvedValue([lock]);
+    expect(await client.acquireSwarmLock('h1', 'sw1')).toEqual(lock);
+    expect(await client.acquireSwarmLock('h1', 'sw1', true)).toEqual(lock);
+    await expect(client.releaseSwarmLock('h1', 'sw1')).resolves.toBeUndefined();
+    callByName.mockResolvedValue([thread]);
+    expect(await client.attachHostSession(attach)).toMatchObject(thread);
+    await expect(client.detachHostSession('t1')).resolves.toBeUndefined();
+    await expect(client.removeHost('h1')).resolves.toBeUndefined();
+    const service = SWARM_SERVICE_FQN + '.';
+    expect(callByName.mock.calls).toEqual([
+      [service + 'ListHosts'],
+      [service + 'TestHost', request],
+      [service + 'AddHost', request],
+      [service + 'GetHostInfo', 'h1'],
+      [service + 'GetLocalPairingInfo'],
+      [service + 'ListHostSwarms', 'h1'],
+      [service + 'CreateSwarmOnHost', 'h1', create],
+      [service + 'SleepSwarm', 'h1', 'sw1'],
+      [service + 'WakeSwarm', 'h1', 'sw1'],
+      [service + 'SetAutoSleep', 'h1', 'sw1', 0],
+      [service + 'AcquireSwarmLock', 'h1', 'sw1', false],
+      [service + 'AcquireSwarmLock', 'h1', 'sw1', true],
+      [service + 'ReleaseSwarmLock', 'h1', 'sw1'],
+      [service + 'AttachHostSession', attach],
+      [service + 'DetachHostSession', 't1'],
+      [service + 'RemoveHost', 'h1'],
+    ]);
+    callByName.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('held'));
+    await expect(client.acquireSwarmLock('h1', 'sw1')).rejects.toThrow(/invalid swarm lock/i);
+    await expect(client.attachHostSession(attach)).rejects.toThrow('held');
+    callByName.mockResolvedValueOnce({});
+    await expect(client.attachHostSession(attach)).rejects.toThrow(/invalid host session/i);
+  });
+
+  it('normalizes host, swarm and roster updates without leaking tokens and unsubscribes', () => {
+    const { adapter, emit, listenerCount } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    expect(EVENT_SWARM_HOSTS_CHANGED).toBe('swarm:hosts-changed');
+    const onHosts = vi.fn();
+    const onSwarm = vi.fn();
+    const onThreads = vi.fn();
+    const off = client.onSwarmHostsChanged(onHosts);
+    const offSwarm = client.onSwarmChanged(onSwarm);
+    const offThreads = client.onThreadsChanged(onThreads);
+    const raw = { ...host, profile: { ...profile, token: request.token }, token: request.token };
+    emit(EVENT_SWARM_HOSTS_CHANGED, [raw]);
+    emit(EVENT_SWARM_HOSTS_CHANGED, [[raw]]);
+    emit(EVENT_SWARM_HOSTS_CHANGED, []);
+    emit(EVENT_SWARM_HOSTS_CHANGED, null);
+    const expectedHosts = [normalizeSwarmHostStatus(host)];
+    expect(onHosts.mock.calls).toEqual([[expectedHosts], [expectedHosts], [[]]]);
+    expect(JSON.stringify(onHosts.mock.calls)).not.toContain(request.token);
+    emit(EVENT_SWARM_CHANGED, [swarm]);
+    expect(onSwarm.mock.calls[0][0]).toMatchObject(swarm);
+    emit(EVENTS.threadsChanged, [{ version: 2, threads: [thread] }]);
+    expect(onThreads.mock.calls[0][0].threads[0]).toMatchObject(thread);
+    off();
+    offSwarm();
+    offThreads();
+    expect(listenerCount(EVENT_SWARM_HOSTS_CHANGED)).toBe(0);
+  });
+
+  it('shares local swarms with the host API and preserves an existing root thread', async () => {
+    const client = createMemoryClient();
+    const snap = await client.createApexSwarm({ title: 'Local', rootThreadId: 'existing' });
+    expect(await client.listHostSwarms('local')).toMatchObject([{ swarmId: snap.swarmId }]);
+    const session = await client.attachHostSession({ hostId: 'local', swarmId: snap.swarmId });
+    expect(session.threadId).toBe('existing');
+    await client.detachHostSession(session.threadId);
+    expect(await client.getApexSwarm(snap.swarmId)).toMatchObject({
+      rootThreadId: 'existing', lock: null,
+    });
+  });
+
+  it('retains host, lock and power changes throughout an in-memory attachment', async () => {
+    const client = createMemoryClient();
+    const onHosts = vi.fn();
+    const off = client.onSwarmHostsChanged(onHosts);
+    expect((await client.getLocalPairingInfo()).networkMode).toBe('local');
+    expect((await client.testHost(request)).connected).toBe(true);
+    expect(await client.listHosts()).toMatchObject([{ profile: { id: 'local' } }]);
+    expect(onHosts).not.toHaveBeenCalled();
+    const { profile: { id } } = await client.addHost(request);
+    expect(onHosts).toHaveBeenCalledOnce();
+    const { swarmId } = await client.createSwarmOnHost(id, { title: 'Test' });
+    expect((await client.getHostInfo(id)).swarmCount).toBe(1);
+    expect(await client.listHostSwarms('local')).toEqual([]);
+    await client.setAutoSleep(id, swarmId, 900);
+    const session = await client.attachHostSession({ hostId: id, swarmId, model: 'm' });
+    expect(session).toMatchObject({
+      remoteSwarmId: swarmId, remoteHostId: id, remoteNetworkMode: 'lan', lockOwned: true,
+      swarmLock: { clientId: (await client.getSwarmDaemonStatus()).clientId }, model: 'm',
+    });
+    await client.sleepSwarm(id, swarmId);
+    expect((await client.listThreads()).threads[0]).toMatchObject({
+      threadId: session.threadId, swarmPowerState: 'sleeping', swarmLock: session.swarmLock,
+    });
+    await client.releaseSwarmLock(id, swarmId);
+    expect(await client.getThreadSnapshot(session.threadId)).toMatchObject({
+      swarmLock: null, lockOwned: false, remoteHostId: id, swarmPowerState: 'sleeping',
+    });
+    const acquired = await client.acquireSwarmLock(id, swarmId);
+    expect(await client.wakeSwarm(id, swarmId)).toMatchObject({
+      hostId: id, powerState: 'awake', autoSleepAfterSec: 900, lock: acquired,
+    });
+    await client.detachHostSession(session.threadId);
+    expect((await client.listThreads()).threads).toEqual([]);
+    expect(await client.listHostSwarms(id)).toMatchObject([{ swarmId, lock: null }]);
+    await client.removeHost(id);
+    expect(await client.listHosts()).toHaveLength(1);
+    await expect(client.removeHost('local')).rejects.toThrow(/local/);
+    off();
+  });
+});
 
 describe('createWailsBackend', () => {
   it('uses exact agreed Wails v3 service method FQNs for AppService, WorkspaceService, and SessionService', () => {

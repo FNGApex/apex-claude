@@ -78,9 +78,12 @@
   } from './tuiNav';
   import {
     buildAgySwarmCommand,
+    hostModeLabel,
     isCrossAcpSwarmIntent,
     isSwarmBoardCommand,
     nonHealthyQuotaAccounts,
+    swarmLockState,
+    swarmPowerLabel,
     worstQuotaStatus,
   } from './swarm';
   import type {
@@ -93,6 +96,7 @@
     PromptDeliveryMode,
     SkillSummary,
     SwarmQuotaHostContext,
+    ThreadInfo,
     UsageSnapshot,
     VaultEntryRequest,
     VoiceStatus,
@@ -184,6 +188,69 @@
   const voiceAltShortcutLabel = 'Ctrl+Shift+Space';
   const swarmQuotaCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
 
+  const hostThreads = getContext<Map<string, ThreadInfo>>('apexcode:host-threads');
+  let host = $derived(hostThreads?.get(threadId) ?? thread.info);
+  let hosted = $derived(Boolean(host.remoteHostId || host.remoteSwarmId));
+  let hostId = $derived(host.remoteHostId || 'local');
+  let swarmId = $derived(host.remoteSwarmId);
+  let hostLabel = $derived.by(() => {
+    const mode = host.remoteNetworkMode ? hostModeLabel(host.remoteNetworkMode)
+      : hostId === 'local' ? 'Local' : 'Host';
+    const name = host.remoteHostName || (hostId !== 'local' ? hostId : '');
+    return name ? mode + ': ' + name : mode;
+  });
+  let sleeping = $derived(host.swarmPowerState === 'sleeping');
+  let holder = $derived(
+    host.lockHolderLabel || host.swarmLock?.clientLabel || host.swarmLock?.clientId || 'another client',
+  );
+  let hostAction = $state<'lock' | 'detach' | 'power' | null>(null);
+  let confirmingLock = $state<string | null>(null);
+  let lockKey = $derived(host.swarmLock ? threadId + ':' + host.swarmLock.lockId : null);
+  // A suspended window can receive input before the expiry timer has run.
+  function isViewOnly(): boolean {
+    return hosted && (!host.lockOwned || hostAction === 'detach' || swarmLockState(host.swarmLock).expired);
+  }
+  let viewOnly = $derived(isViewOnly());
+
+  async function handleHostAction(action: 'lock' | 'detach' | 'power'): Promise<void> {
+    if (hostAction || !hosted || (action === 'power' && isViewOnly())) return;
+    const tid = threadId;
+    const target = host;
+    const force = action === 'lock' && swarmLockState(target.swarmLock).status !== 'unlocked';
+    if (force && confirmingLock !== lockKey) {
+      confirmingLock = lockKey;
+      return;
+    }
+    confirmingLock = null;
+    hostAction = action;
+    localError = null;
+    try {
+      let change: Partial<ThreadInfo>;
+      if (action === 'detach') {
+        await client.detachHostSession(tid);
+        change = { lockOwned: false, swarmLock: null, lockHolderLabel: undefined };
+      } else if (!swarmId) {
+        throw new Error('Missing swarm ID. Reattach from Swarm Hosts.');
+      } else if (action === 'lock') {
+        const lock = await client.acquireSwarmLock(hostId, swarmId, force);
+        change = { swarmLock: lock, lockOwned: true, lockHolderLabel: undefined };
+      } else {
+        const snapshot = sleeping
+          ? await client.wakeSwarm(hostId, swarmId)
+          : await client.sleepSwarm(hostId, swarmId);
+        change = { swarmPowerState: snapshot.powerState };
+      }
+      // A newer roster can arrive before the RPC completes. Keep its ownership.
+      if (hostThreads?.get(tid) === target) {
+        hostThreads.set(tid, { ...target, ...change });
+      }
+    } catch (err) {
+      if (tid === threadId) localError = formatError(err);
+    } finally {
+      hostAction = null;
+    }
+  }
+
   const initialDraft = getThreadDraft(untrack(() => threadId));
   let promptText = $state(initialDraft.text);
   let shellMode = $state(false);
@@ -257,18 +324,19 @@
       resizePrompt();
       promptEl?.focus();
     });
-    if (voiceStatus?.config.autoSend && !meta?.recovered) {
+    if (!viewOnly && voiceStatus?.config.autoSend && !meta?.recovered) {
       void handleSubmit();
     }
   }
 
   function handleMicToggle(): void {
-    if (isOtherVoiceSessionActive) return;
+    if (viewOnly || isOtherVoiceSessionActive) return;
     onFocusPane?.();
     void toggleManualVoiceRecording(threadId);
   }
 
   async function handleApproveVaultRequest(payload: VaultRequestApprovePayload): Promise<void> {
+    if (isViewOnly()) return;
     if (resolvingVaultReqId === payload.requestId) return;
     resolvingVaultReqId = payload.requestId;
     vaultReqError = null;
@@ -286,6 +354,7 @@
   }
 
   async function handleDenyVaultRequest(reason: string): Promise<void> {
+    if (isViewOnly()) return;
     const req = activeVaultRequest;
     if (!req || resolvingVaultReqId === req.id) return;
     resolvingVaultReqId = req.id;
@@ -654,6 +723,7 @@
   }
 
   async function selectCmdPickerOption(opt: InlineCmdPickerOption): Promise<void> {
+    if (isViewOnly()) return;
     const kind = activeCmdPicker;
     if (!kind) return;
     closeCmdPicker();
@@ -994,6 +1064,7 @@
   );
 
   async function handleSelectConfigOption(configId: string, value: string): Promise<void> {
+    if (isViewOnly()) return;
     if (!value || configBusy) return;
     configBusy = true;
     localError = null;
@@ -1007,6 +1078,7 @@
   }
 
   async function handleSelectMode(modeId: string): Promise<void> {
+    if (isViewOnly()) return;
     if (!modeId || configBusy) return;
     configBusy = true;
     localError = null;
@@ -1081,6 +1153,7 @@
       selectedSkills = [];
       shellMode = false;
       loadingHistory = false;
+      confirmingLock = null;
       historyCursor = { index: null, draft: '' };
       pulledQueuedText = null;
       localError = null;
@@ -1110,7 +1183,7 @@
         getHoldDelayMs: () => voiceStatus?.config.holdDelayMs ?? 300,
         isLivePreviewEnabled: () => voiceStatus?.config.livePreview ?? true,
         getContext: () => ({
-          voiceEnabled: voiceStatus?.config.enabled ?? true,
+          voiceEnabled: !viewOnly && (voiceStatus?.config.enabled ?? true),
           modalOpen:
             typeof document !== 'undefined' &&
             Boolean(document.querySelector('[aria-modal="true"]')),
@@ -1663,7 +1736,7 @@
   }
 
   async function handleResume(): Promise<void> {
-    if (actionBusy) return;
+    if (actionBusy || isViewOnly()) return;
     actionBusy = true;
     localError = null;
     try {
@@ -1677,7 +1750,7 @@
   }
 
   async function handleRestart(): Promise<void> {
-    if (actionBusy) return;
+    if (actionBusy || isViewOnly()) return;
     actionBusy = true;
     localError = null;
     try {
@@ -1691,7 +1764,7 @@
   }
 
   async function handleStop(): Promise<void> {
-    if (actionBusy) return;
+    if (actionBusy || isViewOnly()) return;
     actionBusy = true;
     localError = null;
     try {
@@ -1704,6 +1777,7 @@
   }
 
   async function handleCancelTurn(): Promise<void> {
+    if (isViewOnly()) return;
     localError = null;
     try {
       await client.cancelTurn(threadId);
@@ -1713,6 +1787,7 @@
   }
 
   async function handleClearEvents(): Promise<void> {
+    if (isViewOnly()) return;
     localError = null;
     try {
       await client.clearEvents(threadId);
@@ -1722,6 +1797,7 @@
   }
 
   async function handleRespondPermission(response: PermissionResponse): Promise<void> {
+    if (isViewOnly()) return;
     if (respondingPermissionId === response.requestId) return;
     respondingPermissionId = response.requestId;
     localError = null;
@@ -1735,6 +1811,8 @@
   }
 
   async function handleSubmit(mode: PromptDeliveryMode = 'soft'): Promise<void> {
+    if (isViewOnly()) return;
+    const submittingThread = threadId;
     const raw = promptText;
     const trimmed = raw.trim();
     const skillsToSend = [...selectedSkills];
@@ -1927,6 +2005,7 @@
           localError = null;
           try {
             const daemonSt = await client.ensureSwarmDaemon();
+            if (threadId !== submittingThread || isViewOnly()) return;
             swarmQuotaCtx?.onDaemonStatus(daemonSt);
             let targetSwarm = liveApexSwarm;
             if (!targetSwarm) {
@@ -1936,6 +2015,7 @@
                 repoPaths: effectiveCwd ? [effectiveCwd] : [],
                 preferredHarness: threadHarness,
               });
+              if (threadId !== submittingThread || isViewOnly()) return;
               swarmQuotaCtx?.onApexSwarmSnapshot(targetSwarm);
             }
             const task = await client.submitSwarmRequest({
@@ -1986,6 +2066,7 @@
             ]
               .filter((line, idx) => idx > 1 || line.length > 0)
               .join('\n');
+            if (threadId !== submittingThread || isViewOnly()) return;
             await client.submitPrompt(threadId, improvePrompt, [], 'soft');
             localNotice = 'Improvement cycle submitted with pending reflections digest.';
           } catch (err) {
@@ -2057,7 +2138,7 @@
   }
 
   async function handleEditQueuedPrompt(queueId: string): Promise<void> {
-    if (queueBusy) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     const targetThreadId = threadId;
@@ -2101,7 +2182,7 @@
   }
 
   async function handleRemoveQueuedPrompt(queueId: string): Promise<void> {
-    if (queueBusy) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     const targetThreadId = threadId;
@@ -2119,7 +2200,7 @@
   }
 
   async function handleClearPromptQueue(): Promise<void> {
-    if (queueBusy) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     try {
@@ -2132,7 +2213,7 @@
   }
 
   async function handleResumePromptQueue(): Promise<void> {
-    if (queueBusy) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     try {
@@ -2182,6 +2263,7 @@
   }
 
   function handlePromptKeydown(event: KeyboardEvent): void {
+    if (isViewOnly()) return;
     if (
       event.key === '!' &&
       !event.ctrlKey &&
@@ -2406,7 +2488,7 @@
       return;
     }
 
-    if (handleVoiceKeyDown(threadId, event)) {
+    if (!viewOnly && handleVoiceKeyDown(threadId, event)) {
       return;
     }
 
@@ -2440,7 +2522,7 @@
     const inEmptyPrompt = event.target === promptEl && promptText.length === 0;
 
     // Inline permission hotkeys (y / a / n / Esc): zero-mouse reachable whenever pending.
-    if (activePermission && (!editable || inEmptyPrompt || event.key === 'Escape')) {
+    if (!viewOnly && activePermission && (!editable || inEmptyPrompt || event.key === 'Escape')) {
       const action = resolvePermissionKey(event.key, activePermission);
       if (action) {
         event.preventDefault();
@@ -2505,7 +2587,7 @@
 
     if (event.key === 'ArrowUp') {
       const waitingItem = pickQueuedPromptForUpArrow(session.queuedPrompts);
-      if (waitingItem && !shellMode) {
+      if (waitingItem && !shellMode && !viewOnly) {
         const upAction = resolveComposerUpArrowAction({
           queuedPrompts: session.queuedPrompts,
           promptText,
@@ -2540,6 +2622,8 @@
       }
       return;
     }
+
+    if (viewOnly && event.key !== 'Escape') return;
 
     if (event.key === 'i') {
       event.preventDefault();
@@ -2645,6 +2729,27 @@
   data-state={displayStateClass}
   aria-label={`Thread ${thread.info.title}`}
 >
+  {#if hosted}
+    <header class="canvas-head host-head" aria-label="Swarm host">
+      <span class="pill truncate" title={hostLabel}>{hostLabel}</span>
+      <span class="pill" class:sleeping>{swarmPowerLabel(host.swarmPowerState)}</span>
+      <button
+        type="button"
+        class="pill-btn"
+        disabled={viewOnly || !!hostAction || !swarmId || host.swarmPowerState === 'waking'}
+        onclick={() => void handleHostAction('power')}
+      >
+        {sleeping ? 'Wake' : 'Sleep'}
+      </button>
+      <span class="pill truncate" class:owned={host.lockOwned} title={host.lockOwned ? 'Locked by you' : host.swarmLock ? holder : 'Unlocked'}>
+        {host.lockOwned ? 'Locked' : host.swarmLock ? 'Locked by ' + holder : 'Unlocked'}
+      </span>
+      <button type="button" class="pill-btn" disabled={!!hostAction} onclick={() => void handleHostAction('detach')}>
+        Detach
+      </button>
+    </header>
+  {/if}
+
   {#if !minimalChrome}
     <header class="canvas-head" data-slot="canvas-header">
       <div class="head-left">
@@ -2851,7 +2956,7 @@
             <button
               type="button"
               class="pill-btn ok"
-              disabled={actionBusy}
+              disabled={actionBusy || viewOnly}
               onclick={() => void handleResume()}
               title="Cancel backoff and resume immediately"
             >
@@ -2861,7 +2966,7 @@
           <button
             type="button"
             class="pill-btn danger"
-            disabled={actionBusy}
+            disabled={actionBusy || viewOnly}
             onclick={() => void handleStop()}
             title="Cancel automatic crash recovery"
           >
@@ -3241,7 +3346,33 @@
 
   <div class="composer-dock" data-slot="composer-dock">
     <div class="composer-dock-inner">
-      {#if activePermission}
+      {#if hosted && !host.lockOwned}
+        <div class="host-notice" role="status">
+          <span>
+            {host.swarmLock ? 'Session locked by ' + holder : 'Session unlocked'} — view-only
+          </span>
+          {#if lockKey && confirmingLock === lockKey}
+            <span>Take the lock from the current holder?</span>
+            <button type="button" class="pill-btn danger" onclick={() => void handleHostAction('lock')}>
+              Confirm takeover
+            </button>
+            <button type="button" class="pill-btn" onclick={() => (confirmingLock = null)}>Cancel</button>
+          {:else}
+            <button
+              type="button"
+              class="pill-btn"
+              disabled={!!hostAction || !swarmId}
+              onclick={() => void handleHostAction('lock')}
+            >
+              {host.swarmLock ? 'Take Over Lock' : 'Acquire Lock'}
+            </button>
+          {/if}
+        </div>
+      {/if}
+      {#if hosted && sleeping}
+        <div class="host-hint" role="status">Swarm is sleeping — sending a prompt will wake it automatically</div>
+      {/if}
+      {#if activePermission && !viewOnly}
         <PermissionPrompt
           request={activePermission}
           queueCount={session.pendingPermissions.length}
@@ -3251,7 +3382,7 @@
         />
       {/if}
 
-      {#if activeVaultRequest}
+      {#if activeVaultRequest && !viewOnly}
         <VaultRequestPrompt
           request={activeVaultRequest}
           queueCount={matchingVaultRequests.length}
@@ -3262,7 +3393,7 @@
         />
       {/if}
 
-      {#if slashMenuItems.length > 0}
+      {#if slashMenuItems.length > 0 && !viewOnly}
         <div class="slash-menu" role="listbox" aria-label="Slash commands and skills">
           {#each slashMenuItems as item, idx (item.cmd)}
             <button
@@ -3286,7 +3417,7 @@
         </div>
       {/if}
 
-      {#if fileMenuItems.length > 0}
+      {#if fileMenuItems.length > 0 && !viewOnly}
         <div class="slash-menu" role="listbox" aria-label="Workspace files">
           {#each fileMenuItems as item, idx (item.path)}
             <button
@@ -3326,7 +3457,7 @@
                 <button
                   type="button"
                   class="pill-btn ok"
-                  disabled={queueBusy}
+                  disabled={queueBusy || viewOnly}
                   onclick={() => void handleResumePromptQueue()}
                   title="Send the next queued prompt now"
                 >
@@ -3336,7 +3467,7 @@
               <button
                 type="button"
                 class="pill-btn"
-                disabled={queueBusy}
+                disabled={queueBusy || viewOnly}
                 onclick={() => void handleClearPromptQueue()}
                 title="Clear all queued prompts"
               >
@@ -3365,7 +3496,7 @@
                   <button
                     type="button"
                     class="queue-btn"
-                    disabled={queueBusy}
+                    disabled={queueBusy || viewOnly}
                     title="Move back into composer to edit"
                     onclick={() => void handleEditQueuedPrompt(item.id)}
                   >
@@ -3374,7 +3505,7 @@
                   <button
                     type="button"
                     class="queue-btn queue-rm"
-                    disabled={queueBusy}
+                    disabled={queueBusy || viewOnly}
                     aria-label="Remove queued prompt"
                     title="Remove from queue"
                     onclick={() => void handleRemoveQueuedPrompt(item.id)}
@@ -3532,7 +3663,7 @@
           </div>
         {/if}
 
-        {#if activeCmdPicker}
+        {#if activeCmdPicker && !viewOnly}
           <div
             class="cmd-picker"
             data-slot="cmd-picker"
@@ -3581,7 +3712,7 @@
                     class="cmd-picker-item"
                     class:highlighted={idx === cmdPickerIndex}
                     class:active={opt.active}
-                    disabled={configBusy}
+                    disabled={configBusy || viewOnly}
                     onmouseenter={() => (cmdPickerIndex = idx)}
                     onclick={() => void selectCmdPickerOption(opt)}
                   >
@@ -3642,6 +3773,7 @@
               bind:this={promptEl}
               bind:value={promptText}
               class="composer-textarea"
+              disabled={viewOnly}
               class:shell-input={shellMode}
               data-voice-composer="true"
               data-tui-autofocus
@@ -3675,7 +3807,7 @@
                 class="voice-mic-btn"
                 class:recording={pttSnapshot.state === 'recording'}
                 class:transcribing={pttSnapshot.state === 'transcribing'}
-                disabled={isOtherVoiceSessionActive}
+                disabled={isOtherVoiceSessionActive || viewOnly}
                 aria-pressed={pttSnapshot.state === 'recording'}
                 aria-label={isOtherVoiceSessionActive
                   ? 'Voice recording active in another tab'
@@ -3709,6 +3841,7 @@
               <button
                 type="button"
                 class="stop-btn"
+                disabled={viewOnly}
                 aria-label="Stop response"
                 title="Stop response (Esc / Ctrl+C)"
                 onclick={() => void handleCancelTurn()}
@@ -3736,9 +3869,9 @@
                       ? 'Steer turn (Enter)'
                       : 'Queue prompt (Enter)'
                     : 'Send prompt (Enter)'}
-                disabled={shellMode
+                disabled={viewOnly || (shellMode
                   ? !promptText.trim()
-                  : !promptText.trim() && selectedSkills.length === 0}
+                  : !promptText.trim() && selectedSkills.length === 0)}
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="12" y1="19" x2="12" y2="5"></line>
@@ -3779,6 +3912,39 @@
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     flex-shrink: 0;
     min-width: 0;
+  }
+
+  .canvas-head.host-head,
+  .host-notice {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 12px;
+  }
+
+  .host-head .pill {
+    max-width: min(22ch, 100%);
+  }
+
+  .host-head .owned {
+    color: var(--ok);
+  }
+
+  .host-head .sleeping,
+  .host-notice {
+    color: var(--warn);
+  }
+
+  .host-notice {
+    padding-block: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .host-hint {
+    color: var(--fg-muted);
+    font-size: 11.5px;
   }
 
   .head-left,

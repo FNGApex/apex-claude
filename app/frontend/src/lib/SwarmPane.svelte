@@ -12,12 +12,16 @@
     SWARM_ZOOM_STEP,
     clampSwarmZoom,
     filterSwarmPosts,
+    formatAutoSleepLabel,
+    hostModeLabel,
     loadSwarmZoom,
     normalizeApexSwarm,
     normalizeUnifiedSwarm,
     saveSwarmZoom,
     stepSwarmZoom,
     swarmHarnessBadge,
+    swarmLockState,
+    swarmPowerLabel,
     swarmRoleGroupTitle,
     swarmRoleLabel,
     swarmRoleTone,
@@ -110,6 +114,7 @@
   }
 
   function triggerImproveCycle(repoPath?: string, swarmId?: string): void {
+    if (boardReadOnly) return;
     if (onRunImproveCycle) {
       onRunImproveCycle(repoPath, swarmId);
       return;
@@ -237,10 +242,99 @@
 
   let isApex = $derived(activeSwarm?.kind === 'apex');
   let primaryRepoPath = $derived(activeSwarm?.repoPaths[0] ?? '');
+  let activeHostId = $derived(activeSwarm?.hostId || 'local');
+  let isRemote = $derived(isApex && activeHostId !== 'local');
 
   let effectiveWatchdog = $derived<SwarmHardwareSnapshot | null>(
-    activeSwarm?.watchdog ?? localWatchdog ?? effectiveGlobalWatchdog ?? null,
+    activeSwarm?.watchdog ?? (isRemote ? null : localWatchdog ?? effectiveGlobalWatchdog ?? null),
   );
+
+  const hostsCtx = getContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onRefreshSwarmHosts'> & {
+    onOpenSwarmHosts?: (openThread?: (threadId: string) => void) => void;
+  }>('apexcode:swarm-hosts');
+  const sleepIntervals = [0, 900, 1800, 3600];
+  let hostBusy = $state(false);
+  let fallbackClientId = $state('');
+  let activeProfile = $derived(hostsCtx?.swarmHosts?.find((h) => h.profile.id === activeHostId)?.profile);
+  let hostLabel = $derived(activeHostId === 'local'
+    ? 'Local'
+    : `${activeProfile ? hostModeLabel(activeProfile.mode) : 'Host'}: ${activeSwarm?.hostName || activeProfile?.name || activeHostId}`);
+  let autoSleep = $derived(activeSwarm?.autoSleepAfterSec ?? 0);
+  let lock = $derived(activeSwarm?.lock);
+  let localClientId = $derived(effectiveDaemonStatus?.clientId || fallbackClientId);
+  let lockState = $derived(swarmLockState(lock, localClientId));
+  // Legacy board and management RPCs only address swarms on the local daemon.
+  let boardReadOnly = $derived(isRemote || (isApex && lockState.status === 'other'));
+  let takeoverFor = $state('');
+
+  $effect(() => {
+    if (boardReadOnly) confirmConclude = false;
+  });
+
+  let lockKey = $derived(lock?.lockId ? JSON.stringify([activeHostId, activeSwarm?.key, lock.lockId]) : '');
+
+  $effect(() => {
+    if (!isApex || localClientId) return;
+    let cancelled = false;
+    void client.getSwarmDaemonStatus().then((status) => {
+      if (!cancelled) fallbackClientId = status.clientId ?? '';
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  });
+
+  $effect(() => {
+    if (takeoverFor && takeoverFor !== lockKey) takeoverFor = '';
+  });
+
+  // Expiry can occur without a new snapshot.
+  $effect(() => {
+    const expiresAt = Date.parse(lock?.expiresAt ?? '');
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return;
+    const timer = window.setTimeout(() => {
+      lockState = swarmLockState(lock, localClientId);
+      takeoverFor = '';
+    }, expiresAt - Date.now() + 1);
+    return () => window.clearTimeout(timer);
+  });
+
+  async function handleHostAction(action: 'power' | 'auto' | 'lock' | 'release' | 'takeover', seconds?: number) {
+    const sw = activeSwarm;
+    if (hostBusy || !sw || sw.kind !== 'apex') return;
+    const hostId = activeHostId;
+    const id = sw.swarmId;
+    const force = action === 'takeover';
+    const status = swarmLockState(sw.lock, localClientId).status;
+    if (force && (!takeoverFor || takeoverFor !== lockKey || status !== 'other')) return;
+    if (!force && status === 'other') return;
+    if (action === 'release' && status !== 'owned') return;
+    hostBusy = true;
+    takeoverFor = '';
+    paneError = null;
+    try {
+      if (action === 'power' || action === 'auto') {
+        const updated = action === 'auto'
+          ? await client.setAutoSleep(hostId, id, seconds ?? 0)
+          : sw.powerState === 'sleeping'
+            ? await client.wakeSwarm(hostId, id)
+            : await client.sleepSwarm(hostId, id);
+        notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
+      } else {
+        const nextLock = action === 'release'
+          ? await client.releaseSwarmLock(hostId, id).then(() => null)
+          : await client.acquireSwarmLock(hostId, id, force);
+        if (nextLock && !localClientId) fallbackClientId = nextLock.clientId;
+        // Merge into the latest board snapshot so posts received during the RPC survive.
+        const latest = effectiveApexSwarms[id];
+        if (latest && (latest.hostId || 'local') === hostId) {
+          notifyApexSnapshot({ ...latest, lock: nextLock });
+        }
+      }
+    } catch {
+      paneError = 'Could not update the swarm. Refresh and check the host connection and lock.';
+    } finally {
+      hostBusy = false;
+    }
+  }
 
   function resolveApexOrchName(members: readonly NormalizedSwarmMember[]): string {
     return members.find((m) => !m.killed && m.role === 'swarm-orchestrator')?.name || 'swarm-orch';
@@ -286,7 +380,7 @@
   // Hydrate HITL inbox, reflection stats, watchdog telemetry, and tool requests for the active apex-swarmd swarm.
   $effect(() => {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex') {
+    if (!sw || sw.kind !== 'apex' || isRemote) {
       hitlMessages = [];
       reflectionStats = null;
       toolRequests = [];
@@ -326,7 +420,16 @@
     refreshing = true;
     paneError = null;
     try {
-      if (sw.kind === 'apex') {
+      if (isRemote) {
+        const hostId = activeHostId;
+        const list = await client.listHostSwarms(hostId);
+        const updated = list.find((item) => item.swarmId === sw.swarmId);
+        if (!updated) {
+          paneError = 'This swarm is no longer available on the selected host.';
+          return;
+        }
+        notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
+      } else if (sw.kind === 'apex') {
         const repo = sw.repoPaths[0] ?? '';
         const [snap, hitl, stats, wd, reqs] = await Promise.all([
           client.getApexSwarm(sw.swarmId),
@@ -352,7 +455,7 @@
   }
 
   async function handleReconnectDaemon(): Promise<void> {
-    if (reconnecting) return;
+    if (isRemote || reconnecting) return;
     reconnecting = true;
     paneError = null;
     try {
@@ -371,7 +474,7 @@
 
   async function handleArchiveCheckpoint(): Promise<void> {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || !sw.live || archiving) return;
+    if (!sw || sw.kind !== 'apex' || !sw.live || boardReadOnly || archiving) return;
     archiving = true;
     paneError = null;
     archiveNotice = null;
@@ -395,7 +498,7 @@
 
   async function handleConcludeSwarm(): Promise<void> {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || concluding) return;
+    if (!sw || sw.kind !== 'apex' || boardReadOnly || concluding) return;
     concluding = true;
     paneError = null;
     try {
@@ -437,7 +540,7 @@
 
   async function handleAckHITL(): Promise<void> {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || hitlBusy || hitlMessages.length === 0) return;
+    if (!sw || sw.kind !== 'apex' || boardReadOnly || hitlBusy || hitlMessages.length === 0) return;
     hitlBusy = true;
     paneError = null;
     try {
@@ -851,7 +954,7 @@
     event.preventDefault();
     const sw = activeSwarm;
     const trimmed = steerText.trim();
-    if (!sw || !trimmed || steering) return;
+    if (!sw || boardReadOnly || !trimmed || steering) return;
     steering = true;
     steerError = null;
     try {
@@ -883,6 +986,7 @@
   }
 
   function focusSteerFor(target: string): void {
+    if (boardReadOnly) return;
     activeView = 'board';
     if (isApex) {
       steerTarget = target || apexOrchName;
@@ -991,7 +1095,7 @@
 
   async function inspectMemberLog(memberName: string): Promise<void> {
     const sw = activeSwarm;
-    if (!sw) return;
+    if (!sw || isRemote) return;
     if (inspectedMemberName === memberName && !memberLogError && memberLogEntries.length > 0) {
       inspectedMemberName = '';
       memberLogEntries = [];
@@ -1484,7 +1588,9 @@
         </span>
 
         {#if activeSwarm && isApex}
-          {#if effectiveDaemonStatus === null || effectiveDaemonStatus.running}
+          {#if isRemote}
+            <span class="daemon-pill ok">Hosted</span>
+          {:else if effectiveDaemonStatus === null || effectiveDaemonStatus.running}
             <span class="daemon-pill ok" title={effectiveDaemonStatus?.url || 'apex-swarmd connected'}>
               Persistent
             </span>
@@ -1547,7 +1653,7 @@
           <button
             type="button"
             class="hdr-btn"
-            disabled={archiving || concluding}
+            disabled={boardReadOnly || archiving || concluding}
             title="Archive completed waves and older board posts to prevent context leak"
             onclick={() => void handleArchiveCheckpoint()}
           >
@@ -1557,7 +1663,7 @@
             <button
               type="button"
               class="hdr-btn danger"
-              disabled={concluding}
+              disabled={boardReadOnly || concluding}
               onclick={() => void handleConcludeSwarm()}
             >
               {concluding ? 'Archiving & Closing…' : 'Confirm Conclude'}
@@ -1574,6 +1680,7 @@
             <button
               type="button"
               class="hdr-btn"
+              disabled={boardReadOnly}
               title="Conclude this swarm, archive its conversation, and remove it from the UI"
               onclick={() => (confirmConclude = true)}
             >
@@ -1652,6 +1759,81 @@
         {/if}
       </div>
     </div>
+
+    {#if activeSwarm && isApex}
+      {@const power = activeSwarm.powerState}
+      {@const other = lockState.status === 'other'}
+      <div class="host-bar">
+        <div class="host-group">
+          <span class="daemon-pill host-label" title={hostLabel}>{hostLabel}</span>
+          {#if hostsCtx?.onOpenSwarmHosts}
+            <button
+              type="button"
+              class="hdr-btn"
+              onclick={() => hostsCtx.onOpenSwarmHosts?.((threadId) => onOpenThreadInPane(paneId, threadId))}
+            >Hosts</button>
+          {/if}
+        </div>
+        <div class="host-group">
+          <span class="daemon-pill" class:host-warn={power === 'sleeping'} class:ok={power !== 'sleeping'}>
+            {#if power === 'waking'}<span class="wake-spinner" aria-hidden="true"></span>{/if}
+            {swarmPowerLabel(power)}
+          </span>
+          {#if power !== 'waking'}
+            <button type="button" class="hdr-btn" disabled={hostBusy || other}
+              onclick={() => void handleHostAction('power')}>{power === 'sleeping' ? 'Wake' : 'Sleep'}</button>
+          {/if}
+        </div>
+        <label class="host-group">
+          Auto-sleep
+          <select disabled={hostBusy || other} value={autoSleep} onchange={(event) => {
+            const seconds = Number(event.currentTarget.value);
+            event.currentTarget.value = String(autoSleep);
+            void handleHostAction('auto', seconds);
+          }}>
+            {#each sleepIntervals as seconds}
+              <option value={seconds}>{formatAutoSleepLabel(seconds)}</option>
+            {/each}
+            {#if !sleepIntervals.includes(autoSleep)}
+              <option value={autoSleep}>{formatAutoSleepLabel(autoSleep)}</option>
+            {/if}
+          </select>
+        </label>
+        <div class="host-group">
+          <span class="daemon-pill" class:host-warn={other} class:host-ok={lockState.status === 'owned'}>
+            {lockState.label}
+          </span>
+          {#if lockState.status === 'owned'}
+            <button type="button" class="hdr-btn" disabled={hostBusy}
+              onclick={() => void handleHostAction('release')}>Release</button>
+          {:else if other}
+            {#if takeoverFor && takeoverFor === lockKey}
+              <button type="button" class="hdr-btn danger" disabled={hostBusy}
+                onclick={() => void handleHostAction('takeover')}>Confirm Take Over</button>
+              <button type="button" class="hdr-btn" onclick={() => (takeoverFor = '')}>Cancel</button>
+            {:else}
+              <button type="button" class="hdr-btn" disabled={hostBusy}
+                onclick={() => (takeoverFor = lockKey)}>Take Over</button>
+            {/if}
+          {:else}
+            <button type="button" class="hdr-btn" disabled={hostBusy}
+              onclick={() => void handleHostAction('lock')}>Lock</button>
+          {/if}
+        </div>
+      </div>
+      {#if boardReadOnly}
+        <div class="board-notice" role="status">
+          {other
+            ? `${lockState.label}. Take over the lock to control this swarm.`
+            : 'Remote boards are view-only. Use the attached chat to send prompts.'}
+        </div>
+      {/if}
+      {#if power === 'sleeping'}
+        <div class="sleep-note" role="status">
+          Hibernating agents use no CPU or tokens. Send a prompt or select Wake to resume.
+        </div>
+      {/if}
+    {/if}
 
     {#if activeSwarm}
       <div class="view-tabs" role="tablist" aria-label="Swarm views">
@@ -1803,6 +1985,7 @@
           <button
             type="button"
             class="ctrl-btn"
+            disabled={boardReadOnly}
             onclick={() => triggerImproveCycle(primaryRepoPath, activeSwarm.swarmId)}
           >
             Run Improvement Cycle
@@ -1819,7 +2002,7 @@
                   <button
                     type="button"
                     class="ctrl-btn"
-                    disabled={hitlBusy}
+                    disabled={boardReadOnly || hitlBusy}
                     onclick={() => void handleAckHITL()}
                   >
                     {hitlBusy ? 'Acknowledging…' : 'Acknowledge All'}
@@ -2167,6 +2350,7 @@
               type="button"
               class="reply-btn"
               class:push-right={!post.time}
+              disabled={boardReadOnly}
               title={`Reply to @${post.agent}`}
               onclick={() => {
                 selectedPostSeq = post.seq;
@@ -2300,6 +2484,7 @@
                     <button
                       type="button"
                       class="ctrl-btn"
+                      disabled={boardReadOnly}
                       onclick={() => focusSteerFor(boardMember)}
                     >
                       Reply
@@ -2308,6 +2493,7 @@
                   <button
                     type="button"
                     class="ctrl-btn"
+                    disabled={isRemote}
                     onclick={() => {
                       const target = boardMember;
                       activeView = 'members';
@@ -2377,7 +2563,7 @@
           bind:value={steerTarget}
           ariaLabel="Steer target"
           compact={true}
-          disabled={steering}
+          disabled={boardReadOnly || steering}
           options={steerTargetOptions}
         />
         <input
@@ -2387,7 +2573,7 @@
           autocomplete="off"
           class="steer-input"
           bind:value={steerText}
-          disabled={steering}
+          disabled={boardReadOnly || steering}
           placeholder={isApex
             ? steerTarget === '__feature__'
               ? 'Submit a new parallel feature request to apex-swarmd…'
@@ -2397,7 +2583,7 @@
               : `Message @${steerTarget} via coordinator…`}
           aria-label="Steer swarm message"
         />
-        <button type="submit" class="launch-btn" disabled={steering || !steerText.trim()}>
+        <button type="submit" class="launch-btn" disabled={boardReadOnly || steering || !steerText.trim()}>
           {steering ? 'Sending…' : isApex && steerTarget === '__feature__' ? 'Submit' : 'Send'}
         </button>
       </form>
@@ -2471,6 +2657,7 @@
                 <button
                   type="button"
                   class="ctrl-btn"
+                  disabled={isRemote}
                   class:selected={inspectedMemberName === m.name}
                   onclick={() => void inspectMemberLog(m.name)}
                 >
@@ -2480,7 +2667,7 @@
                   Filter Board
                 </button>
                 {#if !m.killed}
-                  <button type="button" class="ctrl-btn" onclick={() => focusSteerFor(m.name)}>
+                  <button type="button" class="ctrl-btn" disabled={boardReadOnly} onclick={() => focusSteerFor(m.name)}>
                     @Message
                   </button>
                 {/if}
@@ -3205,6 +3392,7 @@
             <button
               type="button"
               class="ctrl-btn"
+              disabled={isRemote}
               onclick={() => {
                 activeView = 'members';
                 void inspectMemberLog(node.name);
@@ -3216,7 +3404,7 @@
               Filter Board
             </button>
             {#if !node.killed}
-              <button type="button" class="ctrl-btn" onclick={() => focusSteerFor(node.name)}>
+              <button type="button" class="ctrl-btn" disabled={boardReadOnly} onclick={() => focusSteerFor(node.name)}>
                 @Message
               </button>
             {/if}
@@ -3339,6 +3527,39 @@
   .daemon-pill.err {
     color: var(--err);
     background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  .host-bar, .host-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    color: var(--fg-muted);
+    font-size: 11px;
+  }
+
+  .host-bar { gap: 6px 14px; padding-bottom: 4px; }
+  .host-group select, .host-group .hdr-btn { padding: 3px 7px; font-size: 11px; }
+  .host-group .daemon-pill {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    background: var(--bg-hover);
+  }
+
+  .host-group .host-label { color: var(--fg); }
+  .host-group .host-ok { color: var(--ok); background: var(--ok-soft); }
+  .host-group .host-warn, .sleep-note { color: var(--warn); background: var(--warn-soft); }
+  .board-notice { color: var(--fg-muted); font-size: 12px; padding-bottom: 4px; }
+  .sleep-note { padding: 6px 10px; border-radius: var(--radius-sm); font-size: 12px; }
+  .wake-spinner {
+    width: 10px;
+    height: 10px;
+    margin-right: 5px;
+    border: 1.5px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: swarm-spin 0.9s linear infinite;
   }
 
   .quota-warn-chip {
