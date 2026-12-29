@@ -34,6 +34,60 @@ func makeShellTestWAV(numSamples int) []byte {
 	return buf
 }
 
+var noGPUProbe = voice.WithGPUProbe(func(string, string) voice.GPUInfo {
+	return voice.GPUInfo{Backend: voice.GPUBackendCPU}
+})
+
+func TestVoiceServiceGPUAccelerationAndJSONNames(t *testing.T) {
+	mgr := voice.NewManager(
+		t.TempDir(),
+		nil,
+		voice.WithGPUProbe(func(string, string) voice.GPUInfo {
+			return voice.GPUInfo{Available: true, Backend: voice.GPUBackendCUDA, DeviceName: "Test RTX"}
+		}),
+		voice.WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }),
+	)
+	svc := NewVoiceService(mgr)
+	t.Cleanup(func() { _ = svc.ServiceShutdown() })
+
+	cfg := svc.Status().Config
+	if cfg.GPUAcceleration != voice.GPUModeAuto {
+		t.Fatalf("default gpuAcceleration = %q", cfg.GPUAcceleration)
+	}
+	for _, mode := range []string{voice.GPUModeCPU, voice.GPUModeGPU, voice.GPUModeAuto} {
+		cfg.GPUAcceleration = mode
+		if _, err := svc.UpdateConfig(cfg); err != nil {
+			t.Fatalf("UpdateConfig %s: %v", mode, err)
+		}
+		if got := svc.Status().Config.GPUAcceleration; got != mode {
+			t.Fatalf("gpuAcceleration = %q, want %q", got, mode)
+		}
+	}
+	cfg.GPUAcceleration = "turbo"
+	if _, err := svc.UpdateConfig(cfg); err == nil {
+		t.Fatal("expected invalid gpuAcceleration to be rejected")
+	}
+
+	st := svc.Status()
+	st.GPUFallbackReason = "reason"
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"gpuAcceleration":"auto"`,
+		`"gpuAvailable":true`,
+		`"gpuBackend":"cuda"`,
+		`"gpuDeviceName":"Test RTX"`,
+		`"engineAccelerated":false`,
+		`"gpuFallbackReason":"reason"`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("status JSON missing %s: %s", want, raw)
+		}
+	}
+}
+
 func TestVoiceServiceStatusConfigTranscribeAndShutdown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/inference" {
@@ -51,6 +105,7 @@ func TestVoiceServiceStatusConfigTranscribeAndShutdown(t *testing.T) {
 	mgr := voice.NewManager(
 		t.TempDir(),
 		em,
+		noGPUProbe,
 		voice.WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }),
 	)
 	svc := NewVoiceService(mgr)
@@ -128,6 +183,7 @@ func TestVoiceServiceCheckCaptureReady(t *testing.T) {
 	mgr := voice.NewManager(
 		t.TempDir(),
 		nil,
+		noGPUProbe,
 		voice.WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }),
 	)
 	svc := NewVoiceService(mgr)
@@ -154,6 +210,7 @@ func TestVoiceServiceRPCRegistration(t *testing.T) {
 	mgr := voice.NewManager(
 		t.TempDir(),
 		nil,
+		noGPUProbe,
 		voice.WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }),
 	)
 	svc := NewVoiceService(mgr)

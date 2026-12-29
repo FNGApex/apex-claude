@@ -16,11 +16,11 @@ import (
 const EventVoiceStatus = voice.EventVoiceStatus
 
 const (
-	voiceInstallTimeout           = 10 * time.Minute
+	voiceInstallTimeout           = 45 * time.Minute // the CUDA engine is a 735 MB download
 	voiceModelDownloadTimeout     = 20 * time.Minute
 	voiceWarmUpTimeout            = 45 * time.Second
 	voicePreviewTranscribeTimeout = 15 * time.Second
-	voiceFinalTranscribeTimeout   = 60 * time.Second
+	voiceFinalTranscribeTimeout   = 120 * time.Second // allows for a first-run GPU JIT compile
 )
 
 // TranscribeAudioRequest carries a base64-encoded RIFF/WAVE recording from the frontend
