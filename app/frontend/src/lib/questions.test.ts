@@ -138,6 +138,8 @@ describe('QuestionCard', () => {
     const one = html(request(single));
     expect(one.match(/type="radio"/g)).toHaveLength(3); // two options and "Other"
     expect(one).not.toContain('type="checkbox"');
+    // Without this the shell's spatial navigation swallows the arrow keys that pick a radio.
+    expect(one).toContain('data-tui-arrow-scope="trap"');
 
     const many = html(request(multi), 3);
     expect(many.match(/type="checkbox"/g)).toHaveLength(2);

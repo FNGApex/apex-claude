@@ -95,6 +95,7 @@
         <fieldset
           class="ask-question"
           data-question={i}
+          data-tui-arrow-scope={q.isMultiSelect ? undefined : 'trap'}
           disabled={busy}
           aria-describedby={missing === i ? `${group}-err` : undefined}
         >
