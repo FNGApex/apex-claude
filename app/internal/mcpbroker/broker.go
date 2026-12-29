@@ -95,6 +95,12 @@ const (
 	ToolQuotaSelect      = "quota_select"
 	ToolReflectionList   = "reflection_list"
 	ToolReflectionDigest = "reflection_digest"
+
+	// BackgroundCommandBackend tools.
+	ToolRunBackgroundCommand = "run_background_command"
+	ToolBgCommandStatus      = "bg_command_status"
+	ToolBgCommandOutput      = "bg_command_output"
+	ToolBgCommandStop        = "bg_command_stop"
 )
 
 // ServerInstructions is returned in MCP initialize responses so every ACP agent knows how to use ApexCode's
@@ -661,6 +667,109 @@ type ToolsParityBackend interface {
 	HTMLPreview(ctx context.Context, callerThreadID string, args HTMLPreviewArgs) (any, error)
 	HTMLRender(ctx context.Context, callerThreadID string, args HTMLRenderArgs) (any, error)
 	RequestSecret(ctx context.Context, callerThreadID string, args RequestSecretArgs) (any, error)
+}
+
+// Background command states reported by BgCommandInfo.Status.
+const (
+	BgStatusRunning  = "running"
+	BgStatusExited   = "exited"    // exit code 0
+	BgStatusFailed   = "failed"    // non-zero exit code, or the process could not be waited for
+	BgStatusStopped  = "stopped"   // ended by bg_command_stop
+	BgStatusTimedOut = "timed_out" // killed after timeoutSeconds
+)
+
+// RunBackgroundCommandArgs are the arguments to run_background_command.
+type RunBackgroundCommandArgs struct {
+	Command         string `json:"command"`
+	Cwd             string `json:"cwd,omitempty"` // default: the caller thread's cwd
+	Label           string `json:"label,omitempty"`
+	TimeoutSeconds  int    `json:"timeoutSeconds,omitempty"`  // 0 = no timeout, max 86400
+	NotifyOnExit    *bool  `json:"notifyOnExit,omitempty"`    // default true
+	NotifyOnPattern string `json:"notifyOnPattern,omitempty"` // RE2; wakes the caller once on the first matching line
+}
+
+// RunBackgroundCommandResult is returned by run_background_command as soon as the process has started.
+type RunBackgroundCommandResult struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Command   string `json:"command"`
+	Cwd       string `json:"cwd"`
+	PID       int    `json:"pid"`
+	Status    string `json:"status"`
+	LogPath   string `json:"logPath"`
+	StartedAt string `json:"startedAt"` // RFC 3339
+}
+
+// BgCommandStatusArgs are the arguments to bg_command_status.
+type BgCommandStatusArgs struct {
+	ID        string `json:"id,omitempty"`        // empty lists every command of the caller thread
+	TailLines *int   `json:"tailLines,omitempty"` // default 20
+}
+
+// BgCommandInfo describes one background command.
+type BgCommandInfo struct {
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	Command        string `json:"command"`
+	Cwd            string `json:"cwd"`
+	PID            int    `json:"pid"`
+	Status         string `json:"status"`
+	ExitCode       *int   `json:"exitCode"` // null while running or when unknown
+	DurationMs     int64  `json:"durationMs"`
+	LogPath        string `json:"logPath"`
+	StartedAt      string `json:"startedAt"`
+	FinishedAt     string `json:"finishedAt,omitempty"`
+	PatternMatched bool   `json:"patternMatched"`
+	Tail           string `json:"tail"`
+}
+
+// BgCommandList is returned by bg_command_status without an id.
+type BgCommandList struct {
+	Tasks []BgCommandInfo `json:"tasks"`
+}
+
+// BgCommandOutputArgs are the arguments to bg_command_output. OffsetBytes and TailLines are mutually exclusive.
+type BgCommandOutputArgs struct {
+	ID          string `json:"id"`
+	OffsetBytes *int64 `json:"offsetBytes,omitempty"` // default 0
+	MaxBytes    int    `json:"maxBytes,omitempty"`    // default 32768, cap 262144
+	TailLines   *int   `json:"tailLines,omitempty"`
+}
+
+// BgCommandOutputResult is one slice of a background command's combined stdout and stderr log.
+type BgCommandOutputResult struct {
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	LogPath         string `json:"logPath"`
+	TotalBytes      int64  `json:"totalBytes"` // bytes in the log now
+	OffsetBytes     int64  `json:"offsetBytes"`
+	NextOffsetBytes int64  `json:"nextOffsetBytes"`
+	Truncated       bool   `json:"truncated"`           // log bytes in the requested range were left out of output
+	LogCapped       bool   `json:"logCapped,omitempty"` // the log reached its size limit; later output was not stored
+	Output          string `json:"output"`
+}
+
+// BgCommandStopArgs are the arguments to bg_command_stop.
+type BgCommandStopArgs struct {
+	ID    string `json:"id"`
+	Force bool   `json:"force,omitempty"` // skip the graceful termination period
+}
+
+// BgCommandStopResult is the final state of a stopped background command.
+type BgCommandStopResult struct {
+	ID         string `json:"id"`
+	Status     string `json:"status"`
+	ExitCode   *int   `json:"exitCode"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+// BackgroundCommandBackend is an optional Backend extension; its tools are listed only when implemented.
+// BgCommandStatus returns a BgCommandInfo when args.ID is set, else a BgCommandList.
+type BackgroundCommandBackend interface {
+	RunBackgroundCommand(ctx context.Context, callerThreadID string, args RunBackgroundCommandArgs) (RunBackgroundCommandResult, error)
+	BgCommandStatus(ctx context.Context, callerThreadID string, args BgCommandStatusArgs) (any, error)
+	BgCommandOutput(ctx context.Context, callerThreadID string, args BgCommandOutputArgs) (BgCommandOutputResult, error)
+	BgCommandStop(ctx context.Context, callerThreadID string, args BgCommandStopArgs) (BgCommandStopResult, error)
 }
 
 // Broker is an in-process Streamable HTTP MCP server bound to 127.0.0.1:<ephemeral>.
