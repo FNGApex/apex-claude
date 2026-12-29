@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -204,7 +205,7 @@ func TestClientRejectsMissingRPCResult(t *testing.T) {
 }
 
 func TestClientRejectsEmptyLockAndPowerResults(t *testing.T) {
-	for _, result := range []string{`{}`, `null`, `{"clientId":"c"}`} {
+	for _, result := range []string{`{}`, `null`, `{"clientId":"c"}`, `{"lockId":"l"}`} {
 		t.Run(result, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, `{"result":%s}`, result)
@@ -212,16 +213,19 @@ func TestClientRejectsEmptyLockAndPowerResults(t *testing.T) {
 			defer server.Close()
 			c := NewClient(DaemonInfo{URL: server.URL})
 			ctx := t.Context()
-			if _, err := c.AcquireLock(ctx, "s", "c", "", "", 60, false); err == nil {
+			if _, err := c.AcquireLock(ctx, "s", "c", "", "", 60, false); err == nil && result != `{"lockId":"l"}` {
 				t.Error("acquire accepted a missing lockId")
 			}
-			if _, err := c.HeartbeatLock(ctx, "s", "l", "c", 60); err == nil {
+			if _, err := c.HeartbeatLock(ctx, "s", "l", "c", 60); err == nil && result != `{"lockId":"l"}` {
 				t.Error("heartbeat accepted a missing lockId")
 			}
-			if result != "null" {
-				if _, err := c.GetLock(ctx, "s"); err == nil {
-					t.Error("status accepted a missing lockId")
+			// A host redacts the lock id from status, so only the holder's clientId is required.
+			if l, err := c.GetLock(ctx, "s"); result == `{"clientId":"c"}` {
+				if err != nil || l == nil || l.ClientID != "c" || l.LockID != "" {
+					t.Errorf("status rejected a redacted lock: %+v, %v", l, err)
 				}
+			} else if result != "null" && err == nil {
+				t.Error("status accepted a lock without clientId")
 			}
 			if _, err := c.SleepSwarm(ctx, "s", "", "l"); err == nil {
 				t.Error("sleep accepted empty metadata")
@@ -234,7 +238,7 @@ func TestClientRejectsEmptyLockAndPowerResults(t *testing.T) {
 }
 
 func TestClientLockAndPowerRPC(t *testing.T) {
-	const lease = `{"lockId":"l","fencingToken":9}`
+	const lease = `{"lockId":"l","clientId":"c","fencingToken":9}`
 	want := []struct {
 		method string
 		params map[string]any
@@ -295,5 +299,216 @@ func TestClientLockAndPowerRPC(t *testing.T) {
 	var rpcErr *RPCError
 	if _, err := c.WakeSwarm(ctx, "s", "wrong"); !errors.As(err, &rpcErr) || rpcErr.Code != -32000 {
 		t.Errorf("expected lock error, got %v", err)
+	}
+}
+
+// leaseHost answers lock RPCs with a settable grant and records the lockId each call presented.
+type leaseHost struct {
+	mu     sync.Mutex
+	lockID string
+	token  int
+	code   int // non-zero: answer every call with this error
+	sent   []any
+	hold   map[string]chan struct{} // method: signal arrival, then wait before answering
+}
+
+func newLeaseHost(t *testing.T) (*leaseHost, *Client) {
+	t.Helper()
+	h := &leaseHost{lockID: "l1", token: 1, hold: map[string]chan struct{}{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		h.mu.Lock()
+		h.sent = append(h.sent, req.Params["lockId"])
+		reply := fmt.Sprintf(`{"result":{"lockId":%q,"clientId":"c","fencingToken":%d}}`, h.lockID, h.token)
+		if h.code != 0 {
+			reply = fmt.Sprintf(`{"error":{"code":%d,"message":"refused"}}`, h.code)
+		}
+		gate := h.hold[req.Method]
+		delete(h.hold, req.Method)
+		h.mu.Unlock()
+		if gate != nil {
+			gate <- struct{}{}
+			<-gate
+		}
+		fmt.Fprint(w, reply)
+	}))
+	t.Cleanup(server.Close)
+	return h, NewClient(DaemonInfo{URL: server.URL})
+}
+
+func (h *leaseHost) set(lockID string, token, code int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lockID, h.token, h.code = lockID, token, code
+}
+
+// presented acquires and returns the lockId that call carried, or nil.
+func (h *leaseHost) presented(t *testing.T, c *Client, swarmID, clientID string) any {
+	t.Helper()
+	h.mu.Lock()
+	n := len(h.sent)
+	h.mu.Unlock()
+	_, _ = c.AcquireLock(t.Context(), swarmID, clientID, "", "", 60, false)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sent[n]
+}
+
+func TestClientPresentsItsHeldLockID(t *testing.T) {
+	h, c := newLeaseHost(t)
+	ctx := t.Context()
+	if got := h.presented(t, c, "s", "c"); got != nil {
+		t.Fatalf("first acquire presented %v", got)
+	}
+	if got := h.presented(t, c, "s", "c"); got != "l1" {
+		t.Fatalf("re-acquire presented %v, want l1", got)
+	}
+	for _, other := range [][2]string{{"s", "other"}, {"t", "c"}} {
+		if got := h.presented(t, c, other[0], other[1]); got != nil {
+			t.Fatalf("acquire of %v presented %v", other, got)
+		}
+	}
+
+	// Release forgets the id, and the next grant is remembered.
+	if err := c.ReleaseLock(ctx, "s", "l1", "c", false); err != nil {
+		t.Fatal(err)
+	}
+	h.set("l2", 2, 0)
+	if got := h.presented(t, c, "s", "c"); got != nil {
+		t.Fatalf("acquire after release presented %v", got)
+	}
+	if err := c.ReleaseLock(ctx, "s", "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	h.set("l3", 3, 0)
+	if got := h.presented(t, c, "s", "c"); got != nil {
+		t.Fatalf("acquire after forced release presented %v", got)
+	}
+
+	// Only a lock refusal of a call that used the id forgets it.
+	h.set("l3", 3, -32000)
+	_, _ = c.SleepSwarm(ctx, "s", "", "l3")
+	h.set("l3", 3, RPCCodeLocked)
+	_, _ = c.SleepSwarm(ctx, "s", "", "unrelated")
+	if got := h.presented(t, c, "s", "c"); got != "l3" {
+		t.Fatalf("presented %v, want l3", got)
+	}
+	// That acquire was itself refused.
+	h.set("l4", 4, 0)
+	if got := h.presented(t, c, "s", "c"); got != nil {
+		t.Fatalf("presented a refused id: %v", got)
+	}
+	h.set("l4", 4, RPCCodeLocked)
+	_ = c.Call(ctx, "swarm.wake", map[string]any{"swarmId": "s", "lockId": "l4"}, nil)
+	h.set("l5", 5, 0)
+	if got := h.presented(t, c, "s", "c"); got != nil {
+		t.Fatalf("presented %v after a refused wake", got)
+	}
+
+	// A heartbeat teaches a client that did not acquire, such as one rebuilt after a reconnect.
+	h2, c2 := newLeaseHost(t)
+	if _, err := c2.HeartbeatLock(ctx, "s", "l1", "c", 60); err != nil {
+		t.Fatal(err)
+	}
+	if got := h2.presented(t, c2, "s", "c"); got != "l1" {
+		t.Fatalf("after a heartbeat presented %v", got)
+	}
+}
+
+func TestClientIgnoresLateLeaseReplies(t *testing.T) {
+	h, c := newLeaseHost(t)
+	ctx := t.Context()
+	// late starts a heartbeat whose reply, carrying the current grant, arrives only after meanwhile has run.
+	late := func(meanwhile func()) {
+		t.Helper()
+		gate := make(chan struct{})
+		h.mu.Lock()
+		h.hold["swarm.lock.heartbeat"] = gate
+		h.mu.Unlock()
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.HeartbeatLock(ctx, "s", "old", "c", 60)
+			done <- err
+		}()
+		<-gate
+		meanwhile()
+		gate <- struct{}{}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h.presented(t, c, "s", "c")
+	late(func() {
+		if err := c.ReleaseLock(ctx, "s", "l1", "c", false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got := h.presented(t, c, "s", "other"); got != nil {
+		t.Fatalf("presented %v", got)
+	}
+	h.set("l1", 1, -32000)
+	if got := h.presented(t, c, "s", "c"); got != nil {
+		t.Fatalf("a late reply restored a released id: %v", got)
+	}
+
+	h.set("l2", 2, 0)
+	h.presented(t, c, "s", "c")
+	late(func() {
+		h.set("l3", 3, 0)
+		h.presented(t, c, "s", "c")
+	})
+	h.set("l3", 3, -32000)
+	if got := h.presented(t, c, "s", "c"); got != "l3" {
+		t.Fatalf("after a late reply presented %v, want the newer l3", got)
+	}
+}
+
+func TestClientNullAndOversizedResults(t *testing.T) {
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, body.Load())
+	}))
+	defer server.Close()
+	c := NewClient(DaemonInfo{URL: server.URL})
+	ctx := t.Context()
+
+	body.Store(`{"result":null}`)
+	var meta SwarmMeta
+	var text string
+	for _, out := range []any{&meta, &text} {
+		if err := c.Call(ctx, "swarm.create", nil, out); err == nil || !strings.Contains(err.Error(), "swarm.create: null result") {
+			t.Errorf("null into %T: %v", out, err)
+		}
+	}
+	lock := &SwarmLock{}
+	list := []int{1}
+	dict := map[string]int{"a": 1}
+	var anything any = 1
+	for _, out := range []any{&lock, &list, &dict, &anything, nil} {
+		if err := c.Call(ctx, "swarm.lock.status", nil, out); err != nil {
+			t.Errorf("null into %T: %v", out, err)
+		}
+	}
+	if lock != nil || list != nil || dict != nil || anything != nil {
+		t.Errorf("null left values behind: %v %v %v %v", lock, list, dict, anything)
+	}
+
+	body.Store(`{"result":"` + strings.Repeat("x", maxRPCResponseBytes) + `"}`)
+	err := c.Call(ctx, "host.session.snapshot", nil, &text)
+	if err == nil || !strings.Contains(err.Error(), "host.session.snapshot: response too large") {
+		t.Fatalf("oversized response: %v", err)
+	}
+	const frame = len(`{"result":""}`)
+	body.Store(`{"result":"` + strings.Repeat("x", maxRPCResponseBytes-frame) + `"}`)
+	if err := c.Call(ctx, "host.session.snapshot", nil, &text); err != nil || len(text) != maxRPCResponseBytes-frame {
+		t.Fatalf("response at the limit: %d bytes, %v", len(text), err)
 	}
 }

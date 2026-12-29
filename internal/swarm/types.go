@@ -284,6 +284,9 @@ type SwarmSnapshot struct {
 	HostID            string     `json:"hostId,omitempty"`
 	HostName          string     `json:"hostName,omitempty"`
 	Lock              *SwarmLock `json:"lock,omitempty"`
+	// LockError reports that lock.json of a live swarm cannot be read, so who holds the swarm is unknown: Lock is nil, yet
+	// the swarm must not be treated as unlocked. Forced acquire or release repairs it.
+	LockError string `json:"lockError,omitempty"`
 }
 
 // ArchiveCheckpointOpts controls periodic/on-demand context-leak checkpoint archiving on a live swarm.
@@ -589,6 +592,8 @@ type HostSessionSnapshot struct {
 	PendingPermissions     []HostPendingPermission `json:"pendingPermissions"`
 	Events                 []HostSessionEvent      `json:"events"`
 	LastSeq                int64                   `json:"lastSeq"`
+	// Truncated reports that Events starts later than requested. Page back with beforeSeq set to the first event's Seq.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // DaemonEvent is one Server-Sent Event emitted by GET <url>/events.

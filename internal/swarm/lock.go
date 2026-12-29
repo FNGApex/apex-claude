@@ -29,13 +29,13 @@ const (
 var ErrSwarmLocked = errors.New("swarm is locked")
 
 // LockedError is the ErrSwarmLocked detail. Current is the live lock that blocked the caller, or the zero value when
-// the caller's own lock has expired or been released.
+// the caller's own lock has expired or been released. A host redacts Current.LockID, so ClientID tells the two apart.
 type LockedError struct {
 	Current SwarmLock
 }
 
 func (e *LockedError) Error() string {
-	if e.Current.LockID == "" {
+	if e.Current.ClientID == "" {
 		return ErrSwarmLocked.Error() + ": the presented lock has expired or been released"
 	}
 	holder := e.Current.ClientID
@@ -121,25 +121,36 @@ func writeLockFile(dir string, l SwarmLock) error {
 	if err != nil {
 		return err
 	}
-	// A lock ID authorizes mutations. CreateTemp keeps it private (0600) from the first write.
-	tmp, err := os.CreateTemp(dir, ".lock-*.tmp")
+	// A lock ID authorizes mutations, so it must never be readable by others.
+	return WriteFileAtomic(filepath.Join(dir, fileLockJSON), append(data, '\n'))
+}
+
+// WriteFileAtomic replaces path with data: it syncs a private (0600) temporary file and renames it into place, retrying
+// the rename while another process briefly holds path open on Windows.
+func WriteFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(append(data, '\n')); err == nil {
+	if _, err = tmp.Write(data); err == nil {
 		err = tmp.Sync()
 	}
-	closeErr := tmp.Close()
-	if err != nil {
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	if closeErr != nil {
-		return closeErr
+	return retryFileOp(func() error { return os.Rename(tmp.Name(), path) })
+}
+
+// Redacted returns a copy without the lock ID, which authorizes mutations. Only the holder's own acquire and heartbeat
+// responses may carry the ID. A nil lock stays nil.
+func (l *SwarmLock) Redacted() *SwarmLock {
+	if l == nil {
+		return nil
 	}
-	return retryFileOp(func() error {
-		return os.Rename(tmp.Name(), filepath.Join(dir, fileLockJSON))
-	})
+	out := *l
+	out.LockID = ""
+	return &out
 }
 
 // activeLock returns the unexpired lock in dir, or nil.
@@ -181,10 +192,17 @@ func (s *Store) GetLock(swarmID string) (*SwarmLock, error) {
 	return s.activeLock(dir)
 }
 
-// AcquireLock takes the exclusive attachment lock for clientID, or returns a *LockedError while another client holds
-// it. A client that already holds the lock renews it, keeping its lock id and fencing token. Otherwise, and always when
-// force is set, a new lock id and a higher fencing token are issued, so ids from earlier leases stop matching.
+// AcquireLock takes the exclusive attachment lock for clientID, or returns a *LockedError while any lease is live, even
+// clientID's own: client ids are public, so one must not yield the lock id or extend the lease. With force a live lock
+// is taken over. Every grant has a new lock id and a higher fencing token, so ids from earlier leases stop matching.
 func (s *Store) AcquireLock(swarmID, clientID, clientLabel, sessionID string, ttlSec int, force bool) (SwarmLock, error) {
+	return s.AcquireLockWithID(swarmID, "", clientID, clientLabel, sessionID, ttlSec, force)
+}
+
+// AcquireLockWithID is AcquireLock for a caller that may already hold the lease: when lockID and clientID both match the
+// live lock and force is false, it renews that lease, keeping its lock id and fencing token.
+func (s *Store) AcquireLockWithID(swarmID, lockID, clientID, clientLabel, sessionID string, ttlSec int, force bool) (SwarmLock, error) {
+	lockID = strings.TrimSpace(lockID)
 	clientID = strings.TrimSpace(clientID)
 	clientLabel = strings.TrimSpace(clientLabel)
 	sessionID = strings.TrimSpace(sessionID)
@@ -211,7 +229,7 @@ func (s *Store) AcquireLock(swarmID, clientID, clientLabel, sessionID string, tt
 		now := s.now()
 
 		if prev != nil && now.Before(expires) && !force {
-			if prev.ClientID != clientID {
+			if prev.LockID != lockID || prev.ClientID != clientID {
 				return &LockedError{Current: *prev}
 			}
 			if clientLabel != "" {
@@ -308,8 +326,8 @@ func (s *Store) ReleaseLock(swarmID, lockID, clientID string, force bool) error 
 	})
 }
 
-// ValidateLock reports whether a caller presenting lockID may mutate the swarm: nil when no lock is active or lockID
-// is the active lock, otherwise a *LockedError.
+// ValidateLock reports whether a caller presenting lockID may mutate the swarm: nil when lockID is the active lock, or
+// is empty and no lock is active. Otherwise it returns a *LockedError, so a superseded id never works again.
 func (s *Store) ValidateLock(swarmID, lockID string) error {
 	cur, err := s.GetLock(swarmID)
 	if err != nil {
@@ -318,8 +336,15 @@ func (s *Store) ValidateLock(swarmID, lockID string) error {
 	return cur.validate(lockID)
 }
 
+// validate is ValidateLock for the active lock l, which is nil when there is none.
 func (l *SwarmLock) validate(lockID string) error {
-	if l != nil && l.LockID != strings.TrimSpace(lockID) {
+	lockID = strings.TrimSpace(lockID)
+	switch {
+	case l == nil && lockID == "":
+		return nil
+	case l == nil:
+		return &LockedError{}
+	case l.LockID != lockID:
 		return &LockedError{Current: *l}
 	}
 	return nil

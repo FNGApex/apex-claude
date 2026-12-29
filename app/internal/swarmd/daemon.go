@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -21,10 +22,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"apex/internal/exit"
 	"apex/internal/layout"
 	"apex/internal/quota"
 	"apex/internal/reflection"
 	"apex/internal/repo"
+	fslock "apex/internal/store"
 	"apex/internal/swarm"
 )
 
@@ -33,7 +36,16 @@ const (
 	defaultListenAddr       = "127.0.0.1:0"
 	defaultWatchdogInterval = 10 * time.Second
 	sseKeepaliveInterval    = 25 * time.Second
-	maxRPCRequestBytes      = 8 << 20 // 8 MiB
+	maxRPCRequestBytes      = 8 << 20  // 8 MiB
+	maxRPCResponseBytes     = 16 << 20 // swarm.Client reads no more than this
+
+	// sseClientBuffer covers several seconds of token streaming, at two events per token.
+	sseClientBuffer = 4096
+
+	// stateLockFile sits in the state directory itself, so every process that opens the directory contends for it,
+	// whatever its temp directory is.
+	stateLockFile    = "swarmd.lock"
+	stateLockTimeout = 2 * time.Second // lets a restarted daemon follow one that is still closing
 
 	defaultSwarmOrchName = "swarm-orch"
 	defaultWatchdogName  = "hw-watchdog"
@@ -43,6 +55,9 @@ var (
 	reflectionIDRe = regexp.MustCompile(`^\d{8}-\d{6}-\d{4,}$`)
 	repoSlugRe     = regexp.MustCompile(`[^a-z0-9]+`)
 )
+
+// ErrStateDirInUse reports that another daemon owns the state directory.
+var ErrStateDirInUse = errors.New("another apex-swarmd is running on this state directory")
 
 // Config configures a Daemon instance.
 type Config struct {
@@ -78,7 +93,10 @@ type Daemon struct {
 	watchdog     *swarm.Watchdog
 	runner       *Runner
 	hostSessions *HostSessionManager
-	mutations    sync.Map // swarm ID -> *swarmMutations
+	stateLock    *fslock.FileLock // held from Start until the end of Close
+
+	mutationsMu sync.Mutex
+	mutations   map[string]*swarmMutations // only swarms with a mutation in progress
 
 	tokenHash [32]byte
 	startedAt string
@@ -146,6 +164,7 @@ func New(cfg Config) (*Daemon, error) {
 		quota:      qs,
 		watchdog:   wd,
 		tokenHash:  sha256.Sum256([]byte(cfg.Token)),
+		mutations:  make(map[string]*swarmMutations),
 		preferred:  make(map[string]string),
 		swarmWDs:   make(map[string]*swarm.Watchdog),
 		sseClients: make(map[chan sseMessage]struct{}),
@@ -172,13 +191,35 @@ func New(cfg Config) (*Daemon, error) {
 }
 
 // Start binds the HTTP listener, starts the background Hardware Watchdog ticker,
-// and begins serving /rpc, /events, and /mcp.
+// and begins serving /rpc, /events, and /mcp. It returns ErrStateDirInUse while another daemon owns the state directory.
 func (d *Daemon) Start(_ context.Context) error {
 	if !d.started.CompareAndSwap(false, true) {
 		return errors.New("swarmd: already started")
 	}
+	serving := false
+	defer func() {
+		if !serving {
+			d.stateLock.Release()
+			d.stateLock = nil
+			d.started.Store(false)
+		}
+	}()
+	var err error
+	if d.stateLock, err = lockStateDir(d.cfg.StateDir); err != nil {
+		return err
+	}
 	// Migrate any legacy concluded swarms left in <stateDir>/swarms/ into <stateDir>/swarms-archive/.
 	_, _ = d.store.ArchiveStaleConcluded()
+	// No member runs yet, so anything still marked working or waking is left over from the previous daemon.
+	swarms, err := d.store.ListSwarms()
+	if err != nil {
+		return err
+	}
+	for _, sw := range swarms {
+		if err := d.store.NormalizeAfterRestart(sw.SwarmID); err != nil {
+			log.Printf("apex-swarmd: swarm %s: repair after restart: %v", sw.SwarmID, err)
+		}
+	}
 	// Bind wildcards in their requested address family. In particular, a
 	// tcp listener on 0.0.0.0 may otherwise report a dual-stack [::] address.
 	network := "tcp"
@@ -190,7 +231,6 @@ func (d *Daemon) Start(_ context.Context) error {
 	}
 	ln, err := net.Listen(network, d.cfg.ListenAddr)
 	if err != nil {
-		d.started.Store(false)
 		return err
 	}
 	addr := ln.Addr().(*net.TCPAddr)
@@ -205,7 +245,6 @@ func (d *Daemon) Start(_ context.Context) error {
 		loop, err := net.Listen("tcp4", local)
 		if err != nil {
 			_ = ln.Close()
-			d.started.Store(false)
 			return fmt.Errorf("swarmd: bind local MCP listener: %w", err)
 		}
 		listeners = append(listeners, loop)
@@ -246,7 +285,21 @@ func (d *Daemon) Start(_ context.Context) error {
 	d.wg.Add(1)
 	go d.runWatchdogLoop()
 
+	serving = true
 	return nil
+}
+
+func lockStateDir(dir string) (*fslock.FileLock, error) {
+	fl, err := fslock.Lock(filepath.Join(dir, stateLockFile), stateLockTimeout)
+	var pathErr *os.PathError
+	switch {
+	case err == nil:
+		return fl, nil
+	case errors.As(err, &pathErr): // the file could not be opened, so nobody else needs to hold it
+		return nil, fmt.Errorf("swarmd: lock state directory: %w", err)
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrStateDirInUse, dir)
+	}
 }
 
 // Info returns the DaemonInfo suitable for writing to <stateDir>/swarmd.json.
@@ -294,7 +347,7 @@ func (d *Daemon) Watchdog() *swarm.Watchdog { return d.watchdog }
 func (d *Daemon) Runner() *Runner { return d.runner }
 
 // Close gracefully stops the watchdog loop, closes SSE streams, shuts down the HTTP
-// server, and stops all active ACP child sessions.
+// server, and stops all active ACP child sessions. Giving up the state directory comes last.
 func (d *Daemon) Close() error {
 	var err error
 	d.closeOnce.Do(func() {
@@ -315,6 +368,7 @@ func (d *Daemon) Close() error {
 		d.wg.Wait()
 		d.hostSessions.Close()
 		d.runner.StopAll()
+		d.stateLock.Release()
 	})
 	return err
 }
@@ -356,7 +410,7 @@ func (d *Daemon) tickWatchdog() {
 					d.autoSleep(sw.SwarmID)
 					continue
 				}
-				d.maybeAutoArchiveWave(sw.SwarmID)
+				d.maybeAutoArchiveWave(sw)
 			}
 		}
 	}
@@ -369,17 +423,34 @@ func (d *Daemon) tickWatchdog() {
 type swarmMutations struct {
 	operation sync.Mutex
 	control   sync.Mutex
+	users     int // guarded by Daemon.mutationsMu
 }
 
-func (d *Daemon) mutationsFor(id string) *swarmMutations {
+// mutationsFor returns the swarm's mutexes. They stay registered until every user has called release, so concurrent
+// callers always share them and concluded swarms leave nothing behind.
+func (d *Daemon) mutationsFor(id string) (mu *swarmMutations, release func()) {
 	// Account for case-insensitive swarm directories on Windows.
 	key := strings.ToLower(strings.TrimRight(id, "."))
-	mu, _ := d.mutations.LoadOrStore(key, new(swarmMutations))
-	return mu.(*swarmMutations)
+	d.mutationsMu.Lock()
+	defer d.mutationsMu.Unlock()
+	mu = d.mutations[key]
+	if mu == nil {
+		mu = new(swarmMutations)
+		d.mutations[key] = mu
+	}
+	mu.users++
+	return mu, func() {
+		d.mutationsMu.Lock()
+		defer d.mutationsMu.Unlock()
+		if mu.users--; mu.users == 0 {
+			delete(d.mutations, key)
+		}
+	}
 }
 
 func (d *Daemon) idleForSleep(sw swarm.SwarmSnapshot) bool {
-	if !sw.Live || sw.PowerState != swarm.PowerStateAwake || sw.WorkingCount != 0 || hasActiveFeatures(sw.Features) {
+	// With an unreadable lock nobody knows whether a client is attached.
+	if !sw.Live || sw.LockError != "" || sw.PowerState != swarm.PowerStateAwake || sw.WorkingCount != 0 || hasActiveFeatures(sw.Features) {
 		return false
 	}
 	last, err := time.Parse(time.RFC3339Nano, sw.LastActivityAt)
@@ -447,22 +518,25 @@ func (d *Daemon) setAutoSleep(id string, seconds int) (swarm.SwarmMeta, error) {
 	return meta, err
 }
 
+// clientSnapshot prepares a snapshot for any reader outside the daemon: clients, events and member agents.
 func (d *Daemon) clientSnapshot(sw swarm.SwarmSnapshot) swarm.SwarmSnapshot {
 	if sw.Live {
 		sw.AutoSleepAfterSec = d.autoSleepSeconds(sw.SwarmID, sw.AutoSleepAfterSec)
 	}
+	sw.Lock = sw.Lock.Redacted()
 	return sw
 }
 
 func (d *Daemon) autoSleep(id string) {
 	// An intervening request may have made the watchdog snapshot stale.
-	mu := &d.mutationsFor(id).operation
-	if !mu.TryLock() {
+	mu, release := d.mutationsFor(id)
+	defer release()
+	if !mu.operation.TryLock() {
 		return
 	}
-	defer mu.Unlock()
+	defer mu.operation.Unlock()
 	sw, err := d.store.LoadSwarm(id)
-	if err == nil && d.idleForSleep(sw) && !d.hostSessions.Busy(id) {
+	if err == nil && d.idleForSleep(sw) && !d.runner.SwarmBusy(id) && !d.hostSessions.Busy(id) {
 		_, _ = d.sleepSwarmInternal(id, "idle auto-sleep")
 	}
 }
@@ -518,6 +592,16 @@ func (d *Daemon) setPreferredHarness(swarmID, harness string) {
 	d.prefMu.Unlock()
 }
 
+// evictSwarm drops the in-memory settings of a concluded swarm.
+func (d *Daemon) evictSwarm(swarmID string) {
+	d.prefMu.Lock()
+	delete(d.preferred, swarmID)
+	d.prefMu.Unlock()
+	d.wdMu.Lock()
+	delete(d.swarmWDs, swarmID)
+	d.wdMu.Unlock()
+}
+
 func (d *Daemon) authorizeDaemon(r *http.Request) bool {
 	raw, ok := parseBearerToken(r.Header.Get("Authorization"))
 	if !ok || raw == "" {
@@ -544,7 +628,10 @@ func (d *Daemon) broadcast(evType string, payload any) {
 		select {
 		case ch <- msg:
 		default:
-			// Drop slow client's oldest message so daemon never blocks on a disconnected TUI.
+			// Never block on a slow client, and never skip an event silently: handleEvents sends what is
+			// buffered, then a resync event, and ends the stream.
+			delete(d.sseClients, ch)
+			close(ch)
 		}
 	}
 	d.sseMu.Unlock()
@@ -584,7 +671,7 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan sseMessage, 64)
+	ch := make(chan sseMessage, sseClientBuffer)
 	d.sseMu.Lock()
 	select {
 	case <-d.stopCh:
@@ -601,8 +688,17 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 		d.sseMu.Unlock()
 	}()
 
+	// resync tells the client to fetch the current state because it missed events. It has no id: it is not part of the
+	// event sequence.
+	resync := func(reason string) {
+		fmt.Fprintf(w, "event: resync\ndata: {\"reason\":%q}\n\n", reason)
+		flusher.Flush()
+	}
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
+	if r.Header.Get("Last-Event-ID") != "" {
+		resync("reconnect") // there is no replay
+	}
 
 	keepalive := time.NewTicker(sseKeepaliveInterval)
 	defer keepalive.Stop()
@@ -615,6 +711,11 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case msg, open := <-ch:
 			if !open {
+				select {
+				case <-d.stopCh:
+				default:
+					resync("overflow")
+				}
 				return
 			}
 			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", msg.id, msg.typ, msg.data)
@@ -698,7 +799,19 @@ func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
 	} else {
 		resp.Result = res
 	}
-	writeHTTPJSON(w, http.StatusOK, resp)
+	body, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if len(body) > maxRPCResponseBytes {
+		writeHTTPJSON(w, http.StatusOK, daemonRPCResponse{JSONRPC: "2.0", ID: id, Error: &daemonRPCError{
+			Code: -32000, Message: fmt.Sprintf("%s: result of %d bytes exceeds the limit of %d", req.Method, len(body), maxRPCResponseBytes),
+		}})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }
 
 func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.RawMessage) (any, *daemonRPCError) {
@@ -734,7 +847,11 @@ func appErr(err error) *daemonRPCError {
 		}
 		return out
 	}
-	return &daemonRPCError{Code: -32000, Message: err.Error()}
+	out := &daemonRPCError{Code: -32000, Message: err.Error()}
+	if errors.Is(err, exit.NotFound) {
+		out.Data = map[string]string{"class": exit.NotFound.Error()} // the CLI maps it to its exit code
+	}
+	return out
 }
 
 func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.RawMessage, trustedHITL bool) (any, *daemonRPCError) {
@@ -770,17 +887,21 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if target.SwarmID == "" && strings.HasPrefix(method, "watchdog.tool.") {
 			break // Global watchdog requests have no attachment.
 		}
-		if !swarm.IsSafeID(target.SwarmID) {
+		if !swarm.IsSafeSwarmID(target.SwarmID) {
 			return nil, &daemonRPCError{Code: -32602, Message: "invalid swarmId"}
 		}
-		mu := d.mutationsFor(target.SwarmID)
-		leaseChange := strings.HasPrefix(method, "swarm.lock.")
+		mu, release := d.mutationsFor(target.SwarmID)
+		defer release()
+		leaseRPC := strings.HasPrefix(method, "swarm.lock.")
+		// A heartbeat only extends its own lease, which the store does atomically. It must not wait for a slow
+		// operation, or the holder would lose the lease while that runs.
+		heartbeat := method == "swarm.lock.heartbeat"
 		control := method == "host.session.permission" || method == "host.session.cancel"
-		if !control {
+		if !control && !heartbeat {
 			mu.operation.Lock()
 			defer mu.operation.Unlock()
 		}
-		if control || leaseChange {
+		if control || leaseRPC && !heartbeat {
 			mu.control.Lock()
 			defer mu.control.Unlock()
 		}
@@ -789,15 +910,20 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		// A filesystem alias can select the right files but the wrong
 		// in-memory runtimes and tokens. Require their exact persisted key.
-		var err error
-		current, err = d.store.LoadSwarm(target.SwarmID)
+		// The lock RPCs read only swarm.json, so they can repair a swarm whose other files are damaged.
+		meta, err := d.store.LoadSwarmMeta(target.SwarmID)
 		if err != nil {
 			return nil, appErr(err)
 		}
-		if current.SwarmID != target.SwarmID {
+		if meta.SwarmID != target.SwarmID {
 			return nil, &daemonRPCError{Code: -32602, Message: "noncanonical swarmId"}
 		}
-		if !trustedHITL && !leaseChange {
+		if !leaseRPC {
+			if current, err = d.store.LoadSwarm(target.SwarmID); err != nil {
+				return nil, appErr(err)
+			}
+		}
+		if !trustedHITL && !leaseRPC {
 			lockID = &target.LockID
 			if err := d.store.ValidateLock(target.SwarmID, *lockID); err != nil {
 				return nil, appErr(err)
@@ -832,7 +958,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 	case "host.session.start", "host.session.snapshot", "host.session.prompt", "host.session.cancel",
 		"host.session.permission", "host.session.config", "host.session.stop":
 		if method == "host.session.prompt" || method == "host.session.start" {
-			if current.Live && current.PowerState == swarm.PowerStateSleeping {
+			if needsWake(current) {
 				// The manager owns session resume and the wakeTriggered result.
 				if _, err := d.wakeSwarm(current.SwarmID, lockID, false); err != nil {
 					return nil, appErr(err)
@@ -840,6 +966,10 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			}
 		}
 		result, err := d.hostSessions.RPC(ctx, method, rawParams)
+		if snap, ok := result.(swarm.HostSessionSnapshot); ok {
+			snap.Lock = snap.Lock.Redacted()
+			result = snap
+		}
 		return result, appErr(err)
 
 	case "swarm.lock.status":
@@ -847,7 +977,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			return nil, err
 		}
 		l, err := d.store.GetLock(target.SwarmID)
-		return l, appErr(err)
+		return l.Redacted(), appErr(err)
 
 	case "swarm.lock.acquire", "swarm.lock.heartbeat", "swarm.lock.release":
 		var p struct {
@@ -871,7 +1001,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		var lock *swarm.SwarmLock
 		if method == "swarm.lock.acquire" {
-			l, err := d.store.AcquireLock(id, p.ClientID, p.ClientLabel, p.SessionID, p.TTLSec, p.Force)
+			l, err := d.store.AcquireLockWithID(id, target.LockID, p.ClientID, p.ClientLabel, p.SessionID, p.TTLSec, p.Force)
 			if err != nil {
 				return nil, appErr(err)
 			}
@@ -879,7 +1009,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		} else if err := d.store.ReleaseLock(id, target.LockID, p.ClientID, p.Force); err != nil {
 			return nil, appErr(err)
 		}
-		d.broadcast("swarm.lock.changed", map[string]any{"swarmId": id, "lock": lock})
+		d.broadcast("swarm.lock.changed", map[string]any{"swarmId": id, "lock": lock.Redacted()})
 		d.emitSwarmUpdated(id)
 		if lock != nil {
 			return *lock, nil
@@ -1037,7 +1167,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			return nil, &daemonRPCError{Code: -32602, Message: "prompt is required"}
 		}
 		snap := current
-		if snap.Live && snap.PowerState == swarm.PowerStateSleeping {
+		if needsWake(snap) {
 			if _, err := d.wakeSwarm(p.SwarmID, lockID, d.hostSessions.ShouldResume(p.SwarmID)); err != nil {
 				return nil, appErr(err)
 			}
@@ -1086,7 +1216,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		wakePrompt := fmt.Sprintf("New HITL feature request %s (%s)\nBranch: %s\nRepo: %s\nTier: %s\nPreferred harness: %s\n\n%s",
 			ft.ID, ft.Title, ft.Branch, ft.RepoPath, defaultIfEmpty(p.Tier, "standard"), pref, p.Prompt)
-		go func() { _ = d.runner.WakeMember(p.SwarmID, soName, wakePrompt) }()
+		d.runner.WakeAsync(p.SwarmID, soName, wakePrompt)
 
 		return ft, nil
 
@@ -1279,7 +1409,8 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		stopParams, _ := json.Marshal(map[string]string{"swarmId": p.SwarmID})
 		if _, err := d.hostSessions.RPC(ctx, "host.session.stop", stopParams); err != nil {
-			return nil, appErr(err)
+			// A broken host session must not keep the swarm alive. Its process and token are gone either way.
+			log.Printf("apex-swarmd: swarm %s: concluding although its host session did not stop cleanly: %v", p.SwarmID, err)
 		}
 		logs := d.runner.SnapshotSwarmLogs(p.SwarmID)
 		d.runner.StopSwarm(p.SwarmID)
@@ -1287,9 +1418,11 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if err != nil {
 			return nil, appErr(err)
 		}
+		d.hostSessions.Forget(p.SwarmID)
 		d.runner.ForgetSwarm(p.SwarmID)
 		d.emitSwarmUpdated(p.SwarmID)
 		d.broadcast("swarm.archived", meta)
+		d.evictSwarm(p.SwarmID)
 		return meta, nil
 
 	case "watchdog.status":
@@ -1504,18 +1637,23 @@ func (d *Daemon) sleepSwarm(id, reason string, lockID *string) (swarm.SwarmMeta,
 		return meta, err
 	}
 	d.runner.StopSwarm(id)
-	err = d.hostSessions.Sleep(id, reason)
+	if err := d.hostSessions.Sleep(id, reason); err != nil {
+		// The swarm is asleep already. The host process and its token are gone even if this was not recorded.
+		log.Printf("apex-swarmd: swarm %s: host session did not stop cleanly for sleep: %v", id, err)
+	}
 	meta.AutoSleepAfterSec = d.autoSleepSeconds(id, meta.AutoSleepAfterSec)
 	d.broadcast("swarm.power", meta)
 	d.emitSwarmUpdated(id)
-	return meta, err
+	return meta, nil
+}
+
+func needsWake(sw swarm.SwarmSnapshot) bool {
+	return sw.Live && (sw.PowerState == swarm.PowerStateSleeping || sw.PowerState == swarm.PowerStateWaking)
 }
 
 func (d *Daemon) wakeSwarm(id string, lockID *string, resumeHost bool) (swarm.SwarmMeta, error) {
-	meta, err := d.store.MarkSwarmWaking(id)
-	if err != nil {
-		return meta, err
-	}
+	var meta swarm.SwarmMeta
+	var err error
 	if lockID == nil {
 		meta, err = d.store.WakeSwarm(id)
 	} else {
@@ -1524,6 +1662,7 @@ func (d *Daemon) wakeSwarm(id string, lockID *string, resumeHost bool) (swarm.Sw
 	if err != nil {
 		return meta, err
 	}
+	d.runner.ResumeInterrupted(id)
 	if resumeHost {
 		err = d.hostSessions.Wake(id)
 	}
@@ -1595,9 +1734,8 @@ func (d *Daemon) postAndWake(swarmID, agent, text, channel string) (swarm.PostRe
 	d.emitSwarmUpdated(swarmID)
 
 	for _, target := range res.WakeTargets {
-		t := target
 		prompt := fmt.Sprintf("Board #%d from %s: %s", res.Post.Seq, res.Post.Agent, res.Post.Text)
-		go func() { _ = d.runner.WakeMember(swarmID, t, prompt) }()
+		d.runner.WakeAsync(swarmID, target, prompt)
 	}
 	return res, nil
 }
@@ -1684,12 +1822,13 @@ func (d *Daemon) submitMergeAndWake(swarmID string, opts swarm.SubmitMergeReques
 	if err != nil {
 		return swarm.MergeRequest{}, err
 	}
+	_ = d.store.TouchSwarmActivity(swarmID)
 	d.emitSwarmUpdated(swarmID)
 
 	if mr.Status == swarm.MergeStatusReviewing && mr.ResolverName != "" {
 		prompt := fmt.Sprintf("Merge request %s ready for review (%s -> %s, feature %s, submitted by %s)",
 			mr.ID, mr.Branch, mr.BaseBranch, mr.FeatureID, mr.SubmittedBy)
-		go func() { _ = d.runner.WakeMember(swarmID, mr.ResolverName, prompt) }()
+		d.runner.WakeAsync(swarmID, mr.ResolverName, prompt)
 	}
 	return mr, nil
 }
@@ -1699,6 +1838,7 @@ func (d *Daemon) verdictMergeAndWake(swarmID, mrID, resolverName, status, reason
 	if err != nil {
 		return swarm.MergeRequest{}, err
 	}
+	_ = d.store.TouchSwarmActivity(swarmID)
 	if posts, rErr := d.store.ReadBoard(swarmID, 0, 1, nil); rErr == nil && len(posts) > 0 {
 		d.broadcast("swarm.board", swarm.PostResult{Post: posts[0]})
 	}
@@ -1709,12 +1849,12 @@ func (d *Daemon) verdictMergeAndWake(swarmID, mrID, resolverName, status, reason
 		if resolved.MergeCommit != "" {
 			prompt += fmt.Sprintf(" (commit %s)", resolved.MergeCommit)
 		}
-		go func() { _ = d.runner.WakeMember(swarmID, resolved.SubmittedBy, prompt) }()
+		d.runner.WakeAsync(swarmID, resolved.SubmittedBy, prompt)
 	}
 	if next != nil && next.ResolverName != "" {
 		prompt := fmt.Sprintf("Next merge request %s ready for review (%s -> %s, feature %s, submitted by %s)",
 			next.ID, next.Branch, next.BaseBranch, next.FeatureID, next.SubmittedBy)
-		go func() { _ = d.runner.WakeMember(swarmID, next.ResolverName, prompt) }()
+		d.runner.WakeAsync(swarmID, next.ResolverName, prompt)
 	}
 	return resolved, nil
 }
@@ -1724,6 +1864,7 @@ func (d *Daemon) completeFeatureAndWake(swarmID, featureID, summary, reflectionI
 	if err != nil {
 		return swarm.FeatureTask{}, err
 	}
+	_ = d.store.TouchSwarmActivity(swarmID)
 	if posts, rErr := d.store.ReadBoard(swarmID, 0, 1, nil); rErr == nil && len(posts) > 0 {
 		d.broadcast("swarm.board", swarm.PostResult{Post: posts[0]})
 	}
@@ -1731,10 +1872,10 @@ func (d *Daemon) completeFeatureAndWake(swarmID, featureID, summary, reflectionI
 
 	if soName := d.findRoleMember(swarmID, swarm.RoleSwarmOrchestrator, ""); soName != "" {
 		prompt := fmt.Sprintf("Feature %s (%s) completed: %s", ft.ID, ft.Title, ft.Summary)
-		go func() { _ = d.runner.WakeMember(swarmID, soName, prompt) }()
+		d.runner.WakeAsync(swarmID, soName, prompt)
 	}
 	if snap, sErr := d.store.LoadSwarm(swarmID); sErr == nil && snap.Live && !hasActiveFeatures(snap.Features) {
-		d.maybeAutoArchiveWave(swarmID)
+		d.maybeAutoArchiveWave(snap)
 	}
 	return ft, nil
 }
@@ -1748,8 +1889,11 @@ func hasActiveFeatures(features []swarm.FeatureTask) bool {
 	return false
 }
 
-func (d *Daemon) maybeAutoArchiveWave(swarmID string) {
-	_, _, _ = d.archiveWaveCheckpoint(swarmID, swarm.ArchiveCheckpointOpts{Force: false})
+func (d *Daemon) maybeAutoArchiveWave(sw swarm.SwarmSnapshot) {
+	if sw.LockError != "" {
+		return // whoever holds the swarm cannot be asked
+	}
+	_, _, _ = d.archiveWaveCheckpoint(sw.SwarmID, swarm.ArchiveCheckpointOpts{Force: false})
 }
 
 func (d *Daemon) archiveWaveCheckpoint(swarmID string, opts swarm.ArchiveCheckpointOpts) (swarm.ArchiveCheckpoint, bool, error) {
@@ -1783,7 +1927,7 @@ func (d *Daemon) requestHardwareTool(swarmID, requestedBy, toolName, purpose, co
 		wdName := d.findRoleMember(swarmID, swarm.RoleHardwareWatchdog, "")
 		if wdName != "" {
 			prompt := fmt.Sprintf("Hardware tool request %s from %s: %s — %s", req.ID, req.RequestedBy, req.ToolName, req.Purpose)
-			go func() { _ = d.runner.WakeMember(swarmID, wdName, prompt) }()
+			d.runner.WakeAsync(swarmID, wdName, prompt)
 		}
 	}
 	return req, nil

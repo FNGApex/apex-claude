@@ -1,7 +1,6 @@
 package swarmd
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -9,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"apex/app/internal/acp"
@@ -46,17 +48,7 @@ type hostACPFactory struct {
 }
 
 func (f hostACPFactory) Start(ctx context.Context, spec HostSessionSpec, handler acp.Handler) (*HostSession, error) {
-	var cfg acp.AgentConfig
-	var err error
-	account := spec.AccountID
-	if strings.EqualFold(account, quota.DefaultAccountID) {
-		account = ""
-	}
-	if f.resolve != nil {
-		cfg, err = f.resolve(spec.Harness, account)
-	} else {
-		cfg, err = acp.Lookup(spec.Harness)
-	}
+	cfg, err := resolveLaunchConfig(f.resolve, spec.Harness, spec.AccountID)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +128,68 @@ type HostSessionManager struct {
 	sessions map[string]*hostSessionState
 	loading  map[string]chan struct{}
 	closed   bool
+
+	// Tests replace these before the first session is loaded.
+	cancelGrace time.Duration // how long a cancelled turn may take to stop
+	saveRetry   time.Duration
+	openJournal func(path string) (hostJournal, error)
+}
+
+const (
+	hostCancelGrace = 10 * time.Second
+	// session/cancel is one small write, but an agent that stopped reading can block it.
+	hostCancelSend = 500 * time.Millisecond
+	// Longer than acp.Client.Close takes to end a process by force.
+	hostCloseWait = 15 * time.Second
+	hostSaveRetry = 2 * time.Second
+
+	// Clients read at most 16 MiB per response.
+	hostPageBytes  = 4 << 20
+	hostPageEvents = 20_000
+	// Snapshots shorten the long fields of an event above hostEventBytes, so that it cannot displace the transcript.
+	hostEventBytes = 1 << 20
+	hostFieldBytes = 64 << 10
+)
+
+// hostJournal is the part of os.File that the event log needs.
+type hostJournal interface {
+	io.WriterAt
+	io.Seeker
+	io.Closer
+	Sync() error
+	Truncate(size int64) error
+}
+
+func openHostJournal(path string) (hostJournal, error) {
+	var f *os.File
+	err := hostRetry(func() (err error) {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		return err
+	})
+	return f, err
+}
+
+// hostRetry rides out the moments in which another process, such as a virus scanner, holds a file open on Windows.
+func hostRetry(op func() error) error {
+	var err error
+	for attempt := range 8 {
+		if attempt > 0 {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if err = op(); err == nil || errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	return err
+}
+
+func readHostFile(path string) ([]byte, error) {
+	var data []byte
+	err := hostRetry(func() (err error) {
+		data, err = os.ReadFile(path)
+		return err
+	})
+	return data, err
 }
 
 func NewHostSessionManager(d *Daemon, factory HostSessionFactory) *HostSessionManager {
@@ -151,7 +205,8 @@ func NewHostSessionManager(d *Daemon, factory HostSessionFactory) *HostSessionMa
 		}
 		factory = f
 	}
-	return &HostSessionManager{d: d, factory: factory, sessions: make(map[string]*hostSessionState), loading: make(map[string]chan struct{})}
+	return &HostSessionManager{d: d, factory: factory, sessions: make(map[string]*hostSessionState), loading: make(map[string]chan struct{}),
+		cancelGrace: hostCancelGrace, saveRetry: hostSaveRetry, openJournal: openHostJournal}
 }
 
 // Each swarm has its own FIFO. Only the drainer touches mutable state.
@@ -163,11 +218,27 @@ type hostSessionState struct {
 	mu      sync.Mutex
 	queue   []func()
 	snap    swarm.HostSessionSnapshot
-	history []swarm.HostSessionEvent
+	history []hostRecord
 	pending map[string]chan acp.RequestPermissionResponse
 	reports []string
 	run     *hostRun
 	closed  bool
+
+	// Closed once every detached process has exited. Nil if there was none.
+	exited <-chan struct{}
+	// The session sleeps only because the daemon stopped; the swarm itself was not put to sleep.
+	interrupted bool
+
+	repair   func() error // must succeed before the next append
+	notices  []string     // damage reports waiting for the transcript
+	saveErr  error        // why the checkpoint on disk is out of date
+	retrying bool
+}
+
+// hostRecord is a journaled event and the size of its JSON.
+type hostRecord struct {
+	swarm.HostSessionEvent
+	size int
 }
 
 func (s *hostSessionState) post(fn func()) {
@@ -206,18 +277,23 @@ func (s *hostSessionState) call(fn func() error) error {
 	return <-done
 }
 
-func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
-	if !swarm.IsSafeID(id) || !filepath.IsLocal(id) || strings.Contains(id, ":") || strings.HasSuffix(id, ".") {
-		return nil, errors.New("invalid host swarm id")
-	}
+// lockSettled locks m.mu while no restore of id is in progress.
+func (m *HostSessionManager) lockSettled(id string) {
 	m.mu.Lock()
-	// A second restore must never repair a journal while its owner appends.
 	for m.loading[id] != nil {
 		ready := m.loading[id]
 		m.mu.Unlock()
 		<-ready
 		m.mu.Lock()
 	}
+}
+
+func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
+	if !swarm.IsSafeSwarmID(id) {
+		return nil, errors.New("invalid host swarm id")
+	}
+	// A second restore must never repair a journal while its owner appends.
+	m.lockSettled(id)
 	if m.closed {
 		m.mu.Unlock()
 		return nil, errors.New("host manager closed")
@@ -234,7 +310,7 @@ func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
 		delete(m.loading, id)
 		m.mu.Unlock()
 	}()
-	meta, err := m.d.store.LoadSwarm(id)
+	meta, err := m.d.store.LoadSwarmMeta(id)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +331,7 @@ func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
 			return nil, err
 		}
 	}
-	if err = s.restore(); err != nil {
+	if err = s.restore(meta); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
@@ -279,132 +355,330 @@ type hostCheckpoint struct {
 	Reports []string `json:"pendingReports,omitempty"`
 }
 
-func (s *hostSessionState) restore() error {
-	raw, err := os.ReadFile(filepath.Join(s.dir, hostMetaFile))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
+// errHostUnreadable reports a file that could be neither read nor moved aside, probably because another process holds
+// it. The session is not loaded, so none of its processes run.
+var errHostUnreadable = errors.New("host session file is unreadable")
+
+func (s *hostSessionState) restore(meta swarm.SwarmMeta) error {
+	metaPath, eventsPath := filepath.Join(s.dir, hostMetaFile), filepath.Join(s.dir, hostEventsFile)
+	stamp := ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000")
+
+	raw, err := readHostFile(metaPath)
+	unreadable := err != nil
 	if err == nil {
-		id := s.snap.SwarmID
 		var checkpoint hostCheckpoint
-		if err = json.Unmarshal(raw, &checkpoint); err != nil {
-			return err
+		if err = json.Unmarshal(raw, &checkpoint); err == nil && checkpoint.SwarmID != s.snap.SwarmID {
+			err = errors.New("swarm id mismatch")
 		}
-		s.snap, s.reports = checkpoint.HostSessionSnapshot, checkpoint.Reports
-		if s.snap.SwarmID != id {
-			return errors.New("host session swarm id mismatch")
+		if err == nil {
+			s.snap, s.reports = checkpoint.HostSessionSnapshot, checkpoint.Reports
+			if s.snap.State != swarm.HostSessionStopped && s.snap.State != swarm.HostSessionError {
+				s.snap.State = swarm.HostSessionSleeping
+				s.interrupted = meta.PowerState != swarm.PowerStateSleeping
+			}
 		}
-		if s.snap.State != swarm.HostSessionStopped && s.snap.State != swarm.HostSessionError {
-			s.snap.State = swarm.HostSessionSleeping
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		kept := "the damaged file was kept as " + hostMetaFile + stamp
+		if hostRetry(func() error { return os.Rename(metaPath, metaPath+stamp) }) != nil {
+			if unreadable {
+				return fmt.Errorf("%w: %s: %v", errHostUnreadable, hostMetaFile, err)
+			}
+			kept = "the damaged file could not be kept"
 		}
+		s.snap.SessionID = cmp.Or(meta.HostSessionID, "host-"+shortRandHex(12))
+		s.snap.State = swarm.HostSessionError
+		s.snap.Error = "the host session's saved settings were damaged; start it again to choose its harness"
+		s.notices = append(s.notices, fmt.Sprintf("Warning: %s was damaged (%v). The saved harness, account and settings are lost; %s.",
+			hostMetaFile, err, kept))
 	}
 	// A dead process cannot answer old permission requests or retain a lock.
 	s.snap.PendingPermissions = []swarm.HostPendingPermission{}
 	s.snap.Lock = nil
 	s.snap.Events = []swarm.HostSessionEvent{}
-	file, err := os.OpenFile(filepath.Join(s.dir, hostEventsFile), os.O_RDWR, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	var offset, last int64
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if readErr != nil && readErr != io.EOF {
-			return readErr
+
+	data, err := readHostFile(eventsPath)
+	switch {
+	case err == nil:
+		s.loadJournal(data, eventsPath+stamp)
+	case !errors.Is(err, os.ErrNotExist):
+		if hostRetry(func() error { return os.Rename(eventsPath, eventsPath+stamp) }) != nil {
+			return fmt.Errorf("%w: %s: %v", errHostUnreadable, hostEventsFile, err)
 		}
-		if len(line) == 0 {
-			return nil
+		s.notices = append(s.notices, fmt.Sprintf("Warning: the transcript could not be read (%v). It was kept as %s.", err, hostEventsFile+stamp))
+	}
+	if s.repair != nil || len(s.notices) > 0 {
+		// Damage must not make the session unusable: if it can't be repaired yet, the next append tries again.
+		_ = s.heal()
+		_ = s.save()
+	}
+	return nil
+}
+
+// loadJournal reads the event log, and schedules its repair if it is damaged. Unreadable bytes are copied to
+// quarantine before the log is changed.
+func (s *hostSessionState) loadJournal(data []byte, quarantine string) {
+	var good [][]byte
+	var last int64
+	end, damaged, hole := 0, 0, false // end of the last readable line
+	for off := 0; off < len(data); {
+		line := data[off:]
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line = line[:i+1]
 		}
 		var ev swarm.HostSessionEvent
-		if err := json.Unmarshal(line, &ev); err != nil {
-			// Only an interrupted last write may be discarded. Complete lines,
-			// malformed JSON and type errors must remain visible to the operator.
-			if readErr == io.EOF && json.NewDecoder(bytes.NewReader(line)).Decode(&ev) == io.ErrUnexpectedEOF {
-				return file.Truncate(offset)
+		if json.Unmarshal(line, &ev) == nil && ev.Seq > last {
+			hole = hole || end < off
+			last, end = ev.Seq, off+len(line)
+			good = append(good, line)
+			s.history = append(s.history, hostRecord{ev, len(line)})
+			if ev.Kind == "usage" {
+				s.usage(ev)
 			}
-			return fmt.Errorf("host event at byte %d: %w", offset, err)
+		} else {
+			damaged += len(line)
 		}
-		if ev.Seq <= last {
-			return fmt.Errorf("host event sequence %d after %d", ev.Seq, last)
+		off += len(line)
+	}
+	// Events may be missing at the end of the log, but their numbers have been used.
+	s.snap.LastSeq = max(s.snap.LastSeq, last)
+
+	path := filepath.Join(s.dir, hostEventsFile)
+	if end > 0 && data[end-1] != '\n' {
+		// The JSON value made it to disk but its trailing newline did not.
+		good[len(good)-1] = append(slices.Clip(good[len(good)-1]), '\n')
+		if !hole {
+			s.repair = func() error { return swarm.WriteFileAtomic(path, bytes.Join(good, nil)) }
 		}
-		offset += int64(len(line))
-		last = ev.Seq
-		s.history = append(s.history, ev)
-		s.snap.LastSeq = max(s.snap.LastSeq, last)
-		if ev.Kind == "usage" {
-			s.usage(ev)
+	}
+	if damaged == 0 {
+		return
+	}
+	// Copy first: a crash in between only repeats this.
+	s.repair = func() error {
+		bad := data
+		if !hole {
+			bad = data[end:]
 		}
-		if readErr == io.EOF {
-			// The JSON value made it to disk but its trailing newline did not.
-			_, err := file.WriteAt([]byte{'\n'}, offset)
+		if err := swarm.WriteFileAtomic(quarantine, bad); err != nil {
 			return err
 		}
+		var err error
+		if hole {
+			err = swarm.WriteFileAtomic(path, bytes.Join(good, nil))
+		} else {
+			err = s.truncateJournal(int64(end))
+		}
+		if err != nil {
+			return err
+		}
+		what := "An unreadable end of the transcript was"
+		if hole {
+			what = "Part of the transcript was unreadable and is missing here. The original file was"
+		}
+		s.notices = append(s.notices, fmt.Sprintf("Warning: the host session journal was damaged (%d bytes). %s kept as %s.",
+			damaged, what, filepath.Base(quarantine)))
+		return nil
 	}
 }
 
+func (s *hostSessionState) truncateJournal(size int64) error {
+	f, err := s.m.openJournal(filepath.Join(s.dir, hostEventsFile))
+	if err != nil {
+		return err
+	}
+	if err = f.Truncate(size); err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+// heal repairs a damaged journal and reports the damage in the transcript.
+func (s *hostSessionState) heal() error {
+	if s.repair != nil {
+		if err := s.repair(); err != nil {
+			return fmt.Errorf("repair host session journal: %w", err)
+		}
+		s.repair = nil
+	}
+	for len(s.notices) > 0 {
+		if err := s.append(swarm.HostSessionEvent{Kind: "system", Text: s.notices[0]}, true); err != nil {
+			return err
+		}
+		s.notices = s.notices[1:]
+	}
+	return nil
+}
+
+// save writes the checkpoint, and tries again later if that fails.
 func (s *hostSessionState) save() error {
-	f, err := os.CreateTemp(s.dir, ".host-session-*")
-	if err != nil {
-		return err
+	data, err := json.Marshal(hostCheckpoint{s.snap, s.reports})
+	if err == nil {
+		err = swarm.WriteFileAtomic(filepath.Join(s.dir, hostMetaFile), append(data, '\n'))
 	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(hostCheckpoint{s.snap, s.reports})
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
+	s.saveErr = err
+	if err != nil && !s.retrying && !s.closed {
+		s.retrying = true
+		time.AfterFunc(s.m.saveRetry, func() {
+			s.post(func() {
+				s.retrying = false
+				if s.saveErr != nil && !s.closed && s.save() == nil {
+					s.broadcastState()
+				}
+			})
+		})
 	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), filepath.Join(s.dir, hostMetaFile))
+	return err
 }
 
-func (s *hostSessionState) record(ev swarm.HostSessionEvent) error {
+// append writes one event to the journal. A failed append leaves no trace, or leaves a repair to do first.
+func (s *hostSessionState) append(ev swarm.HostSessionEvent, durable bool) error {
 	ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	ev.Seq = s.snap.LastSeq + 1
-	f, err := os.OpenFile(filepath.Join(s.dir, hostEventsFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err == nil {
-		err = json.NewEncoder(f).Encode(ev)
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		s.snap.LastSeq = ev.Seq
-		s.history = append(s.history, ev)
-		s.m.d.broadcast("host_session.event", map[string]any{"swarmId": s.snap.SwarmID, "event": ev})
-		// Stream entries are already durable in the log. Checkpoint metadata
-		// at state boundaries, avoiding a rename per token.
-		switch ev.Kind {
-		case "agent_chunk", "thought_chunk", "tool_call":
-		default:
-			err = s.save()
+	line = append(line, '\n')
+	f, err := s.m.openJournal(filepath.Join(s.dir, hostEventsFile))
+	if err != nil {
+		return err
+	}
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err = f.WriteAt(line, size); err == nil && durable {
+		err = f.Sync()
+	}
+	undone := err != nil && f.Truncate(size) == nil
+	if closeErr := f.Close(); closeErr != nil {
+		err, undone = errors.Join(err, closeErr), false
+	}
+	if err != nil {
+		if !undone {
+			s.repair = func() error { return s.truncateJournal(size) }
 		}
+		return err
+	}
+	s.snap.LastSeq = ev.Seq
+	s.history = append(s.history, hostRecord{ev, len(line)})
+	s.m.d.broadcast("host_session.event", map[string]any{"swarmId": s.snap.SwarmID, "event": ev})
+	return nil
+}
+
+// record adds an event to the transcript. An error means that the transcript does not have it. A checkpoint that
+// can't be written is no such error: it is retried, and until then the snapshot says so.
+func (s *hostSessionState) record(ev swarm.HostSessionEvent) error {
+	// Sync and checkpoint at state boundaries, not per token. A restore replays the rest from the journal.
+	boundary := true
+	switch ev.Kind {
+	case "agent_chunk", "thought_chunk", "tool_call", "usage":
+		boundary = false
+	}
+	err := s.heal()
+	if err == nil {
+		err = s.append(ev, boundary)
 	}
 	if err != nil {
 		s.snap.Error = err.Error()
 	}
-	s.m.d.broadcast("host_session.state", s.snap)
+	if boundary {
+		_ = s.save()
+	}
+	s.broadcastState()
 	return err
 }
 
-func (s *hostSessionState) snapshot(since int64) (swarm.HostSessionSnapshot, error) {
+// broadcastState runs per token, so it does not read the lock from disk. lockOmitted tells clients that the missing
+// lock does not mean an unlocked swarm: swarm.lock.changed and snapshots are authoritative.
+func (s *hostSessionState) broadcastState() {
+	s.m.d.broadcast("host_session.state", struct {
+		swarm.HostSessionSnapshot
+		LockOmitted bool `json:"lockOmitted"`
+	}{s.view(), true})
+}
+
+// view is the session as clients see it, without lock and events.
+func (s *hostSessionState) view() swarm.HostSessionSnapshot {
+	out := s.snap
+	out.PendingPermissions = slices.Clone(out.PendingPermissions)
+	for i, p := range out.PendingPermissions {
+		out.PendingPermissions[i].RawInput = clipHostJSON(p.RawInput, hostEventBytes)
+	}
+	if out.Error == "" && s.saveErr != nil {
+		out.Error = "host session checkpoint not saved: " + s.saveErr.Error()
+	}
+	return out
+}
+
+// snapshot includes the newest events with p.SinceSeq < seq < p.BeforeSeq that fit in one page.
+func (s *hostSessionState) snapshot(p hostParams) (swarm.HostSessionSnapshot, error) {
 	var out swarm.HostSessionSnapshot
-	err := s.call(func() error {
-		out = s.snap
-		out.PendingPermissions = slices.Clone(out.PendingPermissions)
-		i := sort.Search(len(s.history), func(i int) bool { return s.history[i].Seq > since })
-		out.Events = append([]swarm.HostSessionEvent{}, s.history[i:]...)
+	_ = s.call(func() error {
+		out = s.view()
+		out.Events, out.Truncated = s.page(p)
 		return nil
 	})
-	if err == nil {
-		out.Lock, err = s.m.d.store.GetLock(out.SwarmID)
-	}
+	lock, err := s.m.d.store.GetLock(out.SwarmID)
+	out.Lock = lock.Redacted()
 	return out, err
+}
+
+func (s *hostSessionState) page(p hostParams) (events []swarm.HostSessionEvent, truncated bool) {
+	first, end := sort.Search(len(s.history), func(i int) bool { return s.history[i].Seq > p.SinceSeq }), len(s.history)
+	if p.BeforeSeq > 0 {
+		end = max(first, sort.Search(len(s.history), func(i int) bool { return s.history[i].Seq >= p.BeforeSeq }))
+	}
+	limit := hostPageEvents
+	if p.Limit > 0 {
+		limit = min(limit, p.Limit)
+	}
+	events = []swarm.HostSessionEvent{}
+	i := end
+	for total := 0; i > first && len(events) < limit; i-- {
+		ev, size := s.history[i-1].clip()
+		if total += size; total > hostPageBytes && len(events) > 0 {
+			break
+		}
+		events = append(events, ev)
+	}
+	slices.Reverse(events)
+	return events, i > first
+}
+
+// clip shortens the long fields of an oversized event.
+func (r hostRecord) clip() (swarm.HostSessionEvent, int) {
+	ev := r.HostSessionEvent
+	if r.size <= hostEventBytes {
+		return ev, r.size
+	}
+	ev.Text, ev.Error, ev.ToolTitle = clipHostText(ev.Text), clipHostText(ev.Error), clipHostText(ev.ToolTitle)
+	ev.RawInput, ev.RawOutput = clipHostJSON(ev.RawInput, hostFieldBytes), clipHostJSON(ev.RawOutput, hostFieldBytes)
+	if ev.Permission != nil {
+		p := *ev.Permission
+		p.Title, p.RawInput = clipHostText(p.Title), clipHostJSON(p.RawInput, hostFieldBytes)
+		ev.Permission = &p
+	}
+	raw, _ := json.Marshal(ev)
+	return ev, len(raw)
+}
+
+func clipHostText(t string) string {
+	if len(t) <= hostFieldBytes {
+		return t
+	}
+	return fmt.Sprintf("%s… [%d of %d bytes shown]", strings.ToValidUTF8(t[:hostFieldBytes], ""), hostFieldBytes, len(t))
+}
+
+// clipHostJSON replaces a value longer than limit with a string that holds its beginning.
+func clipHostJSON(raw json.RawMessage, limit int) json.RawMessage {
+	if len(raw) <= limit {
+		return raw
+	}
+	out, _ := json.Marshal(clipHostText(string(raw)))
+	return out
 }
 
 type hostParams struct {
@@ -415,24 +689,67 @@ type hostParams struct {
 	AutoApprove                                  *bool
 	Text, RequestID, OptionID                    string
 	Cancelled                                    bool
-	SinceSeq                                     int64
+	SinceSeq, BeforeSeq                          int64
+	Limit                                        int
 }
 
 // A run also identifies the source of callbacks. Events from detached
 // processes can never affect a later generation of the same session.
 type hostRun struct {
-	awaitingPrompt          bool
-	s                       *hostSessionState
-	ctx                     context.Context
-	cancel                  context.CancelFunc
-	revoke                  func()
-	ready                   chan struct{}
-	startErr                error
-	session                 *HostSession
-	turn                    context.Context
-	cancelTurn              context.CancelFunc
-	configuring, cancelling bool
-	prefix                  string
+	awaitingPrompt bool
+	s              *hostSessionState
+	ctx            context.Context
+	cancel         context.CancelFunc
+	revoke         func()
+	previous       <-chan struct{} // closed once earlier processes have exited
+	ready          chan struct{}
+	startErr       error
+	session        *HostSession
+	turn           *hostTurn
+	turns          atomic.Int64 // turns started; dates a permission request
+	configuring    bool
+	prefix         string
+}
+
+// A hostTurn lasts until Prompt returns. A cancelled turn does too, because the agent keeps working until then: the
+// session stays busy, so that late output and permission requests cannot reach the next turn.
+type hostTurn struct {
+	cancelling bool
+	grace      *time.Timer // set while cancelling
+}
+
+func (r *hostRun) cancelling() bool { return r.turn != nil && r.turn.cancelling }
+
+func hostAccount(id string) string {
+	id = strings.TrimSpace(id)
+	if strings.EqualFold(id, quota.DefaultAccountID) {
+		return ""
+	}
+	return id
+}
+
+func sameHostDir(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	return a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b)
+}
+
+// adjust applies start parameters to a session that already runs.
+func (s *hostSessionState) adjust(p hostParams) error {
+	snap := &s.snap
+	switch {
+	case p.Harness != "" && p.Harness != snap.Harness:
+		return fmt.Errorf("host session already runs with harness %q; stop it before starting %q", snap.Harness, p.Harness)
+	case p.AccountID != "" && hostAccount(p.AccountID) != hostAccount(snap.AccountID):
+		return fmt.Errorf("host session already runs with account %q; stop it before starting with %q",
+			cmp.Or(snap.AccountID, quota.DefaultAccountID), p.AccountID)
+	case p.Cwd != "" && !sameHostDir(p.Cwd, snap.Cwd):
+		return fmt.Errorf("host session already runs in %q; stop it before starting in %q", snap.Cwd, p.Cwd)
+	}
+	if p.AutoApprove == nil || *p.AutoApprove == snap.AutoApprovePermissions {
+		return nil
+	}
+	snap.AutoApprovePermissions = *p.AutoApprove
+	return s.record(swarm.HostSessionEvent{Kind: "state", Text: snap.State})
 }
 
 func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
@@ -440,7 +757,7 @@ func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
 		return nil, errors.New("host manager closed")
 	}
 	if s.run != nil {
-		return s.run, nil
+		return s.run, s.adjust(p)
 	}
 	snap := &s.snap
 	d := s.m.d
@@ -450,7 +767,7 @@ func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
 	harness := cmp.Or(p.Harness, snap.Harness, d.getPreferredHarness(snap.SwarmID), "codex")
 	account := cmp.Or(p.AccountID, snap.AccountID)
 	cwd := cmp.Or(p.Cwd, snap.Cwd)
-	if harness != snap.Harness || account != snap.AccountID || cwd != snap.Cwd {
+	if harness != snap.Harness || hostAccount(account) != hostAccount(snap.AccountID) || !sameHostDir(cwd, snap.Cwd) {
 		snap.ACPSessionID = ""
 	}
 	snap.Harness, snap.AccountID, snap.Cwd = harness, account, cwd
@@ -466,10 +783,12 @@ func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
 	snap.State, snap.Error = swarm.HostSessionStarting, ""
 	if err := s.record(swarm.HostSessionEvent{Kind: "state", Text: snap.State}); err != nil {
 		snap.State = swarm.HostSessionError
+		s.broadcastState()
 		return nil, err
 	}
+	s.interrupted = false
 	token, revoke := d.runner.IssueHITLToken(snap.SwarmID)
-	r := &hostRun{s: s, awaitingPrompt: p.fromPrompt, ready: make(chan struct{}), revoke: revoke}
+	r := &hostRun{s: s, awaitingPrompt: p.fromPrompt, ready: make(chan struct{}), revoke: revoke, previous: s.exited}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	s.run = r
 	spec := HostSessionSpec{HostSessionSnapshot: *snap, MCPURL: d.MCPURL(), MCPToken: token, OnExit: r.exited}
@@ -479,7 +798,12 @@ func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
 
 func (r *hostRun) launch(spec HostSessionSpec) {
 	s := r.s
-	session, err := s.m.factory.Start(r.ctx, spec, r)
+	var session *HostSession
+	// Two processes must never work on the same ACP session.
+	err := waitHostExit(r.ctx, r.previous)
+	if err == nil {
+		session, err = s.m.factory.Start(r.ctx, spec, r)
+	}
 	if err == nil && (session == nil || session.MemberSession == nil || session.ACPSessionID == "") {
 		err = errors.New("invalid host ACP session")
 	}
@@ -572,6 +896,10 @@ func (r *hostRun) exited(err error) {
 		if r.s.run != r {
 			return
 		}
+		if r.cancelling() {
+			r.s.abandonTurn("")
+			return
+		}
 		if err == nil {
 			err = errors.New("host ACP exited")
 		}
@@ -579,12 +907,44 @@ func (r *hostRun) exited(err error) {
 	})
 }
 
+// detach ends the current run. Its process is closed in the background; s.exited tells when.
 func (s *hostSessionState) detach() {
 	r := s.run
 	s.run = nil
 	r.cancel()
 	r.revoke()
+	if r.turn != nil && r.turn.grace != nil {
+		r.turn.grace.Stop()
+	}
+	exited := make(chan struct{})
+	s.exited = exited
+	go func() {
+		<-r.ready
+		if r.session != nil {
+			r.session.Close()
+		}
+		if r.previous != nil {
+			<-r.previous
+		}
+		close(exited)
+	}()
 	s.cancelPermissions()
+}
+
+func waitHostExit(ctx context.Context, exited <-chan struct{}) error {
+	if exited == nil {
+		return nil
+	}
+	timeout := time.NewTimer(hostCloseWait)
+	defer timeout.Stop()
+	select {
+	case <-exited:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timeout.C:
+		return errors.New("the previous host ACP process has not exited")
+	}
 }
 
 func (s *hostSessionState) fail(err error) {
@@ -593,38 +953,71 @@ func (s *hostSessionState) fail(err error) {
 	_ = s.record(swarm.HostSessionEvent{Kind: "error", Error: err.Error()})
 }
 
+// abandonTurn ends a cancelled turn whose process has exited, or has to because it did not stop. The next prompt or
+// report starts a new process, which loads the ACP session again.
+func (s *hostSessionState) abandonTurn(notice string) {
+	s.detach()
+	s.snap.State = swarm.HostSessionIdle
+	_ = s.record(swarm.HostSessionEvent{Kind: "turn_done", Text: "cancelled"})
+	if notice != "" {
+		_ = s.record(swarm.HostSessionEvent{Kind: "system", Text: notice})
+	}
+	s.deliverReports()
+}
+
 func (s *hostSessionState) stop(state, reason string, closing bool) error {
-	var r *hostRun
+	var exited <-chan struct{}
 	err := s.call(func() error {
 		if closing {
 			s.closed = true
+			exited = s.exited
 		}
+		s.interrupted = false
 		if s.snap.SessionID == "" || s.snap.State == swarm.HostSessionStopped || s.snap.State == state {
+			if s.saveErr != nil {
+				return s.save()
+			}
 			return nil
 		}
-		r = s.run
-		if r != nil {
+		if s.run != nil {
 			s.detach()
 		}
+		// Only the first call waits: a process that never exits must not block a conclude forever.
+		exited = s.exited
 		s.snap.State = state
 		if state == swarm.HostSessionStopped {
 			s.reports = nil
 		}
-		return s.record(swarm.HostSessionEvent{Kind: "state", Text: cmp.Or(reason, state)})
-	})
-	if r != nil {
-		<-r.ready
-		if r.session != nil {
-			r.session.Close()
+		err := s.record(swarm.HostSessionEvent{Kind: "state", Text: cmp.Or(reason, state)})
+		if s.saveErr == nil {
+			return nil // the checkpoint alone makes the new state durable
 		}
+		return errors.Join(err, s.saveErr)
+	})
+	return errors.Join(err, waitHostExit(context.Background(), exited))
+}
+
+// Forget drops the entry of a concluded swarm. It writes nothing: the swarm's directory has been archived.
+func (m *HostSessionManager) Forget(id string) {
+	m.lockSettled(id)
+	s := m.sessions[id]
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	if s == nil {
+		return
 	}
-	return err
+	s.post(func() {
+		s.closed = true
+		if s.run != nil {
+			s.detach()
+		}
+	})
 }
 
 func (m *HostSessionManager) Close() {
 	m.mu.Lock()
 	m.closed = true
-	sessions := m.sessions
+	sessions := slices.Collect(maps.Values(m.sessions))
 	m.mu.Unlock()
 	for _, s := range sessions {
 		_ = s.stop(swarm.HostSessionSleeping, "daemon shutdown", true)
@@ -633,6 +1026,9 @@ func (m *HostSessionManager) Close() {
 
 func (m *HostSessionManager) Sleep(id, reason string) error {
 	s, err := m.session(id)
+	if errors.Is(err, errHostUnreadable) {
+		return nil // nothing runs, and the swarm's own power state keeps it asleep
+	}
 	if err != nil {
 		return err
 	}
@@ -671,7 +1067,7 @@ func (m *HostSessionManager) Busy(id string) bool {
 	var busy bool
 	_ = s.call(func() error {
 		r := s.run
-		busy = len(s.pending) > 0 || r != nil && (r.session == nil || r.turn != nil || r.configuring || r.cancelling)
+		busy = len(s.pending) > 0 || r != nil && (r.session == nil || r.turn != nil || r.configuring)
 		return nil
 	})
 	return busy
@@ -686,7 +1082,7 @@ func (m *HostSessionManager) Notify(id, text string) {
 		if s.closed || s.snap.SessionID == "" {
 			return
 		}
-		meta, err := m.d.store.LoadSwarm(id)
+		meta, err := m.d.store.LoadSwarmMeta(id)
 		if err != nil || !meta.Live || meta.SwarmID != id {
 			return
 		}
@@ -697,29 +1093,31 @@ func (m *HostSessionManager) Notify(id, text string) {
 		if s.record(swarm.HostSessionEvent{Kind: "system", Text: text}) != nil {
 			return
 		}
-		// A late report cannot override an explicit power or stop decision.
-		if stopped || meta.PowerState != swarm.PowerStateAwake || s.snap.State == swarm.HostSessionSleeping {
-			return
-		}
-		if s.run == nil {
-			_, _ = s.begin(hostParams{})
-		} else {
-			s.deliverReports()
-		}
+		s.deliverReports()
 	})
 }
 
+// deliverReports sends the waiting reports as a prompt once the agent is free, starting its process if need be.
 func (s *hostSessionState) deliverReports() {
-	if len(s.reports) == 0 || s.run == nil || s.run.awaitingPrompt || s.run.session == nil || s.run.turn != nil || s.run.cancelling || s.run.configuring || len(s.pending) > 0 {
+	r := s.run
+	if len(s.reports) == 0 || r != nil && (r.awaitingPrompt || r.session == nil || r.turn != nil || r.configuring || len(s.pending) > 0) {
 		return
 	}
-	meta, err := s.m.d.store.LoadSwarm(s.snap.SwarmID)
+	meta, err := s.m.d.store.LoadSwarmMeta(s.snap.SwarmID)
 	if err != nil || !meta.Live || meta.PowerState != swarm.PowerStateAwake {
+		return
+	}
+	if r == nil {
+		// A late report cannot override an explicit sleep or stop. Nor may it start a session whose settings were
+		// lost with a damaged checkpoint: that could pick another harness.
+		if s.snap.State != swarm.HostSessionStopped && (s.snap.State != swarm.HostSessionSleeping || s.interrupted) && s.snap.Harness != "" {
+			_, _ = s.begin(hostParams{})
+		}
 		return
 	}
 	reports := s.reports
 	s.reports = nil
-	if s.prompt(s.run, "Swarm report:\n"+strings.Join(reports, "\n"), false) != nil {
+	if s.prompt(r, "Swarm report:\n"+strings.Join(reports, "\n"), false) != nil {
 		s.reports = reports
 	}
 }
@@ -728,7 +1126,7 @@ func (s *hostSessionState) prompt(r *hostRun, text string, user bool) error {
 	if s.run != r {
 		return context.Canceled
 	}
-	if r.turn != nil || r.cancelling || r.configuring || len(s.pending) > 0 {
+	if r.turn != nil || r.configuring || len(s.pending) > 0 {
 		return errors.New("host session busy")
 	}
 	if err := s.m.d.store.TouchSwarmActivity(s.snap.SwarmID); err != nil {
@@ -741,71 +1139,102 @@ func (s *hostSessionState) prompt(r *hostRun, text string, user bool) error {
 	s.snap.State, s.snap.Error = swarm.HostSessionBusy, ""
 	if err := s.record(ev); err != nil {
 		s.snap.State = swarm.HostSessionIdle
+		s.broadcastState()
 		return err
 	}
-	ctx, cancel := context.WithCancel(r.ctx)
-	r.turn, r.cancelTurn = ctx, cancel
+	turn := &hostTurn{}
+	r.turn = turn
+	r.turns.Add(1)
 	text = r.prefix + text
 	r.prefix = ""
 	go func() {
-		reason, err := r.session.Prompt(ctx, text)
+		reason, err := r.session.Prompt(r.ctx, text)
 		s.post(func() {
-			defer cancel()
-			if s.run != r || r.turn != ctx {
-				return
+			if s.run == r && r.turn == turn {
+				s.endTurn(reason, err)
 			}
-			s.cancelPermissions()
-			r.turn, r.cancelTurn = nil, nil
-			s.snap.State = swarm.HostSessionIdle
-			ev := swarm.HostSessionEvent{Kind: "turn_done", Text: reason}
-			if ctx.Err() != nil {
-				ev.Text = "cancelled"
-			} else if err != nil {
-				ev.Kind, ev.Error = "error", err.Error()
-				s.snap.Error = ev.Error
-			}
-			_ = s.m.d.store.TouchSwarmActivity(s.snap.SwarmID)
-			_ = s.record(ev)
-			s.deliverReports()
 		})
 	}()
 	return nil
 }
 
+// endTurn runs once Prompt has returned.
+func (s *hostSessionState) endTurn(reason string, err error) {
+	r := s.run
+	cancelled := r.cancelling()
+	if errors.Is(err, acp.ErrClosed) { // the process is gone, and OnExit is about to say so
+		if cancelled {
+			s.abandonTurn("")
+		} else {
+			s.fail(err)
+		}
+		return
+	}
+	if cancelled {
+		r.turn.grace.Stop()
+	}
+	s.cancelPermissions()
+	r.turn = nil
+	s.snap.State = swarm.HostSessionIdle
+	ev := swarm.HostSessionEvent{Kind: "turn_done", Text: reason}
+	if cancelled && (err != nil || reason == "") {
+		ev.Text = "cancelled" // some agents fail the prompt instead
+	} else if err != nil {
+		ev.Kind, ev.Error = "error", err.Error()
+		s.snap.Error = ev.Error
+	}
+	_ = s.m.d.store.TouchSwarmActivity(s.snap.SwarmID)
+	_ = s.record(ev)
+	s.deliverReports()
+}
+
+// cancelPrompt asks the agent to stop its turn. It does not wait for the turn to end.
 func (s *hostSessionState) cancelPrompt() error {
 	var r *hostRun
-	var starting bool
+	var turn *hostTurn
 	err := s.call(func() error {
-		if s.run == nil || s.run.cancelling {
+		if s.run == nil || s.run.cancelling() {
 			return nil
 		}
 		if s.run.session == nil {
-			starting = true
-			r = s.run
 			s.detach()
 			s.snap.State = swarm.HostSessionStopped
 			return s.record(swarm.HostSessionEvent{Kind: "state", Text: s.snap.State})
 		}
-		s.cancelPermissions()
-		if s.run.turn != nil {
-			r = s.run
-			r.cancelling = true
-			r.cancelTurn()
+		if s.run.turn == nil {
+			return nil
 		}
+		r, turn = s.run, s.run.turn
+		turn.cancelling = true
+		turn.grace = time.AfterFunc(s.m.cancelGrace, func() {
+			s.post(func() {
+				if s.run == r && r.turn == turn {
+					s.abandonTurn("The agent did not stop in time, so its process was closed. The next prompt restarts it.")
+				}
+			})
+		})
 		return nil
 	})
-	if err != nil || r == nil || starting {
+	if turn == nil {
 		return err
 	}
-	err = r.session.Cancel()
-	_ = s.call(func() error {
-		r.cancelling = false
-		if s.run == r {
-			s.deliverReports()
+	// Send this before answering permission requests: the agent would take a bare rejection as a reason to go on. If
+	// it fails or blocks, the grace period still ends the turn.
+	sent := make(chan struct{})
+	go func() {
+		_ = r.session.Cancel()
+		close(sent)
+	}()
+	select {
+	case <-sent:
+	case <-time.After(min(s.m.cancelGrace, hostCancelSend)):
+	}
+	return s.call(func() error {
+		if s.run == r && r.turn == turn {
+			s.cancelPermissions()
 		}
 		return nil
 	})
-	return err
 }
 
 func (s *hostSessionState) usage(e swarm.HostSessionEvent) {
@@ -866,8 +1295,10 @@ func (r *hostRun) RequestPermission(ctx context.Context, req acp.RequestPermissi
 	s := r.s
 	ch := make(chan acp.RequestPermissionResponse, 1)
 	id := shortRandHex(16)
+	turns := r.turns.Load()
 	err := s.call(func() error {
-		if s.run != r || ctx.Err() != nil || r.cancelling || r.turn != nil && r.turn.Err() != nil ||
+		// A request that waited here while its turn ended must not be granted by the next one.
+		if s.run != r || ctx.Err() != nil || r.cancelling() || turns != r.turns.Load() ||
 			r.session != nil && (r.turn == nil || req.SessionID != "" && req.SessionID != r.session.ACPSessionID) {
 			ch <- acp.Cancelled()
 			return nil
@@ -919,6 +1350,9 @@ func (s *hostSessionState) respond(id, option string, cancelled bool) error {
 	i := slices.IndexFunc(s.snap.PendingPermissions, func(p swarm.HostPendingPermission) bool { return p.RequestID == id })
 	p := s.snap.PendingPermissions[i]
 	answer := acp.Cancelled()
+	if s.run != nil && s.run.cancelling() {
+		cancelled = true
+	}
 	if !cancelled {
 		if option == "" || !slices.ContainsFunc(p.Options, func(o swarm.HostPermissionOption) bool { return o.OptionID == option }) {
 			return errors.New("invalid host permission option")
@@ -958,7 +1392,7 @@ func (s *hostSessionState) configure(ctx context.Context, r *hostRun, p hostPara
 		if s.run != r || r == nil || r.session == nil {
 			return errors.New("host session inactive")
 		}
-		if r.configuring || r.cancelling || r.turn != nil && len(changes) > 0 {
+		if r.configuring || r.turn != nil && len(changes) > 0 {
 			return errors.New("host session busy")
 		}
 		if len(changes) > 0 && r.session.Configure == nil {
@@ -1014,12 +1448,12 @@ func (m *HostSessionManager) RPC(ctx context.Context, method string, raw json.Ra
 	}
 	switch method {
 	case "host.session.snapshot":
-		return s.snapshot(p.SinceSeq)
+		return s.snapshot(p)
 	case "host.session.start":
 		if _, _, err = s.ensure(ctx, p); err != nil {
 			return nil, err
 		}
-		return s.snapshot(0)
+		return s.snapshot(hostParams{})
 	case "host.session.prompt":
 		if strings.TrimSpace(p.Text) == "" {
 			return nil, errors.New("missing host prompt text")
@@ -1058,11 +1492,20 @@ func (m *HostSessionManager) RPC(ctx context.Context, method string, raw json.Ra
 		err = s.call(func() error { return s.respond(p.RequestID, p.OptionID, p.Cancelled) })
 	case "host.session.config":
 		var r *hostRun
-		_ = s.call(func() error { r = s.run; return nil })
+		var restart bool
+		_ = s.call(func() error {
+			r, restart = s.run, s.run == nil && s.snap.State == swarm.HostSessionIdle
+			return nil
+		})
+		if restart { // an idle session whose process was closed by a cancellation
+			if r, _, err = s.ensure(ctx, hostParams{}); err != nil {
+				return nil, err
+			}
+		}
 		if err = s.configure(ctx, r, p); err != nil {
 			return nil, err
 		}
-		return s.snapshot(0)
+		return s.snapshot(hostParams{})
 	case "host.session.stop":
 		err = s.stop(swarm.HostSessionStopped, "", false)
 	default:

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,10 +30,16 @@ import (
 
 const (
 	maxMemberLogEntries = 100
-	tokenEntropyBytes   = 32 // 256-bit random bearer token
-	defaultPromptWait   = 15 * time.Minute
+	tokenEntropyBytes   = 32               // 256-bit random bearer token
+	defaultTurnIdle     = 15 * time.Minute // a turn without any log or usage event for this long is cancelled
+	defaultCancelGrace  = 20 * time.Second // for a cancelled turn to end; longer than the Claude bridge needs to abort
 	defaultCooldownDur  = 60 * time.Second
 )
+
+var errRunnerClosed = errors.New("swarm runner is shut down")
+
+// resumeNote introduces prompts that an earlier session accepted but never finished.
+const resumeNote = "Your previous session ended before the work below was finished. Check your worktree and the board for what is already done, then resume your interrupted work."
 
 // MemberLogEntry is one ring-buffered activity entry for a swarm member.
 // Field names match AgySwarmLogEntry / SwarmPane display expectations.
@@ -111,26 +118,9 @@ func NewACPSessionFactory() SessionFactory {
 // session/new with the member's role-bound MCP Bearer token, and configures
 // optional model/effort overrides.
 func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
-	var (
-		cfg acp.AgentConfig
-		err error
-	)
-	if f.ResolveLaunch != nil {
-		acc := strings.TrimSpace(spec.AccountID)
-		if strings.EqualFold(acc, quota.DefaultAccountID) {
-			acc = ""
-		}
-		cfg, err = f.ResolveLaunch(spec.Harness, acc)
-	}
-	if f.ResolveLaunch == nil || err != nil {
-		var lookupErr error
-		cfg, lookupErr = acp.Lookup(spec.Harness)
-		if lookupErr != nil {
-			if err != nil {
-				return nil, fmt.Errorf("resolve harness %q: %w (fallback lookup: %v)", spec.Harness, err, lookupErr)
-			}
-			return nil, fmt.Errorf("lookup harness %q: %w", spec.Harness, lookupErr)
-		}
+	cfg, err := resolveLaunchConfig(f.ResolveLaunch, spec.Harness, spec.AccountID)
+	if err != nil {
+		return nil, err
 	}
 	cwd := strings.TrimSpace(spec.Cwd)
 	if cwd == "" {
@@ -140,6 +130,9 @@ func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb Sessio
 		cwd, _ = os.Getwd()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err // stopped while the harness was being resolved
+	}
 	h := &acpEventHandler{cb: cb}
 	client, err := acp.Start(cfg, cwd, h)
 	if err != nil {
@@ -190,6 +183,29 @@ func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb Sessio
 		}
 	}()
 	return sess, nil
+}
+
+// resolveLaunchConfig finds the command for a member or host session: resolve first when set, then acp.Lookup.
+func resolveLaunchConfig(resolve func(harnessID, accountID string) (acp.AgentConfig, error), harness, accountID string) (acp.AgentConfig, error) {
+	var err error
+	if resolve != nil {
+		account := strings.TrimSpace(accountID)
+		if strings.EqualFold(account, quota.DefaultAccountID) {
+			account = ""
+		}
+		var cfg acp.AgentConfig
+		if cfg, err = resolve(harness, account); err == nil {
+			return cfg, nil
+		}
+	}
+	cfg, lookupErr := acp.Lookup(harness)
+	if lookupErr != nil {
+		if err != nil {
+			return acp.AgentConfig{}, fmt.Errorf("resolve harness %q: %w (fallback lookup: %v)", harness, err, lookupErr)
+		}
+		return acp.AgentConfig{}, fmt.Errorf("lookup harness %q: %w", harness, lookupErr)
+	}
+	return cfg, nil
 }
 
 type acpSession struct {
@@ -359,15 +375,22 @@ type memberRuntime struct {
 	token           string
 	tokenHash       [32]byte
 
-	startMu  sync.Mutex
-	mu       sync.Mutex
-	spec     MemberSpec
-	session  MemberSession
-	started  bool
-	primed   bool
-	stopped  bool
-	busy     bool
-	pending  []string
+	startMu sync.Mutex
+	mu      sync.Mutex
+	spec    MemberSpec
+	session MemberSession
+	started bool
+	primed  bool
+	stopped bool
+	// discarded: the session crashed or ignored a cancel, so it gets no more turns.
+	discarded  bool
+	busy       bool
+	pending    []wakePrompt // accepted, not yet sent
+	inflight   []wakePrompt // sent in the running turn; kept when the session ends before the turn does
+	lastActive time.Time
+	// prev is the runtime this one replaces. Its session must be closed before this one starts.
+	prev     *memberRuntime
+	resumed  bool // took over unfinished prompts from prev
 	logSeq   int
 	logs     []MemberLogEntry
 	cancelFn context.CancelFunc
@@ -375,6 +398,25 @@ type memberRuntime struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 	stopOnce sync.Once
+}
+
+// wakePrompt is one accepted wake. It follows the member to a replacement session until a turn completes it.
+type wakePrompt struct {
+	text    string
+	crashes int // sessions lost while holding it
+}
+
+// maxPromptCrashes stops a prompt that kills its session from doing so on every later wake.
+const maxPromptCrashes = 2
+
+func isFreshPrompt(p wakePrompt) bool { return p.crashes == 0 }
+
+func joinPrompts(prompts []wakePrompt) string {
+	texts := make([]string, len(prompts))
+	for i, p := range prompts {
+		texts[i] = p.text
+	}
+	return strings.Join(texts, "\n\n---\n\n")
 }
 
 func newMemberRuntime(spec MemberSpec, managedWorktree bool) *memberRuntime {
@@ -430,31 +472,62 @@ func (mr *memberRuntime) getLogs(limit int) []MemberLogEntry {
 	return out
 }
 
-func (mr *memberRuntime) enqueueWake(prompt string) {
+// enqueueWake queues prompt for the delivery loop. It reports false once the runtime takes no more turns.
+func (mr *memberRuntime) enqueueWake(prompt string) bool {
 	mr.mu.Lock()
-	if mr.stopped {
+	if mr.stopped || mr.discarded {
 		mr.mu.Unlock()
-		return
+		return false
 	}
 	if strings.TrimSpace(prompt) != "" {
-		mr.pending = append(mr.pending, prompt)
+		mr.pending = append(mr.pending, wakePrompt{text: prompt})
 	}
 	mr.mu.Unlock()
 	select {
 	case mr.wakeCh <- struct{}{}:
 	default:
 	}
+	return true
 }
 
-func (mr *memberRuntime) drainPending() (string, bool) {
+// takeUndelivered moves the prompts a stopped runtime never completed to its replacement.
+func (mr *memberRuntime) takeUndelivered() []wakePrompt {
 	mr.mu.Lock()
 	defer mr.mu.Unlock()
-	if len(mr.pending) == 0 {
-		return "", false
+	var out []wakePrompt
+	for _, p := range slices.Concat(mr.inflight, mr.pending) {
+		if mr.discarded {
+			p.crashes++
+		}
+		if p.crashes < maxPromptCrashes {
+			out = append(out, p)
+		}
 	}
-	joined := strings.Join(mr.pending, "\n\n---\n\n")
-	mr.pending = mr.pending[:0]
-	return joined, true
+	mr.inflight, mr.pending = nil, nil
+	return out
+}
+
+// interrupted reports whether stopping the runtime cut off work. Prompts lost to a crash do not count: they wait for a
+// wake.
+func (mr *memberRuntime) interrupted() bool {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	if mr.discarded {
+		return slices.ContainsFunc(mr.pending, isFreshPrompt)
+	}
+	return len(mr.inflight)+len(mr.pending) != 0
+}
+
+func (mr *memberRuntime) markActive() {
+	mr.mu.Lock()
+	mr.lastActive = time.Now()
+	mr.mu.Unlock()
+}
+
+func (mr *memberRuntime) idleFor() time.Duration {
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	return time.Since(mr.lastActive)
 }
 
 // Runner manages active member runtimes, MCP bearer tokens, git worktrees,
@@ -468,9 +541,22 @@ type Runner struct {
 	onSwarmChanged func(swarmID string)
 	onQuotaChanged func()
 
+	// Turn limits; tests shorten them before the first member starts.
+	turnIdle    time.Duration
+	cancelGrace time.Duration
+
 	mu      sync.RWMutex
 	members map[string]*memberRuntime
-	tokens  map[string]tokenRecord // keyed by memberKey
+	// tokens is keyed by memberKey. Writers hold mu, then tokenMu, so either lock is enough to read it. mu is also held
+	// during disk writes; LookupToken takes only tokenMu and does not wait for them.
+	tokenMu sync.RWMutex
+	tokens  map[string]tokenRecord
+
+	closed   bool           // set by StopAll; no work begins afterwards
+	work     sync.WaitGroup // work that may start or stop a session, see begin
+	starting map[string]int // the same work, counted per swarm
+	ctx      context.Context
+	cancel   context.CancelFunc // ends diagnostic subagents
 }
 
 // NewRunner constructs a Runner bound to store, quota, watchdog, and SessionFactory.
@@ -485,6 +571,7 @@ func NewRunner(
 	if factory == nil {
 		factory = NewACPSessionFactory()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Runner{
 		store:          st,
 		quota:          qs,
@@ -492,9 +579,71 @@ func NewRunner(
 		factory:        factory,
 		mcpURLFn:       mcpURLFn,
 		onSwarmChanged: onSwarmChanged,
+		turnIdle:       defaultTurnIdle,
+		cancelGrace:    defaultCancelGrace,
 		members:        make(map[string]*memberRuntime),
 		tokens:         make(map[string]tokenRecord),
+		starting:       make(map[string]int),
+		ctx:            ctx,
+		cancel:         cancel,
 	}
+}
+
+// begin admits work that may start or stop a session. StopAll refuses new work and waits for admitted work, so the
+// caller must call end.
+func (r *Runner) begin(swarmID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.work.Add(1)
+	r.starting[swarmID]++
+	return true
+}
+
+func (r *Runner) end(swarmID string) {
+	r.mu.Lock()
+	if r.starting[swarmID]--; r.starting[swarmID] == 0 {
+		delete(r.starting, swarmID)
+	}
+	r.mu.Unlock()
+	r.work.Done()
+}
+
+// SwarmBusy reports whether any member of swarmID is starting, in a turn, or about to begin one. Prompts kept for a
+// session that failed to start do not count: only a wake moves them.
+func (r *Runner) SwarmBusy(swarmID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.starting[swarmID] > 0 {
+		return true
+	}
+	for key, mr := range r.members {
+		if _, active := r.tokens[key]; !active || mr.swarmID != swarmID {
+			continue
+		}
+		mr.mu.Lock()
+		busy := mr.busy || (mr.started && len(mr.pending) != 0)
+		mr.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+// setTokenLocked and dropTokenLocked require r.mu.
+func (r *Runner) setTokenLocked(key string, rec tokenRecord) {
+	r.tokenMu.Lock()
+	r.tokens[key] = rec
+	r.tokenMu.Unlock()
+}
+
+func (r *Runner) dropTokenLocked(key string) {
+	r.tokenMu.Lock()
+	delete(r.tokens, key)
+	r.tokenMu.Unlock()
 }
 
 func memberKey(swarmID, name string) string {
@@ -508,14 +657,14 @@ func (r *Runner) IssueHITLToken(swarmID string) (token string, revoke func()) {
 	hash := sha256.Sum256([]byte(token))
 	key := memberKey(swarmID, "\x00hitl:"+hex.EncodeToString(hash[:]))
 	r.mu.Lock()
-	r.tokens[key] = tokenRecord{
+	r.setTokenLocked(key, tokenRecord{
 		hash:     hash,
 		identity: MemberIdentity{SwarmID: swarmID, MemberName: swarm.RoleHITL, Role: swarm.RoleHITL},
-	}
+	})
 	r.mu.Unlock()
 	return token, func() {
 		r.mu.Lock()
-		delete(r.tokens, key)
+		r.dropTokenLocked(key)
 		r.mu.Unlock()
 	}
 }
@@ -528,8 +677,8 @@ func (r *Runner) LookupToken(authHeader string) (MemberIdentity, bool) {
 	}
 	got := sha256.Sum256([]byte(raw))
 
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	r.tokenMu.RLock()
+	defer r.tokenMu.RUnlock()
 	var matched MemberIdentity
 	found := false
 	for _, rec := range r.tokens {
@@ -623,7 +772,7 @@ func (r *Runner) ResetIdleCoreSessions(swarmID string) int {
 			continue
 		}
 		delete(r.members, k)
-		delete(r.tokens, k)
+		r.dropTokenLocked(k)
 		toReset = append(toReset, mr)
 	}
 	r.mu.Unlock()
@@ -707,6 +856,10 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 	if !swarm.ValidRole(opts.Role) || opts.Role == swarm.RoleHITL {
 		return swarm.Member{}, fmt.Errorf("invalid role %q", opts.Role)
 	}
+	if !r.begin(opts.SwarmID) {
+		return swarm.Member{}, errRunnerClosed
+	}
+	defer r.end(opts.SwarmID)
 	repoPath := strings.TrimSpace(opts.RepoPath)
 	if repoPath != "" {
 		repoPath = filepath.Clean(repoPath)
@@ -752,6 +905,9 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 	if err == nil && (!snap.Live || snap.PowerState == swarm.PowerStateSleeping) {
 		err = errors.New("cannot spawn in a sleeping or concluded swarm")
 	}
+	if r.closed {
+		err = errRunnerClosed // shut down while the worktree was being prepared
+	}
 	var persisted swarm.Member
 	if err == nil {
 		persisted, err = r.store.AddMember(opts.SwarmID, member)
@@ -791,11 +947,18 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 	r.mu.Unlock()
 
 	if !opts.Lazy {
+		if strings.TrimSpace(opts.Brief) != "" {
+			mr.enqueueWake(opts.Brief)
+		}
 		if err := r.ensureStarted(ctx, mr); err != nil {
 			// Sleep or retirement may have interrupted startup. Never remove
 			// a preserved worktree or unregister a replacement session.
 			r.mu.Lock()
-			if _, active := r.tokens[mr.key]; !active || r.members[mr.key] != mr {
+			_, active := r.tokens[mr.key]
+			mr.mu.Lock()
+			crashed := mr.discarded
+			mr.mu.Unlock()
+			if r.members[mr.key] != mr || (!active && !crashed) {
 				r.mu.Unlock()
 				return swarm.Member{}, err
 			}
@@ -804,17 +967,15 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 				return swarm.Member{}, err
 			}
 			delete(r.members, mr.key)
-			delete(r.tokens, mr.key)
+			r.dropTokenLocked(mr.key)
 			_, _ = r.store.RetireMember(opts.SwarmID, persisted.Name, "")
 			r.mu.Unlock()
 			r.cleanupWorktree(repoPath, wtPath, managed)
 			return swarm.Member{}, err
 		}
-		if strings.TrimSpace(opts.Brief) != "" {
-			mr.enqueueWake(opts.Brief)
-		}
 	}
 
+	_ = r.store.TouchSwarmActivity(opts.SwarmID)
 	r.notifySwarm(opts.SwarmID)
 	return persisted, nil
 }
@@ -851,22 +1012,64 @@ func (r *Runner) RegisterLazyMember(swarmID, name, role, repoPath, preferredHarn
 // WakeMember delivers prompt to a waiting or busy member, lazily launching its ACP session
 // if the member was seeded lazily or recovered after daemon restart.
 func (r *Runner) WakeMember(swarmID, name, prompt string) error {
-	mr, err := r.runtimeForWake(swarmID, name)
-	if err != nil {
-		return err
+	if !r.begin(swarmID) {
+		return errRunnerClosed
 	}
-	if err := r.ensureStarted(context.Background(), mr); err != nil {
-		mr.appendLog(MemberLogEntry{
-			Kind:    "error",
-			Summary: "failed to start session",
-			Detail:  err.Error(),
-			Status:  "failed",
-		})
-		r.updateRuntimeState(mr, swarm.MemberStateStopped)
-		return err
+	defer r.end(swarmID)
+	return r.wakeMember(swarmID, name, prompt)
+}
+
+// WakeAsync is WakeMember in the background. StopAll waits for it, and it does nothing once the runner is closed.
+func (r *Runner) WakeAsync(swarmID, name, prompt string) {
+	if !r.begin(swarmID) {
+		return
 	}
-	mr.enqueueWake(prompt)
-	return nil
+	go func() {
+		defer r.end(swarmID)
+		_ = r.wakeMember(swarmID, name, prompt)
+	}()
+}
+
+// ResumeInterrupted wakes the members whose work the last StopSwarm cut off: they were in a turn or had prompts
+// waiting. Call it once the swarm is awake again. The new sessions get those prompts and resumeNote; members that were
+// idle stay idle.
+func (r *Runner) ResumeInterrupted(swarmID string) {
+	var names []string
+	r.mu.RLock()
+	for key, mr := range r.members {
+		if _, active := r.tokens[key]; !active && mr.swarmID == swarmID && mr.interrupted() {
+			names = append(names, mr.name)
+		}
+	}
+	r.mu.RUnlock()
+	for _, name := range names {
+		r.WakeAsync(swarmID, name, "")
+	}
+}
+
+func (r *Runner) wakeMember(swarmID, name, prompt string) error {
+	for {
+		mr, err := r.runtimeForWake(swarmID, name)
+		if err != nil {
+			return err
+		}
+		// Queue first, so a start that fails or is interrupted keeps the prompt for the next wake.
+		if !mr.enqueueWake(prompt) {
+			continue // stopped or crashed since the lookup, and unregistered by now or in a moment: look again
+		}
+		_ = r.store.TouchSwarmActivity(swarmID)
+		if err := r.ensureStarted(context.Background(), mr); err != nil {
+			mr.appendLog(MemberLogEntry{
+				Kind:    "error",
+				Summary: "failed to start session",
+				Detail:  err.Error(),
+				Status:  "failed",
+			})
+			r.updateRuntimeState(mr, swarm.MemberStateStopped)
+			return err
+		}
+		return nil
+	}
 }
 
 // A delayed board wake must not resurrect a sleeping or archived swarm.
@@ -874,6 +1077,9 @@ func (r *Runner) WakeMember(swarmID, name, prompt string) error {
 func (r *Runner) runtimeForWake(swarmID, name string) (*memberRuntime, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return nil, errRunnerClosed
+	}
 	snap, err := r.store.LoadSwarm(swarmID)
 	if err != nil {
 		return nil, err
@@ -897,7 +1103,7 @@ func (r *Runner) runtimeForWake(swarmID, name string) (*memberRuntime, error) {
 	}
 	if found.State == swarm.MemberStateStopped {
 		// A failed lazy launch can leave a stopped member in an awake swarm.
-		if _, err := r.store.UpdateMemberState(swarmID, name, swarm.MemberStateWaiting); err != nil {
+		if err := r.moveMemberState(swarmID, name, swarm.MemberStateStopped, swarm.MemberStateWaiting); err != nil {
 			return nil, err
 		}
 	}
@@ -928,6 +1134,9 @@ func (r *Runner) runtimeForWake(swarmID, name string) (*memberRuntime, error) {
 	mr := newMemberRuntime(spec, false)
 	mr.spec.MCPToken = mr.token
 	if prior := r.members[key]; prior != nil {
+		mr.prev = prior
+		mr.pending = prior.takeUndelivered()
+		mr.resumed = len(mr.pending) != 0
 		mr.managedWorktree = prior.managedWorktree
 		mr.logs = prior.getLogs(0)
 		if len(mr.logs) > 0 {
@@ -948,6 +1157,13 @@ func (r *Runner) SpawnDiagnosticSubagent(ctx context.Context, swarmID, parentNam
 	if err != nil {
 		return nil, err
 	}
+	if !r.begin(swarmID) {
+		return nil, errRunnerClosed
+	}
+	defer r.end(swarmID)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(r.ctx, cancel)()
 	subID := fmt.Sprintf("%s-diag-%s", parentName, shortRandHex(3))
 	spec := MemberSpec{
 		SwarmID:   swarmID,
@@ -1045,11 +1261,13 @@ func (r *Runner) stopSwarm(swarmID string, forget bool) {
 			}
 		}
 	}
+	r.tokenMu.Lock()
 	for k, rec := range r.tokens {
 		if rec.identity.SwarmID == swarmID {
 			delete(r.tokens, k)
 		}
 	}
+	r.tokenMu.Unlock()
 	r.mu.Unlock()
 
 	// An admission or retry already in progress when sleep was persisted can
@@ -1058,7 +1276,7 @@ func (r *Runner) stopSwarm(swarmID string, forget bool) {
 		if snap, err := r.store.LoadSwarm(swarmID); err == nil && snap.PowerState == swarm.PowerStateSleeping {
 			for _, m := range snap.Members {
 				if !m.Killed && m.State != swarm.MemberStateStopped {
-					_, _ = r.store.UpdateMemberState(swarmID, m.Name, swarm.MemberStateStopped)
+					_ = r.moveMemberState(swarmID, m.Name, m.State, swarm.MemberStateStopped)
 				}
 			}
 		}
@@ -1068,15 +1286,20 @@ func (r *Runner) stopSwarm(swarmID string, forget bool) {
 	}
 }
 
-// StopAll cleanly shuts down all active member runtimes across every swarm.
+// StopAll shuts down all member runtimes across every swarm for good. No session starts after it returns, including
+// starts that were already under way.
 func (r *Runner) StopAll() {
 	r.mu.Lock()
+	r.closed = true
+	r.cancel()
 	toStop := make([]*memberRuntime, 0, len(r.members))
 	for k, mr := range r.members {
 		toStop = append(toStop, mr)
 		delete(r.members, k)
 	}
+	r.tokenMu.Lock()
 	clear(r.tokens)
+	r.tokenMu.Unlock()
 	r.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -1088,18 +1311,19 @@ func (r *Runner) StopAll() {
 		}(mr)
 	}
 	wg.Wait()
+	r.work.Wait()
 }
 
 func (r *Runner) registerRuntimeLocked(mr *memberRuntime) {
 	r.members[mr.key] = mr
-	r.tokens[mr.key] = tokenRecord{
+	r.setTokenLocked(mr.key, tokenRecord{
 		hash: mr.tokenHash,
 		identity: MemberIdentity{
 			SwarmID:    mr.swarmID,
 			MemberName: mr.name,
 			Role:       mr.role,
 		},
-	}
+	})
 }
 
 func (r *Runner) unregisterRuntime(key string) *memberRuntime {
@@ -1107,7 +1331,7 @@ func (r *Runner) unregisterRuntime(key string) *memberRuntime {
 	defer r.mu.Unlock()
 	mr := r.members[key]
 	delete(r.members, key)
-	delete(r.tokens, key)
+	r.dropTokenLocked(key)
 	return mr
 }
 
@@ -1116,6 +1340,18 @@ func (r *Runner) runtimeActive(mr *memberRuntime) bool {
 	defer r.mu.RUnlock()
 	_, active := r.tokens[mr.key]
 	return active && r.members[mr.key] == mr
+}
+
+// moveMemberState changes only the state. WaitSince and MentionsOnly belong to the member's last swarm_wait and must
+// survive sleep, wake and a lost session.
+func (r *Runner) moveMemberState(swarmID, name, from, to string) error {
+	_, err := r.store.UpdateMember(swarmID, name, func(m *swarm.Member) error {
+		if !m.Killed && m.State == from {
+			m.State = to
+		}
+		return nil
+	})
+	return err
 }
 
 // Fence callbacks from old sessions against revocation and replacement.
@@ -1148,8 +1384,12 @@ func (r *Runner) updateRuntimeState(mr *memberRuntime, state string) bool {
 func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 	mr.startMu.Lock()
 	defer mr.startMu.Unlock()
+	if mr.prev != nil {
+		r.stopRuntime(mr.prev) // returns once the old session is closed
+		mr.prev = nil
+	}
 	mr.mu.Lock()
-	if mr.stopped {
+	if mr.stopped || mr.discarded {
 		mr.mu.Unlock()
 		return errors.New("member runtime stopped")
 	}
@@ -1169,9 +1409,11 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 
 	cb := SessionCallbacks{
 		OnLog: func(entry MemberLogEntry) {
+			mr.markActive()
 			mr.appendLog(entry)
 		},
 		OnUsage: func(inTok, outTok int64, cost float64) {
+			mr.markActive()
 			if !r.runtimeActive(mr) {
 				return
 			}
@@ -1190,22 +1432,16 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 			}
 		},
 		OnExit: func(exitErr error) {
-			mr.mu.Lock()
-			wasStopped := mr.stopped
-			mr.mu.Unlock()
-			if !wasStopped {
-				detail := "exited"
-				if exitErr != nil {
-					detail = exitErr.Error()
-				}
-				mr.appendLog(MemberLogEntry{
-					Kind:    "exit",
-					Summary: "session exited",
-					Detail:  detail,
-					Status:  "stopped",
-				})
-				r.updateRuntimeState(mr, swarm.MemberStateStopped)
+			detail := "exited"
+			if exitErr != nil {
+				detail = exitErr.Error()
 			}
+			r.dropSession(mr, MemberLogEntry{
+				Kind:    "exit",
+				Summary: "session exited",
+				Detail:  detail,
+				Status:  "stopped",
+			})
 		},
 	}
 
@@ -1216,7 +1452,7 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 		mr.mu.Unlock()
 		return err
 	}
-	if mr.stopped {
+	if mr.stopped || mr.discarded {
 		mr.mu.Unlock()
 		sess.Close()
 		return errors.New("member runtime stopped during startup")
@@ -1237,83 +1473,228 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
 	defer close(mr.doneCh)
 	for {
-		prompt, ok := mr.drainPending()
-		if !ok {
-			select {
-			case <-mr.stopCh:
-				return
-			case <-mr.wakeCh:
-				continue
-			}
-		}
-
-		mr.mu.Lock()
-		if mr.stopped || mr.session == nil {
-			mr.mu.Unlock()
+		select {
+		case <-mr.stopCh:
 			return
+		case <-mr.wakeCh:
 		}
-		sess := mr.session
-		firstTurn := !mr.primed
-		if firstTurn {
-			mr.primed = true
+		for r.runTurn(mr) {
 		}
-		spec := mr.spec
-		turnCtx, cancel := context.WithTimeout(context.Background(), defaultPromptWait)
-		mr.cancelFn = cancel
-		mr.busy = true
+	}
+}
+
+// runTurn sends all pending prompts as one turn and parks the member when it ends. It reports whether the session can
+// take another turn right away.
+func (r *Runner) runTurn(mr *memberRuntime) bool {
+	mr.mu.Lock()
+	if mr.stopped || mr.discarded || len(mr.pending) == 0 {
 		mr.mu.Unlock()
+		return false
+	}
+	sess, spec := mr.session, mr.spec
+	mr.inflight, mr.pending = mr.pending, nil
+	prompt := joinPrompts(mr.inflight)
+	brief := strings.TrimSpace(spec.Brief)
+	if slices.ContainsFunc(mr.inflight, func(p wakePrompt) bool { return strings.TrimSpace(p.text) == brief }) {
+		brief = "" // it is one of the prompts
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mr.cancelFn = cancel
+	mr.busy = true
+	mr.mu.Unlock()
 
-		if !r.updateRuntimeState(mr, swarm.MemberStateWorking) {
-			cancel()
-			mr.mu.Lock()
-			mr.cancelFn = nil
-			mr.busy = false
-			mr.mu.Unlock()
-			continue
-		}
-
-		mr.appendLog(MemberLogEntry{
-			Kind:    "wake",
-			Summary: truncateLog(prompt, 120),
-			Detail:  prompt,
-			Status:  "running",
-		})
-
-		turnPrompt := prompt
-		if firstTurn {
-			turnPrompt = formatRolePreamble(spec) + "\n\n" + prompt
-		}
-		stopReason, err := sess.Prompt(turnCtx, turnPrompt)
-		cancel()
-
+	if !r.updateRuntimeState(mr, swarm.MemberStateWorking) {
+		// Asleep, stopped or not writable: nothing was sent, so keep the prompts for the next wake.
 		mr.mu.Lock()
+		mr.inflight, mr.pending = nil, append(mr.inflight, mr.pending...)
 		mr.cancelFn = nil
 		mr.busy = false
-		stopped := mr.stopped
 		mr.mu.Unlock()
-		if stopped {
-			return
-		}
+		return false
+	}
 
-		if err != nil {
-			if isRateLimitError(err) {
-				r.quota.RecordRateLimit(mr.spec.Harness, mr.spec.AccountID, mr.spec.Model, defaultCooldownDur, err.Error())
+	_ = r.store.TouchSwarmActivity(mr.swarmID)
+	mr.appendLog(MemberLogEntry{
+		Kind:    "wake",
+		Summary: truncateLog(prompt, 120),
+		Detail:  prompt,
+		Status:  "running",
+	})
+
+	turnPrompt := prompt
+	if !mr.primed {
+		mr.primed = true
+		parts := []string{formatRolePreamble(spec)}
+		if brief != "" {
+			parts = append(parts, "Your brief:\n"+brief)
+		}
+		if mr.resumed {
+			parts = append(parts, resumeNote)
+		}
+		turnPrompt = strings.Join(append(parts, prompt), "\n\n")
+	}
+	stopReason, timedOut, ended, err := r.awaitTurn(ctx, mr, sess, turnPrompt)
+
+	mr.mu.Lock()
+	if ended && err == nil && !timedOut && stopReason != string(acp.StopCancelled) {
+		mr.inflight = nil // done, even if the session stopped right after
+	}
+	if mr.stopped || mr.discarded {
+		mr.mu.Unlock()
+		return false
+	}
+	lost := !ended || errors.Is(err, acp.ErrClosed)
+	if !lost {
+		mr.inflight = nil
+	}
+	mr.mu.Unlock()
+
+	if !ended {
+		r.dropSession(mr, MemberLogEntry{
+			Kind:    "error",
+			Summary: "session closed: it ignored the cancel of an idle turn",
+			Detail:  fmt.Sprintf("no activity for %s, then no reply within %s of the cancel", r.turnIdle, r.cancelGrace),
+			Status:  "failed",
+		})
+		return false
+	}
+	if isRateLimitError(err) {
+		r.quota.RecordRateLimit(spec.Harness, spec.AccountID, spec.Model, defaultCooldownDur, err.Error())
+	}
+	if lost {
+		r.dropSession(mr, MemberLogEntry{
+			Kind:    "exit",
+			Summary: "session connection lost",
+			Detail:  err.Error(),
+			Status:  "stopped",
+		})
+		return false
+	}
+	switch {
+	case timedOut:
+		mr.appendLog(MemberLogEntry{
+			Kind:    "error",
+			Summary: fmt.Sprintf("turn cancelled after %s without activity", r.turnIdle),
+			Status:  "failed",
+		})
+	case err != nil:
+		mr.appendLog(MemberLogEntry{
+			Kind:    "error",
+			Summary: truncateLog(err.Error(), 120),
+			Detail:  err.Error(),
+			Status:  "failed",
+		})
+	default:
+		mr.appendLog(MemberLogEntry{
+			Kind:    "turn_done",
+			Summary: fmt.Sprintf("turn finished (%s)", stopReason),
+			Status:  "done",
+		})
+	}
+
+	_ = r.store.TouchSwarmActivity(mr.swarmID) // before parking: only a parked swarm can fall asleep
+	r.updateRuntimeState(mr, swarm.MemberStateWaiting)
+	mr.mu.Lock()
+	mr.cancelFn = nil
+	mr.busy = false
+	mr.mu.Unlock()
+	return true
+}
+
+// awaitTurn runs one prompt and cancels it after turnIdle without activity. Ending the prompt's context would only stop
+// the wait, not the child's turn, so ended is false whenever the turn may still be running: the caller must then close
+// the session instead of starting another turn.
+func (r *Runner) awaitTurn(ctx context.Context, mr *memberRuntime, sess MemberSession, prompt string) (stopReason string, timedOut, ended bool, err error) {
+	type result struct {
+		stopReason string
+		err        error
+	}
+	done := make(chan result, 1)
+	mr.markActive()
+	go func() {
+		reason, err := sess.Prompt(ctx, prompt)
+		done <- result{reason, err}
+	}()
+
+	timer := time.NewTimer(r.turnIdle)
+	defer timer.Stop()
+	for !timedOut {
+		select {
+		case res := <-done:
+			return res.stopReason, false, true, res.err
+		case <-mr.stopCh:
+			select {
+			case res := <-done:
+				return res.stopReason, false, true, res.err
+			default:
+				return "", false, false, nil
 			}
-			mr.appendLog(MemberLogEntry{
-				Kind:    "error",
-				Summary: truncateLog(err.Error(), 120),
-				Detail:  err.Error(),
-				Status:  "failed",
-			})
-		} else {
-			mr.appendLog(MemberLogEntry{
-				Kind:    "turn_done",
-				Summary: fmt.Sprintf("turn finished (%s)", stopReason),
-				Status:  "done",
-			})
+		case <-timer.C:
+			if left := r.turnIdle - mr.idleFor(); left > 0 {
+				timer.Reset(left)
+			} else {
+				timedOut = true
+			}
 		}
+	}
 
-		r.updateRuntimeState(mr, swarm.MemberStateWaiting)
+	go func() { _ = sess.Cancel() }() // a child that stopped reading can block the write
+	timer.Reset(r.cancelGrace)
+	select {
+	case res := <-done:
+		return res.stopReason, true, true, res.err
+	case <-mr.stopCh:
+	case <-timer.C:
+	}
+	return "", true, false, nil
+}
+
+// dropSession discards a session that crashed or ignored a cancel. Logs, worktree and undelivered prompts stay with the
+// member, and the next wake starts a new process. Only wakes that were accepted but never sent restart it now, once.
+// A late exit of a session that was already stopped or replaced changes nothing.
+func (r *Runner) dropSession(mr *memberRuntime, entry MemberLogEntry) {
+	mr.mu.Lock()
+	if mr.stopped || mr.discarded {
+		mr.mu.Unlock()
+		return
+	}
+	mr.discarded = true
+	mr.mu.Unlock()
+	if !r.begin(mr.swarmID) {
+		return // StopAll closes it
+	}
+	go func() {
+		defer r.end(mr.swarmID)
+		r.discardSession(mr, entry)
+	}()
+}
+
+func (r *Runner) discardSession(mr *memberRuntime, entry MemberLogEntry) {
+	r.mu.Lock()
+	if _, active := r.tokens[mr.key]; !active || r.members[mr.key] != mr {
+		r.mu.Unlock()
+		return // already stopped or replaced
+	}
+	r.dropTokenLocked(mr.key)
+	mr.appendLog(entry)
+	r.mu.Unlock()
+
+	r.stopRuntime(mr)
+
+	mr.mu.Lock()
+	// A crash during startup is a failed start, which its caller reports.
+	rewake := mr.started && slices.ContainsFunc(mr.pending, isFreshPrompt)
+	mr.mu.Unlock()
+	// Waiting, not stopped: board posts only wake waiting members.
+	r.mu.RLock()
+	if r.members[mr.key] == mr {
+		_ = r.moveMemberState(mr.swarmID, mr.name, swarm.MemberStateWorking, swarm.MemberStateWaiting)
+	}
+	r.mu.RUnlock()
+	r.notifySwarm(mr.swarmID)
+	if rewake {
+		_ = r.wakeMember(mr.swarmID, mr.name, "")
 	}
 }
 
@@ -1326,7 +1707,6 @@ func (r *Runner) stopRuntime(mr *memberRuntime) {
 		started := mr.started
 		mr.session = nil
 		mr.busy = false
-		mr.pending = nil
 		mr.token = ""
 		mr.spec.MCPToken = ""
 		mr.mu.Unlock()

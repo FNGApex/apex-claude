@@ -149,6 +149,19 @@ func initTestGitRepo(t *testing.T) string {
 	return dir
 }
 
+// idleHostProbes keeps the watchdog from denying work because the test machine is loaded.
+func idleHostProbes() []swarm.WatchdogOption {
+	return []swarm.WatchdogOption{
+		swarm.WithCPUCount(8),
+		swarm.WithProbes(
+			func() (float64, float64, float64) { return 1.0, 1.0, 1.0 },
+			func() (float64, float64) { return 24.0, 32.0 },
+			func(string) (float64, float64) { return 100.0, 500.0 },
+			func(string) (int, int, map[string]string) { return 0, 0, nil },
+		),
+	}
+}
+
 func newTestDaemon(t *testing.T, ff *fakeFactory, extraOpts ...func(*Config)) (*Daemon, *swarm.Client, string) {
 	t.Helper()
 	stateDir := t.TempDir()
@@ -159,15 +172,7 @@ func newTestDaemon(t *testing.T, ff *fakeFactory, extraOpts ...func(*Config)) (*
 		Version:          "test-1.0",
 		WatchdogInterval: 50 * time.Millisecond,
 		SessionFactory:   ff,
-		WatchdogOptions: []swarm.WatchdogOption{
-			swarm.WithCPUCount(8),
-			swarm.WithProbes(
-				func() (float64, float64, float64) { return 1.0, 1.0, 1.0 },
-				func() (float64, float64) { return 24.0, 32.0 },
-				func(string) (float64, float64) { return 100.0, 500.0 },
-				func(string) (int, int, map[string]string) { return 0, 0, nil },
-			),
-		},
+		WatchdogOptions:  idleHostProbes(),
 		ReflectionStoreResolver: func(string) *reflection.Store {
 			return reflection.NewStore(reflDir)
 		},
@@ -429,7 +434,7 @@ func TestClientLockFencing(t *testing.T) {
 	}, &secondBeat); err != nil || secondBeat.TTLSeconds != 99 || secondBeat.LockID != second.LockID {
 		t.Fatalf("legacy heartbeat: %+v, %v", secondBeat, err)
 	}
-	if got, err := client.GetLock(ctx, id); err != nil || got == nil || *got != secondBeat {
+	if got, err := client.GetLock(ctx, id); err != nil || got == nil || *got != *secondBeat.Redacted() {
 		t.Fatalf("active lock: %+v, %v", got, err)
 	}
 	_, err = client.HeartbeatLock(ctx, id, first.LockID, "one", 90)
@@ -581,14 +586,20 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 		_, ok := d.runner.MemberToken(id, worker.Name)
 		return !ok
 	})
-	if mu := &d.mutationsFor(id).operation; mu.TryLock() {
-		mu.Unlock()
+	mu, release := d.mutationsFor(id)
+	defer release()
+	if mu.operation.TryLock() {
+		mu.operation.Unlock()
 		t.Fatal("sleep released the fence before stopping the member")
 	}
-	taken := make(chan error, 1)
+	type acquireResult struct {
+		lock swarm.SwarmLock
+		err  error
+	}
+	taken := make(chan acquireResult, 1)
 	go func() {
-		_, err := client.AcquireLock(ctx, id, "next", "", "", 60, true)
-		taken <- err
+		lock, err := client.AcquireLock(ctx, id, "next", "", "", 60, true)
+		taken <- acquireResult{lock: lock, err: err}
 	}()
 	// A permission reply must still reach validation while startup or
 	// shutdown holds the operation mutex and takeover is waiting.
@@ -605,16 +616,17 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-taken:
-		t.Fatalf("takeover returned during sleep: %v", err)
+	case res := <-taken:
+		t.Fatalf("takeover returned during sleep: %+v", res)
 	default:
 	}
 	unblock()
 	if err := <-slept; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-taken; err != nil {
-		t.Fatal(err)
+	acquired := <-taken
+	if acquired.err != nil || acquired.lock.LockID == "" {
+		t.Fatalf("takeover acquire: %+v, %v", acquired.lock, acquired.err)
 	}
 	if m := d.lookupMember(id, worker.Name); !session.isClosed() || m == nil || m.State != swarm.MemberStateStopped {
 		t.Fatalf("member not suspended: %+v", m)
@@ -623,20 +635,20 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 		t.Fatalf("worktree not preserved: %v", err)
 	}
 	next, err := client.GetLock(ctx, id)
-	if err != nil || next == nil || next.ClientID != "next" {
+	if err != nil || next == nil || next.ClientID != "next" || next.LockID != "" {
 		t.Fatalf("takeover: %+v, %v", next, err)
 	}
-	if woke, err := client.WakeSwarm(ctx, id, next.LockID); err != nil || woke.PowerState != swarm.PowerStateAwake || woke.SleepReason != "" {
+	if woke, err := client.WakeSwarm(ctx, id, acquired.lock.LockID); err != nil || woke.PowerState != swarm.PowerStateAwake || woke.SleepReason != "" {
 		t.Fatalf("wake: %+v, %v", woke, err)
 	}
 	if m := d.lookupMember(id, worker.Name); m == nil || m.State != swarm.MemberStateWaiting {
 		t.Fatalf("member not waiting: %+v", m)
 	}
-	if _, err := client.SleepSwarm(ctx, id, "again", next.LockID); err != nil {
+	if _, err := client.SleepSwarm(ctx, id, "again", acquired.lock.LockID); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Call(ctx, "swarm.request", map[string]string{
-		"swarmId": id, "lockId": next.LockID, "prompt": "wake the swarm",
+		"swarmId": id, "lockId": acquired.lock.LockID, "prompt": "wake the swarm",
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -1868,5 +1880,1749 @@ func TestDaemonOneSwarmPerTUIAndCheckpointArchiveResetsIdleCore(t *testing.T) {
 		"rootThreadId": "t-tui-99",
 	}, &second); err != nil {
 		t.Fatalf("expected swarm.create on t-tui-99 to succeed after concluding first: %v", err)
+	}
+}
+
+// childFactory starts childSessions and counts how many sessions and turns of a member are live at once.
+type childFactory struct {
+	mu                 sync.Mutex
+	starts             int
+	liveSessions       int
+	liveTurns          int
+	maxSessions        int
+	maxTurns           int
+	startErr           error
+	onStart            func(n int)
+	sessions           chan *childSession
+	entered, startGate chan struct{} // when set, Start signals entered and then waits for startGate
+}
+
+func newChildFactory() *childFactory {
+	return &childFactory{sessions: make(chan *childSession, 16)}
+}
+
+func (f *childFactory) Start(_ context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
+	f.mu.Lock()
+	f.starts++
+	n, onStart, err, gate := f.starts, f.onStart, f.startErr, f.startGate
+	f.mu.Unlock()
+	if onStart != nil {
+		onStart(n)
+	}
+	if gate != nil {
+		f.entered <- struct{}{}
+		<-gate
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := &childSession{f: f, spec: spec, cb: cb, turns: make(chan *childTurn, 16), cancels: make(chan struct{}, 16), closed: make(chan struct{})}
+	f.mu.Lock()
+	f.liveSessions++
+	f.maxSessions = max(f.maxSessions, f.liveSessions)
+	f.mu.Unlock()
+	f.sessions <- s
+	return s, nil
+}
+
+func (f *childFactory) startCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts
+}
+
+func (f *childFactory) assertNoOverlap(t *testing.T) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.maxTurns > 1 || f.maxSessions > 1 {
+		t.Fatalf("overlap: %d turns, %d sessions at once", f.maxTurns, f.maxSessions)
+	}
+}
+
+// childSession behaves like a real ACP child: a turn runs until the child ends it or its process is closed. Ending the
+// prompt's context only makes the caller stop waiting.
+type childSession struct {
+	f         *childFactory
+	spec      MemberSpec
+	cb        SessionCallbacks
+	turns     chan *childTurn
+	cancels   chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+type childTurn struct {
+	text string
+	end  chan string
+}
+
+func (s *childSession) Prompt(ctx context.Context, text string) (string, error) {
+	select {
+	case <-s.closed:
+		return "", acp.ErrClosed
+	default:
+	}
+	s.f.mu.Lock()
+	s.f.liveTurns++
+	s.f.maxTurns = max(s.f.maxTurns, s.f.liveTurns)
+	s.f.mu.Unlock()
+	turn := &childTurn{text: text, end: make(chan string, 1)}
+	done := make(chan string, 1)
+	go func() {
+		reason := ""
+		select {
+		case reason = <-turn.end:
+		case <-s.closed:
+		}
+		s.f.mu.Lock()
+		s.f.liveTurns--
+		s.f.mu.Unlock()
+		done <- reason
+	}()
+	s.turns <- turn
+	select {
+	case reason := <-done:
+		if reason == "" {
+			return "", acp.ErrClosed
+		}
+		return reason, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *childSession) Cancel() error {
+	s.cancels <- struct{}{}
+	return nil
+}
+
+func (s *childSession) Close() {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		s.f.mu.Lock()
+		s.f.liveSessions--
+		s.f.mu.Unlock()
+	})
+}
+
+// crash ends the process without the runner asking for it.
+func (s *childSession) crash() {
+	s.Close()
+	s.cb.OnExit(errors.New("exit status 1"))
+}
+
+// recv waits for a value that another goroutine is about to send.
+func recv[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+// newChildDaemon returns a daemon without listeners or watchdog loop, holding one empty swarm.
+func newChildDaemon(t *testing.T, f *childFactory) (*Daemon, string) {
+	t.Helper()
+	d, err := New(Config{StateDir: t.TempDir(), SessionFactory: f, WatchdogOptions: idleHostProbes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if _, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{SwarmID: "sw"}); err != nil {
+		t.Fatal(err)
+	}
+	return d, "sw"
+}
+
+func spawnChild(t *testing.T, d *Daemon, id, name, brief string) {
+	t.Helper()
+	noWorktree := false
+	if _, err := d.runner.SpawnMember(t.Context(), SpawnMemberOpts{
+		SwarmID: id, Name: name, Role: swarm.RoleSwarmWorker, Harness: "claude", Model: "fake", Brief: brief, Worktree: &noWorktree,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wakeChild(t *testing.T, d *Daemon, id, name, prompt string) {
+	t.Helper()
+	if err := d.runner.WakeMember(id, name, prompt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordWait stores what a mid-turn swarm_wait stores.
+func recordWait(t *testing.T, d *Daemon, id, name string, since int) {
+	t.Helper()
+	if _, err := d.store.UpdateMember(id, name, func(m *swarm.Member) error {
+		m.WaitSince, m.MentionsOnly = since, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitParked(t *testing.T, d *Daemon, id, name string) swarm.Member {
+	t.Helper()
+	waitFor(t, 10*time.Second, name+" parked", func() bool {
+		m := d.lookupMember(id, name)
+		return m != nil && m.State == swarm.MemberStateWaiting && !d.runner.IsMemberBusy(id, name)
+	})
+	return *d.lookupMember(id, name)
+}
+
+func TestIdleTurnIsCancelledBeforeTheNextOne(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	d.runner.turnIdle, d.runner.cancelGrace = 50*time.Millisecond, time.Hour
+	spawnChild(t, d, id, "w", "first")
+	s := recv(t, "session", f.sessions)
+
+	first := recv(t, "first turn", s.turns)
+	recordWait(t, d, id, "w", 4)
+	recv(t, "cancel of the idle turn", s.cancels)
+	// The child has not answered the cancel, so its turn still counts as running.
+	if m := d.lookupMember(id, "w"); m.State != swarm.MemberStateWorking || !d.runner.IsMemberBusy(id, "w") {
+		t.Fatalf("parked while the turn may still run: %+v", m)
+	}
+	first.end <- "cancelled"
+	if m := waitParked(t, d, id, "w"); m.WaitSince != 4 || !m.MentionsOnly {
+		t.Fatalf("timeout lost the recorded swarm_wait: %+v", m)
+	}
+
+	wakeChild(t, d, id, "w", "second")
+	second := recv(t, "second turn", s.turns)
+	recv(t, "cancel of the second turn", s.cancels)
+	wakeChild(t, d, id, "w", "third")
+	wakeChild(t, d, id, "w", "fourth")
+	select {
+	case turn := <-s.turns:
+		t.Fatalf("turn %q started before the cancelled one ended", turn.text)
+	default:
+	}
+	second.end <- "cancelled"
+	last := recv(t, "queued turn", s.turns)
+	if !strings.Contains(last.text, "third") || !strings.Contains(last.text, "fourth") {
+		t.Fatalf("queued prompts lost: %q", last.text)
+	}
+	last.end <- "end_turn"
+	waitParked(t, d, id, "w")
+	f.assertNoOverlap(t)
+	if n := f.startCount(); n != 1 {
+		t.Fatalf("started %d sessions, want 1", n)
+	}
+}
+
+func TestTurnIgnoringCancelLosesItsSession(t *testing.T) {
+	t.Parallel()
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued=%v", queued), func(t *testing.T) {
+			t.Parallel()
+			f := newChildFactory()
+			d, id := newChildDaemon(t, f)
+			d.runner.turnIdle, d.runner.cancelGrace = 50*time.Millisecond, 50*time.Millisecond
+			if queued {
+				d.runner.cancelGrace = time.Second // leaves time to queue a prompt after the cancel
+			}
+			f.onStart = func(n int) {
+				if n == 2 {
+					d.runner.turnIdle = time.Hour // only the first session hangs
+				}
+			}
+			spawnChild(t, d, id, "w", "first")
+			s := recv(t, "session", f.sessions)
+			recv(t, "hanging turn", s.turns)
+			recordWait(t, d, id, "w", 7)
+			recv(t, "cancel", s.cancels)
+			if queued {
+				wakeChild(t, d, id, "w", "second")
+			}
+			recv(t, "session close", s.closed)
+			if !queued {
+				if m := waitParked(t, d, id, "w"); m.WaitSince != 7 || !m.MentionsOnly {
+					t.Fatalf("lost the recorded swarm_wait: %+v", m)
+				}
+				if n := f.startCount(); n != 1 {
+					t.Fatalf("restarted without a wake: %d starts", n)
+				}
+				wakeChild(t, d, id, "w", "second")
+			}
+			next := recv(t, "replacement session", f.sessions)
+			turn := recv(t, "replacement turn", next.turns)
+			if !strings.Contains(turn.text, "<apex_swarm_role>") || strings.Count(turn.text, "first") != 1 || !strings.Contains(turn.text, "second") {
+				t.Fatalf("replacement prompt: %q", turn.text)
+			}
+			turn.end <- "end_turn"
+			waitParked(t, d, id, "w")
+			f.assertNoOverlap(t)
+		})
+	}
+}
+
+func TestActiveTurnOutlivesTheIdleLimit(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	d.runner.turnIdle = 500 * time.Millisecond
+	spawnChild(t, d, id, "w", "long work")
+	s := recv(t, "session", f.sessions)
+	turn := recv(t, "turn", s.turns)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for end := time.Now().Add(3 * d.runner.turnIdle); time.Now().Before(end); <-tick.C {
+		s.cb.OnLog(MemberLogEntry{Kind: "tool_call", Summary: "still working"})
+	}
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "w")
+	if len(s.cancels) != 0 {
+		t.Fatal("cancelled a turn that was still active")
+	}
+}
+
+func TestSleepAndFailedStartKeepWaitFilter(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "w", "")
+	if _, err := d.store.SetMemberWait(id, "w", 5, true); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		if m := d.lookupMember(id, "w"); m.State != swarm.MemberStateWaiting || m.WaitSince != 5 || !m.MentionsOnly {
+			t.Fatalf("%s: %+v", when, m)
+		}
+	}
+	if _, err := d.sleepSwarmInternal(id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.wakeSwarm(id, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	check("sleep and wake")
+	f.mu.Lock()
+	f.startErr = errors.New("no binary")
+	f.mu.Unlock()
+	if err := d.runner.WakeMember(id, "w", "keep me"); err == nil {
+		t.Fatal("start should have failed")
+	}
+	if m := d.lookupMember(id, "w"); m.State != swarm.MemberStateStopped {
+		t.Fatalf("after failed start: %+v", m)
+	}
+	if _, err := d.runner.runtimeForWake(id, "w"); err != nil {
+		t.Fatal(err)
+	}
+	check("retry after failed start")
+	f.mu.Lock()
+	f.startErr = nil
+	f.mu.Unlock()
+	recv(t, "first session", f.sessions)
+	wakeChild(t, d, id, "w", "again")
+	turn := recv(t, "turn", recv(t, "session", f.sessions).turns)
+	if !strings.Contains(turn.text, "keep me") || !strings.Contains(turn.text, "again") {
+		t.Fatalf("prompt of the failed start lost: %q", turn.text)
+	}
+	turn.end <- "end_turn"
+}
+
+// bridgeStubSDK reports how many queries are live in every turn's text. A "hold" turn runs until it is interrupted or
+// steered, a "stuck" one until it is aborted, and each takes a moment to unwind.
+const bridgeStubSDK = `
+import { writeSync } from 'node:fs';
+let live = 0;
+export function query({ prompt, options }) {
+  if (options.strictMcpConfig) return { supportedModels: async () => [], close() {} };
+  const input = prompt[Symbol.asyncIterator]();
+  let interrupt;
+  const interrupted = new Promise((resolve) => { interrupt = resolve; });
+  const aborted = new Promise((_, reject) => {
+    options.abortController.signal.addEventListener('abort', () => {
+      writeSync(2, 'aborted\n');
+      reject(new Error('aborted'));
+    });
+  });
+  aborted.catch(() => {});
+  async function* run() {
+    live++;
+    try {
+      const mode = (await input.next()).value.message.content;
+      let more = input.next();
+      yield { type: 'system', subtype: 'init', session_id: 'sdk-1' };
+      const text = mode + ' live=' + live + ' resume=' + (options.resume ?? '');
+      yield { type: 'assistant', message: { content: [{ type: 'text', text }] } };
+      if (mode === 'hold') {
+        await Promise.race([interrupted, aborted, more.then(() => { more = input.next(); })]);
+      } else if (mode === 'stuck') {
+        await aborted;
+      }
+      yield { type: 'result', session_id: 'sdk-1', is_error: false };
+      await Promise.race([more, aborted]);
+    } finally {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      live--;
+    }
+  }
+  return Object.assign(run(), { interrupt: async () => interrupt() });
+}
+`
+
+// bridgeProc drives the Claude bridge with raw lines, so the order of requests on its stdin is exact.
+type bridgeProc struct {
+	t      *testing.T
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	msgs   chan map[string]any
+	stderr *bytes.Buffer
+	texts  []string
+	nextID int
+}
+
+func startBridge(t *testing.T) *bridgeProc {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	src, err := os.ReadFile(filepath.Join("..", "shell", "claude_sdk_acp.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bound = "const CANCEL_ABORT_MS = 5000;"
+	if !bytes.Contains(src, []byte(bound)) {
+		t.Fatalf("bridge no longer has %q", bound)
+	}
+	src = bytes.Replace(src, []byte(bound), []byte("const CANCEL_ABORT_MS = 100;"), 1)
+	dir := t.TempDir()
+	sdk := filepath.Join(dir, "node_modules", "@anthropic-ai", "claude-agent-sdk")
+	if err := os.MkdirAll(sdk, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		filepath.Join(sdk, "package.json"): `{"name":"@anthropic-ai/claude-agent-sdk","type":"module","exports":"./index.mjs"}`,
+		filepath.Join(sdk, "index.mjs"):    bridgeStubSDK,
+		filepath.Join(dir, "bridge.mjs"):   string(src),
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := &bridgeProc{t: t, cmd: exec.Command(node, "bridge.mjs"), msgs: make(chan map[string]any, 256), stderr: new(bytes.Buffer)}
+	b.cmd.Dir = dir
+	b.cmd.Stderr = b.stderr
+	if b.stdin, err = b.cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := b.cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(b.msgs)
+		dec := json.NewDecoder(stdout)
+		for {
+			var m map[string]any
+			if dec.Decode(&m) != nil {
+				return
+			}
+			b.msgs <- m
+		}
+	}()
+	t.Cleanup(func() {
+		if b.cmd.ProcessState == nil {
+			_ = b.cmd.Process.Kill()
+			_ = b.cmd.Wait()
+		}
+	})
+	return b
+}
+
+func (b *bridgeProc) write(msg map[string]any) {
+	b.t.Helper()
+	msg["jsonrpc"] = "2.0"
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	if _, err := b.stdin.Write(append(raw, '\n')); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+func (b *bridgeProc) call(method string, params map[string]any) float64 {
+	b.t.Helper()
+	b.nextID++
+	b.write(map[string]any{"id": b.nextID, "method": method, "params": params})
+	return float64(b.nextID)
+}
+
+func (b *bridgeProc) prompt(session, text string) float64 {
+	b.t.Helper()
+	return b.call("session/prompt", map[string]any{"sessionId": session, "prompt": []any{map[string]any{"type": "text", "text": text}}})
+}
+
+func (b *bridgeProc) cancel(session string) {
+	b.t.Helper()
+	b.write(map[string]any{"method": "session/cancel", "params": map[string]any{"sessionId": session}})
+}
+
+// next returns the next response, recording turn texts on the way. With text set it stops at that turn's text instead.
+func (b *bridgeProc) next(text string) map[string]any {
+	b.t.Helper()
+	for {
+		m := recv(b.t, "bridge output", b.msgs)
+		if m == nil {
+			b.t.Fatalf("bridge exited: %s", b.stderr)
+		}
+		if m["method"] != "session/update" {
+			if text != "" {
+				b.t.Fatalf("got %v while waiting for turn %q", m, text)
+			}
+			return m
+		}
+		update := m["params"].(map[string]any)["update"].(map[string]any)
+		if content, ok := update["content"].(map[string]any); ok {
+			got := content["text"].(string)
+			b.texts = append(b.texts, got)
+			if text != "" && strings.HasPrefix(got, text+" ") {
+				return nil
+			}
+		}
+	}
+}
+
+func (b *bridgeProc) wantStop(id float64, reason string) {
+	b.t.Helper()
+	m := b.next("")
+	result, _ := m["result"].(map[string]any)
+	if m["id"] != id || result["stopReason"] != reason {
+		b.t.Fatalf("got %v, want id %v to stop with %q", m, id, reason)
+	}
+}
+
+func (b *bridgeProc) newSession() string {
+	b.t.Helper()
+	b.call("session/new", map[string]any{"cwd": b.cmd.Dir})
+	return b.next("")["result"].(map[string]any)["sessionId"].(string)
+}
+
+func TestClaudeBridgeRunsOneQueryPerSession(t *testing.T) {
+	t.Parallel()
+	b := startBridge(t)
+	id := b.newSession()
+
+	// Prompt sent while the cancelled turn still unwinds.
+	held := b.prompt(id, "hold")
+	b.next("hold")
+	b.cancel(id)
+	after := b.prompt(id, "after-cancel")
+	b.wantStop(held, "cancelled")
+	b.wantStop(after, "end_turn")
+
+	// A cancel also ends prompts still waiting; a later prompt is unaffected.
+	held = b.prompt(id, "hold")
+	b.next("hold")
+	queued := b.prompt(id, "never-runs")
+	b.cancel(id)
+	b.wantStop(queued, "cancelled")
+	b.wantStop(held, "cancelled")
+	b.wantStop(b.prompt(id, "after-queue"), "end_turn")
+
+	// interrupt() has no effect here, so the bound aborts the turn.
+	stuck := b.prompt(id, "stuck")
+	b.next("stuck")
+	b.cancel(id)
+	after = b.prompt(id, "after-abort")
+	b.wantStop(stuck, "cancelled")
+	b.wantStop(after, "end_turn")
+
+	// Cancelling an idle session must not mark the next turn.
+	b.cancel(id)
+	b.wantStop(b.prompt(id, "after-idle-cancel"), "end_turn")
+
+	// Loading the running session under its SDK id keeps the guard, and steering ends the held turn normally.
+	held = b.prompt(id, "hold")
+	b.next("hold")
+	load := b.call("session/load", map[string]any{"sessionId": "sdk-1", "cwd": b.cmd.Dir})
+	if m := b.next(""); m["id"] != load || m["error"] != nil {
+		t.Fatalf("session/load: %v", m)
+	}
+	after = b.prompt("sdk-1", "after-load")
+	steer := b.call("_session/steering", map[string]any{"sessionId": id, "prompt": []any{map[string]any{"type": "text", "text": "go on"}}})
+	if m := b.next(""); m["id"] != steer || m["result"].(map[string]any)["outcome"] != "injected" {
+		t.Fatalf("steer: %v", m)
+	}
+	b.wantStop(held, "end_turn")
+	b.wantStop(after, "end_turn")
+
+	for i, text := range b.texts {
+		if !strings.Contains(text, " live=1 ") || (i > 0 && !strings.HasSuffix(text, " resume=sdk-1")) {
+			t.Fatalf("turn %d overlapped or did not resume: %q", i, b.texts)
+		}
+		if strings.HasPrefix(text, "never-runs") {
+			t.Fatal("a cancelled prompt ran")
+		}
+	}
+
+	// stdin close aborts the running turn and exits.
+	b.prompt(id, "hold")
+	b.next("hold")
+	b.prompt(id, "never-runs")
+	if err := b.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for m := range b.msgs {
+		t.Fatalf("output after stdin close: %v", m)
+	}
+	if err := b.cmd.Wait(); err != nil {
+		t.Fatalf("bridge exit: %v (%s)", err, b.stderr)
+	}
+	if got := strings.Count(b.stderr.String(), "aborted"); got != 2 {
+		t.Fatalf("aborted %d turns, want the stuck one and the one running at stdin close", got)
+	}
+}
+
+func waitTokenGone(t *testing.T, d *Daemon, id, name string) {
+	t.Helper()
+	waitFor(t, 10*time.Second, name+" unregistered", func() bool {
+		_, ok := d.runner.MemberToken(id, name)
+		return !ok
+	})
+}
+
+func TestStopAllWaitsForStartsAndRefusesNewOnes(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	f.entered, f.startGate = make(chan struct{}, 1), make(chan struct{})
+	d, id := newChildDaemon(t, f)
+	if _, _, err := d.runner.RegisterLazyMember(id, "lazy", swarm.RoleSwarmOrchestrator, "", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	d.runner.WakeAsync(id, "lazy", "hello")
+	recv(t, "start in flight", f.entered)
+	stopped := make(chan struct{})
+	go func() {
+		d.runner.StopAll()
+		close(stopped)
+	}()
+	waitTokenGone(t, d, id, "lazy")
+	select {
+	case <-stopped:
+		t.Fatal("StopAll returned while a session was still starting")
+	default:
+	}
+	close(f.startGate)
+	recv(t, "StopAll", stopped)
+	recv(t, "close of the late session", recv(t, "late session", f.sessions).closed)
+
+	if err := d.runner.WakeMember(id, "lazy", "late"); !errors.Is(err, errRunnerClosed) {
+		t.Fatalf("WakeMember after StopAll: %v", err)
+	}
+	if _, err := d.runner.SpawnMember(t.Context(), SpawnMemberOpts{SwarmID: id, Name: "late", Role: swarm.RoleSwarmWorker, Harness: "claude"}); !errors.Is(err, errRunnerClosed) {
+		t.Fatalf("SpawnMember after StopAll: %v", err)
+	}
+	if _, err := d.runner.SpawnDiagnosticSubagent(t.Context(), id, "lazy", "", "check", "", "", "claude", "fake", ""); !errors.Is(err, errRunnerClosed) {
+		t.Fatalf("SpawnDiagnosticSubagent after StopAll: %v", err)
+	}
+	d.runner.WakeAsync(id, "lazy", "late")
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 1 {
+		t.Fatalf("%d starts, want only the one before StopAll", n)
+	}
+}
+
+func TestStopAllEndsDiagnosticSubagent(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.runner.SpawnDiagnosticSubagent(context.Background(), id, "merge", "", "check", "", "", "claude", "fake", "")
+		done <- err
+	}()
+	s := recv(t, "diagnostic session", f.sessions)
+	recv(t, "diagnostic turn", s.turns)
+	d.runner.StopAll()
+	select {
+	case <-s.closed:
+	default:
+		t.Fatal("diagnostic session outlived StopAll")
+	}
+	if err := recv(t, "diagnostic result", done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("diagnostic error: %v", err)
+	}
+}
+
+func TestCrashedMemberRestartsOnlyOnWake(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	worker, err := d.runner.SpawnMember(t.Context(), SpawnMemberOpts{
+		SwarmID: id, Name: "w", Role: swarm.RoleSwarmWorker, Harness: "claude", Model: "fake", Brief: "first", RepoPath: initTestGitRepo(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := recv(t, "session", f.sessions)
+	recv(t, "first turn", s1.turns)
+	s1.crash()
+	waitTokenGone(t, d, id, "w")
+	waitParked(t, d, id, "w")
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 1 {
+		t.Fatalf("restarted without a wake: %d starts", n)
+	}
+	if !slices.ContainsFunc(d.runner.GetMemberLog(id, "w", 0), func(e MemberLogEntry) bool { return e.Kind == "exit" }) {
+		t.Fatal("logs lost with the session")
+	}
+
+	wakeChild(t, d, id, "w", "second")
+	s2 := recv(t, "second session", f.sessions)
+	turn := recv(t, "second turn", s2.turns)
+	if strings.Count(turn.text, "first") != 1 || !strings.Contains(turn.text, "second") || !strings.Contains(turn.text, resumeNote) {
+		t.Fatalf("prompt after crash: %q", turn.text)
+	}
+	s1.cb.OnExit(errors.New("late")) // must not touch the replacement
+	d.runner.work.Wait()
+	if _, ok := d.runner.MemberToken(id, "w"); !ok || !d.runner.IsMemberBusy(id, "w") {
+		t.Fatal("late exit of the old session stopped its replacement")
+	}
+
+	// A wake accepted before the crash restarts the member once. "first" has now cost two sessions and is dropped.
+	wakeChild(t, d, id, "w", "third")
+	s2.crash()
+	s3 := recv(t, "third session", f.sessions)
+	turn = recv(t, "third turn", s3.turns)
+	if !strings.Contains(turn.text, "third") || !strings.Contains(turn.text, "second") {
+		t.Fatalf("prompts lost: %q", turn.text)
+	}
+	if strings.Count(turn.text, "first") != 1 || !strings.Contains(turn.text, "Your brief:\nfirst") {
+		t.Fatalf("prompt that crashed two sessions was sent again: %q", turn.text)
+	}
+	s3.crash()
+	waitTokenGone(t, d, id, "w")
+	waitParked(t, d, id, "w")
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 3 {
+		t.Fatalf("%d starts, want 3: a crash must not restart by itself", n)
+	}
+	f.assertNoOverlap(t)
+
+	if _, err := os.Stat(filepath.Join(worker.WorktreePath, "README.md")); err != nil {
+		t.Fatalf("crash removed the worktree: %v", err)
+	}
+	d.runner.StopMember(id, "w")
+	if _, err := os.Stat(worker.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree of a crashed member not cleaned up: %v", err)
+	}
+}
+
+func TestReplacementRuntimeGetsBriefOnce(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "w", "the brief")
+	spawnChild(t, d, id, "plain", "")
+	var turn *childTurn
+	finish := func(name string) {
+		t.Helper()
+		turn.end <- "end_turn"
+		waitParked(t, d, id, name)
+	}
+	s := recv(t, "session", f.sessions)
+	turn = recv(t, "first turn", s.turns)
+	if strings.Count(turn.text, "the brief") != 1 {
+		t.Fatalf("brief repeated: %q", turn.text)
+	}
+	finish("w")
+	recv(t, "plain session", f.sessions)
+
+	check := func(when string) {
+		t.Helper()
+		wakeChild(t, d, id, "w", "news")
+		s := recv(t, "session "+when, f.sessions)
+		turn = recv(t, "turn "+when, s.turns)
+		if strings.Count(turn.text, "Your brief:\nthe brief") != 1 || !strings.HasSuffix(turn.text, "news") || strings.Contains(turn.text, resumeNote) {
+			t.Fatalf("first turn %s: %q", when, turn.text)
+		}
+		finish("w")
+		wakeChild(t, d, id, "w", "more")
+		if turn = recv(t, "next turn "+when, s.turns); turn.text != "more" {
+			t.Fatalf("second turn %s: %q", when, turn.text)
+		}
+		finish("w")
+	}
+	if _, err := d.sleepSwarmInternal(id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.wakeSwarm(id, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	check("after sleep")
+	wakeChild(t, d, id, "plain", "news")
+	turn = recv(t, "plain turn", recv(t, "plain session", f.sessions).turns)
+	if strings.Contains(turn.text, "Your brief") {
+		t.Fatalf("empty brief announced: %q", turn.text)
+	}
+	finish("plain")
+
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := New(Config{StateDir: d.cfg.StateDir, SessionFactory: f, WatchdogOptions: idleHostProbes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	d = next
+	check("after a daemon restart")
+}
+
+func TestResumeInterruptedWakesOnlyCutOffMembers(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "idle", "small job")
+	turn := recv(t, "idle turn", recv(t, "idle session", f.sessions).turns)
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "idle")
+	spawnChild(t, d, id, "busy", "big job")
+	recv(t, "busy turn", recv(t, "busy session", f.sessions).turns)
+	wakeChild(t, d, id, "busy", "queued news")
+
+	if _, err := d.sleepSwarmInternal(id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.wakeSwarm(id, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	s := recv(t, "resumed session", f.sessions)
+	turn = recv(t, "resumed turn", s.turns)
+	if s.spec.Name != "busy" || strings.Count(turn.text, "big job") != 1 ||
+		!strings.Contains(turn.text, "queued news") || !strings.Contains(turn.text, resumeNote) {
+		t.Fatalf("resumed %s with %q", s.spec.Name, turn.text)
+	}
+	d.runner.ResumeInterrupted(id) // nothing left to resume
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 3 {
+		t.Fatalf("%d starts, want 3: the idle member must stay idle", n)
+	}
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "busy")
+}
+
+// backdateActivity makes the swarm look idle for an hour. No one else may write swarm.json meanwhile.
+func backdateActivity(t *testing.T, d *Daemon, id string) {
+	t.Helper()
+	meta, err := d.store.LoadSwarmMeta(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.LastActivityAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.store.SwarmDir(id), "swarm.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnsCountAsSwarmActivity(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	f.entered, f.startGate = make(chan struct{}, 1), make(chan struct{})
+	d, id := newChildDaemon(t, f)
+	d.cfg.DefaultAutoSleep = time.Minute
+	idle := func() bool {
+		t.Helper()
+		sw, err := d.store.LoadSwarm(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sw.WorkingCount = 0 // only the activity time matters here
+		return d.idleForSleep(sw)
+	}
+	backdate := func() {
+		t.Helper()
+		backdateActivity(t, d, id)
+		if !idle() {
+			t.Fatal("backdated swarm should be idle")
+		}
+	}
+	if _, _, err := d.runner.RegisterLazyMember(id, "m", swarm.RoleSwarmOrchestrator, "", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if d.runner.SwarmBusy(id) {
+		t.Fatal("a member without a session is not busy")
+	}
+	backdate()
+	d.runner.WakeAsync(id, "m", "go")
+	recv(t, "start in flight", f.entered)
+	if !d.runner.SwarmBusy(id) || idle() {
+		t.Fatal("a starting member must keep the swarm awake")
+	}
+	backdate()
+	close(f.startGate)
+	s := recv(t, "session", f.sessions)
+	turn := recv(t, "turn", s.turns)
+	if !d.runner.SwarmBusy(id) || idle() {
+		t.Fatal("turn start did not count as activity")
+	}
+	d.runner.work.Wait()
+	backdate()
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "m")
+	if idle() {
+		t.Fatal("turn end did not count as activity")
+	}
+	if d.runner.SwarmBusy(id) || d.runner.SwarmBusy("other") {
+		t.Fatal("an idle swarm must not be busy")
+	}
+}
+
+func TestLookupTokenIgnoresRunnerLock(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "w", "")
+	token, ok := d.runner.MemberToken(id, "w")
+	if !ok {
+		t.Fatal("missing token")
+	}
+	found := make(chan bool, 1)
+	d.runner.mu.Lock() // as held during disk writes
+	go func() {
+		_, ok := d.runner.LookupToken("Bearer " + token)
+		found <- ok
+	}()
+	ok = recv(t, "lookup while the runner lock is held", found)
+	d.runner.mu.Unlock()
+	if !ok {
+		t.Fatal("valid token rejected")
+	}
+	d.runner.StopSwarm(id)
+	if _, ok := d.runner.LookupToken("Bearer " + token); ok {
+		t.Fatal("token valid after StopSwarm returned")
+	}
+}
+
+// gatedHosts starts host sessions once gate is closed; a nil gate does not wait.
+type gatedHosts struct {
+	entered chan struct{}
+	gate    chan struct{}
+	started chan *gatedHost
+}
+
+type gatedHost struct {
+	spec      HostSessionSpec
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newGatedHosts() *gatedHosts {
+	return &gatedHosts{entered: make(chan struct{}, 4), started: make(chan *gatedHost, 4)}
+}
+
+func (f *gatedHosts) Start(ctx context.Context, spec HostSessionSpec, _ acp.Handler) (*HostSession, error) {
+	f.entered <- struct{}{}
+	if f.gate != nil {
+		select {
+		case <-f.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	h := &gatedHost{spec: spec, closed: make(chan struct{})}
+	f.started <- h
+	return &HostSession{MemberSession: h, ACPSessionID: "acp-1"}, nil
+}
+
+func (h *gatedHost) Prompt(context.Context, string) (string, error) { return "end_turn", nil }
+func (h *gatedHost) Cancel() error                                  { return nil }
+func (h *gatedHost) Close() {
+	h.closeOnce.Do(func() {
+		close(h.closed)
+		h.spec.OnExit(nil)
+	})
+}
+
+// quietDaemon serves RPC without periodic watchdog ticks, so tests control when auto-sleep runs.
+func quietDaemon(t *testing.T, sessions SessionFactory, hosts HostSessionFactory) (*Daemon, *swarm.Client) {
+	t.Helper()
+	d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) {
+		cfg.WatchdogInterval = time.Hour
+		cfg.HostSessionFactory = hosts
+		cfg.DefaultRepoPath = cfg.StateDir
+		if sessions != nil {
+			cfg.SessionFactory = sessions
+		}
+	})
+	return d, client
+}
+
+func createSwarms(t *testing.T, d *Daemon, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{SwarmID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func wantLocked(t *testing.T, what string, err error) {
+	t.Helper()
+	var rpcErr *swarm.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != swarm.RPCCodeLocked {
+		t.Fatalf("%s: want a lock conflict, got %v", what, err)
+	}
+}
+
+func TestHeartbeatPassesSlowOperations(t *testing.T) {
+	t.Parallel()
+	members, hosts := newChildFactory(), newGatedHosts()
+	members.entered, members.startGate = make(chan struct{}, 1), make(chan struct{})
+	hosts.gate = make(chan struct{})
+	d, client := quietDaemon(t, members, hosts)
+	createSwarms(t, d, "sw")
+	lock, err := client.AcquireLock(t.Context(), "sw", "me", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method  string
+		entered chan struct{}
+		gate    chan struct{}
+	}{
+		{"swarm.member.add", members.entered, members.startGate},
+		{"host.session.start", hosts.entered, hosts.gate},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			done <- client.Call(context.Background(), tc.method, map[string]any{
+				"swarmId": "sw", "lockId": lock.LockID, "name": "w", "role": swarm.RoleSwarmWorker, "harness": "claude",
+			}, nil)
+		}()
+		recv(t, tc.method+" in its factory", tc.entered)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		beat, err := client.HeartbeatLock(ctx, "sw", lock.LockID, "me", 90)
+		cancel()
+		if err != nil || beat.TTLSeconds != 90 {
+			t.Fatalf("heartbeat during %s: %+v, %v", tc.method, beat, err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s finished early: %v", tc.method, err)
+		default:
+		}
+		close(tc.gate)
+		if err := recv(t, tc.method, done); err != nil {
+			t.Fatalf("%s: %v", tc.method, err)
+		}
+	}
+}
+
+func TestCorruptLockAffectsOnlyItsSwarm(t *testing.T) {
+	t.Parallel()
+	d, client := quietDaemon(t, nil, nil)
+	createSwarms(t, d, "damaged", "other")
+	ctx := t.Context()
+	lockFile := filepath.Join(d.store.SwarmDir("damaged"), "lock.json")
+	corrupt := func() {
+		t.Helper()
+		if err := os.WriteFile(lockFile, []byte("{broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range swarm.DefaultArchiveMaxPosts + 1 {
+		if _, err := d.store.PostMessage("damaged", "hitl", "old news", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"damaged", "other"} {
+		if _, err := d.store.SetAutoSleep(id, 1); err != nil {
+			t.Fatal(err)
+		}
+		backdateActivity(t, d, id)
+	}
+	corrupt()
+
+	d.tickWatchdog()
+	if sw, err := d.store.LoadSwarm("other"); err != nil || sw.PowerState != swarm.PowerStateSleeping {
+		t.Fatalf("another swarm no longer auto-sleeps: %+v, %v", sw, err)
+	}
+	if sw, err := d.store.LoadSwarm("damaged"); err != nil || sw.PowerState != swarm.PowerStateAwake || sw.PostCount != swarm.DefaultArchiveMaxPosts+1 {
+		t.Fatalf("swarm with an unknown holder was put to sleep or archived: %+v, %v", sw, err)
+	}
+	var list []swarm.SwarmSnapshot
+	if err := client.Call(ctx, "swarm.list", nil, &list); err != nil || len(list) != 2 {
+		t.Fatalf("swarm.list: %d swarms, %v", len(list), err)
+	}
+	for _, sw := range list {
+		if (sw.LockError != "") != (sw.SwarmID == "damaged") {
+			t.Fatalf("lockError of %s: %q", sw.SwarmID, sw.LockError)
+		}
+	}
+	if info, err := client.PingInfo(ctx); err != nil || info.SwarmCount != 2 {
+		t.Fatalf("host.info: %+v, %v", info, err)
+	}
+	for _, method := range []string{"swarm.post", "swarm.request", "swarm.sleep", "swarm.wake", "swarm.autosleep.set", "swarm.member.add", "swarm.conclude", "host.session.start"} {
+		for _, lockID := range []string{"", "lock-guess"} {
+			if err := client.Call(ctx, method, map[string]any{
+				"swarmId": "damaged", "lockId": lockID, "text": "x", "prompt": "x", "afterSec": 5, "name": "w", "role": swarm.RoleSwarmWorker,
+			}, nil); err == nil {
+				t.Fatalf("%s went through although the holder is unknown", method)
+			}
+		}
+	}
+	if _, err := client.AcquireLock(ctx, "damaged", "me", "", "", 60, false); err == nil {
+		t.Fatal("acquired a damaged lock without force")
+	}
+
+	lock, err := client.AcquireLock(ctx, "damaged", "me", "", "", 60, true)
+	if err != nil {
+		t.Fatalf("forced acquire: %v", err)
+	}
+	if err := client.Call(ctx, "swarm.post", map[string]any{"swarmId": "damaged", "lockId": lock.LockID, "text": "repaired"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	corrupt()
+	if err := client.ReleaseLock(ctx, "damaged", "", "me", true); err != nil {
+		t.Fatalf("forced release: %v", err)
+	}
+	if err := client.Call(ctx, "swarm.post", map[string]any{"swarmId": "damaged", "text": "unlocked"}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSupersededLockIDStaysRefused(t *testing.T) {
+	t.Parallel()
+	d, client := quietDaemon(t, nil, nil)
+	createSwarms(t, d, "sw")
+	ctx := t.Context()
+	post := func(lockID string) error {
+		return client.Call(ctx, "swarm.post", map[string]any{"swarmId": "sw", "lockId": lockID, "text": "hi"}, nil)
+	}
+	old, err := client.AcquireLock(ctx, "sw", "old", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := client.AcquireLock(ctx, "sw", "next", "", "", 60, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLocked(t, "post while superseded", post(old.LockID))
+	for range 2 {
+		if err := client.ReleaseLock(ctx, "sw", next.LockID, "next", false); err != nil {
+			t.Fatalf("release must be idempotent: %v", err)
+		}
+	}
+	wantLocked(t, "post after the successor's release", post(old.LockID))
+	_, err = client.HeartbeatLock(ctx, "sw", old.LockID, "old", 60)
+	wantLocked(t, "heartbeat after the successor's release", err)
+
+	last, err := client.AcquireLock(ctx, "sw", "last", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last.ExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	raw, err := json.Marshal(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.store.SwarmDir("sw"), "lock.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{old.LockID, next.LockID, last.LockID} {
+		wantLocked(t, "post after the successor's lease expired", post(id))
+	}
+	if err := post(""); err != nil {
+		t.Fatalf("unlocked swarm refuses a caller without a lock: %v", err)
+	}
+}
+
+func TestLockIDReachesOnlyItsHolder(t *testing.T) {
+	t.Parallel()
+	hosts := newGatedHosts()
+	d, _ := quietDaemon(t, nil, hosts)
+	request := func(method, path string, body []byte) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, d.URL()+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+d.Info().Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	stream := request(http.MethodGet, "/events", nil)
+	defer stream.Body.Close()
+	if _, err := io.ReadFull(stream.Body, make([]byte, len(": connected\n\n"))); err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan []byte, 1)
+	go func() {
+		raw, _ := io.ReadAll(stream.Body)
+		events <- raw
+	}()
+	rpc := func(method string, params map[string]any) (raw []byte, failed bool) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := request(http.MethodPost, "/rpc", body)
+		defer resp.Body.Close()
+		if raw, err = io.ReadAll(resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		return raw, bytes.Contains(raw, []byte(`"error":{`))
+	}
+
+	created, failed := rpc("swarm.create", map[string]any{"swarmId": "sw", "title": "Secrets"})
+	if failed {
+		t.Fatalf("create: %s", created)
+	}
+	rpc("swarm.lock.acquire", map[string]any{"swarmId": "sw", "clientId": "holder"})
+	held, err := d.store.GetLock("sw")
+	if err != nil || held == nil || held.LockID == "" {
+		t.Fatalf("no lock taken: %+v, %v", held, err)
+	}
+	secret := held.LockID
+	for _, method := range []string{"swarm.lock.acquire", "swarm.lock.heartbeat"} {
+		if raw, _ := rpc(method, map[string]any{"swarmId": "sw", "clientId": "holder", "lockId": secret}); !bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("%s must return the holder's id: %s", method, raw)
+		}
+	}
+
+	seen := map[string][]byte{}
+	for _, method := range []string{
+		"swarm.get", "swarm.list", "swarm.lock.status", "host.info", "swarm.board", "swarm.hitl", "watchdog.status",
+		"swarm.autosleep.set", "swarm.hitl.ack", "swarm.post", "swarm.request", "swarm.member.add", "swarm.member.log",
+		"host.session.start", "host.session.snapshot", "host.session.config", "host.session.prompt", "host.session.stop",
+		"swarm.sleep", "swarm.wake", "swarm.archive.checkpoint",
+	} {
+		raw, failed := rpc(method, map[string]any{
+			"swarmId": "sw", "lockId": secret, "text": "hi", "prompt": "do it", "afterSec": 600, "name": "w", "role": swarm.RoleSwarmWorker,
+		})
+		if failed {
+			t.Fatalf("%s: %s", method, raw)
+		}
+		seen[method] = raw
+	}
+	for method, params := range map[string]map[string]any{
+		"swarm.lock.acquire":   {"swarmId": "sw", "clientId": "holder"},
+		"swarm.lock.heartbeat": {"swarmId": "sw", "clientId": "holder", "lockId": "lock-guess"},
+		"swarm.lock.release":   {"swarmId": "sw", "clientId": "holder", "lockId": "lock-guess"},
+		"swarm.post":           {"swarmId": "sw", "text": "no lock"},
+	} {
+		raw, failed := rpc(method, params)
+		if !failed {
+			t.Fatalf("%s without the lock id succeeded: %s", method, raw)
+		}
+		seen["refused "+method] = raw
+	}
+	token, ok := d.runner.MemberToken("sw", defaultSwarmOrchName)
+	if !ok {
+		// The sleep above revoked it; a wake issues a new one.
+		if err := d.runner.WakeMember("sw", defaultSwarmOrchName, "status?"); err != nil {
+			t.Fatal(err)
+		}
+		token, _ = d.runner.MemberToken("sw", defaultSwarmOrchName)
+	}
+	hitl, revoke := d.runner.IssueHITLToken("sw")
+	defer revoke()
+	for _, call := range []struct {
+		name, token, tool string
+		reissueHITL       bool
+	}{
+		{name: "member swarm_status", token: token, tool: "swarm_status"},
+		{name: "host swarm_status", token: hitl, tool: "swarm_status"},
+		{name: "host swarm_sleep", token: hitl, tool: "swarm_sleep"},
+		{name: "host swarm_wake", tool: "swarm_wake", reissueHITL: true},
+	} {
+		tok := call.token
+		if call.reissueHITL {
+			var rev func()
+			tok, rev = d.runner.IssueHITLToken("sw")
+			defer rev()
+		}
+		raw, rpcErr, code := mcpCall(t, d.MCPURL(), tok, "tools/call", map[string]any{"name": call.tool, "arguments": map[string]any{}})
+		if code != http.StatusOK || rpcErr != nil {
+			t.Fatalf("%s: HTTP %d, %+v", call.name, code, rpcErr)
+		}
+		seen[call.name] = raw
+	}
+	for _, method := range []string{"swarm.conclude", "swarm.archived.list"} {
+		raw, failed := rpc(method, map[string]any{"swarmId": "sw", "lockId": secret})
+		if failed {
+			t.Fatalf("%s: %s", method, raw)
+		}
+		seen[method] = raw
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seen["/events"] = recv(t, "end of the event stream", events)
+	for _, want := range []string{"swarm.lock.changed", "swarm.updated", "swarm.power", "host_session.state", "swarm.archived", `"clientId":"holder"`} {
+		if !bytes.Contains(seen["/events"], []byte(want)) {
+			t.Fatalf("event stream lacks %s", want)
+		}
+	}
+	for _, name := range []string{"swarm.get", "swarm.list", "swarm.lock.status", "host.session.snapshot", "member swarm_status", "host swarm_status"} {
+		if !bytes.Contains(seen[name], []byte("holder")) {
+			t.Fatalf("%s does not name the holder: %s", name, seen[name])
+		}
+	}
+	for name, raw := range seen {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("%s exposes the lock id", name)
+		}
+	}
+}
+
+func TestStateDirHasOneDaemon(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "state")
+	start := func(listen string) (*Daemon, error) {
+		t.Helper()
+		d, err := New(Config{StateDir: dir, ListenAddr: listen, WatchdogInterval: time.Hour, WatchdogOptions: idleHostProbes()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+		return d, d.Start(t.Context())
+	}
+	if _, err := New(Config{StateDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("New touched the state directory: %v", err)
+	}
+
+	blocked, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Close()
+	if _, err := start(blocked.Addr().String()); err == nil || errors.Is(err, ErrStateDirInUse) {
+		t.Fatalf("start on a taken port: %v", err)
+	}
+	first, err := start("127.0.0.1:0") // the failed start gave the directory back
+	if err != nil {
+		t.Fatal(err)
+	}
+	createSwarms(t, first, "sw")
+	if _, err := first.store.AddMember("sw", swarm.Member{Name: "busy", Role: swarm.RoleSwarmWorker, State: swarm.MemberStateWorking}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := start("127.0.0.1:0")
+	if !errors.Is(err, ErrStateDirInUse) {
+		t.Fatalf("second daemon on one directory: %v", err)
+	}
+	if m := first.lookupMember("sw", "busy"); m == nil || m.State != swarm.MemberStateWorking {
+		t.Fatalf("refused daemon changed the state: %+v", m)
+	}
+	if err := swarm.NewClient(first.Info()).Ping(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- first.Close() }()
+	if err := second.Start(t.Context()); err != nil {
+		t.Fatalf("successor of a closing daemon: %v", err)
+	}
+	if err := recv(t, "close", closed); err != nil {
+		t.Fatal(err)
+	}
+	if m := second.lookupMember("sw", "busy"); m == nil || m.State != swarm.MemberStateWaiting {
+		t.Fatalf("successor kept a stale working member: %+v", m)
+	}
+}
+
+func TestInterruptedWakeRecovers(t *testing.T) {
+	t.Parallel()
+	d, client := quietDaemon(t, nil, nil)
+	createSwarms(t, d, "sw", "asleep")
+	ctx := t.Context()
+	if _, err := d.store.AddMember("sw", swarm.Member{Name: "w", Role: swarm.RoleSwarmWorker, State: swarm.MemberStateWaiting}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.store.SetMemberWait("sw", "w", 3, true); err != nil {
+		t.Fatal(err)
+	}
+	power := func(d *Daemon, id string) string {
+		t.Helper()
+		sw, err := d.store.LoadSwarm(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sw.PowerState
+	}
+	halfWake := func(id string) {
+		t.Helper()
+		if _, err := d.sleepSwarmInternal(id, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.store.MarkSwarmWaking(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lock, err := client.AcquireLock(ctx, "sw", "me", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.SleepSwarm(ctx, "sw", "", lock.LockID); err != nil {
+		t.Fatal(err)
+	}
+	wrong := "lock-guess"
+	if _, err := d.wakeSwarm("sw", &wrong, false); !errors.Is(err, swarm.ErrSwarmLocked) {
+		t.Fatalf("wake with a wrong lock: %v", err)
+	}
+	if got := power(d, "sw"); got != swarm.PowerStateSleeping {
+		t.Fatalf("refused wake left the swarm %q", got)
+	}
+	if err := client.ReleaseLock(ctx, "sw", lock.LockID, "me", false); err != nil {
+		t.Fatal(err)
+	}
+
+	halfWake("sw")
+	if err := client.Call(ctx, "swarm.request", map[string]any{"swarmId": "sw", "prompt": "go"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := power(d, "sw"); got != swarm.PowerStateAwake {
+		t.Fatalf("a request left the swarm %q", got)
+	}
+
+	if _, err := d.sleepSwarmInternal("asleep", "test"); err != nil {
+		t.Fatal(err)
+	}
+	halfWake("sw")
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := New(d.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if err := next.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := power(next, "sw"); got != swarm.PowerStateAwake {
+		t.Fatalf("restart left the swarm %q", got)
+	}
+	if got := power(next, "asleep"); got != swarm.PowerStateSleeping {
+		t.Fatalf("restart woke a sleeping swarm: %q", got)
+	}
+	if m := next.lookupMember("sw", "w"); m.State != swarm.MemberStateWaiting || m.WaitSince != 3 || !m.MentionsOnly {
+		t.Fatalf("restart lost the wait filter: %+v", m)
+	}
+}
+
+func TestAutoSleepWaitsForStartingMembers(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	f.entered, f.startGate = make(chan struct{}, 1), make(chan struct{})
+	d, id := newChildDaemon(t, f)
+	if _, err := d.store.SetAutoSleep(id, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.runner.RegisterLazyMember(id, "m", swarm.RoleSwarmOrchestrator, "", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	asleep := func() bool {
+		t.Helper()
+		backdateActivity(t, d, id)
+		d.autoSleep(id)
+		sw, err := d.store.LoadSwarm(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sw.PowerState == swarm.PowerStateSleeping
+	}
+	d.runner.WakeAsync(id, "m", "go")
+	recv(t, "start in flight", f.entered)
+	if asleep() {
+		t.Fatal("slept while a member was starting")
+	}
+	close(f.startGate)
+	turn := recv(t, "turn", recv(t, "session", f.sessions).turns)
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "m")
+	d.runner.work.Wait()
+	if !asleep() {
+		t.Fatal("idle swarm did not sleep")
+	}
+}
+
+func TestFeatureAndMergeStepsCountAsActivity(t *testing.T) {
+	t.Parallel()
+	d, id := newChildDaemon(t, newChildFactory())
+	d.runner.StopAll() // so that no wake touches the activity time instead
+	ft, err := d.store.CreateFeature(id, swarm.CreateFeatureOpts{Title: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	if _, err := d.store.AddMember(id, swarm.Member{Name: "mr", Role: swarm.RoleMergeResolver, RepoPath: repo, State: swarm.MemberStateWaiting}); err != nil {
+		t.Fatal(err)
+	}
+	var mr swarm.MergeRequest
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"merge submit", func() (err error) {
+			mr, err = d.submitMergeAndWake(id, swarm.SubmitMergeRequestOpts{FeatureID: ft.ID, RepoPath: repo, Branch: "b", BaseBranch: "main", SubmittedBy: "fo"})
+			return err
+		}},
+		{"merge verdict", func() error {
+			_, err := d.verdictMergeAndWake(id, mr.ID, mr.ResolverName, swarm.MergeStatusApproved, "ok", "abc")
+			return err
+		}},
+		{"feature complete", func() error {
+			_, err := d.completeFeatureAndWake(id, ft.ID, "done", "")
+			return err
+		}},
+	} {
+		backdateActivity(t, d, id)
+		if err := step.run(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		meta, err := d.store.LoadSwarmMeta(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at, err := time.Parse(time.RFC3339Nano, meta.LastActivityAt); err != nil || time.Since(at) > 30*time.Minute {
+			t.Fatalf("%s did not count as activity: %s", step.name, meta.LastActivityAt)
+		}
+	}
+}
+
+func TestBrokenHostSessionDoesNotBlockSleepOrConclude(t *testing.T) {
+	t.Parallel()
+	hosts := newGatedHosts()
+	d, client := quietDaemon(t, nil, hosts)
+	ctx := t.Context()
+	createSwarms(t, d, "sleep", "conclude", "garbage-sleep", "garbage-conclude")
+	checkpoint := func(id string) string { return filepath.Join(d.store.SwarmDir(id), hostMetaFile) }
+	for _, id := range []string{"sleep", "conclude"} {
+		if err := client.Call(ctx, "host.session.start", map[string]any{"swarmId": id}, nil); err != nil {
+			t.Fatal(err)
+		}
+		host := recv(t, "host session", hosts.started)
+		// A directory in its place makes every later checkpoint write fail.
+		if err := os.Remove(checkpoint(id)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(checkpoint(id), "in-the-way"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Call(ctx, "swarm."+id, map[string]any{"swarmId": id}, nil); err != nil {
+			t.Fatalf("swarm.%s with a failing host session: %v", id, err)
+		}
+		select {
+		case <-host.closed:
+		default:
+			t.Fatalf("swarm.%s left the host process running", id)
+		}
+		if _, ok := d.runner.LookupToken("Bearer " + host.spec.MCPToken); ok {
+			t.Fatalf("swarm.%s left the host token valid", id)
+		}
+	}
+	for _, id := range []string{"garbage-sleep", "garbage-conclude"} {
+		if err := os.WriteFile(checkpoint(id), []byte("{broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		method := "swarm." + strings.TrimPrefix(id, "garbage-")
+		if err := client.Call(ctx, method, map[string]any{"swarmId": id}, nil); err != nil {
+			t.Fatalf("%s with an unreadable host session: %v", method, err)
+		}
+	}
+	for _, id := range []string{"sleep", "garbage-sleep"} {
+		if sw, err := d.store.LoadSwarm(id); err != nil || sw.PowerState != swarm.PowerStateSleeping {
+			t.Fatalf("%s is not asleep: %+v, %v", id, sw, err)
+		}
+	}
+	for _, id := range []string{"conclude", "garbage-conclude"} {
+		if sw, err := d.store.LoadSwarm(id); err != nil || sw.Live {
+			t.Fatalf("%s is still live: %v", id, err)
+		}
+	}
+}
+
+// stalledClient is an SSE client that reads its greeting and then nothing until release is closed.
+type stalledClient struct {
+	*httptest.ResponseRecorder
+	greeted chan struct{}
+	release chan struct{}
+	writes  int
+}
+
+func (c *stalledClient) Write(p []byte) (int, error) {
+	if c.writes++; c.writes == 1 {
+		defer close(c.greeted)
+	} else {
+		<-c.release
+	}
+	return c.ResponseRecorder.Write(p)
+}
+
+func (c *stalledClient) WriteString(s string) (int, error) { return c.Write([]byte(s)) }
+
+func TestSlowEventClientIsToldToResync(t *testing.T) {
+	t.Parallel()
+	d, _ := newChildDaemon(t, newChildFactory())
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+	req.RemoteAddr = "127.0.0.1:1"
+	req.Header.Set("Authorization", "Bearer "+d.cfg.Token)
+	c := &stalledClient{ResponseRecorder: httptest.NewRecorder(), greeted: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.handleEvents(c, req)
+	}()
+	recv(t, "subscription", c.greeted)
+	sent := sseClientBuffer + 100
+	for i := range sent { // returns only if broadcast never blocks
+		d.broadcast("test.event", i)
+	}
+	d.sseMu.Lock()
+	clients := len(d.sseClients)
+	d.sseMu.Unlock()
+	if clients != 0 {
+		t.Fatal("overflowed client is still subscribed")
+	}
+	close(c.release)
+	recv(t, "end of the stream", done)
+
+	events := strings.Split(strings.TrimSpace(c.Body.String()), "\n\n")[1:] // without the greeting
+	last := len(events) - 1
+	if last < sseClientBuffer || last >= sent || events[last] != "event: resync\ndata: {\"reason\":\"overflow\"}" {
+		t.Fatalf("%d events, last %q", len(events), events[last])
+	}
+	for i, ev := range events[:last] {
+		if !strings.HasSuffix(ev, fmt.Sprintf("event: test.event\ndata: %d", i)) {
+			t.Fatalf("gap before the resync: event %d is %q", i, ev)
+		}
+	}
+}
+
+func TestReconnectingEventClientIsToldToResync(t *testing.T) {
+	t.Parallel()
+	d, client := quietDaemon(t, nil, nil)
+	for _, lastID := range []string{"", "7"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		events := make(chan swarm.DaemonEvent, 8)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = client.StreamEventsSince(ctx, lastID, func(ev swarm.DaemonEvent) { events <- ev })
+		}()
+		if lastID != "" {
+			if ev := recv(t, "resync", events); ev.Type != "resync" || ev.ID != "" || string(ev.Data) != `{"reason":"reconnect"}` {
+				t.Fatalf("first event after a reconnect: %+v", ev)
+			}
+		} else {
+			waitFor(t, 10*time.Second, "subscription", func() bool {
+				d.sseMu.Lock()
+				defer d.sseMu.Unlock()
+				return len(d.sseClients) == 1
+			})
+		}
+		d.broadcast("test.event", 1)
+		for {
+			ev := recv(t, "event", events)
+			if ev.Type == "watchdog.updated" {
+				continue
+			}
+			if ev.Type != "test.event" {
+				t.Fatalf("event with Last-Event-ID %q: %+v", lastID, ev)
+			}
+			break
+		}
+		cancel()
+		recv(t, "stream end", done)
+		waitFor(t, 10*time.Second, "unsubscribe", func() bool {
+			d.sseMu.Lock()
+			defer d.sseMu.Unlock()
+			return len(d.sseClients) == 0
+		})
+	}
+}
+
+func TestRPCErrorsAreExplicit(t *testing.T) {
+	t.Parallel()
+	d, client := quietDaemon(t, nil, nil)
+	createSwarms(t, d, "sw")
+	var rpcErr *swarm.RPCError
+	for _, badID := range []string{"x:y", "sw."} {
+		if err := client.Call(t.Context(), "swarm.sleep", map[string]any{"swarmId": badID}, nil); !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+			t.Fatalf("unsafe swarmId %q: %v", badID, err)
+		}
+	}
+	if err := client.Call(t.Context(), "swarm.get", map[string]any{"swarmId": "missing"}, nil); !errors.As(err, &rpcErr) || string(rpcErr.Data) != `{"class":"not found"}` {
+		t.Fatalf("not found: %v, data %s", err, rpcErr.Data)
+	}
+	if _, err := d.store.PostMessage("sw", "hitl", strings.Repeat("x", maxRPCResponseBytes), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Call(t.Context(), "swarm.board", map[string]any{"swarmId": "sw"}, nil); !errors.As(err, &rpcErr) || !strings.Contains(rpcErr.Message, "exceeds the limit") {
+		t.Fatalf("oversized result: %v", err)
+	}
+}
+
+func TestConcludeForgetsSwarm(t *testing.T) {
+	t.Parallel()
+	d, client := quietDaemon(t, nil, nil)
+	ctx := t.Context()
+	if err := client.Call(ctx, "swarm.create", map[string]any{"swarmId": "sw", "preferredHarness": "claude"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var hostSnap swarm.HostSessionSnapshot
+	if err := client.Call(ctx, "host.session.snapshot", map[string]any{"swarmId": "sw"}, &hostSnap); err != nil {
+		t.Fatal(err)
+	}
+	d.watchdogFor("sw")
+	one, releaseOne := d.mutationsFor("sw")
+	two, releaseTwo := d.mutationsFor("SW.")
+	if one != two {
+		t.Fatal("two users of one swarm got different mutexes")
+	}
+	releaseOne()
+	if three, release := d.mutationsFor("sw"); three != two {
+		t.Fatal("mutexes replaced while in use")
+	} else {
+		release()
+	}
+	releaseTwo()
+	if err := client.Call(ctx, "swarm.conclude", map[string]any{"swarmId": "sw"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d.prefMu.RLock()
+	preferred := len(d.preferred)
+	d.prefMu.RUnlock()
+	d.wdMu.Lock()
+	watchdogs := len(d.swarmWDs)
+	d.wdMu.Unlock()
+	d.mutationsMu.Lock()
+	mutations := len(d.mutations)
+	d.mutationsMu.Unlock()
+	d.hostSessions.mu.Lock()
+	hostSessions := len(d.hostSessions.sessions)
+	d.hostSessions.mu.Unlock()
+	if preferred+watchdogs+mutations+hostSessions != 0 {
+		t.Fatalf("left after conclude: %d preferences, %d watchdogs, %d mutexes, %d host sessions", preferred, watchdogs, mutations, hostSessions)
 	}
 }

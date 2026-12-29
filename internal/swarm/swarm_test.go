@@ -1109,3 +1109,64 @@ func TestLegacySwarmDefaultsAndNonLiveLifecycle(t *testing.T) {
 		t.Error("ValidPowerState accepted an unknown state")
 	}
 }
+
+func TestRemoveDaemonInfoIfMatchesOwner(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := RemoveDaemonInfoIf(stateDir, 1, "t"); err != nil {
+		t.Fatalf("missing file: %v", err)
+	}
+	info := DaemonInfo{URL: "http://127.0.0.1:1", PID: 41, Token: "mine"}
+	if err := WriteDaemonInfo(stateDir, info); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []DaemonInfo{{PID: 42, Token: "mine"}, {PID: 41, Token: "theirs"}} {
+		if err := RemoveDaemonInfoIf(stateDir, other.PID, other.Token); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := ReadDaemonInfo(stateDir); err != nil || got.Token != "mine" {
+			t.Fatalf("removed another daemon's file for %+v: %v", other, err)
+		}
+	}
+	if err := RemoveDaemonInfoIf(stateDir, 41, "mine"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(DaemonInfoPath(stateDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owner's file remains: %v", err)
+	}
+	if err := os.WriteFile(DaemonInfoPath(stateDir), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveDaemonInfoIf(stateDir, 0, ""); err == nil {
+		t.Fatal("unreadable file reported as success")
+	}
+	if data, err := os.ReadFile(DaemonInfoPath(stateDir)); err != nil || string(data) != "{" {
+		t.Fatalf("unreadable file was changed: %q, %v", data, err)
+	}
+}
+
+// On Windows the rename over swarmd.json fails while a reader holds it open.
+func TestWriteDaemonInfoRetriesWhileFileIsOpen(t *testing.T) {
+	stateDir := t.TempDir()
+	info := DaemonInfo{URL: "http://127.0.0.1:1", PID: 1, Token: "old"}
+	if err := WriteDaemonInfo(stateDir, info); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(DaemonInfoPath(stateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	time.AfterFunc(30*time.Millisecond, func() {
+		_ = reader.Close()
+		close(closed)
+	})
+	info.Token = "new"
+	err = WriteDaemonInfo(stateDir, info)
+	<-closed
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadDaemonInfo(stateDir); err != nil || got.Token != "new" {
+		t.Fatalf("after rewrite: %+v, %v", got, err)
+	}
+}

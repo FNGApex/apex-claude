@@ -50,6 +50,10 @@ flowchart TB
 
 - Swarms are hosted by the standalone detached daemon `apex-swarmd` (`app/cmd/apex-swarmd`), independent of ApexCode's CEF GUI.
 - Connection metadata lives at `<stateDir>/swarmd.json` (`0600`, loopback URL + Bearer token + PID + version).
+- One daemon serves a state directory. It takes an exclusive lock on the directory when it starts and holds it until it
+  has closed. A second daemon exits nonzero with an error and leaves `swarmd.json` and `swarmd.token` as they are.
+- On shutdown the daemon removes `swarmd.json` before it releases the directory, and only if the file still carries its
+  own PID and token.
 - Swarm state lives at `<stateDir>/swarms/<swarmId>/` using an Antigravity-inspired file layout (`swarm.json`, `members.json`, `plan.json`, `board.jsonl`, `features.json`, `merge_queue.json`, `watchdog.json`, `hitl_inbox.jsonl`).
 - If the TUI closes, crashes, or hot-swaps, `apex-swarmd` keeps every ACP agent running and buffers HITL updates until any TUI or CLI (`apex swarm`) reconnects.
 - Native swarm support for **Claude Code (`ultracode` / `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`)** and **Codex** is removed; **Antigravity (`agy`)** native swarm support remains intact alongside ApexCode's default cross-ACP swarm daemon.
@@ -59,17 +63,31 @@ flowchart TB
 The host's `apex-swarmd` owns the swarm state, worktrees and ACP agent processes. Agents keep running when a TUI
 or CLI disconnects. Host ACP sessions run on the host and stream events and pending permission requests to clients.
 
-Wave 1 provides the shared types in `internal/swarm/types.go`, the store, the client and the CLI. Later waves add
-daemon support for remote listeners, peer filtering, the new RPC methods and host ACP sessions.
+The shared types, store and client are in `internal/swarm`, the daemon in `app/internal/swarmd` and
+`app/cmd/apex-swarmd`, and the CLI in `apex swarm`.
 
 ### Networking and Security Boundary
 
-The default `local` mode binds to loopback. Use `lan` on a private network or `tunnel` through an operator-run tunnel.
+The daemon listens on loopback by default (`local`). Its flags select the other setups:
 
-- `/mcp` accepts only loopback connections from agents on the host.
-- `/rpc` and `/events` require a bearer token and accept only loopback, RFC 1918, CGNAT/Tailscale
-  (`100.64.0.0/10`), IPv6 ULA and link-local addresses.
+| Flag | Effect |
+|---|---|
+| `--listen <addr>` | Listen address; default `127.0.0.1:0`. |
+| `--lan` | `lan`: listen on `0.0.0.0:48910`, or on `--port`. Without a token flag, keep the token in `<stateDir>/swarmd.token`. |
+| `--port <port>` | Listen port. |
+| `--advertise-url <url>` | URL given to clients. For `tunnel`, keep the loopback listener, run the tunnel yourself and advertise its URL. |
+| `--token-file <path>`, `--token <token>` | Set the bearer token. Prefer the file: arguments are visible to other processes. |
+| `--allow-public` | Also accept public peer addresses on `/rpc` and `/events`. The bearer token is still required. |
+| `--auto-sleep <duration>` | Default idle time before a swarm sleeps; `0`, the default, is off. |
+| `--print-pairing` | Print the URL and token for pairing a client. |
+
+- `/mcp` accepts only loopback connections from agents on the host, each with its member token.
+- `/rpc` and `/events` require a bearer token. Without `--allow-public` they accept only loopback, RFC 1918,
+  CGNAT/Tailscale (`100.64.0.0/10`), IPv6 ULA and link-local addresses.
 - Plain HTTP exposes the token in transit. Use HTTPS or an encrypted tunnel on untrusted networks.
+
+`swarmd.token` is created once, readable only by its owner, and reused by later `--lan` starts. An empty file, as a
+crash could leave, is replaced; any other invalid content stops the start.
 
 `apex swarm` accepts `--host <url>` and `--token <token>` before or after the verb. The flags override
 `APEX_SWARM_URL` and `APEX_SWARM_TOKEN`. A remote host requires a token. Prefer the environment variable to keep
@@ -78,22 +96,72 @@ the token out of command arguments. Remote commands skip local daemon discovery 
 Local commands use the store directly when no daemon is listening. Legacy commands can also use the store when
 an older daemon lacks the requested method. A listening daemon retains control of all `sleep`, `wake` and `lock` writes.
 
+### Events
+
+`/events` streams changes as server-sent events. A client that reads too slowly loses messages: after dropping one, the
+daemon sends a `resync` event and closes the stream. A client that reconnects with `Last-Event-ID` also gets `resync`,
+because missed events are not replayed. On `resync`, reload the state over `/rpc`.
+
+`host.session.snapshot` returns a capped page: the newest events after `sinceSeq` that fit, with very large fields
+shortened. `truncated` says that older events in the range were left out. To page back, pass `beforeSeq` set to the
+`seq` of the first event returned.
+
 ### Exclusive Attachment Locks
 
 One client at a time holds the attachment lock in `lock.json`. The lease expires after 60 seconds by default
 (`--ttl` accepts 10 to 600 seconds). Clients can renew it with heartbeats. The CLI sends no automatic heartbeats.
 
-`apex swarm lock <swarmId>` shows the current lock. Add `--acquire` to claim it or `--release --lock <lockId>`
-to release it. A forced takeover with `--force` increments the fencing token.
+The lock guards client requests. The host agent and member tools keep working while a client holds it.
+
+- The `lockId` is the holder's proof. Only the acquire and heartbeat responses show it; status, lists, snapshots and
+  events name the holder without it.
+- While a lease is live, acquiring again needs the same client and its `lockId`, even from the client that holds it.
+  `--force` takes over instead, with a new `lockId` and a higher fencing token.
+- A change carrying a `lockId` that matches no live lease is refused, even when the swarm is unlocked. A change without
+  one is allowed when the swarm is unlocked.
+- Release is idempotent: releasing an unlocked or expired lock succeeds, whatever `lockId` it carries.
+- A damaged `lock.json` leaves the swarm listed with a `lockError` and no `lock`. Changes are refused, and the swarm
+  neither sleeps nor wakes, until `lock --acquire --force` or `lock --release --force` repairs it.
+
+| Command | Effect |
+|---|---|
+| `apex swarm lock <swarmId>` | Show the holder. |
+| `apex swarm lock <swarmId> --acquire` | Claim the lock and print its `lockId`. |
+| `apex swarm lock <swarmId> --acquire --lock <lockId>` | Renew your own lease. |
+| `apex swarm lock <swarmId> --acquire --force` | Take the lock over. |
+| `apex swarm lock <swarmId> --release --lock <lockId>` | Release it; `--force` releases any holder's lock. |
+
+While a lease is live, `request`, `archive`, `conclude`, `sleep` and `wake` need `--lock <lockId>`, with or without a
+daemon. They exit 3 when the lock refuses them or the swarm's state does not allow the change, and 1 when what they
+name does not exist.
 
 ### Sleep and Wake
 
 A live swarm can be `awake`, `sleeping` or `waking`. `apex swarm sleep <swarmId>` marks surviving members as
 `stopped` and preserves worktrees, board posts and HITL messages. `apex swarm wake <swarmId>` returns stopped
-members to `waiting`. Killed members stay killed. Both commands require `--lock <lockId>` while a lease is active.
+members to `waiting`, and resumes those the sleep interrupted in a turn or with prompts pending. Killed members stay
+killed.
 
 `apex swarm status` and `apex swarm list` show the power state and lock holder. `apex swarm host-info` describes
 the host serving the request.
+
+**Auto-sleep** puts an awake swarm to sleep once it has been idle for its timeout. Requests, board posts, member turns,
+host session starts, prompts and turns, feature transitions and waking count as activity; reading does not. These block
+it whatever the idle time: a working member, a member that is starting or in a turn, a feature that is neither
+completed nor failed, and a host session that is starting, in a turn, being configured or waiting for a permission
+answer. An attachment lock does not block it.
+
+A swarm inherits the daemon's `--auto-sleep` until it is given its own setting with `swarm.autosleep.set`: a positive
+`afterSec` sets its timeout, and `0` turns auto-sleep off for it, whatever the daemon's default.
+
+### Turns and Restarts
+
+A turn that produces no log or usage event for 15 minutes is cancelled. A member never has two turns at once; prompts
+that arrive during a turn wait for the next one.
+
+After a daemon restart, a `working` member is `waiting` again, a `waking` swarm is `awake` and a sleeping swarm stays
+asleep. The host session resumes when it is next needed (a prompt, a wake or a completion report), unless it was
+explicitly put to sleep or stopped.
 
 ## Per-ACP Usage-Limit Tracking (5h & Weekly)
 

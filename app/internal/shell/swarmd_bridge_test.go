@@ -1557,7 +1557,8 @@ func TestSwarmHostLockLifecycle(t *testing.T) {
 	})
 	waitUntil(t, "snapshot with our lease in local time", func() bool {
 		for _, snap := range changedSnapshots(em, hostID, id) {
-			if held, ok := svc.ownedHostLock(hostID, id); ok && snap.Lock != nil && snap.Lock.LockID == held.LockID {
+			if held, ok := svc.ownedHostLock(hostID, id); ok && snap.Lock != nil && snap.Lock.LockID == "" &&
+				snap.Lock.ClientID == held.ClientID && snap.Lock.FencingToken == held.FencingToken {
 				return true
 			}
 		}
@@ -1597,7 +1598,7 @@ func TestSwarmHostLockContention(t *testing.T) {
 	_, err = b.AcquireSwarmLock(onB, id, false)
 	var conflict *swarm.LockedError
 	if !errors.Is(err, swarm.ErrSwarmLocked) || !errors.As(err, &conflict) || conflict.Current.ClientID != lockA.ClientID ||
-		conflict.Current.LockID != lockA.LockID {
+		conflict.Current.FencingToken != lockA.FencingToken || conflict.Current.LockID != "" {
 		t.Fatalf("contention: %v %+v", err, conflict)
 	}
 	if _, err := b.SleepSwarm(onB, id); !errors.Is(err, swarm.ErrSwarmLocked) {
@@ -1612,7 +1613,8 @@ func TestSwarmHostLockContention(t *testing.T) {
 			return false
 		}
 		snaps := changedSnapshots(aEm, onA, id)
-		return len(snaps) > 0 && snaps[len(snaps)-1].Lock != nil && snaps[len(snaps)-1].Lock.LockID == lockB.LockID
+		return len(snaps) > 0 && snaps[len(snaps)-1].Lock != nil && snaps[len(snaps)-1].Lock.LockID == "" &&
+			snaps[len(snaps)-1].Lock.ClientID == lockB.ClientID && snaps[len(snaps)-1].Lock.FencingToken == lockB.FencingToken
 	})
 	time.Sleep(100 * time.Millisecond) // A must not take it back
 	if got := host.lock(t, id); got == nil || got.LockID != lockB.LockID {
@@ -1621,7 +1623,7 @@ func TestSwarmHostLockContention(t *testing.T) {
 	if _, ok := b.ownedHostLock(onB, id); !ok {
 		t.Fatal("B lost its lock")
 	}
-	if got := lastNotice(aNotices(id)); (got != lockNotice{lockB.LockID, false}) {
+	if got := lastNotice(aNotices(id)); (got != lockNotice{"holder:" + lockB.ClientID, false}) {
 		t.Fatalf("A was last told %+v", got)
 	}
 }
@@ -1656,7 +1658,7 @@ func TestSwarmHostReadsUpdateForeignLocks(t *testing.T) {
 	}
 	read()
 	for what, notices := range map[string]func(string) []lockNotice{"remote": remoteNotices, "local": localNotices} {
-		if got := lastNotice(notices(id)); (got != lockNotice{theirs.LockID, false}) {
+		if got := lastNotice(notices(id)); (got != lockNotice{"holder:" + theirs.ClientID, false}) {
 			t.Fatalf("%s: told %+v", what, got)
 		}
 	}
@@ -1699,13 +1701,13 @@ func TestSwarmHostLateRepliesKeepNewerHolder(t *testing.T) {
 	holds := func(what, id string, lock swarm.SwarmLock) {
 		t.Helper()
 		time.Sleep(80 * time.Millisecond)
-		if got := lastNotice(notices(id)); (got != lockNotice{lock.LockID, false}) {
+		if got := lastNotice(notices(id)); (got != lockNotice{"holder:" + lock.ClientID, false}) {
 			t.Fatalf("%s: told %+v", what, got)
 		}
 	}
 	told := func(id string, lock swarm.SwarmLock) {
 		t.Helper()
-		waitUntil(t, "takeover notice", func() bool { return lastNotice(notices(id)) == lockNotice{lock.LockID, false} })
+		waitUntil(t, "takeover notice", func() bool { return lastNotice(notices(id)) == lockNotice{"holder:" + lock.ClientID, false} })
 	}
 
 	id := host.create(t, "read before takeover")
@@ -1844,10 +1846,10 @@ func TestSwarmHostLockLateReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, "takeover seen", func() bool { return lastNotice(notices(id)) == lockNotice{winner.LockID, false} })
+	waitUntil(t, "takeover seen", func() bool { return lastNotice(notices(id)) == lockNotice{"holder:" + winner.ClientID, false} })
 	gate.open()
 	stays("heartbeat after takeover", id, false)
-	if got := lastNotice(notices(id)); (got != lockNotice{winner.LockID, false}) {
+	if got := lastNotice(notices(id)); (got != lockNotice{"holder:" + winner.ClientID, false}) {
 		t.Fatalf("heartbeat after takeover: last told %+v", got)
 	}
 
@@ -2375,7 +2377,7 @@ func TestSwarmHostRedactedLocks(t *testing.T) {
 	// A renewal by the host broadcasts our own lease, redacted.
 	told := len(notices(id))
 	waitUntil(t, "lease broadcast", func() bool {
-		if _, err := host.client.AcquireLock(t.Context(), id, lock.ClientID, "", "", 60, false); err != nil {
+		if _, err := host.client.AcquireLockWithID(t.Context(), id, lock.LockID, lock.ClientID, "", "", 60, false); err != nil {
 			t.Fatal(err)
 		}
 		return len(notices(id)) > told
