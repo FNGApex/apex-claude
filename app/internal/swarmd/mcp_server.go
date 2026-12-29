@@ -49,6 +49,8 @@ var commonMCPTools = []string{
 func roleAllowedTools(role string) []string {
 	out := append([]string(nil), commonMCPTools...)
 	switch role {
+	case swarm.RoleHITL:
+		return append(out, "swarm_request", "swarm_sleep", "swarm_wake", "swarm_conclude", "quota_select")
 	case swarm.RoleSwarmWorker:
 		// Strictly common tools ONLY: no spawning, no subagents, no swarm management.
 		return out
@@ -97,6 +99,49 @@ type mcpToolDef struct {
 
 func allMCPToolDefs() map[string]mcpToolDef {
 	defs := []mcpToolDef{
+		{
+			Name:        "swarm_request",
+			Description: "Send a feature request to the swarm orchestrator, waking the swarm if needed.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"prompt":           map[string]any{"type": "string"},
+					"title":            map[string]any{"type": "string"},
+					"repoPath":         map[string]any{"type": "string"},
+					"tier":             map[string]any{"type": "string"},
+					"preferredHarness": map[string]any{"type": "string"},
+				},
+				"required":             []string{"prompt"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "swarm_sleep",
+			Description: "Suspend this swarm and its host session while preserving worktrees and history.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{"reason": map[string]any{"type": "string"}},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "swarm_wake",
+			Description: "Wake this swarm and optionally start its host session.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{"startHostSession": map[string]any{"type": "boolean"}},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "swarm_conclude",
+			Description: "Conclude and archive this swarm after explicit operator approval.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{"reflectionId": map[string]any{"type": "string"}},
+				"additionalProperties": false,
+			},
+		},
 		{
 			Name:        "swarm_post",
 			Description: "Post a message to the swarm board. Mention members with @name (or @all) to wake waiting agents.",
@@ -424,7 +469,11 @@ type mcpCallToolResult struct {
 }
 
 func (d *Daemon) handleMCP(w http.ResponseWriter, r *http.Request) {
-	// 1. Validate cryptographic per-member Bearer token first.
+	// The TCP peer must be local even when the other endpoints accept LAN or public clients.
+	if !swarm.IsLoopbackRemoteAddr(r.RemoteAddr) {
+		writeHTTPJSON(w, http.StatusForbidden, map[string]string{"error": "loopback required"})
+		return
+	}
 	id, ok := d.runner.LookupToken(r.Header.Get("Authorization"))
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
@@ -432,7 +481,7 @@ func (d *Daemon) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. DNS-rebinding & CSRF checks (localhost only).
+	// DNS-rebinding & CSRF checks (localhost only).
 	if !validLocalHost(r.Host) {
 		writeHTTPJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host"})
 		return
@@ -481,6 +530,11 @@ func (d *Daemon) handleMCPPost(w http.ResponseWriter, r *http.Request, id Member
 		writeHTTPJSON(w, http.StatusBadRequest, mcpErrResp(json.RawMessage("null"), codeMCPParseError, "empty request body"))
 		return
 	}
+	// A client can hold the body open while its session is revoked.
+	if _, ok := d.runner.LookupToken(r.Header.Get("Authorization")); !ok {
+		writeHTTPJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
 
 	if trimmed[0] == '[' {
 		var batch []json.RawMessage
@@ -494,6 +548,10 @@ func (d *Daemon) handleMCPPost(w http.ResponseWriter, r *http.Request, id Member
 		}
 		var responses []mcpRPCResponse
 		for _, item := range batch {
+			// A preceding sleep or conclude can revoke this very session.
+			if _, ok := d.runner.LookupToken(r.Header.Get("Authorization")); !ok {
+				break
+			}
 			if resp, hasResp := d.processMCPOne(r.Context(), id, item); hasResp {
 				responses = append(responses, resp)
 			}
@@ -596,12 +654,43 @@ func (d *Daemon) dispatchMCP(ctx context.Context, id MemberIdentity, method stri
 	}
 }
 
+// Only declared tool arguments may cross the trusted boundary. In particular,
+// the session chooses neither its swarm, its posting identity nor a lock ID.
+func (d *Daemon) callHITLTool(ctx context.Context, id MemberIdentity, name string, rawArgs json.RawMessage) mcpCallToolResult {
+	args := make(map[string]json.RawMessage)
+	if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
+		return mcpToolError(err)
+	}
+	props, _ := allMCPToolDefs()[name].InputSchema["properties"].(map[string]any)
+	for key := range args {
+		if _, ok := props[key]; !ok {
+			return mcpToolError(fmt.Errorf("unknown argument %q", key))
+		}
+	}
+	args["swarmId"], _ = json.Marshal(id.SwarmID)
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return mcpToolError(err)
+	}
+	result, rpcErr := d.dispatchHITL(ctx, strings.Replace(name, "_", ".", 1), raw)
+	if rpcErr != nil {
+		return mcpToolError(errors.New(rpcErr.Message))
+	}
+	return mcpToolOutcome(result, nil)
+}
+
 func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string, rawArgs json.RawMessage) mcpCallToolResult {
 	// STRICT server-side RBAC check before any tool execution.
 	if !isToolAllowedForRole(id.Role, name) {
 		return mcpToolError(fmt.Errorf("permission denied: role %q is not allowed to call tool %q", id.Role, name))
 	}
 
+	if id.Role == swarm.RoleHITL {
+		switch name {
+		case "swarm_request", "swarm_post", "swarm_sleep", "swarm_wake", "swarm_conclude":
+			return d.callHITLTool(ctx, id, name, rawArgs)
+		}
+	}
 	caller := d.lookupMember(id.SwarmID, id.MemberName)
 
 	switch name {
@@ -640,37 +729,33 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		if args.MentionsOnly != nil {
 			mentionsOnly = *args.MentionsOnly
 		}
-		var (
-			m   swarm.Member
-			err error
-		)
-		if d.runner.IsMemberBusy(id.SwarmID, id.MemberName) {
-			since := args.Since
-			if since < 0 {
-				since = 0
-			}
-			// Keep State == working while the current turn is still executing tool calls;
-			// runDeliveryLoop flips working -> waiting on turn end while preserving WaitSince/MentionsOnly.
-			m, err = d.store.UpdateMember(id.SwarmID, id.MemberName, func(member *swarm.Member) error {
-				if member.Killed || member.State == swarm.MemberStateKilled {
-					return fmt.Errorf("cannot wait killed member %q", id.MemberName)
-				}
-				member.WaitSince = since
-				member.MentionsOnly = mentionsOnly
-				if since > member.LastReadSeq {
-					member.LastReadSeq = since
-				}
-				return nil
-			})
-		} else {
-			m, err = d.store.SetMemberWait(id.SwarmID, id.MemberName, args.Since, mentionsOnly)
+		since := max(args.Since, 0)
+		if id.Role == swarm.RoleHITL {
+			// The host session parks between prompts without a member record.
+			return mcpToolOutcome(map[string]any{"state": swarm.MemberStateWaiting, "waitSince": since, "mentionsOnly": mentionsOnly}, nil)
 		}
+		// Preserve working until delivery completes. Never undo a concurrent sleep.
+		m, err := d.store.UpdateMember(id.SwarmID, id.MemberName, func(member *swarm.Member) error {
+			if member.Killed || member.State == swarm.MemberStateKilled || member.State == swarm.MemberStateStopped {
+				return fmt.Errorf("cannot wait inactive member %q", id.MemberName)
+			}
+			if member.State != swarm.MemberStateWorking {
+				member.State = swarm.MemberStateWaiting
+			}
+			member.WaitSince = since
+			member.MentionsOnly = mentionsOnly
+			member.LastReadSeq = max(member.LastReadSeq, since)
+			return nil
+		})
 		if err == nil {
 			d.emitSwarmUpdated(id.SwarmID)
 		}
 		return mcpToolOutcome(m, err)
 
 	case "swarm_status":
+		if err := decodeOptionalStrictJSON(rawArgs, &struct{}{}); err != nil {
+			return mcpToolError(err)
+		}
 		snap, err := d.store.LoadSwarm(id.SwarmID)
 		return mcpToolOutcome(snap, err)
 
@@ -966,6 +1051,10 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		if err == nil {
 			d.broadcast("swarm.hitl", msg)
 			d.emitSwarmUpdated(id.SwarmID)
+			if d.hostSessions != nil {
+				report := fmt.Sprintf("%s [%s] %s\n%s\n%s", msg.From, msg.Kind, msg.FeatureID, msg.Summary, msg.Body)
+				d.hostSessions.Notify(id.SwarmID, strings.TrimSpace(report))
+			}
 		}
 		return mcpToolOutcome(msg, err)
 
