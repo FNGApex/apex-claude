@@ -424,3 +424,142 @@ func TestSwarmOfflineVerbs(t *testing.T) {
 		}
 	}
 }
+
+func TestSwarmLockFlagSentOverRPC(t *testing.T) {
+	dir, _, _ := swarmFixture(t)
+	d := newFakeDaemon(t, okReply)
+	t.Setenv("APEX_SWARM_URL", d.URL)
+	t.Setenv("APEX_SWARM_TOKEN", testToken)
+	for _, tc := range []struct {
+		args   []string
+		method string
+	}{
+		{[]string{"request", "sw", "do", "it", "--lock", "L1"}, "swarm.request"},
+		{[]string{"archive", "sw", "--lock", "L1"}, "swarm.archive.checkpoint"},
+		{[]string{"conclude", "sw", "--lock", "L1"}, "swarm.conclude"},
+		{[]string{"lock", "sw", "--acquire", "--lock", "L1"}, "swarm.lock.acquire"},
+	} {
+		if rc, _, errOut := apex(t, dir, append([]string{"swarm"}, tc.args...)...); rc != 0 {
+			t.Fatalf("%v: rc=%d %q", tc.args, rc, errOut)
+		}
+		if c := d.last(); c.method != tc.method || c.params["lockId"] != "L1" {
+			t.Errorf("%v: sent %s %v", tc.args, c.method, c.params)
+		}
+	}
+}
+
+func TestSwarmOfflineMutationsHonorLock(t *testing.T) {
+	dir, stateDir, id := swarmFixture(t)
+	st := swarm.NewStore(stateDir)
+	lock, err := st.AcquireLock(id, "a", "alice", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verbs := [][]string{{"request", id, "do", "it"}, {"archive", id}, {"conclude", id}}
+	before := treeSnapshot(t, st.SwarmDir(id))
+	for _, verb := range verbs {
+		for _, extra := range [][]string{nil, {"--lock", "stale"}} {
+			args := append(append([]string{"swarm"}, verb...), extra...)
+			if rc, _, errOut := apex(t, dir, args...); rc != 3 || !strings.Contains(errOut, "held by alice") || strings.Contains(errOut, lock.LockID) {
+				t.Errorf("%v: rc=%d %q", args, rc, errOut)
+			}
+		}
+	}
+	if !reflect.DeepEqual(before, treeSnapshot(t, st.SwarmDir(id))) {
+		t.Fatal("a refused verb changed the swarm")
+	}
+	for _, verb := range verbs {
+		args := append(append([]string{"swarm"}, verb...), "--lock", lock.LockID)
+		if rc, _, errOut := apex(t, dir, args...); rc != 0 {
+			t.Fatalf("%v: rc=%d %q", args, rc, errOut)
+		}
+	}
+}
+
+func TestSwarmDaemonErrorExitCodes(t *testing.T) {
+	dir, _, _ := swarmFixture(t)
+	const held = `swarm is locked: "sw" is held by alice (a) until later`
+	reply := &swarm.RPCError{Code: -32001, Message: held}
+	d := newFakeDaemon(t, func(string) (any, *swarm.RPCError) { return nil, reply })
+	t.Setenv("APEX_SWARM_URL", d.URL)
+	t.Setenv("APEX_SWARM_TOKEN", testToken)
+	verbs := [][]string{
+		{"request", "sw", "go"}, {"archive", "sw"}, {"conclude", "sw"}, {"sleep", "sw"}, {"wake", "sw"},
+		{"lock", "sw", "--acquire"}, {"lock", "sw", "--release", "--lock", "L1"},
+	}
+	check := func(want int, message string) {
+		t.Helper()
+		for _, verb := range verbs {
+			rc, _, errOut := apex(t, dir, append([]string{"swarm"}, verb...)...)
+			if rc != want || !strings.Contains(errOut, message) {
+				t.Errorf("%v: rc=%d %q, want %d with %q", verb, rc, errOut, want, message)
+			}
+		}
+	}
+	check(3, "apex swarm: "+held)
+	if _, _, errOut := apex(t, dir, "swarm", "lock", "sw", "--acquire"); !strings.Contains(errOut, "--force") {
+		t.Errorf("conflict does not mention --force: %q", errOut)
+	}
+
+	reply = &swarm.RPCError{Code: -32000, Message: `not found: swarm "sw"`, Data: json.RawMessage(`{"class":"not found"}`)}
+	check(1, reply.Message)
+	// The message alone does not classify an error.
+	reply = &swarm.RPCError{Code: -32000, Message: `not found: swarm "sw"`}
+	check(2, reply.Message)
+}
+
+func TestSwarmOfflineLockRenewAndRedaction(t *testing.T) {
+	dir, stateDir, id := swarmFixture(t)
+	rc, out, errOut := apex(t, dir, "swarm", "lock", id, "--acquire")
+	if rc != 0 {
+		t.Fatalf("acquire: rc=%d %q", rc, errOut)
+	}
+	lock, err := swarm.NewStore(stateDir).GetLock(id)
+	if err != nil || lock == nil || !strings.Contains(out, "lock="+lock.LockID) {
+		t.Fatalf("acquire output %q for %+v, %v", out, lock, err)
+	}
+
+	// The default client id is shared by every CLI on this machine, so it must not renew alone.
+	rc, _, errOut = apex(t, dir, "swarm", "lock", id, "--acquire")
+	if rc != 3 || !strings.Contains(errOut, lock.ClientID) || !strings.Contains(errOut, "--force") || strings.Contains(errOut, lock.LockID) {
+		t.Fatalf("second acquire: rc=%d %q", rc, errOut)
+	}
+	rc, out, errOut = apex(t, dir, "swarm", "lock", id, "--acquire", "--lock", lock.LockID)
+	if rc != 0 || !strings.Contains(out, "lock="+lock.LockID) {
+		t.Fatalf("renewal: rc=%d %q %q", rc, out, errOut)
+	}
+
+	for _, args := range [][]string{
+		{"lock", id}, {"lock", id, "--json"}, {"list"}, {"list", "--json"}, {"status"}, {"status", "--json"},
+	} {
+		rc, out, errOut := apex(t, dir, append([]string{"swarm"}, args...)...)
+		if rc != 0 || !strings.Contains(out, lock.ClientID) || strings.Contains(out+errOut, lock.LockID) || strings.Contains(out, "lock= ") {
+			t.Errorf("%v: rc=%d %q %q", args, rc, out, errOut)
+		}
+	}
+}
+
+func TestSwarmRedactedAndDamagedLockOutput(t *testing.T) {
+	dir, stateDir, id := swarmFixture(t)
+	d := newFakeDaemon(t, func(string) (any, *swarm.RPCError) {
+		return map[string]any{"lockId": "", "swarmId": "sw", "clientId": "c1", "clientLabel": "laptop", "fencingToken": 2}, nil
+	})
+	rc, out, errOut := apex(t, dir, "swarm", "lock", "sw", "--host", d.URL, "--token", testToken)
+	if rc != 0 || !strings.Contains(out, "locked by laptop  token=2") || strings.Contains(out, "lock=") {
+		t.Fatalf("redacted status: rc=%d %q %q", rc, out, errOut)
+	}
+
+	if err := os.WriteFile(filepath.Join(swarm.NewStore(stateDir).SwarmDir(id), "lock.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, out, errOut = apex(t, dir, "swarm", "list")
+	if rc != 0 || !strings.Contains(out, id) || !strings.Contains(out, "lock unreadable") {
+		t.Fatalf("list: rc=%d %q %q", rc, out, errOut)
+	}
+	if rc, _, errOut := apex(t, dir, "swarm", "conclude", id); rc != 4 {
+		t.Fatalf("conclude with a damaged lock: rc=%d %q", rc, errOut)
+	}
+	if rc, _, errOut := apex(t, dir, "swarm", "lock", id, "--force"); rc != 0 {
+		t.Fatalf("repair: rc=%d %q", rc, errOut)
+	}
+}

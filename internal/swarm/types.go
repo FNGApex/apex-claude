@@ -284,6 +284,9 @@ type SwarmSnapshot struct {
 	HostID            string     `json:"hostId,omitempty"`
 	HostName          string     `json:"hostName,omitempty"`
 	Lock              *SwarmLock `json:"lock,omitempty"`
+	// LockError reports that lock.json of a live swarm cannot be read, so who holds the swarm is unknown: Lock is nil, yet
+	// the swarm must not be treated as unlocked. Forced acquire or release repairs it.
+	LockError string `json:"lockError,omitempty"`
 }
 
 // ArchiveCheckpointOpts controls periodic/on-demand context-leak checkpoint archiving on a live swarm.

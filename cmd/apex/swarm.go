@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"apex/internal/exit"
 	"apex/internal/layout"
 	"apex/internal/repo"
 	"apex/internal/swarm"
@@ -37,6 +39,7 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 	if err == nil {
 		return rc, nil
 	}
+	err = classifyRPCError(err)
 	msg := err.Error()
 	for _, secret := range secrets {
 		if secret != "" {
@@ -56,6 +59,38 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
+
+// classedError gives err the exit class the same failure has without a daemon.
+type classedError struct {
+	msg        string
+	err, class error
+}
+
+func (e *classedError) Error() string   { return e.msg }
+func (e *classedError) Unwrap() []error { return []error{e.err, e.class} }
+
+// classifyRPCError classifies a daemon's refusal by its error code, or by the class named in its data; never by its
+// message. Other errors are returned unchanged.
+func classifyRPCError(err error) error {
+	var rpcErr *swarm.RPCError
+	if !errors.As(err, &rpcErr) {
+		return err
+	}
+	var data struct {
+		Class string `json:"class"`
+	}
+	_ = json.Unmarshal(rpcErr.Data, &data)
+	var class error
+	switch {
+	case rpcErr.Code == swarm.RPCCodeLocked:
+		class = exit.Transition
+	case data.Class == exit.NotFound.Error():
+		class = exit.NotFound
+	default:
+		return err
+	}
+	return &classedError{msg: strings.Replace(err.Error(), rpcErr.Error(), rpcErr.Message, 1), err: err, class: class}
+}
 
 func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (int, error) {
 	// --host, --token and --json are also accepted ahead of the verb.
@@ -100,10 +135,11 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		title = fs.String("title", "", "")
 		repoFlag = fs.String("repo", "", "")
 		rootThread = fs.String("root-thread", "", "")
-	case "request":
-	case "archive":
+	case "request", "archive":
+		lockID = fs.String("lock", "", "")
 	case "conclude":
 		reflection = fs.String("reflection", "", "")
+		lockID = fs.String("lock", "", "")
 	case "sleep":
 		reason = fs.String("reason", "", "")
 		lockID = fs.String("lock", "", "")
@@ -237,7 +273,7 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		} else {
 			wdSnap = swarm.NewWatchdog(swarm.DefaultWatchdogPolicy()).Snapshot(b.root)
 		}
-		defaultPowerState(swarms)
+		prepareSnapshots(swarms)
 		var remoteURL string
 		if b.remote {
 			remoteURL = client.Info().URL
@@ -296,7 +332,7 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		}); err != nil {
 			return 0, err
 		}
-		defaultPowerState(swarms)
+		prepareSnapshots(swarms)
 		if *asJSON {
 			return 0, printJSON(stdout, swarms)
 		}
@@ -490,8 +526,12 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		swarmID := pos[0]
 		prompt := strings.Join(pos[1:], " ")
 		var ft swarm.FeatureTask
-		rpcParams := map[string]any{"swarmId": swarmID, "prompt": prompt}
+		lock := strings.TrimSpace(*lockID)
+		rpcParams := map[string]any{"swarmId": swarmID, "prompt": prompt, "lockId": lock}
 		if err := b.call(func() error { return client.Call(ctx, "swarm.request", rpcParams, &ft) }, func() error {
+			if err := st.ValidateLock(swarmID, lock); err != nil {
+				return err
+			}
 			ft, err = st.CreateFeature(swarmID, swarm.CreateFeatureOpts{
 				Title:    prompt,
 				Prompt:   prompt,
@@ -518,17 +558,21 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		swarmID := pos[0]
 		var cp swarm.ArchiveCheckpoint
 		archived := false
+		lock := strings.TrimSpace(*lockID)
 		if err := b.call(func() error {
 			var resp struct {
 				Archived   bool                    `json:"archived"`
 				Checkpoint swarm.ArchiveCheckpoint `json:"checkpoint"`
 			}
-			if err := client.Call(ctx, "swarm.archive.checkpoint", map[string]any{"swarmId": swarmID, "force": true}, &resp); err != nil {
+			if err := client.Call(ctx, "swarm.archive.checkpoint", map[string]any{"swarmId": swarmID, "force": true, "lockId": lock}, &resp); err != nil {
 				return err
 			}
 			cp, archived = resp.Checkpoint, resp.Archived
 			return nil
 		}, func() error {
+			if err := st.ValidateLock(swarmID, lock); err != nil {
+				return err
+			}
 			cp, archived, err = st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
 			return err
 		}); err != nil {
@@ -551,8 +595,12 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		}
 		swarmID := pos[0]
 		var meta swarm.SwarmMeta
-		rpcParams := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(*reflection)}
+		lock := strings.TrimSpace(*lockID)
+		rpcParams := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(*reflection), "lockId": lock}
 		if err := b.call(func() error { return client.Call(ctx, "swarm.conclude", rpcParams, &meta) }, func() error {
+			if err := st.ValidateLock(swarmID, lock); err != nil {
+				return err
+			}
 			meta, err = st.ConcludeSwarm(swarmID, strings.TrimSpace(*reflection))
 			return err
 		}); err != nil {
@@ -620,11 +668,15 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 			}
 			var l swarm.SwarmLock
 			if client != nil {
-				l, err = client.AcquireLock(ctx, swarmID, holder, strings.TrimSpace(*label), "", *ttl, *force)
+				l, err = client.AcquireLockWithID(ctx, swarmID, lock, holder, strings.TrimSpace(*label), "", *ttl, *force)
 			} else {
-				l, err = st.AcquireLock(swarmID, holder, strings.TrimSpace(*label), "", *ttl, *force)
+				l, err = st.AcquireLockWithID(swarmID, lock, holder, strings.TrimSpace(*label), "", *ttl, *force)
 			}
 			if err != nil {
+				var rpcErr *swarm.RPCError
+				if errors.Is(err, swarm.ErrSwarmLocked) || errors.As(err, &rpcErr) && rpcErr.Code == swarm.RPCCodeLocked {
+					err = fmt.Errorf("%w; renew your own lease with --acquire --lock <lockId>, or take it over with --force", err)
+				}
 				return 0, err
 			}
 			if *asJSON {
@@ -641,6 +693,8 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 			if err != nil {
 				return 0, err
 			}
+			// Status may describe another client's lease, whose id authorizes mutations.
+			l = l.Redacted()
 			if *asJSON {
 				return 0, printJSON(stdout, l)
 			}
@@ -699,11 +753,13 @@ func remoteSwarmClient(host, token string) (*swarm.Client, error) {
 	return swarm.NewClient(info), nil
 }
 
-func defaultPowerState(swarms []swarm.SwarmSnapshot) {
+// prepareSnapshots fills the power state older hosts omit and drops lock ids, which listings must not reveal.
+func prepareSnapshots(swarms []swarm.SwarmSnapshot) {
 	for i := range swarms {
 		if swarms[i].Live && swarms[i].PowerState == "" {
 			swarms[i].PowerState = swarm.PowerStateAwake
 		}
+		swarms[i].Lock = swarms[i].Lock.Redacted()
 	}
 }
 
@@ -715,6 +771,9 @@ func powerAndLock(sw swarm.SwarmSnapshot) string {
 	}
 	if sw.Lock != nil {
 		out += "  locked by " + lockHolder(sw.Lock)
+	}
+	if sw.LockError != "" {
+		out += "  lock unreadable (repair with: swarm lock " + sw.SwarmID + " --force)"
 	}
 	return out
 }
@@ -731,11 +790,15 @@ func printLock(w io.Writer, swarmID string, l *swarm.SwarmLock) {
 		fmt.Fprintf(w, "%s is unlocked\n", swarmID)
 		return
 	}
-	fmt.Fprintf(w, "%s locked by %s  lock=%s  token=%d  expires=%s\n",
-		swarmID, lockHolder(l), l.LockID, l.FencingToken, l.ExpiresAt)
+	id := ""
+	if l.LockID != "" {
+		id = "  lock=" + l.LockID
+	}
+	fmt.Fprintf(w, "%s locked by %s%s  token=%d  expires=%s\n", swarmID, lockHolder(l), id, l.FencingToken, l.ExpiresAt)
 }
 
-// defaultLockClient is stable per machine, so repeating --acquire renews rather than conflicts.
+// defaultLockClient names this machine as the holder. Every CLI here shares it and listings show it, so it grants
+// nothing on its own: repeating --acquire while the lease is live conflicts unless --lock carries the lease's id.
 func defaultLockClient() string {
 	name, err := os.Hostname()
 	if err != nil || name == "" {
