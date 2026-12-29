@@ -114,8 +114,14 @@ func IsSafeID(id string) bool {
 	})
 }
 
+// IsSafeSwarmID is IsSafeID plus the rules a swarm's directory needs on Windows: no drive or stream colon, and no
+// trailing dot, which would alias another swarm.
+func IsSafeSwarmID(id string) bool {
+	return IsSafeID(id) && filepath.IsLocal(id) && !strings.Contains(id, ":") && !strings.HasSuffix(id, ".")
+}
+
 func validateSwarmID(id string) error {
-	if !IsSafeID(id) {
+	if !IsSafeSwarmID(id) {
 		return fmt.Errorf("%w: invalid swarm id %q", exit.Usage, id)
 	}
 	return nil
@@ -323,6 +329,18 @@ func (s *Store) LoadSwarm(swarmID string) (SwarmSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.loadSwarmLocked(swarmID)
+}
+
+// LoadSwarmMeta returns only swarm.json, so it works while other files of the swarm, such as lock.json, are corrupt.
+func (s *Store) LoadSwarmMeta(swarmID string) (SwarmMeta, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	dir, _, err := s.requireAnySwarmDir(swarmID)
+	if err != nil {
+		return SwarmMeta{}, err
+	}
+	return readSwarmMeta(dir)
 }
 
 func (s *Store) loadSwarmLocked(swarmID string) (SwarmSnapshot, error) {

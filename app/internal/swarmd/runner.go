@@ -111,26 +111,9 @@ func NewACPSessionFactory() SessionFactory {
 // session/new with the member's role-bound MCP Bearer token, and configures
 // optional model/effort overrides.
 func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
-	var (
-		cfg acp.AgentConfig
-		err error
-	)
-	if f.ResolveLaunch != nil {
-		acc := strings.TrimSpace(spec.AccountID)
-		if strings.EqualFold(acc, quota.DefaultAccountID) {
-			acc = ""
-		}
-		cfg, err = f.ResolveLaunch(spec.Harness, acc)
-	}
-	if f.ResolveLaunch == nil || err != nil {
-		var lookupErr error
-		cfg, lookupErr = acp.Lookup(spec.Harness)
-		if lookupErr != nil {
-			if err != nil {
-				return nil, fmt.Errorf("resolve harness %q: %w (fallback lookup: %v)", spec.Harness, err, lookupErr)
-			}
-			return nil, fmt.Errorf("lookup harness %q: %w", spec.Harness, lookupErr)
-		}
+	cfg, err := resolveLaunchConfig(f.ResolveLaunch, spec.Harness, spec.AccountID)
+	if err != nil {
+		return nil, err
 	}
 	cwd := strings.TrimSpace(spec.Cwd)
 	if cwd == "" {
@@ -190,6 +173,29 @@ func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb Sessio
 		}
 	}()
 	return sess, nil
+}
+
+// resolveLaunchConfig finds the command for a member or host session: resolve first when set, then acp.Lookup.
+func resolveLaunchConfig(resolve func(harnessID, accountID string) (acp.AgentConfig, error), harness, accountID string) (acp.AgentConfig, error) {
+	var err error
+	if resolve != nil {
+		account := strings.TrimSpace(accountID)
+		if strings.EqualFold(account, quota.DefaultAccountID) {
+			account = ""
+		}
+		var cfg acp.AgentConfig
+		if cfg, err = resolve(harness, account); err == nil {
+			return cfg, nil
+		}
+	}
+	cfg, lookupErr := acp.Lookup(harness)
+	if lookupErr != nil {
+		if err != nil {
+			return acp.AgentConfig{}, fmt.Errorf("resolve harness %q: %w (fallback lookup: %v)", harness, err, lookupErr)
+		}
+		return acp.AgentConfig{}, fmt.Errorf("lookup harness %q: %w", harness, lookupErr)
+	}
+	return cfg, nil
 }
 
 type acpSession struct {

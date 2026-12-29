@@ -121,25 +121,36 @@ func writeLockFile(dir string, l SwarmLock) error {
 	if err != nil {
 		return err
 	}
-	// A lock ID authorizes mutations. CreateTemp keeps it private (0600) from the first write.
-	tmp, err := os.CreateTemp(dir, ".lock-*.tmp")
+	// A lock ID authorizes mutations, so it must never be readable by others.
+	return WriteFileAtomic(filepath.Join(dir, fileLockJSON), append(data, '\n'))
+}
+
+// WriteFileAtomic replaces path with data: it syncs a private (0600) temporary file and renames it into place, retrying
+// the rename while another process briefly holds path open on Windows.
+func WriteFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(append(data, '\n')); err == nil {
+	if _, err = tmp.Write(data); err == nil {
 		err = tmp.Sync()
 	}
-	closeErr := tmp.Close()
-	if err != nil {
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	if closeErr != nil {
-		return closeErr
+	return retryFileOp(func() error { return os.Rename(tmp.Name(), path) })
+}
+
+// Redacted returns a copy without the lock ID, which authorizes mutations. Only the holder's own acquire and heartbeat
+// responses may carry the ID. A nil lock stays nil.
+func (l *SwarmLock) Redacted() *SwarmLock {
+	if l == nil {
+		return nil
 	}
-	return retryFileOp(func() error {
-		return os.Rename(tmp.Name(), filepath.Join(dir, fileLockJSON))
-	})
+	out := *l
+	out.LockID = ""
+	return &out
 }
 
 // activeLock returns the unexpired lock in dir, or nil.

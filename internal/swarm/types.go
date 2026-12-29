@@ -589,6 +589,8 @@ type HostSessionSnapshot struct {
 	PendingPermissions     []HostPendingPermission `json:"pendingPermissions"`
 	Events                 []HostSessionEvent      `json:"events"`
 	LastSeq                int64                   `json:"lastSeq"`
+	// Truncated reports that Events starts later than requested. Page back with beforeSeq set to the first event's Seq.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // DaemonEvent is one Server-Sent Event emitted by GET <url>/events.
