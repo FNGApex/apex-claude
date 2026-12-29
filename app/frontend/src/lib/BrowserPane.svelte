@@ -1,5 +1,12 @@
 <script lang="ts">
   import { formatError, type BackendClient } from './backend';
+  import {
+    canShowEmbeddedOverlay,
+    computeEmbeddedOverlayBounds,
+    createEmbeddedOverlayController,
+    normalizeUIScale,
+    type EmbeddedOverlayBounds,
+  } from './browserOverlay';
   import type {
     BrowserConsoleEntry,
     BrowserDOMRef,
@@ -82,6 +89,8 @@
   const fetchingCodeIds = new Set<string>();
 
   // Native embedded CEF viewport slot & collapsible Agent Inspector drawer
+  let browserPaneEl = $state<HTMLDivElement | null>(null);
+  let embeddedWorkspaceEl = $state<HTMLDivElement | null>(null);
   let slotEl = $state<HTMLDivElement | null>(null);
   let inspectorOpen = $state(false);
 
@@ -519,6 +528,8 @@
     tab = null;
     hasHydratedTab = false;
     tabNotFound = false;
+    navigating = false;
+    actionBusy = false;
     paneError = null;
     humanBannerReason = '';
     refs = [];
@@ -596,47 +607,72 @@
   //   CefBrowser applies native page zoom via `uiScale` (`set_zoom_level(log(scale)/log(1.2))`),
   //   1 CSS px = `uiScale` window DIPs, so multiplying rect values by `zoom` converts CSS px to
   //   exact window DIPs. When `uiScale === 1.0`, DIPs === CSS pixels.
-  let lastSentBoundsKey = '';
-  let syncedEmbeddedTabKey = '';
+  const overlayCtrl = createEmbeddedOverlayController(
+    (targetTabId, targetWindowId, bounds) => {
+      void client
+        .syncEmbeddedBounds(
+          targetTabId,
+          targetWindowId,
+          bounds.x,
+          bounds.y,
+          bounds.width,
+          bounds.height,
+          bounds.visible,
+        )
+        .catch(() => {});
+    },
+  );
 
-  function pushEmbeddedBoundsNow(
+  function isSlotElementHidden(el: HTMLElement | null): boolean {
+    if (!el || !el.isConnected) return true;
+    if (typeof getComputedStyle === 'function') {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+    }
+    return false;
+  }
+
+  function syncOverlayBounds(
     targetTabId: string,
     targetWindowId: string,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    visible: boolean,
+    bounds: EmbeddedOverlayBounds,
     force = false,
   ): void {
     if (!targetTabId || typeof client.syncEmbeddedBounds !== 'function') return;
-    const rx = visible ? Math.max(0, Math.round(x)) : 0;
-    const ry = visible ? Math.max(0, Math.round(y)) : 0;
-    const rw = visible ? Math.max(0, Math.round(width)) : 0;
-    const rh = visible ? Math.max(0, Math.round(height)) : 0;
-    const key = `${targetTabId}|${targetWindowId}|${rx}|${ry}|${rw}|${rh}|${visible ? 1 : 0}`;
-    if (!force && key === lastSentBoundsKey) return;
-    lastSentBoundsKey = key;
-    syncedEmbeddedTabKey = `${targetTabId}|${targetWindowId}`;
-    void client
-      .syncEmbeddedBounds(targetTabId, targetWindowId, rx, ry, rw, rh, visible)
-      .catch(() => {});
+    overlayCtrl.push(targetTabId, targetWindowId, bounds, force);
+  }
+
+  function hideOverlayNow(targetTabId: string, targetWindowId: string, force = false): void {
+    if (!targetTabId || typeof client.syncEmbeddedBounds !== 'function') return;
+    overlayCtrl.hide(targetTabId, targetWindowId, force);
   }
 
   // Immediately hide any active native CEF overlay when unmounting, switching tabs, or moving windows
   // so no native Chromium overlay ever ghosts over another tab.
+  let embeddedSeenForTabKey = new Set<string>();
   $effect(() => {
     const currentTabId = tabId;
     const currentWindowId = windowId || 'main';
-    lastSentBoundsKey = '';
-    syncedEmbeddedTabKey = '';
+    const currentKey = `${currentTabId}|${currentWindowId}`;
+    if (isEmbedded && currentTabId) {
+      embeddedSeenForTabKey.add(currentKey);
+    }
+  });
+
+  $effect(() => {
+    const currentTabId = tabId;
+    const currentWindowId = windowId || 'main';
+    const currentKey = `${currentTabId}|${currentWindowId}`;
 
     return () => {
       if (
         currentTabId &&
-        (syncedEmbeddedTabKey === `${currentTabId}|${currentWindowId}` || tab?.embedded)
+        (overlayCtrl.isSyncedVisible(currentTabId, currentWindowId) ||
+          overlayCtrl.hasTouched(currentTabId, currentWindowId) ||
+          embeddedSeenForTabKey.has(currentKey))
       ) {
-        pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false, true);
+        embeddedSeenForTabKey.delete(currentKey);
+        hideOverlayNow(currentTabId, currentWindowId, true);
       }
     };
   });
@@ -653,14 +689,17 @@
     const active = isActiveTab;
     const inspector = inspectorOpen;
     const diagnostics = diagnosticsOpen;
-    const scale = Number.isFinite(uiScale) && uiScale > 0 ? uiScale : 1;
+    const scale = normalizeUIScale(uiScale);
     const el = slotEl;
+    const wsEl = embeddedWorkspaceEl;
+    const paneRootEl = browserPaneEl;
 
     // Re-measure whenever dynamic flex siblings above/beside `.native-browser-slot` toggle.
     void isAwaitingHuman;
     void vaultMatches.length;
     void tab?.hasTaintedFields;
     void paneError;
+    void notice;
     void inspector;
     void diagnostics;
     void focused;
@@ -668,25 +707,27 @@
     if (!currentTabId) return;
 
     if (!embedded) {
-      if (syncedEmbeddedTabKey === `${currentTabId}|${currentWindowId}`) {
-        pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false);
+      if (overlayCtrl.hasTouched(currentTabId, currentWindowId)) {
+        hideOverlayNow(currentTabId, currentWindowId);
       }
       return;
     }
 
-    const canShow = Boolean(
-      embedded &&
-        active &&
-        !missing &&
-        tabState !== 'closed' &&
-        tabState !== 'crashed' &&
-        !suppressed &&
-        !vaultOpen,
-    );
+    const canShow = canShowEmbeddedOverlay({
+      tabId: currentTabId,
+      isEmbedded: embedded,
+      isActiveTab: active,
+      tabNotFound: missing,
+      tabState,
+      overlaySuppressed: suppressed,
+      vaultPopoverOpen: vaultOpen,
+      slotConnected: el?.isConnected ?? false,
+      slotHidden: isSlotElementHidden(el),
+    });
 
     if (!canShow || !el) {
       // Hide immediately (without waiting for rAF) so modals/popovers are never occluded for a frame.
-      pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false);
+      hideOverlayNow(currentTabId, currentWindowId);
       return;
     }
 
@@ -696,23 +737,27 @@
     const measureAndSync = (): void => {
       rafId = 0;
       if (disposed || !el) return;
-      const r = el.getBoundingClientRect();
-      const width = Math.round(r.width * scale);
-      const height = Math.round(r.height * scale);
-      const visible = width > 10 && height > 10;
-      if (!visible) {
-        pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false);
+      if (isSlotElementHidden(el)) {
+        hideOverlayNow(currentTabId, currentWindowId);
         return;
       }
-      pushEmbeddedBoundsNow(
-        currentTabId,
-        currentWindowId,
-        Math.round(r.left * scale),
-        Math.round(r.top * scale),
-        width,
-        height,
-        true,
-      );
+      const viewportWidth =
+        typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+      const viewportHeight =
+        typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+          ? window.innerHeight
+          : 0;
+      const wsRect = wsEl?.isConnected ? wsEl.getBoundingClientRect() : null;
+      const rootRect = paneRootEl?.isConnected ? paneRootEl.getBoundingClientRect() : null;
+      const bounds = computeEmbeddedOverlayBounds({
+        slotRect: el.getBoundingClientRect(),
+        viewportWidth,
+        viewportHeight,
+        uiScale: scale,
+        chromeBottom: wsRect ? wsRect.top : undefined,
+        paneRect: wsRect ?? rootRect,
+      });
+      syncOverlayBounds(currentTabId, currentWindowId, bounds);
     };
 
     const scheduleSync = (): void => {
@@ -730,8 +775,12 @@
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => scheduleSync());
       ro.observe(el);
-      if (typeof document !== 'undefined' && document.documentElement) {
-        ro.observe(document.documentElement);
+      if (wsEl) ro.observe(wsEl);
+      if (paneRootEl) ro.observe(paneRootEl);
+      if (typeof document !== 'undefined') {
+        if (document.documentElement) ro.observe(document.documentElement);
+        const toastEl = document.querySelector('.toast-region');
+        if (toastEl) ro.observe(toastEl);
       }
     }
 
@@ -740,6 +789,7 @@
       window.addEventListener('resize', onWindowEvent);
       window.addEventListener('scroll', onWindowEvent, true);
       window.addEventListener('transitionend', onWindowEvent, true);
+      window.addEventListener('animationend', onWindowEvent, true);
     }
 
     return () => {
@@ -753,8 +803,16 @@
         window.removeEventListener('resize', onWindowEvent);
         window.removeEventListener('scroll', onWindowEvent, true);
         window.removeEventListener('transitionend', onWindowEvent, true);
+        window.removeEventListener('animationend', onWindowEvent, true);
       }
     };
+  });
+
+  // Close Vault popover if tab becomes inactive, closes, or another shell overlay suppresses it.
+  $effect(() => {
+    if (vaultPopoverOpen && (!isActiveTab || tabNotFound || overlaySuppressed)) {
+      vaultPopoverOpen = false;
+    }
   });
 
   // Live TOTP countdown & fetch ONLY while the Vault Autofill dropdown is open.
@@ -791,7 +849,17 @@
   $effect(() => {
     const curId = tabId;
     const blank = !effectiveUrl || effectiveUrl.toLowerCase() === 'about:blank';
-    if (curId && isActiveTab && focused && hasHydratedTab && !tabNotFound && blank && urlInputEl) {
+    if (
+      curId &&
+      isActiveTab &&
+      focused &&
+      !overlaySuppressed &&
+      !vaultPopoverOpen &&
+      hasHydratedTab &&
+      !tabNotFound &&
+      blank &&
+      urlInputEl
+    ) {
       if (autoFocusedBlankTabId !== curId) {
         autoFocusedBlankTabId = curId;
         urlInputEl.focus();
@@ -803,7 +871,9 @@
   // Cmd+L (macOS) / Ctrl+L (Linux/Windows) focuses & selects the URL bar (works even when the
   // embedded Chromium view previously held focus, via bridge.c's KeyboardHandler).
   $effect(() => {
-    if (!isActiveTab || tabNotFound || typeof window === 'undefined') return;
+    if (!isActiveTab || !focused || overlaySuppressed || tabNotFound || typeof window === 'undefined') {
+      return;
+    }
     const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
     const onKeyDown = (e: KeyboardEvent): void => {
       const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
@@ -854,7 +924,8 @@
     action: 'goto' | 'back' | 'forward' | 'reload',
     targetUrl = '',
   ): Promise<void> {
-    if (navigating || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (navigating || tabNotFound || !requestedTabId) return;
     const cleanUrl = action === 'goto' ? normalizeUserUrl(targetUrl || urlDraft) : '';
     if (action === 'goto' && !cleanUrl) return;
     navigating = true;
@@ -863,7 +934,8 @@
       urlInputEl?.blur();
     }
     try {
-      const res = await client.navigate(tabId, action, cleanUrl);
+      const res = await client.navigate(requestedTabId, action, cleanUrl);
+      if (requestedTabId !== tabId) return;
       if (res.committedUrl && (action === 'goto' || !urlFocused)) {
         urlDraft = res.committedUrl.toLowerCase() === 'about:blank' ? '' : res.committedUrl;
       }
@@ -891,25 +963,34 @@
       }
       onLabelChange?.(res.title || res.committedUrl || 'Browser');
       if ((!isEmbedded || inspectorOpen) && activeTab !== 'snapshot') {
-        void refreshInspectorTab(activeTab);
+        void refreshInspectorTab(activeTab, requestedTabId);
       }
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      navigating = false;
+      if (requestedTabId === tabId) {
+        navigating = false;
+      }
     }
   }
 
   async function handleToggleDevTools(): Promise<void> {
-    if (actionBusy || tabNotFound || !isEmbedded) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !isEmbedded || !requestedTabId) return;
     actionBusy = true;
     paneError = null;
     try {
-      await client.toggleDevTools(tabId);
+      await client.toggleDevTools(requestedTabId);
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
@@ -1012,58 +1093,105 @@
   }
 
   async function handleFocusBrowserWindow(): Promise<void> {
-    if (actionBusy || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !requestedTabId) return;
+    if (
+      !overlayCtrl.canFocusNativeWindow({
+        tabId: requestedTabId,
+        windowId: windowId || 'main',
+        isEmbedded,
+        isActiveTab,
+        tabNotFound,
+        tabState: tab?.state,
+        overlaySuppressed,
+        vaultPopoverOpen,
+        slotConnected: slotEl?.isConnected ?? false,
+        slotHidden: isSlotElementHidden(slotEl),
+      })
+    ) {
+      return;
+    }
     actionBusy = true;
     paneError = null;
     try {
-      await client.setNativeWindowVisible(tabId, true);
+      await client.setNativeWindowVisible(requestedTabId, true);
+      if (requestedTabId !== tabId) return;
       if (tab) {
         tab = { ...tab, nativeWindowOpen: true };
       }
       showNotice(`Focused ${browserWindowLabel} window`);
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
   async function handleToggleInputMode(nextMode?: BrowserInputMode): Promise<void> {
-    if (actionBusy || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !requestedTabId) return;
     const target: BrowserInputMode = nextMode ?? (inputMode === 'human' ? 'agent' : 'human');
     actionBusy = true;
     paneError = null;
     try {
-      const updated = await client.setInputMode(tabId, target);
+      const updated = await client.setInputMode(requestedTabId, target);
+      if (requestedTabId !== tabId) return;
       applyTabInfo(updated);
+      const nextEmbedded = Boolean(updated.embedded ?? isEmbedded);
       if (
         target === 'human' &&
-        (updated.embedded ?? isEmbedded) &&
-        typeof client.setNativeWindowVisible === 'function'
+        nextEmbedded &&
+        typeof client.setNativeWindowVisible === 'function' &&
+        overlayCtrl.canFocusNativeWindow({
+          tabId: requestedTabId,
+          windowId: windowId || 'main',
+          isEmbedded: nextEmbedded,
+          isActiveTab,
+          tabNotFound: tabNotFound || updated.state === 'closed',
+          tabState: updated.state,
+          overlaySuppressed,
+          vaultPopoverOpen,
+          slotConnected: slotEl?.isConnected ?? false,
+          slotHidden: isSlotElementHidden(slotEl),
+        })
       ) {
-        void client.setNativeWindowVisible(tabId, true).catch(() => {});
+        void client.setNativeWindowVisible(requestedTabId, true).catch(() => {});
       }
       showNotice(target === 'human' ? 'Switched to Human control' : 'Switched to Agent control');
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
   async function handleResumeAgent(): Promise<void> {
-    if (actionBusy || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !requestedTabId) return;
     actionBusy = true;
     paneError = null;
     try {
-      const updated = await client.resumeAgent(tabId);
+      const updated = await client.resumeAgent(requestedTabId);
+      if (requestedTabId !== tabId) return;
       humanBannerReason = '';
       applyTabInfo(updated);
       showNotice('Handed control back to Agent');
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
@@ -1165,7 +1293,7 @@
   }
 </script>
 
-<div class="browser-pane" data-slot="browser-pane" class:focused>
+<div class="browser-pane" data-slot="browser-pane" class:focused bind:this={browserPaneEl}>
   <!-- Sleek Minimalist Top Chrome Bar -->
   <header class="chrome-bar" data-slot="browser-chrome">
     <div class="nav-group" role="group" aria-label="Browser history">
@@ -1214,8 +1342,10 @@
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       class="url-form"
-      onpointerdown={() => {
-        if (!tabNotFound) urlInputEl?.focus();
+      onpointerdown={(e) => {
+        if (tabNotFound) return;
+        if (e.target instanceof Element && e.target.closest('button')) return;
+        urlInputEl?.focus();
       }}
       onsubmit={(e) => {
         e.preventDefault();
@@ -2293,7 +2423,11 @@
   {/snippet}
 
   {#if isEmbedded}
-    <div class="embedded-workspace" class:inspector-open={inspectorOpen || diagnosticsOpen}>
+    <div
+      class="embedded-workspace"
+      class:inspector-open={inspectorOpen || diagnosticsOpen}
+      bind:this={embeddedWorkspaceEl}
+    >
       <div class="native-browser-slot" bind:this={slotEl}>
         {#if tabNotFound}
           <div class="empty-state">

@@ -44,6 +44,19 @@ type JSExecutor interface {
 	ExecJS(windowID, script string) error
 }
 
+// OverlayInspector is optionally implemented by the native CEF host to inspect
+// embedded browser overlay controllers and platform native windows.
+type OverlayInspector interface {
+	InspectOverlay(tabID string) (map[string]any, error)
+}
+
+// NativeTestController is optionally implemented by the native CEF host for live
+// Canary overlay/window/input verification without touching OS cursor or other apps.
+type NativeTestController interface {
+	TestNativeInput(windowID, tabID, kind string, x, y int, text string) (map[string]any, error)
+	SetWindowBounds(windowID string, x, y, width, height int, hasPos bool) error
+}
+
 // CanaryHooksConfig wires the live ApexCode subsystems into the Canary automation & external MCP server.
 type CanaryHooksConfig struct {
 	StateDir   string
@@ -654,6 +667,79 @@ func (h *CanaryHooks) executeAction(ctx context.Context, action string, raw json
 			return nil, errors.New("browser manager unavailable")
 		}
 		return h.cfg.Browser.ExportBrowserDiagnostics()
+
+	case "browser_sync_bounds":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID    string `json:"tabId"`
+			WindowID string `json:"windowId"`
+			X        int    `json:"x"`
+			Y        int    `json:"y"`
+			Width    int    `json:"width"`
+			Height   int    `json:"height"`
+			Visible  bool   `json:"visible"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := h.cfg.Browser.SyncEmbeddedBounds(req.TabID, req.WindowID, req.X, req.Y, req.Width, req.Height, req.Visible); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "visible": req.Visible}, nil
+
+	case "browser_overlay_inspect":
+		inspector, ok := h.cfg.JSExec.(OverlayInspector)
+		if !ok || inspector == nil {
+			return nil, errors.New("overlay inspector unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return inspector.InspectOverlay(strings.TrimSpace(req.TabID))
+
+	case "window_set_bounds":
+		ctrl, ok := h.cfg.JSExec.(NativeTestController)
+		if !ok || ctrl == nil {
+			return nil, errors.New("native test controller unavailable")
+		}
+		var req struct {
+			WindowID string `json:"windowId"`
+			X        int    `json:"x"`
+			Y        int    `json:"y"`
+			Width    int    `json:"width"`
+			Height   int    `json:"height"`
+			HasPos   bool   `json:"hasPos"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := ctrl.SetWindowBounds(strings.TrimSpace(req.WindowID), req.X, req.Y, req.Width, req.Height, req.HasPos); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "browser_native_input":
+		ctrl, ok := h.cfg.JSExec.(NativeTestController)
+		if !ok || ctrl == nil {
+			return nil, errors.New("native test controller unavailable")
+		}
+		var req struct {
+			WindowID string `json:"windowId"`
+			TabID    string `json:"tabId"`
+			Kind     string `json:"kind"`
+			X        int    `json:"x"`
+			Y        int    `json:"y"`
+			Text     string `json:"text"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return ctrl.TestNativeInput(strings.TrimSpace(req.WindowID), strings.TrimSpace(req.TabID), strings.TrimSpace(req.Kind), req.X, req.Y, req.Text)
 
 	case "quit":
 		if h.cfg.Quit != nil {
