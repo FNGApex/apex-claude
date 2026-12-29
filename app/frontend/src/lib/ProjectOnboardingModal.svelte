@@ -28,7 +28,7 @@
     truncateSha256,
     type MountRow,
   } from './env';
-  import { effortsForModel, modelsForHarness } from './models';
+  import { defaultEffortOptions, modelsForHarness } from './models';
   import {
     buildPreviewConfig,
     computeInitialOffloadTarget,
@@ -274,7 +274,7 @@
   });
 
   let effortSelectOptions = $derived.by<ApexSelectOption[]>(() => {
-    const list = effortsForModel(resolvedHarnessForModels, defaultModel, modelRepo);
+    const list = defaultEffortOptions(resolvedHarnessForModels, defaultModel, modelRepo);
     const opts: ApexSelectOption[] = [{ value: '', label: 'Harness default' }];
     for (const ef of list) {
       if (ef.value) opts.push({ value: ef.value, label: ef.label });

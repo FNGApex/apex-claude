@@ -1178,7 +1178,7 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 				req.Model = strings.TrimSpace(repoCfg.Defaults.Model)
 			}
 			if strings.TrimSpace(req.Effort) == "" && strings.TrimSpace(repoCfg.Defaults.Effort) != "" {
-				req.Effort = strings.TrimSpace(repoCfg.Defaults.Effort)
+				req.Effort = defaultEffort(repoCfg.Defaults.Effort)
 			}
 		}
 	} else {

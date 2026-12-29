@@ -257,23 +257,40 @@ export function defaultModelForHarness(
   return opts[0]?.value ?? '';
 }
 
+/**
+ * Effort levels that may be a default for modelId. Persistent is only ever picked by hand for one session: as a
+ * default it would select itself.
+ */
+export function defaultEffortOptions(
+  harnessId: string,
+  modelId: string,
+  modelRepo?: ModelRepositorySnapshot | null,
+): readonly SelectOption<EffortLevel>[] {
+  return effortsForModel(harnessId, modelId, modelRepo).filter((o) => o.value !== 'persistent');
+}
+
+/** Normalizes the effort of a stored default, such as a repo's config. Persistent counts as unset. */
+export function normalizeDefaultEffort(raw: string | undefined): EffortLevel {
+  const effort = normalizeEffort(raw ?? '');
+  return effort === 'persistent' ? '' : effort;
+}
+
 export function defaultEffortForHarness(
   harnessId: string,
   acpPrefs?: Record<string, ACPUIPrefs>,
   modelId = '',
   modelRepo?: ModelRepositorySnapshot | null,
 ): EffortLevel {
-  const opts = modelId
-    ? effortsForModel(harnessId, modelId, modelRepo)
-    : effortsForHarness(harnessId);
-  const configured = normalizeEffort(acpPrefs?.[harnessId]?.defaultEffort ?? '');
+  const opts = defaultEffortOptions(harnessId, modelId, modelRepo);
+  const configured = normalizeDefaultEffort(acpPrefs?.[harnessId]?.defaultEffort);
   if (configured && opts.some((o) => o.value === configured)) {
     return configured;
   }
-  if (opts.some((o) => o.value === 'medium')) {
-    return 'medium';
+  const preferred: EffortLevel = harnessId === 'codex' ? 'high' : 'medium';
+  if (opts.some((o) => o.value === preferred)) {
+    return preferred;
   }
-  return opts[0]?.value ?? 'medium';
+  return opts[0]?.value ?? preferred;
 }
 
 export function normalizeEffort(raw: string): EffortLevel {

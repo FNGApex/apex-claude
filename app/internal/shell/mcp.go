@@ -328,6 +328,10 @@ func (m *SessionManager) LaunchThread(ctx context.Context, callerThreadID string
 	if err != nil {
 		return mcpbroker.LaunchThreadResult{}, err
 	}
+	model, effort, err := agentModelAndEffort(harness, args.Model, args.Effort)
+	if err != nil {
+		return mcpbroker.LaunchThreadResult{}, err
+	}
 
 	title := strings.TrimSpace(args.Title)
 	if title == "" {
@@ -355,7 +359,7 @@ func (m *SessionManager) LaunchThread(ctx context.Context, callerThreadID string
 		child.titleSource = TitleSourceUser
 	}
 	child.setAccountID(accountID)
-	child.setModelAndEffort(args.Model, args.Effort)
+	child.setModelAndEffort(model, effort)
 	m.threads[child.id] = child
 	m.order = append(m.order, child)
 	m.starts.Add(1)
@@ -487,6 +491,10 @@ func (m *SessionManager) spawnSubagent(ctx context.Context, callerThreadID strin
 	if err != nil {
 		return mcpbroker.SpawnSubagentResult{}, err
 	}
+	model, effort, err := agentModelAndEffort(harness, args.Model, args.Effort)
+	if err != nil {
+		return mcpbroker.SpawnSubagentResult{}, err
+	}
 
 	if err := m.checkDelegateCapacity(caller.id); err != nil {
 		return mcpbroker.SpawnSubagentResult{}, err
@@ -532,7 +540,7 @@ func (m *SessionManager) spawnSubagent(ctx context.Context, callerThreadID strin
 	child.role = RoleSubagent
 	child.titleSource = TitleSourceUser
 	child.setAccountID(accountID)
-	child.setModelAndEffort(args.Model, args.Effort)
+	child.setModelAndEffort(model, effort)
 	m.threads[child.id] = child
 	m.order = append(m.order, child)
 	m.starts.Add(1)
@@ -778,6 +786,9 @@ func (m *SessionManager) delegateWorker(ctx context.Context, callerThreadID stri
 	harness := cfg.ID
 	if harness == "" {
 		harness = args.Harness
+	}
+	if model, effort, err = agentModelAndEffort(harness, model, effort); err != nil {
+		return mcpbroker.DelegateWorkerResult{}, err
 	}
 
 	if err := m.checkDelegateCapacity(caller.id); err != nil {

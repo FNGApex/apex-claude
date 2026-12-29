@@ -88,6 +88,7 @@ func (m *Manager) localPrepareACPLaunch(spec WorkspaceSpec, agent acp.AgentConfi
 		extraEnv := make([]string, 0, len(agent.Env)+len(vaultShellEnv))
 		extraEnv = append(extraEnv, agent.Env...)
 		extraEnv = append(extraEnv, vaultShellEnv...)
+		extraEnv = acp.LockServiceTierEnv(agent.ID, extraEnv)
 		policy := sandbox.PolicyFromConfig(root, spec.Config, extraEnv)
 		// Resolve ~/ and repo-relative sandbox paths against root so sandbox.ValidatePolicy
 		// receives canonical absolute paths.

@@ -774,6 +774,11 @@ func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
 	snap.Model = cmp.Or(p.Model, snap.Model)
 	snap.Mode = cmp.Or(p.Mode, snap.Mode)
 	snap.Effort = cmp.Or(p.Effort, snap.Effort)
+	if quota.NormalizeHarness(harness) == quota.HarnessCodex {
+		// Codex would otherwise use the model and effort of the account's config.toml.
+		snap.Model = cmp.Or(snap.Model, quota.CodexModel)
+		snap.Effort = cmp.Or(snap.Effort, quota.CodexDefaultEffort)
+	}
 	if p.AutoApprove != nil {
 		snap.AutoApprovePermissions = *p.AutoApprove
 	}
