@@ -419,12 +419,13 @@ func TestClientLockFencing(t *testing.T) {
 	}, &second); err != nil || second.TTLSeconds != 73 || second.FencingToken <= first.FencingToken || second.LockID == first.LockID {
 		t.Fatalf("takeover: %+v, %v", second, err)
 	}
+	var secondBeat swarm.SwarmLock
 	if err := client.Call(ctx, "swarm.lock.heartbeat", map[string]any{
 		"swarmId": id, "clientId": "two", "lockId": second.LockID, "ttlSec": 99,
-	}, &beat); err != nil || beat.TTLSeconds != 99 {
-		t.Fatalf("legacy heartbeat: %+v, %v", beat, err)
+	}, &secondBeat); err != nil || secondBeat.TTLSeconds != 99 || secondBeat.LockID != second.LockID {
+		t.Fatalf("legacy heartbeat: %+v, %v", secondBeat, err)
 	}
-	if got, err := client.GetLock(ctx, id); err != nil || got == nil || *got != beat {
+	if got, err := client.GetLock(ctx, id); err != nil || got == nil || *got != secondBeat {
 		t.Fatalf("active lock: %+v, %v", got, err)
 	}
 	_, err = client.HeartbeatLock(ctx, id, first.LockID, "one", 90)
@@ -1802,6 +1803,12 @@ func TestDaemonOneSwarmPerTUIAndCheckpointArchiveResetsIdleCore(t *testing.T) {
 		return m != nil && m.State == swarm.MemberStateWaiting
 	})
 	firstSession := ff.get("swarm-orch")
+
+	// A working turn clears MentionsOnly. Restore it before posting so
+	// ordinary board traffic cannot race the quiet checkpoint with a wake.
+	if _, err := d.store.SetMemberWait(first.SwarmID, "swarm-orch", 0, true); err != nil {
+		t.Fatal(err)
+	}
 
 	// Post 8 messages and trigger a forced checkpoint archive retaining 2.
 	for i := 1; i <= 8; i++ {
