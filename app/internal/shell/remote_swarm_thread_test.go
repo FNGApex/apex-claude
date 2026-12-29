@@ -125,7 +125,7 @@ func (h *fakeSwarmHost) handle(method string, p map[string]any) (any, error) {
 	case "swarm.lock.status":
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		return h.holder, nil
+		return redactedLock(h.holder), nil
 	case "host.session.snapshot":
 		since, _ := p["sinceSeq"].(float64)
 		return h.snapshot(int64(since)), nil
@@ -186,12 +186,22 @@ func (h *fakeSwarmHost) handle(method string, p map[string]any) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// redactedLock is a lock as a host shows it: only acquire and heartbeat return the secret lockId.
+func redactedLock(lock *swarm.SwarmLock) *swarm.SwarmLock {
+	if lock == nil {
+		return nil
+	}
+	l := *lock
+	l.LockID = ""
+	return &l
+}
+
 func (h *fakeSwarmHost) snapshot(since int64) swarm.HostSessionSnapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := h.snap
 	s.PendingPermissions = slices.Clone(s.PendingPermissions)
-	s.Lock = h.holder
+	s.Lock = redactedLock(h.holder)
 	s.Events = []swarm.HostSessionEvent{}
 	for _, ev := range h.events {
 		if ev.Seq > since {
@@ -881,6 +891,45 @@ func TestHostedLockLossMidTurn(t *testing.T) {
 	m.remoteLockChanged(fakeHostID, fakeSwarmID, &stale, true)
 	if s, _ = m.Snapshot(id); s.LockOwned {
 		t.Fatal("stale renewal restored ownership")
+	}
+}
+
+// The frontend relies on the published roster entry alone, in which a false lockOwned is left out.
+func TestHostedLockLossRosterJSON(t *testing.T) {
+	m, h, rec := newHostedTest(t)
+	attachHosted(t, m, false)
+	entry := func() map[string]any {
+		all := rec.allRosters()
+		raw, err := json.Marshal(all[len(all)-1].Threads[0])
+		var out map[string]any
+		if err == nil {
+			err = json.Unmarshal(raw, &out)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if e := entry(); e["lockOwned"] != true || e["remoteHostId"] != fakeHostID || e["remoteSwarmId"] != fakeSwarmID {
+		t.Fatalf("owned: %v", e)
+	}
+
+	h.takeOver("other")
+	h.set(func() { h.tracked = nil })
+	m.remoteLockChanged(fakeHostID, fakeSwarmID, redactedLock(h.holder), false)
+	e := entry()
+	lock, _ := e["swarmLock"].(map[string]any)
+	if _, ok := e["lockOwned"]; ok || e["lockHolderLabel"] != "other label" || lock["clientId"] != "other" || lock["lockId"] != "" {
+		t.Fatalf("taken over: %v", e)
+	}
+
+	h.set(func() { h.holder = nil })
+	m.remoteLockChanged(fakeHostID, fakeSwarmID, nil, false)
+	e = entry()
+	for _, k := range []string{"lockOwned", "swarmLock", "lockHolderLabel"} {
+		if v, ok := e[k]; ok {
+			t.Errorf("unlocked: %s = %v", k, v)
+		}
 	}
 }
 

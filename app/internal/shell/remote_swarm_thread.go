@@ -1441,7 +1441,8 @@ func (t *thread) acquireRemote(run *remoteRun, force bool) error {
 		client, _, err := remoteClient(ctx, r.svc, r.hostID)
 		var holder *swarm.SwarmLock
 		if err == nil {
-			holder, err = client.GetLock(ctx, r.swarmID)
+			// Not client.GetLock, which rejects a lock whose lockId the host has redacted.
+			err = client.Call(ctx, "swarm.lock.status", map[string]any{"swarmId": r.swarmID}, &holder)
 		}
 		cancel()
 		if err != nil {
