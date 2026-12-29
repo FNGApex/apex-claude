@@ -27,6 +27,9 @@ const CODE_INVALID_PARAMS = -32602;
 const CODE_METHOD_NOT_FOUND = -32601;
 const CODE_INTERNAL_ERROR = -32603;
 
+// How long a cancelled turn may take to end after interrupt() before it is aborted.
+const CANCEL_ABORT_MS = 5000;
+
 const AVAILABLE_MODES = [
   { id: 'bypassPermissions', name: 'Bypass Permissions', description: 'Bypass all permission checks (Turbo)' },
   { id: 'acceptEdits', name: 'Accept Edits', description: 'Auto-accept file edits' },
@@ -172,7 +175,7 @@ async function discoverSupportedModels(cwd) {
   }
 }
 
-/** @type {Map<string, { id: string, sdkSessionId: string | null, cwd: string, mcpServers: Record<string, any>, permissionMode: string, model: string, effort: string, discovered: { currentModelId: string, availableModels: { modelId: string, name: string, description?: string }[] } | null, abort: AbortController | null }>} */
+/** @type {Map<string, { id: string, sdkSessionId: string | null, cwd: string, mcpServers: Record<string, any>, permissionMode: string, model: string, effort: string, discovered: { currentModelId: string, availableModels: { modelId: string, name: string, description?: string }[] } | null, abort: AbortController | null, waiting: { id: any, params: any }[] }>} */
 const sessions = new Map();
 
 function writeMsg(msg) {
@@ -269,9 +272,16 @@ async function handlePrompt(id, params) {
     sendResult(id, { stopReason: 'end_turn' });
     return;
   }
+  // One live query() per SDK session: a second one would start another `claude --resume` of the same
+  // conversation. sess.abort is set until the previous stream has ended, also while it unwinds after a cancel.
+  if (sess.abort) {
+    sess.waiting.push({ id, params });
+    return;
+  }
 
   const abortController = new AbortController();
   sess.abort = abortController;
+  sess.interrupted = false;
 
   /** @type {Array<Record<string, any>>} */
   const pendingInputs = [];
@@ -591,7 +601,7 @@ async function handlePrompt(id, params) {
             content: { type: 'text', text: `\n[error] ${errText}\n` },
           });
         }
-        if (pendingInputs.length === 0) {
+        if (sess.interrupted || pendingInputs.length === 0) {
           closeInput();
         }
       }
@@ -613,16 +623,19 @@ async function handlePrompt(id, params) {
     sendError(id, CODE_INTERNAL_ERROR, String(err?.message ?? err));
   } finally {
     closeInput();
-    sess.interrupted = false;
-    if (sess.activeStream === stream) {
-      sess.activeStream = null;
+    sess.steerPush = null;
+    try {
+      // An aborted stream can end before its process has; return() waits for the exit.
+      await stream?.return?.();
+    } catch {
+      // the stream already reported its error
     }
-    if (sess.steerPush === pushUserInput) {
-      sess.steerPush = null;
-    }
-    if (sess.abort === abortController) {
-      sess.abort = null;
-    }
+    clearTimeout(sess.cancelTimer);
+    sess.cancelTimer = null;
+    sess.activeStream = null;
+    sess.abort = null;
+    const next = sess.waiting.shift();
+    if (next) void handlePrompt(next.id, next.params);
   }
 }
 
@@ -640,15 +653,22 @@ async function handleMessage(line) {
   if (method === 'session/cancel') {
     const sess = sessions.get(String(params?.sessionId ?? ''));
     if (sess) {
+      for (const queued of sess.waiting.splice(0)) {
+        sendResult(queued.id, { stopReason: 'cancelled' });
+      }
+      const { abort } = sess;
+      if (!abort) return;
       sess.interrupted = true;
+      sess.steerPush = null; // a cancelled turn takes no more input
+      sess.cancelTimer ??= setTimeout(() => abort.abort(), CANCEL_ABORT_MS);
       // Prefer Claude Agent SDK's graceful turn-level interrupt() to preserve session context;
       // fall back to AbortController.abort() if interrupt() is unavailable or fails.
       if (sess.activeStream && typeof sess.activeStream.interrupt === 'function') {
         void Promise.resolve(sess.activeStream.interrupt()).catch(() => {
-          sess.abort?.abort();
+          abort.abort();
         });
-      } else if (sess.abort) {
-        sess.abort.abort();
+      } else {
+        abort.abort();
       }
     }
     return;
@@ -693,6 +713,7 @@ async function handleMessage(line) {
         effort,
         discovered: null,
         abort: null,
+        waiting: [],
       };
       sessions.set(sessionId, sess);
       const discovered = await discoverSupportedModels(cwd);
@@ -722,17 +743,16 @@ async function handleMessage(line) {
       const mcpServers = convertMcpServers(params?.mcpServers);
       const model = String(process.env.ANTHROPIC_MODEL ?? '');
       const effort = String(process.env.CLAUDE_CODE_EFFORT_LEVEL ?? '');
-      const sess = {
-        id: sessionId,
-        sdkSessionId: sessionId,
-        cwd,
-        mcpServers,
-        permissionMode: 'bypassPermissions',
-        model,
-        effort,
-        discovered: null,
-        abort: null,
-      };
+      // Loading a session this process already holds, by either of its ids, keeps its running turn and queue.
+      const sess = sessions.get(sessionId) ??
+        [...sessions.values()].find((s) => s.sdkSessionId === sessionId) ?? {
+          id: sessionId,
+          sdkSessionId: sessionId,
+          discovered: null,
+          abort: null,
+          waiting: [],
+        };
+      Object.assign(sess, { cwd, mcpServers, permissionMode: 'bypassPermissions', model, effort });
       sessions.set(sessionId, sess);
       const discovered = await discoverSupportedModels(cwd);
       sess.discovered = discovered;
