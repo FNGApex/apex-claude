@@ -36,12 +36,16 @@
     createInitialTabStrip,
     cycleWorkspaceTab,
     deserializeTabStrip,
+    findScreenWithTab,
     findTabWithThread,
+    focusOrOpenThreadInParentScreen,
     focusOrOpenThreadScreen,
     getActiveWorkspaceTab,
     getScreenOwner,
     isScreenEmpty,
     openSubagentAsOwnScreen,
+    openSubagentInParentScreen,
+    threadAncestry,
     pruneThreadFromTabStrip,
     selectWorkspaceTab,
     serializeTabStrip,
@@ -52,7 +56,12 @@
   } from './tabs';
   import { resolveLayoutShortcut } from './commands';
   import { clearThreadDraft } from './drafts';
-  import { detachedWindowByThreadId } from './detached';
+  import {
+    detachedWindowByThreadId,
+    postOpenChildRequest,
+    subscribeOpenChildRequests,
+    type OpenChildPayload,
+  } from './detached';
   import {
     activateTab,
     browserTab,
@@ -663,12 +672,14 @@
 
   function resolveOwnerRootPath(screenTab: WorkspaceTab): string {
     const owner = getScreenOwner(screenTab);
+    // A child tab's files open under the child's own (worker) cwd, not the Screen owner's.
     const ownerThreadId =
-      owner?.kind === 'thread'
+      getActiveThreadId(screenTab.layout) ??
+      (owner?.kind === 'thread'
         ? owner.threadId
         : owner?.kind === 'subagent'
           ? owner.parentThreadId
-          : '';
+          : '');
     const ownerThread = ownerThreadId ? threads.byId[ownerThreadId] : undefined;
     return (
       ownerThread?.session.cwd ||
@@ -938,20 +949,24 @@
     label?: string,
   ): void {
     const tab = subagentTab(parentThreadId, subagentId, label || 'Subagent');
-    const hostScreen = findTabWithThread(tabStrip, parentThreadId);
-    if (hostScreen) {
-      tabStrip = selectWorkspaceTab(tabStrip, hostScreen.id);
-      updateLayout((l) => {
-        const existing = findPaneContainingTab(l.root, tab.id);
-        if (existing) {
-          return openTabInPane(l, existing.id, tab);
-        }
-        const parentPane = findPaneContainingTab(l.root, parentThreadId);
-        return openTabInPane(l, parentPane?.id ?? l.activePaneId, tab);
-      });
+    const ancestors = [parentThreadId, ...threadAncestry(parentThreadId, parentOf)];
+    const detachedHost = detachedHostFor(ancestors);
+    if (detachedHost) {
+      const own = findScreenWithTab(tabStrip, tab.id);
+      if (own) {
+        tabStrip = selectWorkspaceTab(tabStrip, own.id);
+        updateLayout((l) => focusOrOpenTab(l, tab));
+      } else {
+        openInDetachedWindow(detachedHost, {
+          kind: 'subagent',
+          parentThreadId,
+          subagentId,
+          label: label || 'Subagent',
+        });
+      }
       return;
     }
-    tabStrip = openSubagentAsOwnScreen(tabStrip, tab);
+    applyTabStripMutation(openSubagentInParentScreen(tabStrip, tab, parentOf));
   }
 
   function handleOpenNativeSubagentInPane(
@@ -1006,6 +1021,41 @@
   function otherWindows(list: WindowInfo[]): WindowInfo[] {
     if (!popout) return list;
     return list.filter((w) => w.id !== popout.windowId);
+  }
+
+  function parentOf(threadId: string): string | undefined {
+    const parentId = threads.byId[threadId]?.info.parentThreadId;
+    if (!parentId || parentId === threadId) return undefined;
+    const parent = threads.byId[parentId];
+    return parent && !parent.info.archived ? parentId : undefined;
+  }
+
+  /** True when `threadId` lives in a detached OS window other than this one. */
+  function isElsewhereDetached(threadId: string): boolean {
+    return otherWindows(windows).some((w) => w.kind === 'detached' && w.threadId === threadId);
+  }
+
+  /** The detached ancestor that should host a child, when this strip holds none of them. */
+  function detachedHostFor(ancestors: string[]): string | null {
+    if (ancestors.some((id) => findTabWithThread(tabStrip, id))) return null;
+    return ancestors.find(isElsewhereDetached) ?? null;
+  }
+
+  function openInDetachedWindow(hostThreadId: string, child: OpenChildPayload): void {
+    void handleFocusDetachedThread(hostThreadId);
+    postOpenChildRequest(hostThreadId, child);
+  }
+
+  /** Shows a thread beside its parent, in this window or in the parent's detached one. */
+  function placeThread(threadId: string): void {
+    const detachedHost = detachedHostFor(threadAncestry(threadId, parentOf));
+    if (!detachedHost) {
+      applyTabStripMutation(focusOrOpenThreadInParentScreen(tabStrip, threadId, parentOf));
+    } else if (findTabWithThread(tabStrip, threadId)) {
+      tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
+    } else {
+      openInDetachedWindow(detachedHost, { kind: 'thread', threadId });
+    }
   }
 
   function collectBrowserTabIds(strip: TabStripState): Set<string> {
@@ -1477,7 +1527,7 @@
             ? (uiState?.windowLayouts?.[popout.windowId] ?? '')
             : '';
           let initial =
-            deserializeTabStrip(savedPopoutJson, validThreadIds, validWorkspaceRoots) ??
+            deserializeTabStrip(savedPopoutJson, validThreadIds, validWorkspaceRoots, parentOf) ??
             createInitialTabStrip();
           if (popout?.initialThreadId && !findTabWithThread(initial, popout.initialThreadId)) {
             initial = focusOrOpenThreadScreen(initial, popout.initialThreadId);
@@ -1488,6 +1538,7 @@
             uiState?.layoutJson ?? '',
             validThreadIds,
             validWorkspaceRoots,
+            parentOf,
           );
           tabStrip = pruneDetachedFromStrip(restored ?? createInitialTabStrip());
         }
@@ -1588,7 +1639,18 @@
     });
     const offRedocked = client.onWindowRedocked((ev) => {
       if (!isPopout && ev.reason === 'redock' && ev.threadId && ev.threadId in threads.byId) {
-        tabStrip = focusOrOpenThreadScreen(tabStrip, ev.threadId);
+        placeThread(ev.threadId);
+      }
+    });
+    const offOpenChild = subscribeOpenChildRequests(({ hostThreadId, child }) => {
+      if (!popout?.initialThreadId || hostThreadId !== popout.initialThreadId) return;
+      if (child.kind === 'thread') {
+        if (!(child.threadId in threads.byId)) return;
+        applyTabStripMutation(focusOrOpenThreadInParentScreen(tabStrip, child.threadId, parentOf));
+      } else {
+        if (!(child.parentThreadId in threads.byId)) return;
+        const tab = subagentTab(child.parentThreadId, child.subagentId, child.label);
+        applyTabStripMutation(openSubagentInParentScreen(tabStrip, tab, parentOf));
       }
     });
     const offApex = client.onApexChanged((ev) => {
@@ -1771,6 +1833,7 @@
       offEnvChanged();
       offWindows();
       offRedocked();
+      offOpenChild();
       offApex();
       offPrefs();
       offOpenFile();
@@ -1939,12 +2002,20 @@
     }
   }
 
+  /** True when `threadId` is the active Screen's owner or one of its descendants. */
+  function belongsToActiveScreen(threadId: string): boolean {
+    if (activeScreenOwner?.kind !== 'thread') return false;
+    const ownerId = activeScreenOwner.threadId;
+    return threadId === ownerId || threadAncestry(threadId, parentOf).includes(ownerId);
+  }
+
   function handleOpenThreadInPane(paneId: string, threadId: string): void {
-    if (detachedWindows.has(threadId)) {
+    if (isElsewhereDetached(threadId)) {
       void handleFocusDetachedThread(threadId);
       return;
     }
-    if (!activeScreenOwner) {
+    // A child picked on an empty Screen still opens inside its parent's Screen.
+    if (!activeScreenOwner && !parentOf(threadId)) {
       tabStrip = {
         ...tabStrip,
         tabs: tabStrip.tabs.map((t) =>
@@ -1957,11 +2028,7 @@
             : t,
         ),
       };
-    } else if (
-      activeScreenOwner.kind === 'thread' &&
-      (threadId === activeScreenOwner.threadId ||
-        threads.byId[threadId]?.info.parentThreadId === activeScreenOwner.threadId)
-    ) {
+    } else if (belongsToActiveScreen(threadId)) {
       updateLayout((l) => openThreadInPane(l, paneId, threadId));
     } else {
       handleFocusThread(threadId);
@@ -1969,15 +2036,11 @@
   }
 
   function handleOpenChildThreadInPane(paneId: string, threadId: string): void {
-    if (detachedWindows.has(threadId)) {
+    if (isElsewhereDetached(threadId)) {
       void handleFocusDetachedThread(threadId);
       return;
     }
-    if (
-      activeScreenOwner?.kind === 'thread' &&
-      (threadId === activeScreenOwner.threadId ||
-        threads.byId[threadId]?.info.parentThreadId === activeScreenOwner.threadId)
-    ) {
+    if (belongsToActiveScreen(threadId)) {
       updateLayout((l) => openThreadInPane(l, paneId, threadId));
     } else {
       handleFocusThread(threadId);
@@ -2049,11 +2112,13 @@
   }
 
   function handleFocusThread(threadId: string): void {
-    if (detachedWindows.has(threadId)) {
+    if (isElsewhereDetached(threadId)) {
       void handleFocusDetachedThread(threadId);
-      return;
+    } else if (threadId === popout?.initialThreadId) {
+      tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
+    } else {
+      placeThread(threadId);
     }
-    tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
   }
 
   async function handleDetachThread(threadId: string): Promise<void> {
@@ -2077,7 +2142,11 @@
     try {
       await client.redockThread(threadId);
       if (threadId in threads.byId) {
-        tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
+        if (threadId === popout?.initialThreadId) {
+          tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
+        } else {
+          placeThread(threadId);
+        }
       }
     } catch (err) {
       globalError = formatError(err);

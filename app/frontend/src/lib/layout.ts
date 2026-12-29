@@ -1416,21 +1416,24 @@ export function splitTabFromPane(
 export function enforceSingleOwnerLayout(
   state: LayoutState,
   allowedChildThreadIds?: ReadonlySet<string>,
+  ownerThreadId?: string,
 ): LayoutState {
   const ordered = getOrderedLayoutTabs(state);
   const primaryThread = ordered.find((tab): tab is ThreadPaneTab => tab.kind === 'thread');
 
   if (primaryThread) {
-    const primaryThreadId = primaryThread.threadId;
+    const primaryThreadId = ownerThreadId ?? primaryThread.threadId;
+    const belongs = (threadId: string): boolean =>
+      threadId === primaryThreadId || Boolean(allowedChildThreadIds?.has(threadId));
     return pruneTabsMatching(state, (tab) => {
       if (tab.kind === 'thread') {
-        return tab.threadId !== primaryThreadId && !allowedChildThreadIds?.has(tab.threadId);
+        return !belongs(tab.threadId);
       }
       if (tab.kind === 'swarm') {
-        return Boolean(tab.rootThreadId && tab.rootThreadId !== primaryThreadId);
+        return Boolean(tab.rootThreadId && !belongs(tab.rootThreadId));
       }
       if (tab.kind === 'subagent') {
-        return tab.parentThreadId !== primaryThreadId;
+        return !belongs(tab.parentThreadId);
       }
       return false;
     });

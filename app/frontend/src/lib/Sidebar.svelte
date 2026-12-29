@@ -595,9 +595,12 @@
     workerRepoRoot: string | null,
     cwd?: string,
   ): void {
+    const parentId = threads.byId[tid]?.info.parentThreadId;
+    const parent = parentId && parentId !== tid ? threads.byId[parentId] : undefined;
+    const openLabel = parent && !parent.info.archived ? 'Open in Parent Screen' : 'Open Screen';
     const items: ContextMenuItem[] = [
       {
-        label: isDetached ? 'Focus Floating Window' : 'Open Screen',
+        label: isDetached ? 'Focus Floating Window' : openLabel,
         action: () => {
           if (isDetached) {
             void onFocusDetachedThread(tid);
