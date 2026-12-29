@@ -97,6 +97,10 @@ import type {
   HelperBootstrapResult,
   HelperBundleInfo,
   HelperMode,
+  HostHarness,
+  HostHarnessAccount,
+  HostHarnessLogin,
+  HostHarnessLoginState,
   HostKeyPolicy,
   LaunchBrowserExportResult,
   ManagedHarnessStatus,
@@ -166,6 +170,8 @@ import type {
   SwarmHardwareSnapshot,
   SwarmHardwareToolRequest,
   SwarmHITLMessage,
+  SwarmHostHarnesses,
+  SwarmHostHarnessEvent,
   SwarmHostInfo,
   SwarmHostProfile,
   SwarmHostStatus,
@@ -255,6 +261,14 @@ export const SWARM_METHODS = {
   releaseSwarmLock: `${SWARM_SERVICE_FQN}.ReleaseSwarmLock`,
   attachHostSession: `${SWARM_SERVICE_FQN}.AttachHostSession`,
   detachHostSession: `${SWARM_SERVICE_FQN}.DetachHostSession`,
+  listHostHarnesses: `${SWARM_SERVICE_FQN}.ListHostHarnesses`,
+  addHostHarnessAccount: `${SWARM_SERVICE_FQN}.AddHostHarnessAccount`,
+  removeHostHarnessAccount: `${SWARM_SERVICE_FQN}.RemoveHostHarnessAccount`,
+  setActiveHostHarnessAccount: `${SWARM_SERVICE_FQN}.SetActiveHostHarnessAccount`,
+  startHostHarnessLogin: `${SWARM_SERVICE_FQN}.StartHostHarnessLogin`,
+  hostHarnessLogins: `${SWARM_SERVICE_FQN}.HostHarnessLogins`,
+  submitHostHarnessLogin: `${SWARM_SERVICE_FQN}.SubmitHostHarnessLogin`,
+  cancelHostHarnessLogin: `${SWARM_SERVICE_FQN}.CancelHostHarnessLogin`,
   listSwarms: `${SWARM_SERVICE_FQN}.ListSwarms`,
   listArchivedSwarms: `${SWARM_SERVICE_FQN}.ListArchivedSwarms`,
   getSwarm: `${SWARM_SERVICE_FQN}.GetSwarm`,
@@ -516,6 +530,7 @@ export const EVENT_PARITY_SECRET_REQUEST = 'parity:secret-request';
 export const EVENT_AGY_SWARM_CHANGED = 'swarm:changed';
 export const EVENT_SWARM_CHANGED = 'swarm:changed';
 export const EVENT_SWARM_HOSTS_CHANGED = 'swarm:hosts-changed';
+export const EVENT_SWARM_HOST_HARNESS = 'swarm:host-harness';
 export const EVENT_SWARM_WATCHDOG = 'swarm:watchdog';
 export const EVENT_SWARM_HITL = 'swarm:hitl';
 export const EVENT_USAGE_CHANGED = 'usage:changed';
@@ -548,6 +563,7 @@ export const EVENTS = {
   mcpServersChanged: 'mcp:servers-changed',
   swarmChanged: EVENT_AGY_SWARM_CHANGED,
   swarmHostsChanged: EVENT_SWARM_HOSTS_CHANGED,
+  swarmHostHarness: EVENT_SWARM_HOST_HARNESS,
   swarmWatchdog: EVENT_SWARM_WATCHDOG,
   swarmHitl: EVENT_SWARM_HITL,
   usageChanged: EVENT_USAGE_CHANGED,
@@ -929,6 +945,16 @@ export interface BackendClient {
   attachHostSession(req: AttachHostSessionRequest): Promise<SessionSnapshot>;
   detachHostSession(threadId: string): Promise<void>;
   onSwarmHostsChanged(handler: (hosts: SwarmHostStatus[]) => void): () => void;
+  /** The harness accounts of a paired host. Sign-ins run there, as the harness's own login command. */
+  listHostHarnesses(hostId: string): Promise<SwarmHostHarnesses>;
+  addHostHarnessAccount(hostId: string, harness: string, label: string): Promise<HostHarnessAccount>;
+  removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
+  setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
+  startHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin>;
+  hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]>;
+  submitHostHarnessLogin(hostId: string, loginId: string, input: string): Promise<HostHarnessLogin>;
+  cancelHostHarnessLogin(hostId: string, loginId: string): Promise<HostHarnessLogin>;
+  onSwarmHostHarness(handler: (event: SwarmHostHarnessEvent) => void): () => void;
   listApexSwarms(): Promise<ApexSwarmSnapshot[]>;
   listArchivedApexSwarms(): Promise<ApexSwarmSnapshot[]>;
   getApexSwarm(swarmId: string): Promise<ApexSwarmSnapshot>;
@@ -2758,6 +2784,105 @@ function normalizeSwarmHostStatusList(raw: unknown): SwarmHostStatus[] {
   if (!Array.isArray(raw)) return [];
   const list = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
   return list.map(normalizeSwarmHostStatus).filter((host) => host.profile.id);
+}
+
+function normalizeHostHarnessAccount(raw: unknown): HostHarnessAccount {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const account: HostHarnessAccount = {
+    id: asString(rec.id),
+    label: asString(rec.label),
+    active: rec.active === true,
+    authStatus: rec.authStatus === 'ready' ? 'ready' : 'auth-needed',
+  };
+  if (typeof rec.authDetail === 'string') account.authDetail = rec.authDetail;
+  if (rec.hasApiKey === true) account.hasApiKey = true;
+  if (rec.shared === true) account.shared = true;
+  return account;
+}
+
+function normalizeHostHarness(raw: unknown): HostHarness {
+  const rec = isRecord(raw) ? raw : {};
+  const harness: HostHarness = {
+    id: asString(rec.id),
+    name: asString(rec.name) || asString(rec.id),
+    installed: rec.installed === true,
+    loginSupported: rec.loginSupported === true,
+    accounts: (Array.isArray(rec.accounts) ? rec.accounts : [])
+      .map(normalizeHostHarnessAccount).filter((account) => account.id),
+  };
+  for (const key of ['badge', 'binPath', 'version', 'loginNote'] as const) {
+    if (typeof rec[key] === 'string') harness[key] = rec[key];
+  }
+  return harness;
+}
+
+/** A sign-in page that a host asks to open: https only, without credentials in the URL. */
+function safeSignInUrl(raw: unknown): string {
+  if (typeof raw !== 'string' || !/^https:\/\/[^\s"'<>\\`]+$/.test(raw) || !URL.canParse(raw)) return '';
+  const url = new URL(raw);
+  return url.protocol === 'https:' && !url.username && !url.password ? raw : '';
+}
+
+const HOST_LOGIN_STATES: ReadonlySet<string> = new Set<HostHarnessLoginState>([
+  'starting', 'waiting', 'verifying', 'succeeded', 'failed', 'cancelled', 'timed-out',
+]);
+
+/** Returns null for anything that is not a sign-in. The host is not trusted. */
+export function normalizeHostHarnessLogin(raw: unknown): HostHarnessLogin | null {
+  const rec = unwrapEventData(raw);
+  if (!isRecord(rec) || !HOST_LOGIN_STATES.has(asString(rec.state))) return null;
+  const login: HostHarnessLogin = {
+    loginId: asString(rec.loginId),
+    harness: asString(rec.harness),
+    accountId: asString(rec.accountId),
+    state: rec.state as HostHarnessLoginState,
+    seq: asNonNegInt(rec.seq),
+    acceptsInput: rec.acceptsInput === true,
+  };
+  if (!login.loginId || !login.harness || !login.accountId) return null;
+  if (typeof rec.message === 'string' && rec.message) login.message = rec.message;
+  if (typeof rec.expiresAt === 'string') login.expiresAt = rec.expiresAt;
+  if (isRecord(rec.prompt) && (rec.prompt.kind === 'device-code' || rec.prompt.kind === 'paste-code')) {
+    login.prompt = { kind: rec.prompt.kind, url: safeSignInUrl(rec.prompt.url) };
+    const code = asString(rec.prompt.userCode);
+    if (/^[A-Za-z0-9-]{4,32}$/.test(code)) login.prompt.userCode = code;
+  }
+  return login;
+}
+
+function normalizeHostHarnessLogins(raw: unknown): HostHarnessLogin[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return list.map(normalizeHostHarnessLogin).filter((login) => login !== null);
+}
+
+function requireHostHarnessLogin(raw: unknown): HostHarnessLogin {
+  const login = normalizeHostHarnessLogin(raw);
+  if (!login) throw new Error('Invalid sign-in response');
+  return login;
+}
+
+export function normalizeSwarmHostHarnesses(raw: unknown): SwarmHostHarnesses {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  return {
+    hostId: asString(rec.hostId),
+    supported: rec.supported === true,
+    harnesses: (Array.isArray(rec.harnesses) ? rec.harnesses : []).map(normalizeHostHarness).filter((h) => h.id),
+    logins: normalizeHostHarnessLogins(rec.logins),
+  };
+}
+
+function normalizeSwarmHostHarnessEvent(raw: unknown): SwarmHostHarnessEvent | null {
+  const rec = unwrapEventData(raw);
+  if (!isRecord(rec) || !asString(rec.hostId)) return null;
+  const event: SwarmHostHarnessEvent = { hostId: asString(rec.hostId) };
+  const login = normalizeHostHarnessLogin(rec.login);
+  if (login) event.login = login;
+  if (isRecord(rec.harness) && asString(rec.harness.id)) event.harness = normalizeHostHarness(rec.harness);
+  if (rec.resync === true) event.resync = true;
+  return event.login || event.harness || event.resync ? event : null;
 }
 
 export function normalizeLocalPairingInfo(raw: unknown): LocalPairingInfo {
@@ -6552,6 +6677,49 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       await adapter.callByName(SWARM_METHODS.detachHostSession, threadId);
     },
 
+    async listHostHarnesses(hostId: string): Promise<SwarmHostHarnesses> {
+      return normalizeSwarmHostHarnesses(await adapter.callByName(SWARM_METHODS.listHostHarnesses, hostId));
+    },
+
+    async addHostHarnessAccount(hostId: string, harness: string, label: string): Promise<HostHarnessAccount> {
+      return normalizeHostHarnessAccount(
+        await adapter.callByName(SWARM_METHODS.addHostHarnessAccount, hostId, harness, label));
+    },
+
+    async removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.removeHostHarnessAccount, hostId, harness, accountId);
+    },
+
+    async setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.setActiveHostHarnessAccount, hostId, harness, accountId);
+    },
+
+    async startHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin> {
+      return requireHostHarnessLogin(
+        await adapter.callByName(SWARM_METHODS.startHostHarnessLogin, hostId, harness, accountId));
+    },
+
+    async hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]> {
+      return normalizeHostHarnessLogins(await adapter.callByName(SWARM_METHODS.hostHarnessLogins, hostId));
+    },
+
+    async submitHostHarnessLogin(hostId: string, loginId: string, input: string): Promise<HostHarnessLogin> {
+      return requireHostHarnessLogin(
+        await adapter.callByName(SWARM_METHODS.submitHostHarnessLogin, hostId, loginId, input));
+    },
+
+    async cancelHostHarnessLogin(hostId: string, loginId: string): Promise<HostHarnessLogin> {
+      return requireHostHarnessLogin(
+        await adapter.callByName(SWARM_METHODS.cancelHostHarnessLogin, hostId, loginId));
+    },
+
+    onSwarmHostHarness(handler: (event: SwarmHostHarnessEvent) => void): () => void {
+      return adapter.onEvent(EVENT_SWARM_HOST_HARNESS, (event) => {
+        const change = normalizeSwarmHostHarnessEvent(event.data);
+        if (change) handler(change);
+      });
+    },
+
     onSwarmHostsChanged(handler: (hosts: SwarmHostStatus[]) => void): () => void {
       return adapter.onEvent(EVENT_SWARM_HOSTS_CHANGED, (event) => {
         if (Array.isArray(event.data)) handler(normalizeSwarmHostStatusList(event.data));
@@ -6799,6 +6967,50 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
   }
 
   const listHosts = () => [...hosts.values()].map(hostStatus);
+
+  const hostHarnesses = new Map<string, SwarmHostHarnesses>();
+
+  function getHostHarnesses(id: string): SwarmHostHarnesses {
+    if (getHost(id).id === local.id) throw new Error('Manage local harness accounts in Settings');
+    let view = hostHarnesses.get(id);
+    if (!view) {
+      view = {
+        hostId: id, supported: true, logins: [],
+        harnesses: [
+          { id: 'claude', name: 'Claude Code', badge: 'CLD', installed: true, version: '0.0.0-mock', loginSupported: true, accounts: [] },
+          { id: 'codex', name: 'Codex', badge: 'CDX', installed: true, version: '0.0.0-mock', loginSupported: true, accounts: [] },
+          { id: 'vibe', name: 'Mistral Vibe', badge: 'VIB', installed: false, loginSupported: false, loginNote: 'Not installed on this host.', accounts: [] },
+        ],
+      };
+      hostHarnesses.set(id, view);
+    }
+    return view;
+  }
+
+  function getHostHarness(hostId: string, id: string): HostHarness {
+    const found = getHostHarnesses(hostId).harnesses.find((h) => h.id === id);
+    if (!found) throw new Error('unknown harness');
+    return found;
+  }
+
+  function changeHostLogin(hostId: string, login: HostHarnessLogin, change: Partial<HostHarnessLogin>): HostHarnessLogin {
+    const next: HostHarnessLogin = { ...login, prompt: undefined, acceptsInput: false, ...change, seq: ++nextId };
+    const view = getHostHarnesses(hostId);
+    view.logins = [...view.logins.filter((l) => l.accountId !== next.accountId || l.harness !== next.harness), next];
+    emit(EVENT_SWARM_HOST_HARNESS, { hostId, login: next });
+    if (next.state === 'succeeded') {
+      const owner = getHostHarness(hostId, next.harness);
+      owner.accounts = owner.accounts.map((a) => a.id === next.accountId ? { ...a, authStatus: 'ready' as const } : a);
+      emit(EVENT_SWARM_HOST_HARNESS, { hostId, harness: owner });
+    }
+    return next;
+  }
+
+  function getHostLogin(hostId: string, loginId: string): HostHarnessLogin {
+    const login = getHostHarnesses(hostId).logins.find((l) => l.loginId === loginId);
+    if (!login) throw new Error('this sign-in has ended or was replaced; start a new one');
+    return login;
+  }
   const roster = () => ({ version: rosterVersion, threads: [...sessions.values()] });
 
   function getHostSwarm(hostId: string, swarmId: string): ApexSwarmSnapshot {
@@ -7122,9 +7334,60 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             throw new Error('Detach host sessions before removing the host');
           }
           hosts.delete(id);
+          hostHarnesses.delete(id);
           for (const snap of hostSwarms(id)) swarms.delete(snap.swarmId);
           emit(EVENT_SWARM_HOSTS_CHANGED, listHosts());
           return;
+        }
+        case SWARM_METHODS.listHostHarnesses:
+          return getHostHarnesses(String(args[0]));
+        case SWARM_METHODS.hostHarnessLogins:
+          return getHostHarnesses(String(args[0])).logins;
+        case SWARM_METHODS.addHostHarnessAccount: {
+          const [hostId, id, label] = args.map(String);
+          const owner = getHostHarness(hostId, id);
+          const account: HostHarnessAccount = {
+            id: `acc-${++nextId}`, label, active: owner.accounts.length === 0, authStatus: 'auth-needed',
+          };
+          owner.accounts = [...owner.accounts, account];
+          emit(EVENT_SWARM_HOST_HARNESS, { hostId, harness: owner });
+          return account;
+        }
+        case SWARM_METHODS.removeHostHarnessAccount:
+        case SWARM_METHODS.setActiveHostHarnessAccount: {
+          const [hostId, id, accountId] = args.map(String);
+          const owner = getHostHarness(hostId, id);
+          if (!owner.accounts.some((a) => a.id === accountId)) throw new Error('this account no longer exists on the host');
+          if (methodName === SWARM_METHODS.setActiveHostHarnessAccount) {
+            owner.accounts = owner.accounts.map((a) => ({ ...a, active: a.id === accountId }));
+          } else {
+            const rest = owner.accounts.filter((a) => a.id !== accountId);
+            owner.accounts = rest.map((a, i) => rest.some((other) => other.active) ? a : { ...a, active: i === 0 });
+          }
+          emit(EVENT_SWARM_HOST_HARNESS, { hostId, harness: owner });
+          return;
+        }
+        case SWARM_METHODS.startHostHarnessLogin: {
+          const [hostId, id, accountId] = args.map(String);
+          if (!getHostHarness(hostId, id).accounts.some((a) => a.id === accountId)) {
+            throw new Error('this account no longer exists on the host');
+          }
+          const running = getHostHarnesses(hostId).logins.find((l) => l.harness === id && l.accountId === accountId && l.prompt);
+          if (running) return running;
+          return changeHostLogin(hostId, {
+            loginId: `login-${++nextId}`, harness: id, accountId, state: 'waiting', seq: 0, acceptsInput: false,
+          }, id === 'claude'
+            ? { acceptsInput: true, prompt: { kind: 'paste-code', url: 'https://example.com/sign-in' } }
+            : { prompt: { kind: 'device-code', url: 'https://example.com/device', userCode: 'MOCK-1234' } });
+        }
+        case SWARM_METHODS.submitHostHarnessLogin: {
+          const login = getHostLogin(String(args[0]), String(args[1]));
+          if (!login.acceptsInput) throw new Error('this sign-in is not waiting for a code');
+          return changeHostLogin(String(args[0]), login, { state: 'succeeded' });
+        }
+        case SWARM_METHODS.cancelHostHarnessLogin: {
+          const login = getHostLogin(String(args[0]), String(args[1]));
+          return login.prompt ? changeHostLogin(String(args[0]), login, { state: 'cancelled' }) : login;
         }
         case SWARM_METHODS.listHostSwarms:
           return hostSwarms(getHost(String(args[0])).id);

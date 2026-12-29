@@ -2321,6 +2321,69 @@ export interface SwarmHostStatus {
   error?: string;
 }
 
+export interface HostHarnessAccount {
+  id: string;
+  label: string;
+  active: boolean;
+  authStatus: 'ready' | 'auth-needed';
+  authDetail?: string;
+  hasApiKey?: boolean;
+  /** Ready only through a login of the whole host, not of this account. */
+  shared?: boolean;
+}
+
+export interface HostHarness {
+  id: string;
+  name: string;
+  badge?: string;
+  installed: boolean;
+  binPath?: string;
+  version?: string;
+  loginSupported: boolean;
+  /** Why sign-in is not offered. */
+  loginNote?: string;
+  accounts: HostHarnessAccount[];
+}
+
+export type HostHarnessLoginState =
+  | 'starting' | 'waiting' | 'verifying' | 'succeeded' | 'failed' | 'cancelled' | 'timed-out';
+
+export interface HostHarnessLoginPrompt {
+  kind: 'device-code' | 'paste-code';
+  /** An https URL, or empty if the host sent anything else. */
+  url: string;
+  userCode?: string;
+}
+
+/** One sign-in on a paired host. `seq` grows with every change of any sign-in there. */
+export interface HostHarnessLogin {
+  loginId: string;
+  harness: string;
+  accountId: string;
+  state: HostHarnessLoginState;
+  seq: number;
+  prompt?: HostHarnessLoginPrompt;
+  acceptsInput: boolean;
+  message?: string;
+  expiresAt?: string;
+}
+
+export interface SwarmHostHarnesses {
+  hostId: string;
+  /** False if the host's apex-swarmd is too old. */
+  supported: boolean;
+  harnesses: HostHarness[];
+  logins: HostHarnessLogin[];
+}
+
+export interface SwarmHostHarnessEvent {
+  hostId: string;
+  login?: HostHarnessLogin;
+  harness?: HostHarness;
+  /** Events were missed: read the state again. */
+  resync?: boolean;
+}
+
 export interface AddSwarmHostRequest {
   name: string;
   url: string;
