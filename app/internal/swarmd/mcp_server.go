@@ -757,7 +757,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			return mcpToolError(err)
 		}
 		snap, err := d.store.LoadSwarm(id.SwarmID)
-		return mcpToolOutcome(snap, err)
+		return mcpToolOutcome(d.clientSnapshot(snap), err)
 
 	case "swarm_reflect":
 		var args struct {
@@ -928,6 +928,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		}
 		ft, err := d.store.CreateFeature(id.SwarmID, args)
 		if err == nil {
+			_ = d.store.TouchSwarmActivity(id.SwarmID)
 			d.emitSwarmUpdated(id.SwarmID)
 		}
 		return mcpToolOutcome(ft, err)
