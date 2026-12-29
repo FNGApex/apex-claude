@@ -1,6 +1,6 @@
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
-import { createMemoryClient, type BackendClient } from './backend';
+import { createMemoryClient, normalizeSwarmHostHarnesses, type BackendClient } from './backend';
 import HostHarnessAccountRow from './HostHarnessAccountRow.svelte';
 import {
   hostAccountLogin,
@@ -30,6 +30,23 @@ describe('mergeHostLogin', () => {
     expect(mergeHostLogin(list, next)).toEqual([other, next]);
     // A late change of the replaced sign-in does not bring it back.
     expect(mergeHostLogin([other, next], { ...login, state: 'cancelled', seq: 5 })).toEqual([other, next]);
+  });
+});
+
+describe('a host that is wrong about its sign-ins', () => {
+  it('cannot use one sign-in for two accounts', () => {
+    const list = [login];
+    expect(mergeHostLogin(list, { ...login, accountId: 'acc-2', seq: 9 })).toBe(list);
+    expect(mergeHostLogin(list, { ...login, harness: 'grok', seq: 9 })).toBe(list);
+  });
+
+  it('cannot show two rows for one account', () => {
+    const view = normalizeSwarmHostHarnesses({
+      hostId: 'h1', supported: true, logins: [],
+      harnesses: [{ ...harness, accounts: [account, { ...account, label: 'Copy' }, { ...account, id: 'acc-2' }] }, harness],
+    });
+    expect(view.harnesses).toHaveLength(1);
+    expect(view.harnesses[0].accounts.map((a) => a.id)).toEqual(['acc-1', 'acc-2']);
   });
 });
 
@@ -72,6 +89,25 @@ describe('watchHostHarnesses', () => {
     slow({ hostId: 'h1', supported: true, harnesses: [harness], logins: [{ ...login, state: 'starting', seq: 2 }] });
     await vi.waitFor(() => expect(h.view().loading).toBe(false));
     expect(hostAccountLogin(h.view(), 'codex', 'acc-1')).toEqual(login);
+  });
+
+  it('drops a sign-in that the host no longer has, but not one that started meanwhile', async () => {
+    const h = fakeHost({ logins: [login] });
+    h.logins.mockResolvedValueOnce([login]);
+    await h.watch.reload();
+    expect(h.view().logins).toEqual([login]);
+    h.list.mockResolvedValue({ hostId: 'h1', supported: true, harnesses: [harness], logins: [] });
+    const reload = h.watch.reload();
+    const other = { ...login, loginId: 'login-2', accountId: 'acc-2', seq: 1 };
+    h.emit({ hostId: 'h1', login: other });
+    await reload;
+    expect(h.view().logins).toEqual([other]);
+
+    // The host's list also wins over a change with a higher number that came before it.
+    const ended = { ...other, state: 'failed' as const, seq: 0, prompt: undefined };
+    h.list.mockResolvedValue({ hostId: 'h1', supported: true, harnesses: [harness], logins: [ended] });
+    await h.watch.reload();
+    expect(h.view().logins).toEqual([ended]);
   });
 
   it('applies events of its host only and reads a list again that a change overtook', async () => {
@@ -137,13 +173,14 @@ describe('HostHarnessAccountRow', () => {
   const row = (props: { account?: HostHarnessAccount; login?: HostHarnessLogin; harness?: HostHarness; unencrypted?: boolean }) =>
     render(HostHarnessAccountRow, {
       props: {
-        harness, account, unencrypted: false, busy: false,
+        harness, account, hostName: 'Studio', unencrypted: false, busy: false,
         onSignIn: noop, onOpen: noop, onSubmit: noop, onCancel: noop, onActivate: noop, onRemove: noop, ...props,
       },
     }).body.replace(/<!--.*?-->/g, '').replace(/\s+/g, ' ');
 
   it('tells ready accounts from those that need a sign-in', () => {
     expect(row({})).toContain('Sign in needed');
+    expect(row({})).toContain('acc-1'); // two accounts can have the same name
     expect(row({})).toMatch(/> ?Sign In ?</);
     const html = row({ account: ready });
     expect(html).toMatch(/>Ready</);

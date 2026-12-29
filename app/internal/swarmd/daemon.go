@@ -94,6 +94,7 @@ type Daemon struct {
 	watchdog     *swarm.Watchdog
 	runner       *Runner
 	hostSessions *HostSessionManager
+	accounts     *accountUse
 	stateLock    *fslock.FileLock // held from Start until the end of Close
 
 	mutationsMu sync.Mutex
@@ -159,8 +160,20 @@ func New(cfg Config) (*Daemon, error) {
 	wdOpts = append(wdOpts, cfg.WatchdogOptions...)
 	wd := swarm.NewWatchdog(cfg.WatchdogPolicy, wdOpts...)
 
+	accounts := newAccountUse(cfg.HarnessHost)
+	switch f := cfg.SessionFactory.(type) {
+	case ACPSessionFactory:
+		f.accounts = accounts
+		cfg.SessionFactory = f
+	case *ACPSessionFactory:
+		if f != nil {
+			f.accounts = accounts
+		}
+	}
+
 	d := &Daemon{
 		cfg:        cfg,
+		accounts:   accounts,
 		store:      st,
 		quota:      qs,
 		watchdog:   wd,

@@ -17,36 +17,44 @@ import (
 // loginSpec describes a harness's own sign-in command on a machine without a browser. None of them needs a terminal.
 // Checked on Linux with codex 0.179.0, claude 2.1.356, grok 1.0.122, vibe 3.2.9 and agy 1.6.5.
 type loginSpec struct {
-	kind  string   // a swarm.HarnessPrompt* kind
-	hosts []string // the sign-in page is on one of these domains
-
-	// credential is the file in the account directory that a sign-in writes. On macOS, Claude uses the keychain instead.
-	credential string
-	// staged logins run in an empty directory, and credential is moved into the account after success. Codex needs
-	// it: it deletes the login the account already has as soon as a new sign-in starts.
-	staged bool
-	hint   string // shown with the prompt and when nobody finished the sign-in
+	kind string // a swarm.HarnessPrompt* kind
+	// pages are the host and path of every page where this harness lets an operator sign in. Anything else that it
+	// prints, such as a callback address, is not shown.
+	pages []string
+	// files are what a sign-in writes to its directory, the credentials first. The others are optional.
+	files []string
+	hint  string // shown with the prompt and when nobody finished the sign-in
 	// appServer logins are RPCs of vibe-app-server: the only sign-in command of Vibe is a full-screen wizard.
 	appServer bool
 }
 
 var loginSpecs = map[string]loginSpec{
 	"codex": {
-		kind: swarm.HarnessPromptDeviceCode, hosts: []string{"openai.com", "chatgpt.com"},
-		staged: true, credential: "auth.json",
+		kind: swarm.HarnessPromptDeviceCode, pages: []string{"auth.openai.com/codex/device"}, files: []string{"auth.json"},
 		hint: "If ChatGPT refuses the code, allow device code sign-in in its security settings, or ask the workspace admin to.",
 	},
 	"claude": {
-		kind: swarm.HarnessPromptPasteCode, hosts: []string{"claude.ai", "claude.com", "anthropic.com"},
-		credential: ".credentials.json",
+		kind: swarm.HarnessPromptPasteCode,
+		pages: []string{
+			"claude.com/cai/oauth/authorize", "claude.ai/oauth/authorize", "platform.claude.com/oauth/authorize",
+			"console.anthropic.com/oauth/authorize",
+		},
+		files: []string{".credentials.json"}, // and the account's name in .claude.json, see mergeClaudeAccount
 	},
-	"grok": {kind: swarm.HarnessPromptDeviceCode, hosts: []string{"x.ai", "grok.com"}, credential: "auth.json"},
+	"grok": {
+		kind: swarm.HarnessPromptDeviceCode, pages: []string{"accounts.x.ai/oauth2/device"}, files: []string{"auth.json"},
+	},
 	"vibe": {
-		kind: swarm.HarnessPromptDeviceCode, hosts: []string{"mistral.ai"}, credential: "oidc_tokens.json", appServer: true,
+		kind: swarm.HarnessPromptDeviceCode, pages: []string{"auth.mistral.ai/oauth2/device/verify"},
+		files: []string{"oidc_tokens.json", "auth_mechanism.json"}, appServer: true,
 	},
 	"agy": {
-		kind: swarm.HarnessPromptPasteCode, hosts: []string{"google.com"},
-		credential: filepath.Join("antigravity-cli", "antigravity-oauth-token"),
+		kind:  swarm.HarnessPromptPasteCode,
+		pages: []string{"accounts.google.com/o/oauth2/auth", "accounts.google.com/o/oauth2/v2/auth"},
+		files: []string{
+			filepath.Join("antigravity-cli", "antigravity-oauth-token"),
+			filepath.Join("antigravity-cli", "cache", "acp-auth-state.json"),
+		},
 	},
 }
 
@@ -79,6 +87,9 @@ func (m *HarnessManager) loginCommand(harnessID, binPath, dir string) (bin strin
 func (m *HarnessManager) loginUnsupported(harnessID, binPath string) string {
 	if harnessID == "agy" && runtime.GOOS != "linux" {
 		return "Antigravity accounts can be signed in remotely only on Linux hosts. Elsewhere it may keep one login for the whole machine."
+	}
+	if harnessID == "claude" && runtime.GOOS == "darwin" {
+		return "Claude Code keeps its login in the macOS keychain, where a remote sign-in cannot check or replace it safely. Sign in on that Mac."
 	}
 	if _, ok := loginSpecs[harnessID]; !ok {
 		return "This harness has no sign-in that works without a browser on the host."
@@ -119,7 +130,7 @@ func agyKeepsLoginInFile(accDir string) bool {
 	if accDir == "" {
 		return false
 	}
-	fi, err := os.Stat(filepath.Join(accDir, "antigravity-cli", "antigravity-oauth-token"))
+	fi, err := os.Stat(filepath.Join(accDir, loginSpecs["agy"].files[0]))
 	return err == nil && fi.Mode().IsRegular()
 }
 
@@ -159,7 +170,7 @@ func parseLoginPrompt(spec loginSpec, output string) *swarm.HarnessLoginPrompt {
 	for _, line := range lines[:len(lines)-1] { // the last one may be incomplete
 		line = strings.TrimSpace(line)
 		if page == "" {
-			page = signInURL(loginURLRe.FindString(line), spec.hosts)
+			page = signInURL(loginURLRe.FindString(line), spec)
 			if page != "" && spec.kind == swarm.HarnessPromptPasteCode {
 				return &swarm.HarnessLoginPrompt{Kind: spec.kind, URL: page}
 			}
@@ -170,53 +181,87 @@ func parseLoginPrompt(spec loginSpec, output string) *swarm.HarnessLoginPrompt {
 	return nil
 }
 
-// signInURL returns raw if it is a sign-in page on one of the domains, and "" otherwise. A page that would send the
-// browser back to this host is refused: the browser runs on the operator's machine.
-func signInURL(raw string, domains []string) string {
+// signInURL returns raw if it is a page where the harness lets an operator sign in, and "" otherwise.
+func signInURL(raw string, spec loginSpec) string {
 	if len(raw) > 4096 || strings.ContainsFunc(raw, func(r rune) bool { return r <= ' ' || r > '~' || strings.ContainsRune("\"'<>\\`", r) }) {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" ||
+		!slices.Contains(spec.pages, strings.ToLower(u.Host)+u.EscapedPath()) {
 		return ""
 	}
-	host := strings.ToLower(u.Hostname())
-	if !slices.ContainsFunc(domains, func(d string) bool { return host == d || strings.HasSuffix(host, "."+d) }) {
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
 		return ""
 	}
-	for key, values := range u.Query() {
-		switch strings.ToLower(key) {
-		case "access_token", "refresh_token", "id_token", "token", "client_secret", "code_verifier", "device_code":
-			return ""
-		case "redirect_uri":
-			for _, v := range values {
-				back, err := url.Parse(v)
-				if err != nil || back.Scheme != "https" || back.Hostname() == "localhost" || net.ParseIP(back.Hostname()) != nil {
-					return ""
-				}
+	for key, values := range query {
+		for _, v := range values {
+			if !signInParam(spec.kind, key, v) {
+				return ""
 			}
 		}
 	}
 	return raw
 }
 
-// loginFailures maps what a login command printed to a message of ours. The first match wins.
-var loginFailures = []struct {
+// signInParam reports whether a sign-in page can have this query parameter: the user code of a device page, or what
+// starts an authorization. A secret or the result of an authorization is neither.
+func signInParam(kind, key, value string) bool {
+	if kind == swarm.HarnessPromptDeviceCode {
+		return key == "user_code" && userCodeRe.MatchString(value)
+	}
+	switch strings.ToLower(key) {
+	case "code":
+		return key == "code" && value == "true" // Claude asks its page to show the code
+	case "access_token", "refresh_token", "id_token", "token", "client_secret", "code_verifier", "device_code", "user_code", "error":
+		return false
+	case "redirect_uri": // a page that sends the browser back to this host is of no use: it runs on the operator's machine
+		back, err := url.Parse(value)
+		return err == nil && back.Scheme == "https" && back.RawQuery == "" && back.Hostname() != "localhost" && net.ParseIP(back.Hostname()) == nil
+	}
+	return true
+}
+
+type loginFailureRule struct {
 	re  *regexp.Regexp
 	msg string
-}{
+}
+
+// loginFailures maps what a login command printed to a message of ours. The first match wins.
+var loginFailures = []loginFailureRule{
 	{regexp.MustCompile(`(?i)error sending request|\bdns\b|no such host|connection (?:refused|reset)|unreachable|certificate|ENOTFOUND|ECONN`),
-		"The host could not reach the sign-in service. Check its network connection."},
+		loginNoNetwork},
 	{regexp.MustCompile(`(?i)invalid_grant|wasn't accepted|malformed auth code|token exchange failed|state mismatch`),
 		"The code was not accepted. Start again to get a new sign-in page and code."},
-	{regexp.MustCompile(`(?i)access.denied|authorization denied|rejected the request`), "The sign-in was declined in the browser."},
+	{regexp.MustCompile(`(?i)access.denied|authorization denied|rejected the request`), loginDeclined},
 	{regexp.MustCompile(`(?i)device.code login is not (?:enabled|available)`),
 		"The service does not allow signing in with a device code. Check the security settings of the account or workspace."},
 	{regexp.MustCompile(`(?i)login is disabled|not allowed|administrator|managed settings`), "A policy on the host or of the account does not allow this sign-in."},
-	{regexp.MustCompile(`(?i)expired|timed out after`), "The code expired. Start again to get a new one."},
+	{regexp.MustCompile(`(?i)expired|timed out after`), loginCodeExpired},
 }
 
-const loginFailedMessage = "The sign-in command ended without signing in. Try again, or update the harness on the host."
+// What a sign-in says besides loginFailures. A new message also belongs in loginMessages.
+const (
+	loginStoppedByHost = "The host's apex-swarmd stopped before the sign-in finished. Start again."
+	loginNoPrompt      = "The sign-in of the harness version on this host is not recognized. Update the harness and apex-swarmd there."
+	loginTooLong       = "Nobody finished the sign-in in time. Start again to get a new code."
+	loginNotSeen       = "The sign-in command finished, but the host does not see a new login. The account has not changed."
+	loginNotSaved      = "The host could not save the new login. The account has not changed."
+	loginNoDirectory   = "The host could not prepare a directory for the sign-in."
+	loginNotStarted    = "The host could not start the sign-in command."
+	loginRestartNote   = "Sessions that were already running may need a restart to use the new login."
+	loginRemoved       = "The account was removed."
+	loginNoNetwork     = "The host could not reach the sign-in service. Check its network connection."
+	loginDeclined      = "The sign-in was declined in the browser."
+	loginCodeExpired   = "The code expired. Start again to get a new one."
+	loginFailedMessage = "The sign-in command ended without signing in. Try again, or update the harness on the host."
+)
+
+var loginMessages = []string{
+	loginStoppedByHost, loginNoPrompt, loginTooLong, loginNotSeen, loginNotSaved, loginNoDirectory, loginNotStarted,
+	loginRestartNote, loginRemoved, loginFailedMessage,
+}
 
 func loginFailure(output string) string {
 	for _, f := range loginFailures {
@@ -225,6 +270,19 @@ func loginFailure(output string) string {
 		}
 	}
 	return loginFailedMessage
+}
+
+// knownLoginMessage reports whether a sign-in of this version can end or wait with msg. A paired host is not trusted, so
+// other text from it is not shown.
+func knownLoginMessage(harnessID, msg string) bool {
+	if hint := loginSpecs[harnessID].hint; hint != "" {
+		if msg == hint {
+			return true
+		}
+		msg = strings.TrimSuffix(msg, " "+hint)
+	}
+	return slices.Contains(loginMessages, msg) ||
+		slices.ContainsFunc(loginFailures, func(f loginFailureRule) bool { return f.msg == msg })
 }
 
 // cleanLoginInput checks a pasted code or URL. Its errors never quote the input.

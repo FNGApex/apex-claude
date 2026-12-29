@@ -81,8 +81,12 @@ func (d *Daemon) harnessRPC(method string, raw json.RawMessage) (any, *daemonRPC
 	case "harness.account.activate":
 		err = host.SetActiveAccount(p.Harness, p.AccountID)
 	case "harness.account.remove":
-		if err = d.harnessAccountFree(p.Harness, p.AccountID); err == nil {
-			err = host.RemoveAccount(p.Harness, p.AccountID)
+		var release func()
+		if release, err = d.accounts.reserve(p.Harness, p.AccountID); err == nil {
+			if err = d.harnessAccountFree(p.Harness, p.AccountID); err == nil {
+				err = host.RemoveAccount(p.Harness, p.AccountID)
+			}
+			release()
 		}
 	case "harness.login.start":
 		res, err = host.StartLogin(p.Harness, p.AccountID)

@@ -109,6 +109,7 @@
         {#each harness.accounts as account (account.id)}
           <HostHarnessAccountRow {harness} {account} {busy}
             login={hostAccountLogin(view, harness.id, account.id)}
+            hostName={host.name}
             unencrypted={isUnencryptedHost(host.url)}
             onSignIn={() => void run('Could not start the sign-in.',
               () => client.startHostHarnessLogin(host.id, harness.id, account.id))}

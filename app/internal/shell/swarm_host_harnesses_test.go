@@ -187,37 +187,118 @@ func TestOpenHostHarnessLogin(t *testing.T) {
 	}
 }
 
+// answeringHost pairs a host whose harness.* methods all give the same answer.
+func answeringHost(t *testing.T, answer func(w http.ResponseWriter, params string)) *SwarmService {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var rpc struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.NewDecoder(req.Body).Decode(&rpc) != nil || !strings.HasPrefix(rpc.Method, "harness.") {
+			http.NotFound(w, req)
+			return
+		}
+		answer(w, string(rpc.Params))
+	}))
+	t.Cleanup(srv.Close)
+	svc, _, _ := newHostTestService(t, t.TempDir())
+	host := svc.startSwarmHost(storedSwarmHost{ID: "h1", Name: "h", URL: srv.URL, Token: testHostToken},
+		swarm.DaemonInfo{URL: srv.URL, Token: testHostToken}, nil)
+	svc.hosts.mu.Lock()
+	svc.hosts.list = append(svc.hosts.list, host)
+	svc.hosts.mu.Unlock()
+	return svc
+}
+
+const echoedCode = "code<&>7Qx"
+
 // Whatever a host answers, the pasted code and the pairing token do not end up in an error.
 func TestHostHarnessErrorsAreRedacted(t *testing.T) {
-	const code = "code<&>7Qx"
-	for name, answer := range map[string]func(http.ResponseWriter, string){
-		"rpc error": func(w http.ResponseWriter, _ string) {
+	refuse := func(message string) func(http.ResponseWriter, string) {
+		return func(w http.ResponseWriter, _ string) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1,
-				"error": map[string]any{"code": swarm.RPCHarnessError, "message": "refused " + code + " " + testHostToken}})
-		},
-		"echo": func(w http.ResponseWriter, body string) { http.Error(w, testHostToken+body, http.StatusBadGateway) },
+				"error": map[string]any{"code": swarm.RPCHarnessError, "message": message}})
+		}
+	}
+	for name, answer := range map[string]func(http.ResponseWriter, string){
+		"rpc error": refuse("refused " + echoedCode + " " + testHostToken),
+		"echo":      func(w http.ResponseWriter, body string) { http.Error(w, testHostToken+body, http.StatusBadGateway) },
 	} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			var rpc struct {
-				Method string          `json:"method"`
-				Params json.RawMessage `json:"params"`
-			}
-			if json.NewDecoder(req.Body).Decode(&rpc) != nil || rpc.Method != "harness.login.submit" {
-				http.NotFound(w, req)
-				return
-			}
-			answer(w, string(rpc.Params))
-		}))
-		t.Cleanup(srv.Close)
-		svc, _, _ := newHostTestService(t, t.TempDir())
-		host := svc.startSwarmHost(storedSwarmHost{ID: "h1", Name: "h", URL: srv.URL, Token: testHostToken},
-			swarm.DaemonInfo{URL: srv.URL, Token: testHostToken}, nil)
-		svc.hosts.mu.Lock()
-		svc.hosts.list = append(svc.hosts.list, host)
-		svc.hosts.mu.Unlock()
-		_, err := svc.SubmitHostHarnessLogin("h1", "login-1", code)
+		svc := answeringHost(t, answer)
+		_, err := svc.SubmitHostHarnessLogin("h1", "login-1", echoedCode)
 		if err == nil || strings.Contains(err.Error(), "7Qx") || strings.Contains(err.Error(), testHostToken) {
 			t.Errorf("%s: %v", name, err)
 		}
+		if _, err := svc.CancelHostHarnessLogin("h1", "login-1"); err == nil || strings.Contains(err.Error(), testHostToken) {
+			t.Errorf("%s: cancel: %v", name, err)
+		}
+	}
+	svc := answeringHost(t, refuse(string(errLoginNotWaiting)))
+	if _, err := svc.SubmitHostHarnessLogin("h1", "login-1", echoedCode); err == nil || err.Error() != string(errLoginNotWaiting) {
+		t.Errorf("a known reason: %v", err)
+	}
+}
+
+// A successful answer or an event can carry the same secrets, a page of another site, or somebody else's sign-in.
+func TestHostHarnessAnswersAreChecked(t *testing.T) {
+	st := swarm.HarnessLogin{
+		LoginID: "login-1", Harness: "claude", AccountID: "acc-1", State: swarm.HarnessLoginWaiting, Seq: 1_798_000_000_123,
+		Message: "you sent " + echoedCode, AcceptsInput: true,
+		Prompt: &swarm.HarnessLoginPrompt{Kind: swarm.HarnessPromptPasteCode, URL: "https://evil.example/?t=" + testHostToken, UserCode: "<b>"},
+	}
+	harness := swarm.HostHarness{ID: "claude", Name: testHostToken, Accounts: []swarm.HostHarnessAccount{
+		{ID: "acc-1", Label: "Work " + testHostToken, AuthStatus: "ready", AuthDetail: "you sent " + echoedCode},
+	}}
+	check := func(what string, got any) {
+		t.Helper()
+		data, _ := json.Marshal(got)
+		for _, bad := range []string{testHostToken, "7Qx", "evil.example"} {
+			if strings.Contains(string(data), bad) {
+				t.Errorf("%s: %q in %s", what, bad, data)
+			}
+		}
+	}
+	svc := answeringHost(t, func(w http.ResponseWriter, params string) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+			"loginId": st.LoginID, "harness": st.Harness, "accountId": st.AccountID, "state": st.State, "seq": st.Seq, "message": st.Message,
+			"prompt": st.Prompt, "acceptsInput": true, "logins": []any{st}, "harnesses": []any{harness},
+		}})
+	})
+	got, err := svc.SubmitHostHarnessLogin("h1", "login-1", echoedCode)
+	if err != nil || got.Seq != st.Seq || got.State != st.State {
+		t.Fatalf("submit: %+v %v", got, err)
+	}
+	check("submit", got)
+	list, err := svc.ListHostHarnesses("h1")
+	if err != nil || len(list.Harnesses) != 1 || len(list.Logins) != 1 {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	check("list", list)
+	logins, err := svc.HostHarnessLogins("h1")
+	if err != nil || len(logins) != 1 {
+		t.Fatalf("logins: %+v %v", logins, err)
+	}
+	check("logins", logins)
+
+	em := svc.emitter.(*captureEmitter)
+	for kind, payload := range map[string]any{swarm.EventHarnessLogin: st, swarm.EventHarnessChanged: harness} {
+		data, _ := json.Marshal(payload)
+		svc.handleHostHarnessEvent("h1", swarm.DaemonEvent{Type: kind, Data: data})
+	}
+	waitHarnessEvent(t, em, "login", func(ev SwarmHostHarnessEvent) bool { return ev.Login != nil })
+	waitHarnessEvent(t, em, "harness", func(ev SwarmHostHarnessEvent) bool { return ev.Harness != nil })
+	for _, e := range em.all() {
+		check(e.name, e.data)
+	}
+
+	if _, err := svc.StartHostHarnessLogin("h1", "claude", "acc-1"); err != nil {
+		t.Errorf("start: %v", err)
+	}
+	if _, err := svc.StartHostHarnessLogin("h1", "claude", "acc-2"); err == nil {
+		t.Error("the sign-in of another account was taken")
+	}
+	if _, err := svc.CancelHostHarnessLogin("h1", "login-2"); err == nil {
+		t.Error("another sign-in was taken")
 	}
 }

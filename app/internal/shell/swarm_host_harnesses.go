@@ -34,8 +34,8 @@ const rpcMethodNotFound = -32601
 
 var errHostHarnessOutdated = errors.New("the host needs a newer apex-swarmd to manage harness accounts")
 
-// callHostHarness calls a harness.* method of a paired host. secret is what the operator pasted; no error contains it.
-func (s *SwarmService) callHostHarness(hostID, method string, params map[string]any, out any, secret string) error {
+// callHostHarness calls a harness.* method of a paired host.
+func (s *SwarmService) callHostHarness(hostID, method string, params map[string]any, out any) error {
 	if hostID == localSwarmHostID {
 		return errors.New("manage the harness accounts of this computer in Settings, under Harnesses")
 	}
@@ -45,33 +45,112 @@ func (s *SwarmService) callHostHarness(hostID, method string, params map[string]
 	}
 	ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostHarnessTimeout)
 	defer cancel()
-	err = client.Call(ctx, method, params, out)
+	token := client.Info().Token
+	var raw json.RawMessage
+	err = client.Call(ctx, method, params, &raw)
+	if err == nil && out != nil {
+		return decodeFromHost(raw, token, out)
+	}
 	var rpcErr *swarm.RPCError
 	if errors.As(err, &rpcErr) {
 		switch rpcErr.Code {
 		case rpcMethodNotFound:
 			return errHostHarnessOutdated
 		case swarm.RPCHarnessLoginActive:
-			err = &swarm.HarnessLoginActiveError{}
-			var active swarm.HarnessLoginActiveError
-			if json.Unmarshal(rpcErr.Data, &active.Current) == nil {
-				err = &active
+			active := &swarm.HarnessLoginActiveError{}
+			if decodeFromHost(rpcErr.Data, token, &active.Current) == nil {
+				cleanHostLogin(&active.Current)
 			}
+			return active
 		case swarm.RPCHarnessError:
-			err = errors.New(rpcErr.Message)
+			err = hostHarnessError(rpcErr.Message)
 		}
 	}
-	escaped, _ := json.Marshal(secret) // as it stood in the request, which a proxy could quote
-	for _, hidden := range []string{client.Info().Token, secret, strings.Trim(string(escaped), `"`)} {
-		err = redactSwarmError(err, hidden)
+	return redactSwarmError(err, token)
+}
+
+// hostHarnessError is what a host answered to a request that it refused.
+type hostHarnessError string
+
+func (e hostHarnessError) Error() string { return string(e) }
+
+// decodeFromHost decodes an answer or event of a paired host into out. The host is not trusted: it does not get the
+// pairing token into the UI.
+func decodeFromHost(raw []byte, token string, out any) error {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return errors.New("the host sent an invalid answer")
 	}
-	return err
+	var clean func(any) any
+	clean = func(v any) any {
+		switch v := v.(type) {
+		case string:
+			if token != "" {
+				return strings.ReplaceAll(v, token, "[redacted]")
+			}
+		case []any:
+			for i := range v {
+				v[i] = clean(v[i])
+			}
+		case map[string]any:
+			for k := range v {
+				v[k] = clean(v[k])
+			}
+		}
+		return v
+	}
+	data, err := json.Marshal(clean(value))
+	if err != nil || json.Unmarshal(data, out) != nil {
+		return errors.New("the host sent an invalid answer")
+	}
+	return nil
+}
+
+// cleanHostLogin keeps only what a sign-in of a paired host can say: a known page and a known message. So the host
+// cannot send back a pasted code, or show the operator text of its own.
+func cleanHostLogin(st *swarm.HarnessLogin) {
+	if st.Message != "" && !knownLoginMessage(st.Harness, st.Message) {
+		st.Message = ""
+		if st.State == swarm.HarnessLoginFailed {
+			st.Message = loginFailedMessage
+		}
+	}
+	if st.Prompt != nil {
+		st.Prompt.URL = signInURL(st.Prompt.URL, loginSpecs[st.Harness])
+		if !userCodeRe.MatchString(st.Prompt.UserCode) {
+			st.Prompt.UserCode = ""
+		}
+	}
+}
+
+func cleanHostHarness(h *swarm.HostHarness) {
+	for i := range h.Accounts {
+		h.Accounts[i].AuthDetail = safeAuthDetail(h.Accounts[i].AuthDetail)
+	}
+}
+
+// callHostLogin calls a method that answers with the sign-in for which ok is true.
+func (s *SwarmService) callHostLogin(hostID, method string, params map[string]any, ok func(swarm.HarnessLogin) bool) (swarm.HarnessLogin, error) {
+	var out swarm.HarnessLogin
+	err := s.callHostHarness(hostID, method, params, &out)
+	var active *swarm.HarnessLoginActiveError
+	if errors.As(err, &active) && active.Current.LoginID != "" {
+		out, err = active.Current, nil
+	}
+	if err != nil {
+		return swarm.HarnessLogin{}, err
+	}
+	if !ok(out) {
+		return swarm.HarnessLogin{}, errors.New("the host answered for another sign-in")
+	}
+	cleanHostLogin(&out)
+	return out, nil
 }
 
 // ListHostHarnesses returns the harnesses and accounts of a paired host, with the running and last sign-ins.
 func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, error) {
 	out := SwarmHostHarnesses{HostID: hostID, Supported: true}
-	err := s.callHostHarness(hostID, "harness.list", nil, &out.HostHarnessList, "")
+	err := s.callHostHarness(hostID, "harness.list", nil, &out.HostHarnessList)
 	if errors.Is(err, errHostHarnessOutdated) {
 		out.Supported, err = false, nil
 	}
@@ -81,36 +160,39 @@ func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, err
 	if out.Logins == nil {
 		out.Logins = []swarm.HarnessLogin{}
 	}
+	for i := range out.Harnesses {
+		cleanHostHarness(&out.Harnesses[i])
+	}
+	for i := range out.Logins {
+		cleanHostLogin(&out.Logins[i])
+	}
 	return out, err
 }
 
 // AddHostHarnessAccount creates an account on a paired host. It still needs a sign-in.
 func (s *SwarmService) AddHostHarnessAccount(hostID, harness, label string) (swarm.HostHarnessAccount, error) {
 	var out swarm.HostHarnessAccount
-	err := s.callHostHarness(hostID, "harness.account.add", map[string]any{"harness": harness, "label": label}, &out, "")
+	err := s.callHostHarness(hostID, "harness.account.add", map[string]any{"harness": harness, "label": label}, &out)
 	return out, err
 }
 
 // RemoveHostHarnessAccount deletes an account and its login from a paired host.
 func (s *SwarmService) RemoveHostHarnessAccount(hostID, harness, accountID string) error {
-	return s.callHostHarness(hostID, "harness.account.remove", map[string]any{"harness": harness, "accountId": accountID}, nil, "")
+	return s.callHostHarness(hostID, "harness.account.remove", map[string]any{"harness": harness, "accountId": accountID}, nil)
 }
 
 // SetActiveHostHarnessAccount makes an account the default for new sessions on a paired host.
 func (s *SwarmService) SetActiveHostHarnessAccount(hostID, harness, accountID string) error {
-	return s.callHostHarness(hostID, "harness.account.activate", map[string]any{"harness": harness, "accountId": accountID}, nil, "")
+	return s.callHostHarness(hostID, "harness.account.activate", map[string]any{"harness": harness, "accountId": accountID}, nil)
 }
 
 // StartHostHarnessLogin starts the harness's own sign-in command on a paired host. If the account has one running, that
 // one is returned.
 func (s *SwarmService) StartHostHarnessLogin(hostID, harness, accountID string) (swarm.HarnessLogin, error) {
-	var out swarm.HarnessLogin
-	err := s.callHostHarness(hostID, "harness.login.start", map[string]any{"harness": harness, "accountId": accountID}, &out, "")
-	var active *swarm.HarnessLoginActiveError
-	if errors.As(err, &active) && active.Current.LoginID != "" {
-		return active.Current, nil
-	}
-	return out, err
+	return s.callHostLogin(hostID, "harness.login.start", map[string]any{"harness": harness, "accountId": accountID},
+		func(st swarm.HarnessLogin) bool {
+			return st.Harness == harness && st.AccountID == accountID && st.LoginID != ""
+		})
 }
 
 // HostHarnessLogins returns the running and last sign-ins of a paired host.
@@ -118,35 +200,47 @@ func (s *SwarmService) HostHarnessLogins(hostID string) ([]swarm.HarnessLogin, e
 	var out struct {
 		Logins []swarm.HarnessLogin `json:"logins"`
 	}
-	err := s.callHostHarness(hostID, "harness.login.status", nil, &out, "")
+	err := s.callHostHarness(hostID, "harness.login.status", nil, &out)
 	if out.Logins == nil {
 		out.Logins = []swarm.HarnessLogin{}
+	}
+	for i := range out.Logins {
+		cleanHostLogin(&out.Logins[i])
 	}
 	return out.Logins, err
 }
 
 // SubmitHostHarnessLogin sends the code that the operator pasted to the sign-in command.
 func (s *SwarmService) SubmitHostHarnessLogin(hostID, loginID, input string) (swarm.HarnessLogin, error) {
-	var out swarm.HarnessLogin
 	input, err := cleanLoginInput(input)
 	if err != nil {
-		return out, err
+		return swarm.HarnessLogin{}, err
 	}
-	err = s.callHostHarness(hostID, "harness.login.submit", map[string]any{"loginId": loginID, "input": input}, &out, input)
+	out, err := s.callHostLogin(hostID, "harness.login.submit", map[string]any{"loginId": loginID, "input": input},
+		func(st swarm.HarnessLogin) bool { return st.LoginID == loginID })
+	// Whatever else failed, the text could quote the request with the code.
+	var refused hostHarnessError
+	switch {
+	case err == nil, errors.Is(err, errHostHarnessOutdated):
+	case errors.As(err, &refused) && (refused == hostHarnessError(errLoginNotWaiting) || string(refused) == swarm.ErrHarnessLoginUnknown.Error()):
+	case refused != "":
+		err = errors.New("the host did not take the code; start the sign-in again")
+	default:
+		err = errors.New("the code could not be sent to the host; check the connection and try again")
+	}
 	return out, err
 }
 
 // CancelHostHarnessLogin ends a sign-in on a paired host.
 func (s *SwarmService) CancelHostHarnessLogin(hostID, loginID string) (swarm.HarnessLogin, error) {
-	var out swarm.HarnessLogin
-	err := s.callHostHarness(hostID, "harness.login.cancel", map[string]any{"loginId": loginID}, &out, "")
-	return out, err
+	return s.callHostLogin(hostID, "harness.login.cancel", map[string]any{"loginId": loginID},
+		func(st swarm.HarnessLogin) bool { return st.LoginID == loginID })
 }
 
 // OpenHostHarnessLogin opens the sign-in page of a harness in the operator's browser. The page comes from the host, so
 // only the pages that this harness is known to use are opened.
 func (s *SwarmService) OpenHostHarnessLogin(harness, page string) error {
-	if signInURL(page, loginSpecs[harness].hosts) == "" {
+	if signInURL(page, loginSpecs[harness]) == "" {
 		return errors.New("the host sent a page that is not a known sign-in page of this harness, so it was not opened")
 	}
 	if err := s.openURL(page); err != nil {
@@ -178,16 +272,22 @@ func (s *SwarmService) handleHostHarnessEvent(hostID string, ev swarm.DaemonEven
 	if hostID == localSwarmHostID {
 		return
 	}
+	token := ""
+	if client := s.liveHostClient(hostID); client != nil {
+		token = client.Info().Token
+	}
 	out := SwarmHostHarnessEvent{HostID: hostID}
 	switch ev.Type {
 	case swarm.EventHarnessLogin:
-		if json.Unmarshal(ev.Data, &out.Login) != nil || out.Login == nil {
+		if decodeFromHost(ev.Data, token, &out.Login) != nil || out.Login == nil {
 			return
 		}
+		cleanHostLogin(out.Login)
 	case swarm.EventHarnessChanged:
-		if json.Unmarshal(ev.Data, &out.Harness) != nil || out.Harness == nil {
+		if decodeFromHost(ev.Data, token, &out.Harness) != nil || out.Harness == nil {
 			return
 		}
+		cleanHostHarness(out.Harness)
 	}
 	s.emit(EventSwarmHostHarness, out)
 }

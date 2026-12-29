@@ -34,7 +34,7 @@ const (
 	mockCodexURL  = "https://auth.openai.com/codex/device"
 	mockClaudeURL = "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=xyz"
 	mockGrokURL   = "https://accounts.x.ai/oauth2/device?user_code=VGB5-A5AR"
-	mockVibeURL   = "https://auth.mistral.ai/device?user_code=WXYZ-1234"
+	mockVibeURL   = "https://auth.mistral.ai/oauth2/device/verify?user_code=WXYZ-1234"
 	mockAgyURL    = "https://accounts.google.com/o/oauth2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=xyz"
 )
 
@@ -69,7 +69,16 @@ func mockSave(parts ...string) {
 func mockCredential(name string) string {
 	switch name {
 	case "auth.json":
+		if slices.Contains(os.Args, "--no-auto-update") {
+			return `{"https://auth.x.ai::client":{"auth_mode":"oidc","refresh_token":"` + mockToken + `"}}`
+		}
 		return `{"auth_mode":"chatgpt","tokens":{"access_token":"` + mockToken + `"}}`
+	case ".credentials.json":
+		return `{"claudeAiOauth":{"accessToken":"` + mockToken + `"}}`
+	case ".claude.json":
+		return `{"oauthAccount":{"emailAddress":"new@example.com"},"userID":"of-the-sign-in"}`
+	case "oidc_tokens.json":
+		return `{"version":1,"entries":{"vibe":"` + mockToken + `"}}`
 	case "acp-auth-state.json":
 		return `{"methodId":"oauth-personal"}`
 	}
@@ -77,8 +86,10 @@ func mockCredential(name string) string {
 }
 
 // runMockHarness plays a harness CLI. Scenarios: "ok"; "silent" never shows a page; "no-login" succeeds without saving
-// a login; "no-prompt" succeeds without asking for anything; "evil" sends the operator to another site; "crash" fails
-// before it shows a page.
+// a login; "empty-login" saves a file without one; "no-prompt" succeeds without asking for anything; "evil" sends the
+// operator to another site; "callback" shows only the address that the browser is sent back to; "crash" fails before it
+// shows a page; "save-crash" fails after it saved a login; "no-read" ignores its input; "stuck-probe" has a status
+// command that prints a lot and leaves a process with its output open.
 func runMockHarness() {
 	scenario := os.Getenv(mockLoginEnv)
 	args := os.Args[1:]
@@ -89,6 +100,13 @@ func runMockHarness() {
 		time.Sleep(time.Minute)
 		return
 	case has("status") || has("--status") || has("logout"):
+		if scenario == "stuck-probe" && has("status") {
+			child := exec.Command(os.Args[0], "grandchild")
+			child.Stdout = os.Stdout
+			_ = child.Start()
+			fmt.Println(strings.Repeat(mockLeak, 100_000))
+			time.Sleep(time.Minute)
+		}
 		if has("auth") {
 			_, err := os.Stat(filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json"))
 			fmt.Printf(`{"loggedIn":%v,"email":"mock@example.com"}`, err == nil)
@@ -108,7 +126,7 @@ func runMockHarness() {
 	if child.Start() != nil {
 		os.Exit(94)
 	}
-	fmt.Fprintln(os.Stderr, mockLeak, os.Environ())
+	fmt.Fprintln(os.Stderr, mockLeak, mockLoginEnv+"="+scenario)
 	fmt.Println(mockLeak, mockToken)
 	switch scenario {
 	case "silent":
@@ -125,21 +143,35 @@ func runMockHarness() {
 		fmt.Println("Already signed in.")
 		return
 	}
-	device := func(save ...string) {
-		mockApproved()
-		if scenario != "no-login" {
-			mockSave(save...)
+	save := func(path ...string) {
+		switch scenario {
+		case "no-login":
+			return
+		case "empty-login":
+			if os.WriteFile(filepath.Join(path...), []byte(`{"version":1}`), 0o600) != nil {
+				os.Exit(92)
+			}
+			return
+		}
+		mockSave(path...)
+		if scenario == "save-crash" {
+			os.Exit(1)
 		}
 	}
-	paste := func(save ...string) {
+	device := func(path ...string) {
+		mockApproved()
+		save(path...)
+	}
+	paste := func(path ...string) {
+		if scenario == "no-read" {
+			time.Sleep(time.Minute)
+		}
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 		if err != nil || strings.TrimSpace(line) != mockGoodCode {
 			fmt.Fprintf(os.Stderr, "Couldn't log in: That code wasn't accepted. invalid_grant: %s\n", line)
 			os.Exit(1)
 		}
-		if scenario != "no-login" {
-			mockSave(save...)
-		}
+		save(path...)
 	}
 	switch {
 	case has("--no-auto-update"):
@@ -160,7 +192,13 @@ func runMockHarness() {
 			mockSave(dir, "antigravity-cli", "cache", "acp-auth-state.json")
 		}
 	case has("auth"):
+		if scenario == "callback" {
+			fmt.Println("debug: https://platform.claude.com/oauth/code/callback?code=" + mockLeak + "&state=xyz")
+			fmt.Println("debug: https://claude.com/cai/oauth/authorize?code=" + mockLeak + "&state=xyz")
+			time.Sleep(time.Minute)
+		}
 		fmt.Printf("Opening browser to sign in…\nIf the browser didn't open, visit: %s\nPaste code here if prompted > ", mockClaudeURL)
+		mockSave(os.Getenv("CLAUDE_CONFIG_DIR"), ".claude.json")
 		paste(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json")
 	default:
 		mockVibeServer(scenario)
@@ -168,6 +206,9 @@ func runMockHarness() {
 }
 
 func mockVibeServer(scenario string) {
+	if scenario == "no-read" {
+		time.Sleep(time.Minute)
+	}
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
 		var req struct {
@@ -192,8 +233,15 @@ func mockVibeServer(scenario string) {
 				poll["verificationUriComplete"] = "https://mistral.ai.evil.example/"
 			} else if _, err := os.Stat(filepath.Join(os.Getenv(mockLoginDir), "approved")); err == nil {
 				poll["status"] = "completed"
-				if scenario != "no-login" {
-					mockSave(os.Getenv("VIBE_HOME"), "oidc_tokens.json")
+				switch path := filepath.Join(os.Getenv("VIBE_HOME"), "oidc_tokens.json"); scenario {
+				case "no-login":
+				case "empty-login":
+					_ = os.WriteFile(path, []byte(`{"version":1,"entries":{}}`), 0o600)
+				case "save-crash":
+					mockSave(path)
+					os.Exit(1)
+				default:
+					mockSave(path)
 				}
 			}
 			res = poll
@@ -206,6 +254,10 @@ func mockVibeServer(scenario string) {
 // installMockHarnesses puts the mock CLIs where the managed harnesses of a state directory are.
 func installMockHarnesses(t *testing.T, stateDir string) {
 	t.Helper()
+	home := t.TempDir() // nothing here may look at the logins and settings of whoever runs the tests
+	for _, key := range []string{"HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "VIBE_HOME"} {
+		t.Setenv(key, home)
+	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"apex/app/internal/acp"
+	"apex/app/internal/acp/acptest"
 	"apex/internal/swarm"
 )
 
@@ -305,4 +307,74 @@ func TestHarnessAccountInUseByHostSession(t *testing.T) {
 	if _, rpcErr := h.d.dispatchRPC(t.Context(), "harness.account.remove", json.RawMessage(`{"harness":"codex","accountId":"other"}`)); rpcErr != nil {
 		t.Fatalf("remove another account: %v", rpcErr)
 	}
+}
+
+// A session of the default account keeps that account when another one becomes the default.
+func TestAccountUse(t *testing.T) {
+	host := &fakeHarnessHost{active: "acc-1"}
+	u := newAccountUse(host)
+	var launched []string
+	resolve := func(_, account string) (acp.AgentConfig, error) {
+		launched = append(launched, account)
+		return acp.AgentConfig{}, nil
+	}
+	_, endDefault, err := u.launch(resolve, "claude", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.active = "acc-2"
+	_, endNamed, err := u.launch(resolve, "claude", "acc-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(launched, []string{"acc-1", "acc-3"}) {
+		t.Fatalf("launched: %v", launched)
+	}
+	for _, account := range []string{"acc-1", "acc-3"} {
+		if _, err := u.reserve("claude", account); err == nil {
+			t.Errorf("%s can be removed under a session", account)
+		}
+	}
+	endDefault()
+	removed, err := u.reserve("claude", "acc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := u.launch(resolve, "claude", "acc-1"); err == nil || len(launched) != 2 {
+		t.Error("a session started on an account that is being removed")
+	}
+	removed()
+	if _, end, err := u.launch(resolve, "claude", "acc-1"); err != nil {
+		t.Error(err)
+	} else {
+		end()
+	}
+	endNamed()
+	if len(u.sessions) != 0 || len(u.removing) != 0 {
+		t.Errorf("left: %v %v", u.sessions, u.removing)
+	}
+}
+
+// The account counts as used until the process of the session is gone.
+func TestHarnessAccountInUseByRunningProcess(t *testing.T) {
+	host := &fakeHarnessHost{active: "acc-1"}
+	d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) {
+		cfg.HarnessHost = host
+		cfg.SessionFactory = ACPSessionFactory{ResolveLaunch: func(string, string) (acp.AgentConfig, error) {
+			return acp.AgentConfig{ID: "script", Command: acptest.Command(), Args: acptest.Args(), Env: acptest.Env()}, nil
+		}}
+	})
+	session, err := d.cfg.SessionFactory.Start(t.Context(), MemberSpec{Harness: "script", Cwd: t.TempDir()}, SessionCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.active = "acc-2"
+	remove := func() error {
+		return client.Call(t.Context(), "harness.account.remove", map[string]string{"harness": "script", "accountId": "acc-1"}, nil)
+	}
+	if err := remove(); err == nil {
+		t.Error("the account was removed under its session")
+	}
+	session.Close()
+	waitFor(t, 10*time.Second, "removal after the session", func() bool { return remove() == nil })
 }

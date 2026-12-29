@@ -45,18 +45,24 @@ type HostSession struct {
 }
 
 type hostACPFactory struct {
-	resolve func(string, string) (acp.AgentConfig, error)
+	resolve  launchResolver
+	accounts *accountUse
 }
 
 func (f hostACPFactory) Start(ctx context.Context, spec HostSessionSpec, handler acp.Handler) (*HostSession, error) {
-	cfg, err := resolveLaunchConfig(f.resolve, spec.Harness, spec.AccountID)
+	cfg, release, err := f.accounts.launch(f.resolve, spec.Harness, spec.AccountID)
 	if err != nil {
 		return nil, err
 	}
 	client, err := acp.Start(cfg, spec.Cwd, handler)
 	if err != nil {
+		release()
 		return nil, err
 	}
+	go func() {
+		<-client.Done()
+		release()
+	}()
 	started := false
 	defer func() {
 		if !started {
@@ -201,7 +207,7 @@ func readHostFile(path string) ([]byte, error) {
 
 func NewHostSessionManager(d *Daemon, factory HostSessionFactory) *HostSessionManager {
 	if factory == nil {
-		var f hostACPFactory
+		f := hostACPFactory{accounts: d.accounts}
 		switch a := d.cfg.SessionFactory.(type) {
 		case ACPSessionFactory:
 			f.resolve = a.ResolveLaunch

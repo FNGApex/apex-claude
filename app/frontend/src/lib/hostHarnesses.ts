@@ -26,8 +26,14 @@ export function hostLoginRunning(login: HostHarnessLogin | undefined): login is 
   return !!login && (login.state === 'starting' || login.state === 'waiting' || login.state === 'verifying');
 }
 
-/** Adds a change of a sign-in. Changes can arrive twice and out of order; the highest `seq` of an account wins. */
+/**
+ * Adds a change of a sign-in. Changes can arrive twice and out of order; the highest `seq` of an account wins. A sign-in
+ * belongs to one account: a host that names another one for it is ignored.
+ */
 export function mergeHostLogin(logins: HostHarnessLogin[], next: HostHarnessLogin): HostHarnessLogin[] {
+  if (logins.some((l) => l.loginId === next.loginId && (l.harness !== next.harness || l.accountId !== next.accountId))) {
+    return logins;
+  }
   const known = logins.find((l) => l.harness === next.harness && l.accountId === next.accountId);
   if (known && known.seq >= next.seq) return logins;
   return [...logins.filter((l) => l !== known), next];
@@ -66,6 +72,8 @@ export function watchHostHarnesses(
   let stopped = false;
   let running: Promise<void> | null = null;
   let again = false;
+  /** What arrived while the state was being read, and may be newer than it. */
+  let arrived: HostHarnessLogin[] = [];
 
   function update(change: Partial<HostHarnessView>) {
     if (stopped) return;
@@ -74,20 +82,32 @@ export function watchHostHarnesses(
   }
 
   function received(login: HostHarnessLogin) {
+    if (running) arrived.push(login);
     update({ logins: mergeHostLogin(view.logins, login) });
+  }
+
+  /** The host's own list replaces what is known, so a sign-in that the host forgot does not stay. */
+  function snapshot(logins: HostHarnessLogin[]) {
+    update({ logins: [...logins, ...arrived].reduce(mergeHostLogin, []) });
   }
 
   async function load() {
     do {
       again = false;
+      arrived = [];
       update({ loading: true });
       // The list waits for the host's login checks. A running sign-in should show up before that.
-      const logins = client.hostHarnessLogins(hostId).then((list) => list.forEach(received)).catch(() => {});
+      const logins = client.hostHarnessLogins(hostId)
+        .then((list) => {
+          snapshot(list);
+          arrived.push(...list); // the list below can be older
+        })
+        .catch(() => {});
       try {
         const list = await client.listHostHarnesses(hostId);
         await logins;
         update({ loaded: true, supported: list.supported, harnesses: list.harnesses, error: '' });
-        list.logins.forEach(received);
+        snapshot(list.logins);
       } catch (err) {
         update({ error: formatSafeError(err) });
       }

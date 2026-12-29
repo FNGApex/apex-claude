@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -321,7 +323,7 @@ type HarnessManager struct {
 	probeModels func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error)
 
 	mu              sync.Mutex
-	registryStamp   registryStamp // of the registry.json that the fields below were loaded from or saved to
+	registryData    []byte // the registry.json that the fields below were loaded from or saved to
 	nextAccountID   int
 	installs        map[string]persistedHarnessInstall
 	activeAccounts  map[string]string
@@ -520,39 +522,29 @@ func (m *HarnessManager) load() {
 	m.syncLocked()
 }
 
-// registryStamp tells one written registry.json from another.
-type registryStamp struct {
-	modTime time.Time
-	size    int64
-}
-
-func (m *HarnessManager) registryStampNow() (registryStamp, bool) {
-	info, err := os.Stat(m.registryPath())
-	if err != nil {
-		return registryStamp{}, false
-	}
-	return registryStamp{modTime: info.ModTime(), size: info.Size()}, true
-}
-
 // syncLocked loads registry.json if another process changed it: the desktop app and apex-swarmd can share a state
-// directory, and each has its own HarnessManager.
-func (m *HarnessManager) syncLocked() {
+// directory, and each has its own HarnessManager. If the file cannot be read, the last known state stays.
+func (m *HarnessManager) syncLocked() { _ = m.reloadLocked() }
+
+func (m *HarnessManager) reloadLocked() error {
 	if m.registryPath() == "" {
-		return
-	}
-	stamp, ok := m.registryStampNow()
-	if !ok || stamp == m.registryStamp {
-		return
+		return nil
 	}
 	data, err := os.ReadFile(m.registryPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // first use
+	}
 	if err != nil {
-		return
+		return err
+	}
+	if bytes.Equal(data, m.registryData) { // it is small, and its size and time can stay the same after a change
+		return nil
 	}
 	var f harnessRegistryFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return
+		return err
 	}
-	m.registryStamp = stamp
+	m.registryData = data
 	m.nextAccountID = f.NextAccountID
 	m.installs, m.activeAccounts = f.Installs, f.ActiveAccounts
 	if m.installs == nil {
@@ -562,28 +554,71 @@ func (m *HarnessManager) syncLocked() {
 		m.activeAccounts = map[string]string{}
 	}
 	m.accounts = f.Accounts
+	return nil
 }
 
-// The OS drops the lock of a process that died, so only a hanging one makes others wait this long.
+// The OS drops the locks of a process that died, so only a hanging one makes others wait this long.
 const registryLockTimeout = 3 * time.Second
 
-// lockForChange locks m.mu for a change that ends in saveLocked. It also keeps other processes from changing the
-// registry meanwhile, and starts from what they wrote.
-func (m *HarnessManager) lockForChange() (unlock func()) {
-	var fl *store.FileLock
+// Errors of account changes. After a busy error nothing has changed.
+var (
+	ErrHarnessRegistryBusy = errors.New("another ApexCode process is changing the harness accounts; try again")
+	ErrAccountFilesLeft    = errors.New("the account was removed, but some of its files, which can include its login, could not be deleted")
+	ErrAccountBusy         = errors.New("a sign-in or another change of this account is running; try again when it has ended")
+)
+
+// change makes one change of the registry. No other process changes it meanwhile, fn sees what they wrote, and nothing
+// changes unless the result is on disk. fn runs under m.mu.
+func (m *HarnessManager) change(fn func() error) error {
 	if m.root != "" {
-		// Without the lock the change is still made: a stuck process must not block account changes.
-		fl, _ = store.Lock(store.LockPath(m.root, "harness-registry"), registryLockTimeout)
+		// Beside the registry: two processes can have different temporary directories.
+		fl, err := store.Lock(filepath.Join(m.root, "registry.lock"), registryLockTimeout)
+		if err != nil {
+			return fmt.Errorf("%w (%v)", ErrHarnessRegistryBusy, err)
+		}
+		defer fl.Release()
 	}
 	m.mu.Lock()
-	m.registryStamp = registryStamp{} // two writes in a row can have the same size and time
-	m.syncLocked()
-	return func() {
-		m.mu.Unlock()
-		if fl != nil {
-			fl.Release()
+	defer m.mu.Unlock()
+	if err := m.reloadLocked(); err != nil {
+		return fmt.Errorf("read the harness registry: %w", err)
+	}
+	nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
+	err := fn()
+	if err == nil {
+		if err = m.saveLocked(); err != nil {
+			err = fmt.Errorf("save the harness registry: %w", err)
 		}
 	}
+	if err != nil {
+		m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
+		m.registryData = nil // whatever is on disk now is read again
+	}
+	return err
+}
+
+// lockAccount keeps other processes from signing in, changing or removing an account until the lock is released.
+func (m *HarnessManager) lockAccount(harnessID, accountID string, wait time.Duration) (*store.FileLock, error) {
+	m.mu.Lock()
+	m.syncLocked()
+	known := m.accountIndexLocked(harnessID, accountID) >= 0
+	m.mu.Unlock()
+	if !known { // the ids become a file name
+		return nil, fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+	}
+	if m.root == "" {
+		return nil, nil
+	}
+	// Not in the account directory, which RemoveAccount deletes.
+	fl, err := store.Lock(filepath.Join(m.root, "locks", harnessID+"-"+accountID+".lock"), wait)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%v)", ErrAccountBusy, err)
+	}
+	return fl, nil
+}
+
+func (m *HarnessManager) accountIndexLocked(harnessID, accountID string) int {
+	return slices.IndexFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == harnessID && a.ID == accountID })
 }
 
 func (m *HarnessManager) saveLocked() error {
@@ -594,27 +629,26 @@ func (m *HarnessManager) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	f := harnessRegistryFile{
+	data, err := json.MarshalIndent(harnessRegistryFile{
 		Version:        1,
 		NextAccountID:  m.nextAccountID,
 		Installs:       m.installs,
 		ActiveAccounts: m.activeAccounts,
 		Accounts:       m.accounts,
-	}
-	data, err := json.MarshalIndent(f, "", "  ")
+	}, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	err = store.Write(filepath.Dir(p), filepath.Base(p), data, func(tmp, dst string) error {
+		if err := os.Chmod(tmp, 0o600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, dst)
+	})
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		return err
-	}
-	if stamp, ok := m.registryStampNow(); ok {
-		m.registryStamp = stamp
-	}
+	m.registryData = data
 	return nil
 }
 
@@ -920,35 +954,26 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		ver = probeBinaryVersion(ctx, binPath)
 	}
 
-	unlock := m.lockForChange()
-	m.installs[spec.id] = persistedHarnessInstall{
-		Installed:   true,
-		BinPath:     binPath,
-		Version:     ver,
-		InstalledAt: m.now().UTC().Format(time.RFC3339),
-	}
-	// Ensure at least one default account exists so the user can sign in right away.
-	hasAcc := false
-	for _, a := range m.accounts {
-		if a.Harness == spec.id {
-			hasAcc = true
-			break
+	err := m.change(func() error {
+		m.installs[spec.id] = persistedHarnessInstall{
+			Installed:   true,
+			BinPath:     binPath,
+			Version:     ver,
+			InstalledAt: m.now().UTC().Format(time.RFC3339),
 		}
+		// Ensure at least one default account exists so the user can sign in right away.
+		if !slices.ContainsFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }) {
+			rec, err := m.newAccountLocked(spec.id, "Default")
+			if err != nil {
+				return err
+			}
+			m.activeAccounts[spec.id] = rec.ID
+		}
+		return nil
+	})
+	if err != nil {
+		return ManagedHarnessStatus{}, err
 	}
-	if !hasAcc {
-		m.nextAccountID++
-		accID := fmt.Sprintf("acc-%d", m.nextAccountID)
-		_ = os.MkdirAll(m.accountDir(spec.id, accID), 0o700)
-		m.accounts = append(m.accounts, persistedAccount{
-			ID:        accID,
-			Harness:   spec.id,
-			Label:     "Default",
-			CreatedAt: m.now().UTC().Format(time.RFC3339),
-		})
-		m.activeAccounts[spec.id] = accID
-	}
-	_ = m.saveLocked()
-	unlock()
 
 	list := m.ListHarnesses()
 	m.emitChangedWith(list)
@@ -972,12 +997,30 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 			return fmt.Errorf("remove harness dir: %w", err)
 		}
 	}
-	unlock := m.lockForChange()
-	delete(m.installs, spec.id)
-	_ = m.saveLocked()
-	unlock()
+	err := m.change(func() error {
+		delete(m.installs, spec.id)
+		return nil
+	})
 	m.emitChanged()
-	return nil
+	return err
+}
+
+// newAccountLocked appends an account with an empty directory.
+func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAccount, error) {
+	m.nextAccountID++
+	rec := persistedAccount{
+		ID:        fmt.Sprintf("acc-%d", m.nextAccountID),
+		Harness:   harnessID,
+		Label:     label,
+		CreatedAt: m.now().UTC().Format(time.RFC3339),
+	}
+	if dir := m.accountDir(harnessID, rec.ID); dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return rec, fmt.Errorf("create account dir: %w", err)
+		}
+	}
+	m.accounts = append(m.accounts, rec)
+	return rec, nil
 }
 
 // AddAccount creates a new isolated account profile under harnessID and makes it active if none is active.
@@ -991,36 +1034,28 @@ func (m *HarnessManager) AddAccount(harnessID, label string) (HarnessAccount, er
 		return HarnessAccount{}, ErrEmptyAccountLabel
 	}
 
-	unlock := m.lockForChange()
-	m.nextAccountID++
-	accID := fmt.Sprintf("acc-%d", m.nextAccountID)
-	accDir := m.accountDir(spec.id, accID)
-	if accDir != "" {
-		if err := os.MkdirAll(accDir, 0o700); err != nil {
-			unlock()
-			return HarnessAccount{}, fmt.Errorf("create account dir: %w", err)
+	var rec persistedAccount
+	var active bool
+	err := m.change(func() (err error) {
+		if rec, err = m.newAccountLocked(spec.id, label); err != nil {
+			return err
 		}
+		if m.activeAccounts[spec.id] == "" {
+			m.activeAccounts[spec.id] = rec.ID
+		}
+		active = m.activeAccounts[spec.id] == rec.ID
+		return nil
+	})
+	if err != nil {
+		return HarnessAccount{}, err
 	}
-	rec := persistedAccount{
-		ID:        accID,
-		Harness:   spec.id,
-		Label:     label,
-		CreatedAt: m.now().UTC().Format(time.RFC3339),
-	}
-	m.accounts = append(m.accounts, rec)
-	if m.activeAccounts[spec.id] == "" {
-		m.activeAccounts[spec.id] = accID
-	}
-	active := m.activeAccounts[spec.id] == accID
-	_ = m.saveLocked()
-	unlock()
 
 	m.emitChanged()
 	return HarnessAccount{
 		ID:         rec.ID,
 		Harness:    rec.Harness,
 		Label:      rec.Label,
-		ConfigDir:  accDir,
+		ConfigDir:  m.accountDir(spec.id, rec.ID),
 		AuthStatus: "auth-needed",
 		Active:     active,
 		CreatedAt:  rec.CreatedAt,
@@ -1033,21 +1068,16 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
-	unlock := m.lockForChange()
-	found := false
-	for _, a := range m.accounts {
-		if a.Harness == spec.id && a.ID == accountID {
-			found = true
-			break
+	err := m.change(func() error {
+		if m.accountIndexLocked(spec.id, accountID) < 0 {
+			return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 		}
+		m.activeAccounts[spec.id] = accountID
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if !found {
-		unlock()
-		return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
-	}
-	m.activeAccounts[spec.id] = accountID
-	_ = m.saveLocked()
-	unlock()
 	m.emitChanged()
 	m.emitModels()
 	return nil
@@ -1059,45 +1089,38 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
-	unlock := m.lockForChange()
-	idx := -1
-	for i, a := range m.accounts {
-		if a.Harness == spec.id && a.ID == accountID {
-			idx = i
-			break
+	fl, err := m.lockAccount(spec.id, accountID, registryLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer fl.Release()
+	err = m.change(func() error {
+		idx := m.accountIndexLocked(spec.id, accountID)
+		if idx < 0 {
+			return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 		}
-	}
-	if idx < 0 {
-		unlock()
-		return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
-	}
-	m.accounts = append(m.accounts[:idx], m.accounts[idx+1:]...)
-	if m.activeAccounts[spec.id] == accountID {
-		next := ""
-		for _, a := range m.accounts {
-			if a.Harness == spec.id {
-				next = a.ID
-				break
+		m.accounts = slices.Delete(m.accounts, idx, idx+1)
+		if m.activeAccounts[spec.id] == accountID {
+			delete(m.activeAccounts, spec.id)
+			if next := slices.IndexFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }); next >= 0 {
+				m.activeAccounts[spec.id] = m.accounts[next].ID
 			}
 		}
-		if next == "" {
-			delete(m.activeAccounts, spec.id)
-		} else {
-			m.activeAccounts[spec.id] = next
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	accDir := m.accountDir(spec.id, accountID)
-	_ = m.saveLocked()
-	unlock()
-
-	if accDir != "" {
+	if accDir := m.accountDir(spec.id, accountID); accDir != "" {
 		if spec.id == "claude" {
 			logoutClaudeAccount(m.installDir("claude"), accDir)
 		}
-		_ = os.RemoveAll(accDir)
+		if err = os.RemoveAll(accDir); err != nil {
+			err = fmt.Errorf("%w: %v", ErrAccountFilesLeft, err)
+		}
 	}
 	m.emitChanged()
-	return nil
+	return err
 }
 
 // SetAccountAPIKey saves (or clears when value is empty) an account-scoped API key in <accountDir>/env.json (0600).
@@ -1122,6 +1145,14 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 	}
 	if accDir == "" {
 		return errors.New("account directory unavailable")
+	}
+	fl, err := m.lockAccount(spec.id, accountID, registryLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer fl.Release()
+	if m.resolveAccountDir(spec.id, accountID) == "" {
+		return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID) // removed meanwhile
 	}
 	if err := os.MkdirAll(accDir, 0o700); err != nil {
 		return err
@@ -1176,6 +1207,12 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 			binPath = ""
 		}
 	}
+	// The terminal cannot hold the lock, but it must not start during a sign-in from another machine.
+	fl, err := m.lockAccount(spec.id, accountID, 0)
+	if err != nil {
+		return SignInResult{}, err
+	}
+	fl.Release()
 	if accDir != "" {
 		_ = os.MkdirAll(accDir, 0o700)
 	}
@@ -1695,6 +1732,33 @@ func agyAccountAuth(accDir string) (bool, string) {
 	return false, ""
 }
 
+const authProbeTimeout = 3 * time.Second
+
+// runAuthProbe runs a status command of a harness and returns the start of what it prints. Nothing it started is left.
+func runAuthProbe(cmd *exec.Cmd, withStderr bool) ([]byte, error) {
+	out := &loginOutput{more: make(chan struct{}, 1)}
+	cmd.Stdout = out
+	if withStderr {
+		cmd.Stderr = out
+	}
+	cmd.WaitDelay = time.Second // for output held open by a descendant
+	proc, err := startBgProcess(cmd)
+	if err != nil {
+		return nil, err
+	}
+	timer := time.AfterFunc(authProbeTimeout, func() { proc.terminate(true) })
+	err = cmd.Wait()
+	inTime := timer.Stop()
+	proc.finish()
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+		err = nil // the command itself ended well
+	}
+	if err == nil && !inTime {
+		err = context.DeadlineExceeded // on Windows, a killed tree has exit code 0
+	}
+	return []byte(out.String()), err
+}
+
 func probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unified bool) {
 	if ok, detail := agyAccountAuth(accDir); ok {
 		return true, detail, false
@@ -1708,12 +1772,9 @@ func probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unifi
 		}
 	}
 	if agyPath != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, agyPath, "login", "--status")
-		hideWindow(cmd)
+		cmd := exec.Command(agyPath, "login", "--status")
 		cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(agyPath)), "CI=1", "NO_COLOR=1")
-		if out, err := cmd.CombinedOutput(); err == nil {
+		if out, err := runAuthProbe(cmd, true); err == nil {
 			if ok, detail := parseAgyLoginStatus(string(out)); ok {
 				return true, detail, true
 			}
@@ -1758,12 +1819,9 @@ func probeClaudeAuthWithDir(installDir, accDir string) (bool, string) {
 	// On macOS, Claude Code stores OAuth tokens in the macOS Keychain keyed by CLAUDE_CONFIG_DIR,
 	// so `claude auth status` is the official source of truth.
 	if claudePath := resolveClaudeCLI(installDir); claudePath != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, claudePath, "auth", "status")
-		hideWindow(cmd)
+		cmd := exec.Command(claudePath, "auth", "status")
 		cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
-		if out, err := cmd.Output(); err == nil {
+		if out, err := runAuthProbe(cmd, false); err == nil {
 			var st struct {
 				LoggedIn   bool   `json:"loggedIn"`
 				Email      string `json:"email"`
@@ -1815,17 +1873,14 @@ func probeCodexAuthWithDir(installDir, accDir string) (bool, string) {
 	}
 	// Fallback when Codex uses OS keyring storage (`codex login status`), preferring the managed bundled CLI.
 	if codexBin, codexPrefix := resolveCodexCLI(installDir); codexBin != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
 		args := append(append([]string(nil), codexPrefix...), "login", "status")
-		cmd := exec.CommandContext(ctx, codexBin, args...)
-		hideWindow(cmd)
+		cmd := exec.Command(codexBin, args...)
 		extraDirs := []string{filepath.Dir(codexBin)}
 		if nodePath, nErr := acp.Resolve("node", acp.FallbackDirs()); nErr == nil {
 			extraDirs = append(extraDirs, filepath.Dir(nodePath))
 		}
 		cmd.Env = append(acp.EnrichedEnviron(extraDirs...), "CODEX_HOME="+accDir, "NO_COLOR=1")
-		if out, err := cmd.CombinedOutput(); err == nil {
+		if out, err := runAuthProbe(cmd, true); err == nil {
 			line := strings.TrimSpace(string(out))
 			if line != "" && !strings.Contains(strings.ToLower(line), "not logged in") {
 				return true, "chatgpt"

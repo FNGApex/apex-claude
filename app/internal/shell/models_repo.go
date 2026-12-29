@@ -363,6 +363,7 @@ func buildAccountCatalog(spec harnessSpec, accountID, accountLabel string, saved
 // per-account catalog.
 func (m *HarnessManager) ListModels() ModelRepositorySnapshot {
 	m.mu.Lock()
+	m.syncLocked()
 	repo := m.loadModelRepoLocked()
 	path := m.modelsRepoPath()
 	activeByHarness := make(map[string]struct{ id, label string }, len(managedHarnessSpecs))
@@ -637,6 +638,7 @@ func (m *HarnessManager) DiscoverModels(ctx context.Context, harnessID, accountI
 			return ModelRepositorySnapshot{}, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 		}
 		m.mu.Lock()
+		m.syncLocked()
 		resolvedID, resolvedLabel := m.resolveAccountForModelsLocked(spec.id, accountID)
 		m.mu.Unlock()
 		targets = []probeTarget{{spec: spec, accountID: resolvedID, accountLabel: resolvedLabel}}

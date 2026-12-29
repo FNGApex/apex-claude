@@ -6,6 +6,7 @@
     harness: HostHarness;
     account: HostHarnessAccount;
     login?: HostHarnessLogin;
+    hostName: string;
     /** Others on the host's network can read what is sent to it. */
     unencrypted: boolean;
     busy: boolean;
@@ -18,7 +19,7 @@
   }
 
   let {
-    harness, account, login, unencrypted, busy, onSignIn, onOpen, onSubmit, onCancel, onActivate, onRemove,
+    harness, account, login, hostName, unencrypted, busy, onSignIn, onOpen, onSubmit, onCancel, onActivate, onRemove,
   }: Props = $props();
 
   let code = $state('');
@@ -55,10 +56,11 @@
 
 <div class="account" data-account={account.id}>
   <div class="row">
-    <strong>{account.label || account.id}</strong>
+    <strong><bdi>{account.label || account.id}</bdi></strong>
+    <span class="muted"><bdi>{account.id}</bdi></span>
     {#if account.active}<span class="badge">Default</span>{/if}
     <span class="badge" class:ok={ready} class:warn={!ready}>{hostAccountStatus(account)}</span>
-    <span class="muted grow">{ready ? (account.authDetail ?? '') : ''}</span>
+    <span class="muted grow"><bdi>{ready ? (account.authDetail ?? '') : ''}</bdi></span>
     {#if !active && harness.loginSupported && !account.hasApiKey}
       <button type="button" class:primary={!ready} disabled={busy} onclick={onSignIn}>
         {ready && !account.shared ? 'Sign In Again' : 'Sign In'}
@@ -77,7 +79,10 @@
     {/if}
   </div>
   {#if removing}
-    <p class="muted">This deletes the account and its login from the host.</p>
+    <p class="muted">
+      This deletes the {harness.name} account <bdi>{account.label || account.id}</bdi> (<bdi>{account.id}</bdi>) and its
+      login from <bdi>{hostName}</bdi>.
+    </p>
   {/if}
 
   {#if active}

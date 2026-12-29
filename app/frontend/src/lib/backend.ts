@@ -2804,6 +2804,12 @@ function normalizeHostHarnessAccount(raw: unknown): HostHarnessAccount {
   return account;
 }
 
+/** Drops entries without an id or with one that was there before: an action must reach what its row shows. */
+function uniqueById<T extends { id: string }>(list: T[]): T[] {
+  const seen = new Set<string>();
+  return list.filter(({ id }) => id !== '' && !seen.has(id) && seen.add(id));
+}
+
 function normalizeHostHarness(raw: unknown): HostHarness {
   const rec = isRecord(raw) ? raw : {};
   const harness: HostHarness = {
@@ -2811,8 +2817,7 @@ function normalizeHostHarness(raw: unknown): HostHarness {
     name: asString(rec.name) || asString(rec.id),
     installed: rec.installed === true,
     loginSupported: rec.loginSupported === true,
-    accounts: (Array.isArray(rec.accounts) ? rec.accounts : [])
-      .map(normalizeHostHarnessAccount).filter((account) => account.id),
+    accounts: uniqueById((Array.isArray(rec.accounts) ? rec.accounts : []).map(normalizeHostHarnessAccount)),
   };
   for (const key of ['badge', 'binPath', 'version', 'loginNote'] as const) {
     if (typeof rec[key] === 'string') harness[key] = rec[key];
@@ -2872,7 +2877,7 @@ export function normalizeSwarmHostHarnesses(raw: unknown): SwarmHostHarnesses {
   return {
     hostId: asString(rec.hostId),
     supported: rec.supported === true,
-    harnesses: (Array.isArray(rec.harnesses) ? rec.harnesses : []).map(normalizeHostHarness).filter((h) => h.id),
+    harnesses: uniqueById((Array.isArray(rec.harnesses) ? rec.harnesses : []).map(normalizeHostHarness)),
     logins: normalizeHostHarnessLogins(rec.logins),
   };
 }
