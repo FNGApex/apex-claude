@@ -246,8 +246,9 @@
     activeSwarm?.watchdog ?? localWatchdog ?? effectiveGlobalWatchdog ?? null,
   );
 
-  const hostsCtx = getContext<Pick<SwarmQuotaHostContext,
-    'swarmHosts' | 'onOpenSwarmHosts' | 'onRefreshSwarmHosts'> | undefined>('apexcode:swarm-hosts');
+  const hostsCtx = getContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onRefreshSwarmHosts'> & {
+    onOpenSwarmHosts?: (openThread?: (threadId: string) => void) => void;
+  }>('apexcode:swarm-hosts');
   const sleepIntervals = [0, 900, 1800, 3600];
   let hostBusy = $state(false);
   let fallbackClientId = $state('');
@@ -1741,7 +1742,11 @@
         <div class="host-group">
           <span class="daemon-pill host-label" title={hostLabel}>{hostLabel}</span>
           {#if hostsCtx?.onOpenSwarmHosts}
-            <button type="button" class="hdr-btn" onclick={hostsCtx.onOpenSwarmHosts}>Hosts</button>
+            <button
+              type="button"
+              class="hdr-btn"
+              onclick={() => hostsCtx.onOpenSwarmHosts?.((threadId) => onOpenThreadInPane(paneId, threadId))}
+            >Hosts</button>
           {/if}
         </div>
         <div class="host-group">

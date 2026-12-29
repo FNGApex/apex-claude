@@ -32,6 +32,7 @@
   let dialog: HTMLDialogElement;
   let clientId = $state('');
   let pending = $state('');
+  let attaching = $state(false);
   let notice = $state('');
   let error = $state('');
   let local = $state<SwarmHostStatus>({
@@ -92,6 +93,22 @@
     } finally {
       pending = '';
     }
+  }
+
+  // App keeps the initiating pane's callback until attachment completes or the dialog closes.
+  async function runAttachment(...args: Parameters<typeof run>) {
+    if (pending) return;
+    attaching = true;
+    try {
+      await run(...args);
+    } finally {
+      attaching = false;
+    }
+  }
+
+  function requestClose(event: Event) {
+    if (attaching) event.preventDefault();
+    else onClose();
   }
 
   function selectSection(next: Section) {
@@ -199,14 +216,14 @@
   function attachExisting(hostId: string, sw: ApexSwarmSnapshot) {
     const force = swarmLockState(sw.lock, clientId).status === 'other';
     if (force && takeover !== sw) return;
-    void run('Attaching…', 'Could not attach. Refresh the swarm list and check the lock.',
+    void runAttachment('Attaching…', 'Could not attach. Refresh the swarm list and check the lock.',
       () => attach(hostId, sw.swarmId, force));
   }
 
   function create(event: SubmitEvent, hostId: string) {
     event.preventDefault();
     if (!title.trim()) return;
-    void run('Creating swarm…', 'Could not create the swarm. Check the repository path on this host.', async () => {
+    void runAttachment('Creating swarm…', 'Could not create the swarm. Check the repository path on this host.', async () => {
       const sw = await client.createSwarmOnHost(hostId, {
         title: title.trim(),
         repoPaths: repoPath.trim() ? [repoPath.trim()] : undefined,
@@ -253,10 +270,10 @@
   </button>
 {/snippet}
 
-<dialog bind:this={dialog} aria-labelledby="hosts-title" oncancel={onClose}>
+<dialog bind:this={dialog} aria-modal="true" aria-labelledby="hosts-title" oncancel={requestClose}>
   <header class="row">
     <h2 id="hosts-title">Swarm Hosts</h2>
-    <button type="button" aria-label="Close swarm hosts" onclick={onClose}>×</button>
+    <button type="button" aria-label="Close swarm hosts" disabled={attaching} onclick={requestClose}>×</button>
   </header>
   <nav aria-label="Host management">
     {#each sections as item}
