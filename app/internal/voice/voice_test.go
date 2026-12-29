@@ -191,7 +191,7 @@ func TestLoopbackOnlyURLEnforcement(t *testing.T) {
 	}))
 	defer redirSrv.Close()
 
-	mgr := NewManager(t.TempDir(), nil)
+	mgr := NewManager(t.TempDir(), nil, noGPUProbe)
 	defer mgr.Shutdown()
 	cfg := DefaultConfig()
 	cfg.CustomServerURL = redirSrv.URL
@@ -339,7 +339,7 @@ func TestZipSlipAndTarSlipRejection(t *testing.T) {
 func TestConfigPersistenceAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	em := &recordingEmitter{}
-	m := NewManager(dir, em, WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }))
+	m := NewManager(dir, em, noGPUProbe, WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }))
 	defer m.Shutdown()
 
 	// Reject remote server URL.
@@ -370,6 +370,7 @@ func TestConfigPersistenceAndValidation(t *testing.T) {
 		HoldDelayMs:     450,
 		Language:        "en",
 		CustomServerURL: "http://127.0.0.1:8178/inference",
+		GPUAcceleration: GPUModeAuto,
 	}
 	st, err := m.UpdateConfig(want)
 	if err != nil {
@@ -385,7 +386,7 @@ func TestConfigPersistenceAndValidation(t *testing.T) {
 	}
 
 	// Fresh manager reloads persisted config.
-	m2 := NewManager(dir, nil, WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }))
+	m2 := NewManager(dir, nil, noGPUProbe, WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }))
 	defer m2.Shutdown()
 	if got := m2.Status().Config; got != want {
 		t.Fatalf("reloaded config = %+v, want %+v", got, want)
@@ -395,7 +396,7 @@ func TestConfigPersistenceAndValidation(t *testing.T) {
 	if err := os.WriteFile(cfgFile, []byte("{corrupt json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m3 := NewManager(dir, nil, WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }))
+	m3 := NewManager(dir, nil, noGPUProbe, WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }))
 	defer m3.Shutdown()
 	if got := m3.Status().Config; got != DefaultConfig() {
 		t.Fatalf("corrupt config fallback = %+v, want %+v", got, DefaultConfig())
@@ -432,6 +433,7 @@ func TestInstallEngineAndDownloadModelWithProgress(t *testing.T) {
 	m := NewManager(
 		t.TempDir(),
 		em,
+		noGPUProbe,
 		WithPlatform("windows", "amd64"),
 		WithEngineBaseURL(srv.URL),
 		WithModelURLOverride("base.en", srv.URL+"/ggml-base.en.bin"),
@@ -462,6 +464,7 @@ func TestInstallEngineAndDownloadModelWithProgress(t *testing.T) {
 	macMgr := NewManager(
 		t.TempDir(),
 		nil,
+		noGPUProbe,
 		WithPlatform("darwin", "arm64"),
 		WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }),
 	)
@@ -502,7 +505,7 @@ func TestTranscribeHTTPMockServerAndOpenAIFallback(t *testing.T) {
 	}))
 	defer whisperSrv.Close()
 
-	m := NewManager(t.TempDir(), nil)
+	m := NewManager(t.TempDir(), nil, noGPUProbe)
 	defer m.Shutdown()
 	cfg := DefaultConfig()
 	cfg.CustomServerURL = whisperSrv.URL
@@ -568,7 +571,7 @@ func TestPreviewCancelledByFinalTranscription(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m := NewManager(t.TempDir(), nil)
+	m := NewManager(t.TempDir(), nil, noGPUProbe)
 	defer m.Shutdown()
 	cfg := DefaultConfig()
 	cfg.CustomServerURL = srv.URL
@@ -720,7 +723,7 @@ func main() {
 		t.Fatal(err)
 	}
 
-	m := NewManager(stateDir, nil, WithIdleTimeout(300*time.Millisecond), WithLookPath(func(string) (string, error) {
+	m := NewManager(stateDir, nil, noGPUProbe, WithIdleTimeout(300*time.Millisecond), WithLookPath(func(string) (string, error) {
 		return "", exec.ErrNotFound
 	}))
 	defer m.Shutdown()
@@ -787,4 +790,604 @@ func main() {
 	if m.Status().ServerRunning {
 		t.Fatal("expected server stopped immediately after Shutdown")
 	}
+}
+
+func fakeGPU(info GPUInfo) ManagerOption {
+	return WithGPUProbe(func(string, string) GPUInfo { return info })
+}
+
+var (
+	noGPUProbe = fakeGPU(GPUInfo{Backend: GPUBackendCPU})
+	cudaInfo   = GPUInfo{Available: true, Backend: GPUBackendCUDA, DeviceName: "Test RTX"}
+	noLookPath = WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound })
+)
+
+func TestGPUConfigNormalizationAndLegacyLoad(t *testing.T) {
+	for in, want := range map[string]string{"": "auto", " AUTO ": "auto", "Gpu": "gpu", "cpu": "cpu"} {
+		cfg := DefaultConfig()
+		cfg.GPUAcceleration = in
+		got, err := NormalizeConfig(cfg)
+		if err != nil || got.GPUAcceleration != want {
+			t.Errorf("NormalizeConfig(%q) = (%q, %v), want %q", in, got.GPUAcceleration, err, want)
+		}
+	}
+	bad := DefaultConfig()
+	bad.GPUAcceleration = "cuda"
+	if _, err := NormalizeConfig(bad); err == nil {
+		t.Error("expected invalid gpuAcceleration to be rejected")
+	}
+
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "voice", "config.json"),
+		`{"version":1,"config":{"enabled":true,"modelId":"small.en","holdDelayMs":300,"language":"en"}}`)
+	m := NewManager(dir, nil, noGPUProbe, noLookPath)
+	defer m.Shutdown()
+	if cfg := m.Status().Config; cfg.ModelID != "small.en" || cfg.GPUAcceleration != "auto" {
+		t.Fatalf("legacy config loaded as %+v", cfg)
+	}
+}
+
+func TestParseNvidiaSMI(t *testing.T) {
+	cases := []struct {
+		out  string
+		name string
+		ok   bool
+	}{
+		{"NVIDIA GeForce RTX 5080, 621.40\r\n", "NVIDIA GeForce RTX 5080", true},
+		{"GPU A, 551.78\n", "GPU A", true},
+		{"GPU A, 551.61\n", "", false},
+		{"GPU A, 472.12\nGPU B, 560.94\n", "GPU B", true},
+		{"GPU A, 560.94\nGPU B, 560.94\n", "GPU A", true},
+		{"", "", false},
+		{"NVIDIA-SMI has failed because it couldn't communicate with the driver.", "", false},
+		{"Failed, to, parse", "", false},
+		{", 621.40", "", false},
+		{"GPU A, [N/A]", "", false},
+	}
+	for _, tc := range cases {
+		name, ok := parseNvidiaSMI(tc.out)
+		if name != tc.name || ok != tc.ok {
+			t.Errorf("parseNvidiaSMI(%q) = (%q, %v), want (%q, %v)", tc.out, name, ok, tc.name, tc.ok)
+		}
+	}
+}
+
+func TestEngineAssetCandidates(t *testing.T) {
+	const cuda, cpu = "whisper-bin-win-cuda-12.4.0-x64.zip", "whisper-bin-x64.zip"
+	none := GPUInfo{Backend: GPUBackendCPU}
+	cases := []struct {
+		goos, goarch, mode string
+		gpu                GPUInfo
+		want               []string
+	}{
+		{"windows", "amd64", "auto", cudaInfo, []string{cuda, cpu}},
+		{"windows", "amd64", "gpu", cudaInfo, []string{cuda, cpu}},
+		{"windows", "amd64", "cpu", cudaInfo, []string{cpu}},
+		{"windows", "amd64", "auto", none, []string{cpu}},
+		{"windows", "arm64", "auto", cudaInfo, []string{"whisper-bin-win-cpu-arm64.zip"}},
+		{"linux", "amd64", "auto", cudaInfo, []string{"whisper-bin-ubuntu-x64.tar.gz"}},
+		{"linux", "arm64", "auto", none, []string{"whisper-bin-ubuntu-arm64.tar.gz"}},
+	}
+	for _, tc := range cases {
+		assets, err := engineAssetCandidates(tc.goos, tc.goarch, tc.mode, tc.gpu)
+		if err != nil {
+			t.Fatalf("%s/%s: %v", tc.goos, tc.goarch, err)
+		}
+		var got []string
+		for _, a := range assets {
+			got = append(got, a.Filename)
+		}
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("candidates(%s/%s, %s) = %v, want %v", tc.goos, tc.goarch, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGPUStatusFields(t *testing.T) {
+	var probes atomic.Int32
+	dir := t.TempDir()
+	engine := filepath.Join(dir, "whisper-server.exe")
+	writeTestFile(t, engine, "bin")
+	info := cudaInfo
+	m := NewManager(t.TempDir(), nil, WithPlatform("windows", "amd64"), noLookPath,
+		WithGPUProbe(func(goos, goarch string) GPUInfo {
+			probes.Add(1)
+			return info
+		}))
+	defer m.Shutdown()
+	cfg := DefaultConfig()
+	cfg.CustomBinaryPath = engine
+	st, err := m.UpdateConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.GPUAvailable || st.GPUBackend != "cuda" || st.GPUDeviceName != "Test RTX" || st.EngineAccelerated {
+		t.Fatalf("CPU bundle status = %+v", st)
+	}
+	writeTestFile(t, filepath.Join(dir, "ggml-cuda.dll"), "dll")
+	if st = m.Status(); !st.EngineAccelerated {
+		t.Fatalf("CUDA bundle status = %+v", st)
+	}
+	cfg.CustomServerURL = "http://127.0.0.1:8178"
+	if st, err = m.UpdateConfig(cfg); err != nil || st.EngineAccelerated {
+		t.Fatalf("custom URL status = (%+v, %v), want not accelerated", st, err)
+	}
+	if n := probes.Load(); n != 1 {
+		t.Fatalf("probe ran %d times, want 1", n)
+	}
+
+	// Without an NVIDIA GPU, only a Vulkan bundle plus loader counts as available.
+	vkDir := t.TempDir()
+	vkEngine := filepath.Join(vkDir, "whisper-server.exe")
+	writeTestFile(t, vkEngine, "bin")
+	writeTestFile(t, filepath.Join(vkDir, "ggml-vulkan.dll"), "dll")
+	for _, loader := range []bool{true, false} {
+		vk := NewManager(t.TempDir(), nil, WithPlatform("windows", "amd64"), noLookPath,
+			fakeGPU(GPUInfo{Backend: GPUBackendCPU, VulkanLoader: loader}))
+		defer vk.Shutdown()
+		c := DefaultConfig()
+		c.CustomBinaryPath = vkEngine
+		st, err := vk.UpdateConfig(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.GPUAvailable != loader || st.EngineAccelerated != loader || (st.GPUBackend == "vulkan") != loader {
+			t.Fatalf("vulkan loader=%v status = %+v", loader, st)
+		}
+	}
+}
+
+type engineServer struct {
+	URL       string
+	mu        sync.Mutex
+	requested []string
+}
+
+func (s *engineServer) paths() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Join(s.requested, ",")
+}
+
+// newEngineServer serves the archives by file name; a nil entry blocks until cancelled.
+func newEngineServer(t *testing.T, archives map[string]map[string][]byte, blocked chan<- struct{}) *engineServer {
+	t.Helper()
+	data := map[string][]byte{}
+	for name, files := range archives {
+		if files == nil {
+			data[name] = nil
+			continue
+		}
+		b, err := os.ReadFile(makeZipArchive(t, files, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data[name] = b
+	}
+	es := &engineServer{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		es.mu.Lock()
+		es.requested = append(es.requested, name)
+		es.mu.Unlock()
+		b, ok := data[name]
+		switch {
+		case !ok:
+			http.NotFound(w, r)
+		case b == nil:
+			blocked <- struct{}{}
+			<-r.Context().Done()
+		default:
+			_, _ = w.Write(b)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	es.URL = srv.URL
+	return es
+}
+
+func TestInstallEngineGPUBundleAndFallback(t *testing.T) {
+	const cuda, cpu = "whisper-bin-win-cuda-12.4.0-x64.zip", "whisper-bin-x64.zip"
+	cpuFiles := map[string][]byte{"Release/whisper-server.exe": []byte("cpu"), "Release/ggml.dll": []byte("d")}
+	cudaFiles := map[string][]byte{"Release/whisper-server.exe": []byte("gpu"), "Release/ggml-cuda.dll": []byte("d")}
+
+	newMgr := func(stateDir, url string) *Manager {
+		m := NewManager(stateDir, nil, fakeGPU(cudaInfo), WithPlatform("windows", "amd64"), WithEngineBaseURL(url), noLookPath)
+		t.Cleanup(m.Shutdown)
+		return m
+	}
+	assertClean := func(t *testing.T, stateDir string) {
+		t.Helper()
+		for _, pattern := range []string{"voice/.engine-*", "voice/bin/.staging-*"} {
+			if left, _ := filepath.Glob(filepath.Join(stateDir, filepath.FromSlash(pattern))); len(left) != 0 {
+				t.Fatalf("leftover install files: %v", left)
+			}
+		}
+	}
+
+	t.Run("upgrade from CPU bundle", func(t *testing.T) {
+		srv := newEngineServer(t, map[string]map[string][]byte{cuda: cudaFiles, cpu: cpuFiles}, nil)
+		state := t.TempDir()
+		stale := filepath.Join(state, "voice", "bin", "Release", "stale.dll")
+		writeTestFile(t, stale, "old")
+		writeTestFile(t, filepath.Join(state, "voice", "bin", "Release", "whisper-server.exe"), "old")
+		st, err := newMgr(state, srv.URL).InstallEngine(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.EngineAccelerated || st.GPUFallbackReason != "" || srv.paths() != cuda {
+			t.Fatalf("status = %+v, requested %s", st, srv.paths())
+		}
+		if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale file survived: %v", err)
+		}
+		assertClean(t, state)
+	})
+
+	for name, archives := range map[string]map[string]map[string][]byte{
+		"GPU asset 404":       {cpu: cpuFiles},
+		"GPU backend missing": {cuda: cpuFiles, cpu: cpuFiles},
+		"GPU engine missing":  {cuda: {"Release/ggml-cuda.dll": []byte("d")}, cpu: cpuFiles},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newEngineServer(t, archives, nil)
+			state := t.TempDir()
+			st, err := newMgr(state, srv.URL).InstallEngine(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !st.EngineInstalled || st.EngineAccelerated || st.GPUFallbackReason == "" || st.LastError != "" ||
+				strings.ContainsAny(st.GPUFallbackReason, "\r\n") || srv.paths() != cuda+","+cpu {
+				t.Fatalf("status = %+v, requested %s", st, srv.paths())
+			}
+			assertClean(t, state)
+		})
+	}
+
+	t.Run("both fail keeps live bundle", func(t *testing.T) {
+		srv := newEngineServer(t, nil, nil)
+		state := t.TempDir()
+		live := filepath.Join(state, "voice", "bin", "Release", "whisper-server.exe")
+		writeTestFile(t, live, "old")
+		if _, err := newMgr(state, srv.URL).InstallEngine(context.Background()); err == nil {
+			t.Fatal("expected install error")
+		}
+		if b, err := os.ReadFile(live); err != nil || string(b) != "old" {
+			t.Fatalf("live bundle changed: (%q, %v)", b, err)
+		}
+		assertClean(t, state)
+	})
+
+	t.Run("cancelled context does not fall back", func(t *testing.T) {
+		blocked := make(chan struct{}, 1)
+		srv := newEngineServer(t, map[string]map[string][]byte{cuda: nil, cpu: cpuFiles}, blocked)
+		state := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-blocked
+			cancel()
+		}()
+		st, err := newMgr(state, srv.URL).InstallEngine(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if st.EngineInstalled || st.GPUFallbackReason != "" || srv.paths() != cuda {
+			t.Fatalf("status = %+v, requested %s", st, srv.paths())
+		}
+		assertClean(t, state)
+	})
+}
+
+// The mock engines log their launches next to the binary and misbehave when a
+// marker file is present there.
+const mockGPUServerSrc = `package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+var dir string
+
+func has(name string) bool {
+	_, err := os.Stat(filepath.Join(dir, name))
+	return err == nil
+}
+
+func record(name, line string) {
+	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	fmt.Fprintln(f, line)
+	f.Close()
+}
+
+func main() {
+	exe, _ := os.Executable()
+	dir = filepath.Dir(exe)
+	port, mode := "", "gpu"
+	for i, a := range os.Args {
+		if a == "--port" {
+			port = os.Args[i+1]
+		}
+		if a == "--no-gpu" {
+			mode = "cpu"
+		}
+	}
+	record("launches.log", mode)
+	gpu := mode == "gpu"
+	if has("fail-all") || (gpu && has("fail-gpu-start")) {
+		fmt.Fprintln(os.Stderr, "loading\nggml_cuda_init: out of memory")
+		os.Exit(1)
+	}
+	if gpu && has("hang-gpu-start") {
+		time.Sleep(time.Minute)
+		os.Exit(1)
+	}
+	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {})
+	http.HandleFunc("/inference", func(w http.ResponseWriter, r *http.Request) {
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			return
+		}
+		b, _ := io.ReadAll(f)
+		record("inference.log", fmt.Sprintf("%s %d %d", mode, len(b), len(strings.Trim(string(b[44:]), "\x00"))))
+		if gpu && has("die-gpu") {
+			os.Exit(1)
+		}
+		if gpu && has("error-gpu") {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if has("hang-inference") {
+			time.Sleep(time.Minute)
+		}
+		fmt.Fprintf(w, "{\"text\":\"%s ok\"}", mode)
+	})
+	_ = http.ListenAndServe("127.0.0.1:"+port, nil)
+}
+`
+
+const mockGPUCLISrc = `package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	exe, _ := os.Executable()
+	dir := filepath.Dir(exe)
+	mode := "gpu"
+	for _, a := range os.Args {
+		if a == "--no-gpu" {
+			mode = "cpu"
+		}
+	}
+	f, _ := os.OpenFile(filepath.Join(dir, "launches.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	fmt.Fprintln(f, mode)
+	f.Close()
+	_, failAll := os.Stat(filepath.Join(dir, "fail-all"))
+	_, failGPU := os.Stat(filepath.Join(dir, "fail-gpu-start"))
+	if failAll == nil || (mode == "gpu" && failGPU == nil) {
+		fmt.Fprintln(os.Stderr, "failed to create context")
+		os.Exit(1)
+	}
+	fmt.Println(mode + " ok")
+}
+`
+
+type gpuRig struct {
+	t   *testing.T
+	dir string
+	m   *Manager
+}
+
+// newGPURig returns a Manager using a copy of engine inside a CUDA bundle.
+func newGPURig(t *testing.T, engine, mode string, markers ...string) *gpuRig {
+	t.Helper()
+	dir := t.TempDir()
+	data, err := os.ReadFile(engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, filepath.Base(engine))
+	writeTestFile(t, bin, string(data))
+	writeTestFile(t, filepath.Join(dir, "ggml-cuda.dll"), "dll")
+	for _, marker := range markers {
+		writeTestFile(t, filepath.Join(dir, marker), "")
+	}
+	state := t.TempDir()
+	writeTestFile(t, filepath.Join(state, "voice", "models", "ggml-base.en.bin"), "weights")
+	m := NewManager(state, nil, fakeGPU(cudaInfo), WithPlatform("windows", "amd64"), noLookPath)
+	t.Cleanup(m.Shutdown)
+	r := &gpuRig{t: t, dir: dir, m: m}
+	r.setMode(mode, bin)
+	return r
+}
+
+func (r *gpuRig) setMode(mode, bin string) {
+	r.t.Helper()
+	cfg := r.m.Status().Config
+	cfg.GPUAcceleration = mode
+	if bin != "" {
+		cfg.CustomBinaryPath = bin
+	}
+	if _, err := r.m.UpdateConfig(cfg); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *gpuRig) log(name string) string {
+	b, _ := os.ReadFile(filepath.Join(r.dir, name))
+	return strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", ",")
+}
+
+func (r *gpuRig) transcribe() (string, error) {
+	res, err := r.m.TranscribeWAV(context.Background(), makeTestWAV(320), TranscribeOptions{})
+	return res.Text, err
+}
+
+func (r *gpuRig) expect(text, launches string, fellBack bool) {
+	r.t.Helper()
+	got, err := r.transcribe()
+	if err != nil || got != text {
+		r.t.Fatalf("transcribe = (%q, %v), want %q", got, err, text)
+	}
+	st := r.m.Status()
+	if r.log("launches.log") != launches || (st.GPUFallbackReason != "") != fellBack || st.LastError != "" {
+		r.t.Fatalf("launches = %q, want %q; status = %+v", r.log("launches.log"), launches, st)
+	}
+}
+
+func (r *gpuRig) expectFailure(launches string) {
+	r.t.Helper()
+	if got, err := r.transcribe(); err == nil {
+		r.t.Fatalf("expected failure, got %q", got)
+	}
+	if st := r.m.Status(); r.log("launches.log") != launches || st.GPUFallbackReason != "" {
+		r.t.Fatalf("launches = %q, want %q; status = %+v", r.log("launches.log"), launches, st)
+	}
+}
+
+func TestGPULaunchFlagsAndRuntimeFallback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping subprocess build test in -short mode")
+	}
+	buildDir := t.TempDir()
+	server := buildMockBinary(t, buildDir, "whisper-server", mockGPUServerSrc)
+	cli := buildMockBinary(t, buildDir, "whisper-cli", mockGPUCLISrc)
+
+	for _, engine := range []struct{ name, path string }{{"server", server}, {"cli", cli}} {
+		t.Run(engine.name+" mode flags", func(t *testing.T) {
+			for mode, want := range map[string]string{"auto": "gpu", "gpu": "gpu", "cpu": "cpu"} {
+				newGPURig(t, engine.path, mode).expect(want+" ok", want, false)
+			}
+		})
+		t.Run(engine.name+" auto falls back and stays on CPU", func(t *testing.T) {
+			r := newGPURig(t, engine.path, "auto", "fail-gpu-start")
+			r.expect("cpu ok", "gpu,cpu", true)
+			if engine.name == "server" {
+				r.m.server.Stop()
+			}
+			r.expect("cpu ok", "gpu,cpu,cpu", true)
+			// Changing the mode clears the fallback.
+			r.setMode("gpu", "")
+			r.expectFailure("gpu,cpu,cpu,gpu")
+			r.setMode("auto", "")
+			r.expect("cpu ok", "gpu,cpu,cpu,gpu,gpu,cpu", true)
+		})
+		t.Run(engine.name+" no fallback in gpu mode", func(t *testing.T) {
+			newGPURig(t, engine.path, "gpu", "fail-gpu-start").expectFailure("gpu")
+		})
+		t.Run(engine.name+" failed CPU retry records nothing", func(t *testing.T) {
+			newGPURig(t, engine.path, "auto", "fail-all").expectFailure("gpu,cpu")
+		})
+	}
+
+	t.Run("mode change restarts warm server", func(t *testing.T) {
+		r := newGPURig(t, server, "auto")
+		r.expect("gpu ok", "gpu", false)
+		r.expect("gpu ok", "gpu", false)
+		// Bypass UpdateConfig so only the reuse condition can restart the server.
+		r.m.mu.Lock()
+		r.m.cfg.GPUAcceleration = "cpu"
+		r.m.mu.Unlock()
+		r.expect("cpu ok", "gpu,cpu", false)
+	})
+
+	t.Run("server dies mid-transcription", func(t *testing.T) {
+		r := newGPURig(t, server, "auto", "die-gpu")
+		r.expect("cpu ok", "gpu,cpu", true)
+		r.expect("cpu ok", "gpu,cpu", true)
+		g := newGPURig(t, server, "gpu", "die-gpu")
+		g.expectFailure("gpu")
+	})
+
+	t.Run("live server error is not a GPU failure", func(t *testing.T) {
+		newGPURig(t, server, "auto", "error-gpu").expectFailure("gpu")
+	})
+
+	t.Run("cancelled start is not a GPU failure", func(t *testing.T) {
+		r := newGPURig(t, server, "auto", "hang-gpu-start")
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if _, err := r.m.TranscribeWAV(ctx, makeTestWAV(320), TranscribeOptions{}); err == nil {
+			t.Fatal("expected timeout")
+		}
+		if st := r.m.Status(); st.GPUFallbackReason != "" || strings.Contains(r.log("launches.log"), "cpu") {
+			t.Fatalf("fell back on cancellation: %q %+v", r.log("launches.log"), st)
+		}
+	})
+
+	t.Run("stopping a starting server is not a GPU failure", func(t *testing.T) {
+		r := newGPURig(t, server, "auto", "hang-gpu-start")
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := r.transcribe()
+			errCh <- err
+		}()
+		deadline := time.Now().Add(10 * time.Second)
+		for r.log("launches.log") == "" && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		r.m.server.Stop()
+		if err := <-errCh; !errors.Is(err, errServerStopped) {
+			t.Fatalf("err = %v, want errServerStopped", err)
+		}
+		if st := r.m.Status(); st.GPUFallbackReason != "" || r.log("launches.log") != "gpu" {
+			t.Fatalf("fell back on stop: %q %+v", r.log("launches.log"), st)
+		}
+	})
+
+	t.Run("warm up primes once per server start", func(t *testing.T) {
+		r := newGPURig(t, server, "auto")
+		for range 2 {
+			if _, err := r.m.WarmUp(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.m.primeWG.Wait()
+		// One second of 16 kHz mono 16-bit silence: 32000 data bytes, none non-zero.
+		if got := r.log("inference.log"); got != "gpu 32044 0" {
+			t.Fatalf("priming requests = %q", got)
+		}
+		cpu := newGPURig(t, server, "cpu")
+		if _, err := cpu.m.WarmUp(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		cpu.m.primeWG.Wait()
+		if got := cpu.log("inference.log"); got != "" {
+			t.Fatalf("CPU server was primed: %q", got)
+		}
+	})
+
+	t.Run("warm up does not wait for priming and shutdown ends it", func(t *testing.T) {
+		r := newGPURig(t, server, "auto", "hang-inference")
+		start := time.Now()
+		if _, err := r.m.WarmUp(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r.m.Shutdown()
+		if elapsed := time.Since(start); elapsed > 20*time.Second {
+			t.Fatalf("WarmUp and Shutdown took %v", elapsed)
+		}
+		if st := r.m.Status(); st.LastError != "" {
+			t.Fatalf("priming touched LastError: %q", st.LastError)
+		}
+	})
 }
