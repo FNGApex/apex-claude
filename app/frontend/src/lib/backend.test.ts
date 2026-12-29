@@ -38,6 +38,7 @@ import {
   WORKSPACE_SERVICE_FQN,
   createBackend,
   createBackendClient,
+  formatSafeError,
   createLoopbackEventSubscriber,
   createMemoryClient,
   createMockEnvAdapter,
@@ -99,6 +100,7 @@ import {
   rpcCall,
   type WailsAdapter,
 } from './backend';
+import { swarmLockState } from './swarm';
 import type {
   AgentInfo,
   ApexChangedEvent,
@@ -196,7 +198,7 @@ describe('SwarmService host and attachment contract', () => {
     expect(normalizeSwarmHostInfo([info])).toMatchObject(info);
     expect(normalizeSwarmHostInfo({ watchdog: null }).watchdog).toBeNull();
     expect(normalizeLocalPairingInfo([pairing])).toEqual(pairing);
-    expect(normalizeSwarmLock([lock])).toEqual(lock);
+    expect(normalizeSwarmLock([lock])).toEqual({ ...lock, checkedAt: expect.any(Number) });
     expect(normalizeApexSwarmSnapshot([swarm])).toMatchObject(swarm);
     expect(normalizeApexSwarmSnapshot({ ...swarm, lock: null }).lock).toBeNull();
     expect(normalizeThreadInfo(thread)).toMatchObject(thread);
@@ -233,6 +235,72 @@ describe('SwarmService host and attachment contract', () => {
     }
   });
 
+  it('keeps locks whose lockId the host redacted', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(now));
+    try {
+      const { lockId: _lockId, ...missing } = lock;
+      for (const redacted of [{ ...lock, lockId: '' }, missing]) {
+        const kept = { ...lock, lockId: '', checkedAt: Date.parse(now) };
+        expect(normalizeSwarmLock(redacted)).toEqual(kept);
+        expect(normalizeApexSwarmSnapshot({ ...swarm, lock: redacted }).lock).toEqual(kept);
+        const raw = { ...thread, swarmLock: redacted };
+        expect(normalizeThreadInfo(raw)?.swarmLock).toEqual(kept);
+        expect(normalizeSessionSnapshot(raw).swarmLock).toEqual(kept);
+        expect(swarmLockState(kept, 'client1').status).toBe('owned');
+        expect(swarmLockState(kept, 'client2').status).toBe('other');
+      }
+      expect(normalizeSwarmLock({ ...lock, lockId: '', clientId: undefined })).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('flags a snapshot as partial only when an array key is absent', () => {
+    const base = { swarmId: 'sw1' };
+    for (const raw of [base, { ...base, members: [] }, { ...base, posts: [] }]) {
+      expect(normalizeApexSwarmSnapshot(raw)).toMatchObject({ partial: true, members: [], posts: [] });
+    }
+    for (const empty of [null, []]) {
+      expect(normalizeApexSwarmSnapshot({ ...base, members: empty, posts: empty }))
+        .not.toHaveProperty('partial');
+    }
+  });
+
+  it('redacts credentials from error text and leaves ordinary messages alone', () => {
+    for (const message of [
+      'dial tcp 192.168.1.5:48910: connection refused',
+      'missing bearer token',
+      'Is the host running? Get "http://desk:48910/api/swarms": EOF',
+    ]) {
+      expect(formatSafeError(new Error(message))).toBe(message);
+    }
+    const s = 'hunter2';
+    for (const message of [
+      `bad ${s} and ${s} again`,
+      `401 for Bearer ${s}`,
+      `Get "http://admin:${s}@desk:48910/api": EOF`,
+      `Get "http://desk:48910/api?key=${s}&x=1": EOF`,
+      `GET /api/swarms?key=${s} failed`,
+      `token=${s}`,
+      `secret: ${s}`,
+      `password = '${s} with spaces'`,
+      `Authorization: Bearer ${s}`,
+      `authorization: Basic ${s}`,
+      `{"lockId":"${s}","access_token": "${s}"}`,
+      `body {\\"token\\":\\"${s}\\"}`,
+      `{"token":"${s}`,
+    ]) {
+      const known = message.startsWith('bad ') ? ['', s] : [];
+      const safe = formatSafeError(message, known);
+      expect(safe).toContain('[redacted]');
+      expect(safe).not.toContain(s);
+    }
+    expect(formatSafeError('a.b and aXb', ['a.b'])).toBe('[redacted] and aXb');
+    expect(formatSafeError('  one\n\ttwo  ')).toBe('one two');
+    expect(formatSafeError('x'.repeat(500))).toHaveLength(300);
+    expect(formatSafeError(null)).toBe('Unexpected backend error');
+  });
+
   it('dispatches exact service names and arguments and normalizes each result', async () => {
     const { adapter, callByName } = makeMockAdapter();
     const client = createWailsBackend(adapter);
@@ -256,8 +324,9 @@ describe('SwarmService host and attachment contract', () => {
     expect(await client.wakeSwarm('h1', 'sw1')).toMatchObject(swarm);
     expect(await client.setAutoSleep('h1', 'sw1', 0)).toMatchObject(swarm);
     callByName.mockResolvedValue([lock]);
-    expect(await client.acquireSwarmLock('h1', 'sw1')).toEqual(lock);
-    expect(await client.acquireSwarmLock('h1', 'sw1', true)).toEqual(lock);
+    const received = { ...lock, checkedAt: expect.any(Number) };
+    expect(await client.acquireSwarmLock('h1', 'sw1')).toEqual(received);
+    expect(await client.acquireSwarmLock('h1', 'sw1', true)).toEqual(received);
     await expect(client.releaseSwarmLock('h1', 'sw1')).resolves.toBeUndefined();
     callByName.mockResolvedValue([thread]);
     expect(await client.attachHostSession(attach)).toMatchObject(thread);
@@ -332,6 +401,8 @@ describe('SwarmService host and attachment contract', () => {
   it('retains host, lock and power changes throughout an in-memory attachment', async () => {
     const client = createMemoryClient();
     const onHosts = vi.fn();
+    const onSwarm = vi.fn();
+    const offSwarm = client.onSwarmChanged(onSwarm);
     const off = client.onSwarmHostsChanged(onHosts);
     expect((await client.getLocalPairingInfo()).networkMode).toBe('local');
     expect((await client.testHost(request)).connected).toBe(true);
@@ -349,17 +420,31 @@ describe('SwarmService host and attachment contract', () => {
       swarmLock: { clientId: (await client.getSwarmDaemonStatus()).clientId }, model: 'm',
     });
     await client.sleepSwarm(id, swarmId);
+    const { checkedAt: _checkedAt, ...attached } = session.swarmLock!;
+    expect(attached.lockId).toBe('');
     expect((await client.listThreads()).threads[0]).toMatchObject({
-      threadId: session.threadId, swarmPowerState: 'sleeping', swarmLock: session.swarmLock,
+      threadId: session.threadId, swarmPowerState: 'sleeping', swarmLock: attached,
     });
     await client.releaseSwarmLock(id, swarmId);
     expect(await client.getThreadSnapshot(session.threadId)).toMatchObject({
       swarmLock: null, lockOwned: false, remoteHostId: id, swarmPowerState: 'sleeping',
     });
     const acquired = await client.acquireSwarmLock(id, swarmId);
-    expect(await client.wakeSwarm(id, swarmId)).toMatchObject({
-      hostId: id, powerState: 'awake', autoSleepAfterSec: 900, lock: acquired,
+    expect(acquired.lockId).toBeTruthy();
+    const woken = await client.wakeSwarm(id, swarmId);
+    expect(woken).toMatchObject({
+      hostId: id, powerState: 'awake', autoSleepAfterSec: 900,
+      lock: { lockId: '', clientId: acquired.clientId, fencingToken: acquired.fencingToken },
     });
+    expect(woken.partial).toBeUndefined();
+    // Only the acquire response carries the credential.
+    const published = [
+      await client.listHostSwarms(id),
+      await client.listThreads(),
+      await client.getThreadSnapshot(session.threadId),
+      onSwarm.mock.calls,
+    ];
+    expect(JSON.stringify(published)).not.toContain(acquired.lockId);
     await client.detachHostSession(session.threadId);
     expect((await client.listThreads()).threads).toEqual([]);
     expect(await client.listHostSwarms(id)).toMatchObject([{ swarmId, lock: null }]);
@@ -367,6 +452,7 @@ describe('SwarmService host and attachment contract', () => {
     expect(await client.listHosts()).toHaveLength(1);
     await expect(client.removeHost('local')).rejects.toThrow(/local/);
     off();
+    offSwarm();
   });
 });
 

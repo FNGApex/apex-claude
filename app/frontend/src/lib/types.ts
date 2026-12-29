@@ -2255,6 +2255,8 @@ export interface SwarmLock {
   expiresAt: string;
   ttlSeconds: number;
   fencingToken: number;
+  /** Client-only: local epoch ms at which this client received the lock from the host. */
+  checkedAt?: number;
 }
 
 export interface SwarmHostProfile {
@@ -2555,6 +2557,8 @@ export interface ApexSwarmSnapshot {
   watchdog?: SwarmHardwareSnapshot;
   pendingHitlCount: number;
   reflectionCount: number;
+  /** Set when the payload had no member or post arrays. */
+  partial?: boolean;
 }
 
 export interface CreateSwarmRequest {
@@ -2712,7 +2716,7 @@ export interface ClearCooldownRequest {
 
 export interface SwarmQuotaHostContext {
   readonly swarmHosts?: SwarmHostStatus[];
-  readonly onOpenSwarmHosts?: () => void;
+  readonly onOpenSwarmHosts?: (openThread?: (threadId: string) => void) => void;
   readonly onRefreshSwarmHosts?: () => Promise<void>;
   readonly apexSwarms: Record<string, ApexSwarmSnapshot>;
   readonly daemonStatus: SwarmDaemonStatus | null;

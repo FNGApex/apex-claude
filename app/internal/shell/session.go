@@ -89,6 +89,7 @@ type SessionManager struct {
 	env               *envexec.Manager // guarded by regMu; nil when env manager unavailable
 	usage             *UsageService    // guarded by regMu; nil when usage tracking unavailable
 	swarmSvc          *SwarmService    // guarded by regMu; nil when persistent swarm bridge unavailable
+	remotes           remoteThreads    // hosted threads; see remoteThread
 	store             *StateStore      // guarded by regMu; nil for memory-only
 	archiveEnabled    atomic.Bool      // true when a disk-backed StateStore is attached (lock-free read in newThread)
 	mcpStore          *MCPStore       // guarded by regMu; global MCP servers injected into all ACP sessions
@@ -239,6 +240,7 @@ func NewSessionManager(emitter Emitter, workspaces *WorkspaceRegistry) *SessionM
 		relocating:      map[string]bool{},
 		repoLocks:       map[string]*sync.Mutex{},
 		swarmWake:       make(chan struct{}, 1),
+		remotes:         newRemoteThreads(),
 	}
 }
 
@@ -365,7 +367,7 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 	archivedCount := len(m.order) - activeCount
 	liveIDs := make(map[string]bool, len(m.order)+len(restored))
 	for _, existing := range m.order {
-		if diskBacked {
+		if diskBacked && existing.remote == nil {
 			existing.mu.Lock()
 			existing.archiveEnabled = true
 			existing.mu.Unlock()
@@ -1040,7 +1042,7 @@ func (m *SessionManager) ActiveThreadsForWorkspace(workspaceID string) []ThreadI
 	m.regMu.RUnlock()
 	var active []ThreadInfo
 	for _, t := range candidates {
-		if t.workspaceID != wsID || t.isArchived() {
+		if t.remote != nil || t.workspaceID != wsID || t.isArchived() {
 			continue
 		}
 		info := t.info()
@@ -1063,7 +1065,7 @@ func (m *SessionManager) StopWorkspaceThreads(workspaceID string) int {
 	m.regMu.RUnlock()
 	var toStop []*thread
 	for _, t := range candidates {
-		if t.workspaceID != wsID || t.isArchived() {
+		if t.remote != nil || t.workspaceID != wsID || t.isArchived() {
 			continue
 		}
 		info := t.info()
@@ -1264,6 +1266,9 @@ func (m *SessionManager) ResumeThread(id string) (ThreadInfo, error) {
 	if err != nil {
 		return ThreadInfo{}, err
 	}
+	if t.remote != nil {
+		return m.resumeRemote(t, true)
+	}
 	m.regMu.RLock()
 	if m.closed {
 		m.regMu.RUnlock()
@@ -1293,6 +1298,9 @@ func (m *SessionManager) RestartThread(id string) (ThreadInfo, error) {
 	t, err := m.get(id)
 	if err != nil {
 		return ThreadInfo{}, err
+	}
+	if t.remote != nil {
+		return m.resumeRemote(t, true)
 	}
 	m.regMu.RLock()
 	if m.closed {
@@ -1326,6 +1334,10 @@ func (m *SessionManager) StopThread(id string) error {
 	if err != nil {
 		return err
 	}
+	if t.remote != nil {
+		m.stopRemote(t)
+		return nil
+	}
 	t.Stop()
 	return nil
 }
@@ -1337,6 +1349,10 @@ func (m *SessionManager) ArchiveThread(id string) error {
 	t, err := m.get(id)
 	if err != nil {
 		return err
+	}
+	if t.remote != nil { // there is no local transcript to archive
+		m.detachRemote(t)
+		return nil
 	}
 	changed := t.setArchived(true, m.now().UTC().Format(time.RFC3339))
 	t.Stop()
@@ -1395,6 +1411,11 @@ func (m *SessionManager) UnarchiveThread(id string) (ThreadInfo, error) {
 func (m *SessionManager) CloseThread(id string) error {
 	m.regMu.Lock()
 	t := m.threads[id]
+	if t != nil && t.remote != nil {
+		m.regMu.Unlock()
+		m.detachRemote(t)
+		return nil
+	}
 	if t != nil {
 		m.removeLocked(t)
 	}
@@ -1443,6 +1464,10 @@ func (m *SessionManager) SendPrompt(id, text string) error {
 	if err != nil {
 		return err
 	}
+	if t.remote != nil {
+		_, err := m.submitRemote(t, text, nil, PromptDeliverySoft, true)
+		return err
+	}
 	return t.SendPrompt(text)
 }
 
@@ -1450,6 +1475,10 @@ func (m *SessionManager) SendPrompt(id, text string) error {
 func (m *SessionManager) SendPromptWithFiles(id, text string, files []string) error {
 	t, err := m.get(id)
 	if err != nil {
+		return err
+	}
+	if t.remote != nil {
+		_, err := m.submitRemote(t, text, files, PromptDeliverySoft, true)
 		return err
 	}
 	return t.SendPromptWithFiles(text, files)
@@ -1462,6 +1491,9 @@ func (m *SessionManager) SubmitPrompt(id, text string, files []string, mode Prom
 	t, err := m.get(id)
 	if err != nil {
 		return SubmitPromptResult{}, err
+	}
+	if t.remote != nil {
+		return m.submitRemote(t, text, files, mode, false)
 	}
 	if strings.TrimSpace(text) == "" {
 		return SubmitPromptResult{}, ErrEmptyPrompt
@@ -1510,6 +1542,9 @@ func (m *SessionManager) RunShellCommand(id, command string) (ShellCommandResult
 	if err != nil {
 		return ShellCommandResult{}, err
 	}
+	if t.remote != nil {
+		return ShellCommandResult{}, fmt.Errorf("shell commands are %w", errRemoteUnsupported)
+	}
 	return t.RunShellCommand(command)
 }
 
@@ -1527,6 +1562,9 @@ func (m *SessionManager) UpdateQueuedPrompt(id, queueID string, mode PromptDeliv
 	t, err := m.get(id)
 	if err != nil {
 		return err
+	}
+	if t.remote != nil {
+		return t.updateQueuedRemote(queueID, mode)
 	}
 	return t.UpdateQueuedPrompt(queueID, mode)
 }
@@ -1555,6 +1593,9 @@ func (m *SessionManager) ResumePromptQueue(id string) error {
 	if err != nil {
 		return err
 	}
+	if t.remote != nil {
+		return t.resumeQueueRemote()
+	}
 	return t.ResumePromptQueue()
 }
 
@@ -1563,6 +1604,9 @@ func (m *SessionManager) ListThreadFiles(id, query string) ([]FileMatch, error) 
 	t, err := m.get(id)
 	if err != nil {
 		return nil, err
+	}
+	if t.remote != nil { // the same path may exist here with other files
+		return []FileMatch{}, nil
 	}
 	return t.ListFiles(query)
 }
@@ -1573,6 +1617,9 @@ func (m *SessionManager) CancelTurn(id string) error {
 	if err != nil {
 		return err
 	}
+	if t.remote != nil {
+		return t.cancelRemote()
+	}
 	return t.CancelTurn()
 }
 
@@ -1581,6 +1628,9 @@ func (m *SessionManager) RespondPermission(id string, resp PermissionResponse) e
 	t, err := m.get(id)
 	if err != nil {
 		return err
+	}
+	if t.remote != nil {
+		return t.respondRemote(resp)
 	}
 	return t.RespondPermission(resp)
 }
@@ -1591,6 +1641,9 @@ func (m *SessionManager) SetMode(id, modeID string) error {
 	if err != nil {
 		return err
 	}
+	if t.remote != nil {
+		return t.configureRemote(map[string]any{"mode": modeID})
+	}
 	return t.SetMode(context.Background(), modeID)
 }
 
@@ -1600,6 +1653,9 @@ func (m *SessionManager) SetModel(id, modelID string) error {
 	if err != nil {
 		return err
 	}
+	if t.remote != nil {
+		return t.configureRemote(map[string]any{"model": modelID})
+	}
 	return t.SetModel(context.Background(), modelID)
 }
 
@@ -1608,6 +1664,9 @@ func (m *SessionManager) SetConfigOption(id, configID, value string) error {
 	t, err := m.get(id)
 	if err != nil {
 		return err
+	}
+	if t.remote != nil {
+		return t.configureRemote(map[string]any{"configId": configID, "value": value})
 	}
 	return t.SetConfigOption(context.Background(), configID, value)
 }
@@ -1652,7 +1711,7 @@ func (m *SessionManager) LoadThreadHistory(id string, beforeSeq int64, limit int
 	m.regMu.RLock()
 	st := m.store
 	m.regMu.RUnlock()
-	if st == nil || st.Dir() == "" {
+	if t.remote != nil || st == nil || st.Dir() == "" {
 		return sliceHistoryPage(id, t.Snapshot().Events, beforeSeq, limit), nil
 	}
 	evs, _, found, rerr := st.ReadTranscriptArchive(id)
@@ -1695,7 +1754,7 @@ func (m *SessionManager) BeginWorkspaceRelocation(workspaceID string) (func(), e
 	})
 
 	for _, t := range candidates {
-		if t.workspaceID != workspaceID || t.isArchived() {
+		if t.remote != nil || t.workspaceID != workspaceID || t.isArchived() {
 			continue
 		}
 		info := t.info()
@@ -1718,7 +1777,7 @@ func (m *SessionManager) CheckWorkspaceRelocatable(workspaceID string) error {
 	candidates := slices.Clone(m.order)
 	m.regMu.RUnlock()
 	for _, t := range candidates {
-		if t.workspaceID != workspaceID || t.isArchived() {
+		if t.remote != nil || t.workspaceID != workspaceID || t.isArchived() {
 			continue
 		}
 		info := t.info()
@@ -1760,7 +1819,7 @@ func (m *SessionManager) MigrateWorkspaceRoot(workspaceID, oldRoot, newRoot stri
 
 	updated := 0
 	for _, t := range candidates {
-		if t.workspaceID != workspaceID {
+		if t.remote != nil || t.workspaceID != workspaceID {
 			continue
 		}
 		t.mu.Lock()
@@ -1970,6 +2029,11 @@ func (m *SessionManager) Shutdown() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if t.remote != nil {
+				t.closeRemote()
+				m.releaseRemote(t)
+				return
+			}
 			t.close()
 		}()
 	}
@@ -2201,14 +2265,16 @@ func (m *SessionManager) persistedThreads() threadsFile {
 		Threads: make([]persistedThread, 0, len(threads)),
 	}
 	for _, t := range threads {
-		out.Threads = append(out.Threads, t.persistedMeta())
+		if t.remote == nil {
+			out.Threads = append(out.Threads, t.persistedMeta())
+		}
 	}
 	return out
 }
 
 func (m *SessionManager) persistedTranscript(id string) (transcriptFile, bool) {
 	t, err := m.get(id)
-	if err != nil {
+	if err != nil || t.remote != nil {
 		return transcriptFile{}, false
 	}
 	return t.persistedTranscript(), true
@@ -2216,7 +2282,7 @@ func (m *SessionManager) persistedTranscript(id string) (transcriptFile, bool) {
 
 func (m *SessionManager) takeArchiveDelta(id string) (archiveDelta, bool) {
 	t, err := m.get(id)
-	if err != nil {
+	if err != nil || t.remote != nil {
 		return archiveDelta{}, false
 	}
 	return t.takeArchiveDelta(), true
@@ -2261,7 +2327,7 @@ func (m *SessionManager) removeEmptyProjectlessDirForThread(t *thread) {
 	isProjectless := t.scratch
 	cwd := t.cwd
 	t.mu.Unlock()
-	if !isProjectless || cwd == "" {
+	if t.remote != nil || !isProjectless || cwd == "" { // a hosted thread's cwd is a path on another machine
 		return
 	}
 	// Only remove an empty directory on failed start; never delete user files.

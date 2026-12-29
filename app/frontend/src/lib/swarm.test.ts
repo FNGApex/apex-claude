@@ -1,5 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  applyLiveSwarmLock,
+  createHostSwarmRelay,
+  fetchLiveSwarm,
+  foldApexSwarm,
+  isOlderSwarmLock,
+  keepRemoteSwarms,
+  linkHostSwarm,
+  planSwarmLockRereads,
+  refreshListedSwarms,
+  swarmListRecheckDelay,
+  hasOpenModal,
+  hostedCommandNotice,
+  mergeApexSwarmSnapshot,
+  swarmLockKey,
+  swarmLockRecheckDelay,
+  visibleVaultRequests,
   SWARM_ZOOM_DEFAULT,
   SWARM_ZOOM_MAX,
   SWARM_ZOOM_MIN,
@@ -41,7 +57,7 @@ import {
   validateSwarmHostInput,
   worstQuotaStatus,
 } from './swarm';
-import type { AgySwarmPost, AgySwarmSnapshot, ApexSwarmSnapshot } from './types';
+import type { AgySwarmPost, AgySwarmSnapshot, ApexSwarmSnapshot, ThreadInfo } from './types';
 
 function makeSnapshot(overrides: Partial<AgySwarmSnapshot> = {}): AgySwarmSnapshot {
   return {
@@ -589,26 +605,233 @@ describe('swarm hosts and power', () => {
       .toEqual(['Local', 'Local', 'LAN', 'Tunnel']);
   });
 
-  it('distinguishes owner, another client and expiration at the exact deadline', () => {
+  it('distinguishes owner and another client, and goes stale at the exact deadline', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(lock.expiresAt) - 1);
     try {
-      const unlocked = { status: 'unlocked', label: 'Unlocked', expired: false };
+      const unlocked = { status: 'unlocked', label: 'Unlocked', stale: false };
       expect(swarmLockState(undefined)).toEqual(unlocked);
       expect(swarmLockState(null, 'c1')).toEqual(unlocked);
+      expect(swarmLockState({ ...lock, clientId: '' }, 'c1')).toEqual(unlocked);
       expect(swarmLockState(lock, 'c1')).toEqual({
-        status: 'owned', label: 'Locked (You)', expired: false,
+        status: 'owned', label: 'Locked (You)', stale: false,
       });
       expect(swarmLockState(lock, 'c2')).toEqual({
-        status: 'other', label: 'Locked by Desk', expired: false,
+        status: 'other', label: 'Locked by Desk', stale: false,
       });
       expect(swarmLockState({ ...lock, clientLabel: ' ' }).label).toBe('Locked by c1');
-      expect(swarmLockState({ ...lock, expiresAt: 'bad' }).status).toBe('other');
+      expect(swarmLockState({ ...lock, expiresAt: 'bad' })).toMatchObject({
+        status: 'other', stale: false,
+      });
       clock.mockReturnValue(Date.parse(lock.expiresAt));
-      expect(swarmLockState(lock, 'c1')).toEqual({ ...unlocked, expired: true });
-      expect(swarmLockState(lock, 'c2')).toEqual({ ...unlocked, expired: true });
+      expect(swarmLockState(lock, 'c1')).toMatchObject({ status: 'owned', stale: true });
+      expect(swarmLockState(lock, 'c2')).toMatchObject({ status: 'other', stale: true });
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it('lets the backend ownership verdict override the client id', () => {
+    expect(swarmLockState(lock, 'c2', true).status).toBe('owned');
+    expect(swarmLockState(null, 'c1', true).status).toBe('owned');
+    expect(swarmLockState(lock, 'c1', false).status).toBe('other');
+    expect(swarmLockState(null, 'c1', false).status).toBe('unlocked');
+    expect(swarmLockState(lock, 'c1', undefined).status).toBe('owned');
+  });
+
+  it('asks the host again about an expired foreign lock instead of dropping it', () => {
+    const checkedAt = Date.parse(lock.expiresAt) + 1_000;
+    const cached = { ...lock, lockId: '', checkedAt };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(checkedAt);
+    try {
+      expect(swarmLockState(cached, 'c2')).toMatchObject({ status: 'other', stale: true });
+      expect(swarmLockRecheckDelay(cached)).toBe(15_000);
+      clock.mockReturnValue(checkedAt + 15_000);
+      expect(swarmLockRecheckDelay(cached)).toBe(0);
+      clock.mockReturnValue(checkedAt + 3_600_000);
+      expect(swarmLockState(cached, 'c2')).toMatchObject({ status: 'other', stale: true });
+      expect(swarmLockRecheckDelay(cached)).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('is unaffected by clock skew for the owner and floors the foreign recheck', () => {
+    const local = Date.parse('2026-06-01T12:00:00Z');
+    const skew = 10 * 60_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(local);
+    try {
+      // The host writes expiresAt with its own clock.
+      for (const hostNow of [local - skew, local + skew]) {
+        const cached = { ...lock, expiresAt: new Date(hostNow + 60_000).toISOString(), checkedAt: local };
+        expect(swarmLockState(cached, 'c1')).toMatchObject({ status: 'owned', stale: false });
+        expect(swarmLockRecheckDelay(cached, { owned: true })).toBe(60_000);
+        expect(swarmLockRecheckDelay(cached, { owned: true, now: local + 30_000 })).toBe(30_000);
+      }
+      const clientAhead = { ...lock, expiresAt: new Date(local - skew).toISOString(), checkedAt: local };
+      expect(swarmLockRecheckDelay(clientAhead)).toBe(15_000);
+      expect(swarmLockRecheckDelay(clientAhead, { now: local + 15_000 })).toBe(0);
+      const clientBehind = { ...lock, expiresAt: new Date(local + skew).toISOString(), checkedAt: local };
+      expect(swarmLockRecheckDelay(clientBehind)).toBe(60_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('computes recheck delays only from usable deadlines and keeps them timer safe', () => {
+    const now = Date.parse(lock.acquiredAt);
+    expect(swarmLockRecheckDelay(null)).toBeNull();
+    expect(swarmLockRecheckDelay(undefined)).toBeNull();
+    expect(swarmLockRecheckDelay({ ...lock, expiresAt: 'bad' }, { now })).toBeNull();
+    expect(swarmLockRecheckDelay(lock, { now })).toBe(65_000);
+    expect(swarmLockRecheckDelay(lock, { owned: true, now })).toBe(65_000);
+    expect(swarmLockRecheckDelay({ ...lock, ttlSeconds: 0, checkedAt: now }, { owned: true, now }))
+      .toBe(65_000);
+    expect(swarmLockRecheckDelay({ ...lock, expiresAt: '9999-01-01T00:00:00Z' }, { now }))
+      .toBe(2_147_483_647);
+  });
+
+  it('keys a lease by swarm, client and fencing token', () => {
+    const key = swarmLockKey(lock);
+    expect(swarmLockKey({
+      ...lock, lockId: '', heartbeatAt: 'later', expiresAt: 'later', checkedAt: 5,
+    })).toBe(key);
+    for (const change of [{ swarmId: 's2' }, { clientId: 'c2' }, { fencingToken: 4 }]) {
+      expect(swarmLockKey({ ...lock, ...change })).not.toBe(key);
+    }
+    expect(swarmLockKey(null)).toBe('');
+    expect(swarmLockKey({ ...lock, clientId: '' })).toBe('');
+  });
+
+  it('applies the live lock to a thread without ever granting ownership', () => {
+    const info: ThreadInfo = {
+      threadId: 't', title: 't', workspaceId: '', harness: 'codex', cwd: '', branch: '',
+      state: 'idle', sessionId: 's', model: '', error: '', createdAt: '',
+      remoteSwarmId: 's1', swarmLock: lock, lockOwned: true,
+    };
+    const live = { ...lock, lockId: '', heartbeatAt: 'later' };
+    const other = { ...live, clientId: 'c2', clientLabel: 'Laptop', fencingToken: 4 };
+    expect(applyLiveSwarmLock(info, live, 'c1')).toMatchObject({ lockOwned: true, swarmLock: live });
+    expect(applyLiveSwarmLock(info, live).lockOwned).toBe(true);
+    expect(applyLiveSwarmLock(info, live, 'c1').lockHolderLabel).toBeUndefined();
+    expect(applyLiveSwarmLock(info, other, 'c1')).toMatchObject({
+      lockOwned: false, swarmLock: other, lockHolderLabel: 'Laptop',
+    });
+    expect(applyLiveSwarmLock(info, other).lockOwned).toBe(false);
+    for (const released of [null, undefined]) {
+      const result = applyLiveSwarmLock(info, released, 'c1');
+      expect(result).toMatchObject({ lockOwned: false, swarmLock: null });
+      expect(result.lockHolderLabel).toBeUndefined();
+    }
+    for (const lockOwned of [false, undefined]) {
+      expect(applyLiveSwarmLock({ ...info, lockOwned }, live, 'c1')).toMatchObject({
+        lockOwned: false, lockHolderLabel: 'Desk',
+      });
+    }
+    expect(info).toMatchObject({ lockOwned: true, swarmLock: lock });
+  });
+
+  it('fetches a live swarm from the host that runs it', async () => {
+    const snap = makeApexSnapshot({ swarmId: 's1' });
+    const client = {
+      getApexSwarm: vi.fn(async () => snap),
+      listHostSwarms: vi.fn(async () => [makeApexSnapshot({ swarmId: 'other' }), snap]),
+    };
+    for (const hostId of ['', 'local']) {
+      expect(await fetchLiveSwarm(client, hostId, 's1')).toEqual({ ...snap, hostId: 'local' });
+    }
+    expect(client.listHostSwarms).not.toHaveBeenCalled();
+    expect(await fetchLiveSwarm(client, 'h1', 's1')).toEqual({ ...snap, hostId: 'h1' });
+    expect(client.listHostSwarms).toHaveBeenCalledWith('h1');
+    expect(await fetchLiveSwarm(client, 'h1', 'gone')).toBeNull();
+    client.getApexSwarm.mockResolvedValueOnce(makeApexSnapshot({ swarmId: '' }));
+    expect(await fetchLiveSwarm(client, 'local', 's1')).toBeNull();
+    client.getApexSwarm.mockRejectedValueOnce(new Error('offline'));
+    await expect(fetchLiveSwarm(client, 'local', 's1')).rejects.toThrow('offline');
+    client.listHostSwarms.mockRejectedValueOnce(new Error('unreachable'));
+    await expect(fetchLiveSwarm(client, 'h1', 's1')).rejects.toThrow('unreachable');
+  });
+
+  describe('merging snapshots', () => {
+    const full = makeApexSnapshot({
+      swarmId: 's1', hostId: 'h1', hostName: 'Desk', live: true, powerState: 'awake',
+      autoSleepAfterSec: 900, sleepReason: 'idle', sleepingAt: lock.heartbeatAt,
+      hostSessionId: 'session', lock, workingCount: 2, postCount: 9,
+      members: [{ name: 'a', role: 'swarm-worker', state: 'working' }] as ApexSwarmSnapshot['members'],
+      posts: [{ seq: 1, agent: 'a', text: 'hi' }] as ApexSwarmSnapshot['posts'],
+    });
+    const meta = makeApexSnapshot({
+      swarmId: 's1', partial: true, live: false, members: [], posts: [], workingCount: 0,
+      postCount: 0, lastActivityAt: 'now',
+    });
+
+    it('keeps the cached board when only metadata arrives', () => {
+      const merged = mergeApexSwarmSnapshot(full, meta);
+      expect(merged).toMatchObject({
+        members: full.members, posts: full.posts, features: full.features,
+        mergeQueue: full.mergeQueue, lock, live: true, workingCount: 2, postCount: 9,
+        powerState: 'awake', hostSessionId: 'session', hostId: 'h1', hostName: 'Desk',
+        lastActivityAt: 'now',
+      });
+      expect(merged.partial).toBeUndefined();
+      // Omitted zero values mean off or cleared.
+      expect(merged.autoSleepAfterSec).toBeUndefined();
+      expect(merged.sleepReason).toBeUndefined();
+      expect(merged.sleepingAt).toBeUndefined();
+    });
+
+    it('takes power, session and lock changes from metadata', () => {
+      expect(mergeApexSwarmSnapshot(full, {
+        ...meta, lock: null, powerState: 'sleeping', hostSessionId: 'next',
+      })).toMatchObject({ lock: null, powerState: 'sleeping', hostSessionId: 'next' });
+    });
+
+    it('replaces the cache with a full snapshot and keeps the host tag', () => {
+      const next = makeApexSnapshot({ swarmId: 's1', lock: null });
+      const merged = mergeApexSwarmSnapshot(full, next);
+      expect(merged).toEqual({ ...next, hostId: 'h1', hostName: 'Desk' });
+      expect(mergeApexSwarmSnapshot(undefined, next)).toBe(next);
+      expect(mergeApexSwarmSnapshot(null, meta)).toBe(meta);
+    });
+
+    it('does not let a remote listing replace a live local swarm', () => {
+      for (const hostId of [undefined, 'local']) {
+        const local = { ...full, hostId };
+        expect(mergeApexSwarmSnapshot(local, { ...full, hostId: 'h2' })).toBe(local);
+        expect(mergeApexSwarmSnapshot(local, { ...meta, hostId: 'h2' })).toBe(local);
+        const update = makeApexSnapshot({ swarmId: 's1', hostId: 'local' });
+        expect(mergeApexSwarmSnapshot(local, update)).not.toBe(local);
+        expect(mergeApexSwarmSnapshot({ ...local, live: false }, { ...full, hostId: 'h2' }).hostId)
+          .toBe('h2');
+      }
+    });
+  });
+
+  it('detects an open modal dialog', () => {
+    const querySelector = vi.fn((selector: string) =>
+      selector === '[aria-modal="true"]' ? ({} as Element) : null,
+    );
+    expect(hasOpenModal({ querySelector })).toBe(true);
+    expect(hasOpenModal({ querySelector: () => null })).toBe(false);
+    expect(hasOpenModal(null)).toBe(false);
+    expect(hasOpenModal()).toBe(false);
+  });
+
+  it('blocks local commands only in hosted threads', () => {
+    for (const command of ['shell', 'swarm', 'improve'] as const) {
+      expect(hostedCommandNotice(false, command)).toBeNull();
+      expect(hostedCommandNotice(true, command)).toBeTruthy();
+    }
+  });
+
+  it('shows thread vault requests to their thread and global ones to the focused view', () => {
+    const requests = [{ id: 'global' }, { id: 'mine', threadId: 't' }, { id: 'theirs', threadId: 'u' }]
+      .map((r) => ({ kind: 'secret' as const, name: 'n', reason: 'r', ...r }));
+    const ids = (focused: boolean, viewOnly: boolean) =>
+      visibleVaultRequests(requests, { threadId: 't', focused, viewOnly }).map((r) => r.id);
+    expect(ids(true, false)).toEqual(['global', 'mine']);
+    expect(ids(false, false)).toEqual(['mine']);
+    expect(ids(true, true)).toEqual(['global']);
+    expect(ids(false, true)).toEqual([]);
   });
 
   it('formats auto-sleep durations without rounding away seconds', () => {
@@ -1054,5 +1277,175 @@ describe('swarm zoom helpers', () => {
     expect(loadSwarmZoom(throwingStorage)).toBe(1);
     expect(() => saveSwarmZoom(1.2, throwingStorage)).not.toThrow();
     expect(() => saveSwarmZoom(1.2, null)).not.toThrow();
+  });
+});
+
+describe('remote swarms in the shared map', () => {
+  const lock = (fencingToken: number, clientId = 'c2') => ({
+    lockId: '', swarmId: 's1', clientId, acquiredAt: '', heartbeatAt: '',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(), ttlSeconds: 60, fencingToken,
+  });
+  // The remote host calls its own thread t5, and so do we for something unrelated.
+  const remote = (overrides: Partial<ApexSwarmSnapshot> = {}) => makeApexSnapshot({
+    swarmId: 's1', rootThreadId: 't5', live: true, powerState: 'awake',
+    posts: [{ seq: 1, agent: 'a', text: 'hi' }] as ApexSwarmSnapshot['posts'], ...overrides,
+  });
+  const bare = (overrides: Partial<ApexSwarmSnapshot> = {}) => makeApexSnapshot({
+    swarmId: 's1', partial: true, live: false, members: [], posts: [], ...overrides,
+  });
+  const attached = { threadId: 't9', remoteHostId: 'h1', remoteSwarmId: 's1' };
+
+  function setup() {
+    const threads: Array<typeof attached> = [];
+    const relay = createHostSwarmRelay(() => threads);
+    const sent: ApexSwarmSnapshot[] = [];
+    relay.subscribe((snap) => sent.push(snap));
+    const list = (...snaps: ApexSwarmSnapshot[]) => relay.listed('h1', snaps, relay.mark());
+    return { threads, relay, sent, list };
+  }
+
+  it('links a remote swarm to the attached local thread, never to the host’s thread id', () => {
+    expect(linkHostSwarm(remote(), 'h1', [attached])).toMatchObject({ hostId: 'h1', rootThreadId: 't9' });
+    const unattached = linkHostSwarm(remote(), 'h1', [
+      { threadId: 't5' }, { ...attached, remoteHostId: 'h2' }, { ...attached, remoteSwarmId: 's2' },
+    ]);
+    expect(unattached.rootThreadId).toBeUndefined();
+    expect(linkHostSwarm(remote(), 'local', [attached])).toMatchObject({ hostId: 'local', rootThreadId: 't5' });
+    // A host id already on the snapshot wins over the call argument.
+    expect(linkHostSwarm(remote({ hostId: 'h1' }), 'local', [attached]).rootThreadId).toBe('t9');
+  });
+
+  it('relinks and resends when a hosted thread appears or goes away', () => {
+    const { threads, relay, sent, list } = setup();
+    list(remote());
+    threads.push(attached);
+    relay.relink();
+    relay.relink();
+    threads.length = 0;
+    relay.relink();
+    expect(sent.map((s) => s.rootThreadId)).toEqual([undefined, 't9', undefined]);
+  });
+
+  it('merges a bare response before sending it on, and holds one it cannot merge', () => {
+    const { relay, sent, list } = setup();
+    const returned = relay.received(bare({ powerState: 'sleeping' }), 'h1');
+    expect(returned).toMatchObject({ partial: true, hostId: 'h1' });
+    expect(sent).toEqual([]);
+    list(remote({ lock: lock(3) }));
+    relay.received(bare({ powerState: 'sleeping' }), 'h1');
+    expect(sent.at(-1)).toMatchObject({ live: true, powerState: 'sleeping', lock: { fencingToken: 3 } });
+    expect(sent.at(-1)?.posts).toHaveLength(1);
+    expect(sent.at(-1)?.partial).toBeUndefined();
+  });
+
+  it('keeps a recorded lock action through a later bare response', () => {
+    const { relay, sent, list } = setup();
+    list(remote());
+    relay.setLock('h1', 's1', lock(4, 'me'));
+    relay.received(bare(), 'h1');
+    expect(sent.at(-1)?.lock).toMatchObject({ clientId: 'me', fencingToken: 4 });
+  });
+
+  it('ignores late replies', () => {
+    const { relay, sent, list } = setup();
+    list(remote({ lock: lock(5) }));
+    list(remote({ lock: lock(4) }));
+    expect(sent).toHaveLength(1);
+
+    const early = relay.mark();
+    relay.received(remote({ lock: lock(5), powerState: 'sleeping' }), 'h1');
+    relay.listed('h1', [remote({ lock: lock(5) })], early);
+    // A list that started before the swarm was last heard of can't declare it gone either.
+    relay.listed('h1', [], early);
+    expect(sent.at(-1)).toMatchObject({ live: true, powerState: 'sleeping' });
+    expect(sent).toHaveLength(2);
+  });
+
+  it('retires swarms that left their host, and swarms of removed hosts', () => {
+    const { relay, sent, list } = setup();
+    relay.setHosts(['h1', 'h2']);
+    list(remote());
+    list();
+    expect(sent.at(-1)).toMatchObject({ swarmId: 's1', hostId: 'h1', live: false });
+
+    list(remote());
+    relay.setHosts(['h2']);
+    expect(sent.at(-1)).toMatchObject({ live: false });
+    const count = sent.length;
+    list(remote()); // Was still in flight when the host was removed.
+    expect(sent).toHaveLength(count);
+  });
+
+  it('does not let a remote duplicate replace or remove a local swarm', () => {
+    const local = remote({ hostId: 'local' });
+    for (const live of [true, false]) {
+      expect(foldApexSwarm(local, remote({ hostId: 'h1', live }))).toBe(local);
+    }
+    expect(foldApexSwarm(local, remote({ hostId: 'local', live: false })).live).toBe(false);
+    const viaLan = remote({ hostId: 'h1' });
+    expect(foldApexSwarm(viaLan, remote({ hostId: 'h2', live: false }))).toBe(viaLan);
+    expect(foldApexSwarm(viaLan, remote({ hostId: 'h1', live: false })).live).toBe(false);
+  });
+
+  it('carries remote entries across a reload of the local list', () => {
+    const current = {
+      a: remote({ swarmId: 'a', hostId: 'h1' }), b: remote({ swarmId: 'b', hostId: 'local' }),
+      c: remote({ swarmId: 'c', hostId: 'h1' }),
+    };
+    const reloaded = { c: remote({ swarmId: 'c' }) };
+    const next = keepRemoteSwarms(current, reloaded);
+    expect(Object.keys(next).sort()).toEqual(['a', 'c']);
+    expect(next.c).toBe(reloaded.c);
+  });
+});
+
+describe('asking a host about a stale lock again', () => {
+  const now = Date.parse('2026-01-01T00:10:00Z');
+  const lock = {
+    lockId: '', swarmId: 's1', clientId: 'c2', acquiredAt: '', heartbeatAt: '',
+    expiresAt: '2026-01-01T00:00:00Z', ttlSeconds: 60, fencingToken: 3,
+  };
+  const info = (threadId: string, overrides: Partial<ThreadInfo> = {}) => ({
+    threadId, remoteHostId: 'h1', remoteSwarmId: 's1', swarmLock: lock, ...overrides,
+  }) as ThreadInfo;
+  const fresh = { ...lock, expiresAt: '2026-01-01T00:10:40Z' };
+
+  it('groups foreign locks by host and leaves owned and unlocked threads alone', () => {
+    const { due, delay } = planSwarmLockRereads([
+      info('a'),
+      info('b', { swarmLock: fresh }),
+      info('c', { remoteHostId: 'h2', swarmLock: fresh }),
+      info('d', { remoteHostId: 'h3', lockOwned: true }),
+      info('e', { remoteHostId: 'h4', swarmLock: null }),
+    ], new Map(), now);
+    expect([...due.keys()]).toEqual(['h1']);
+    expect(due.get('h1')?.map((i) => i.threadId)).toEqual(['a', 'b']);
+    expect(delay).toBe(0);
+  });
+
+  it('waits 15 s between attempts on one host, whether or not they worked', () => {
+    const attempts = new Map([['h1', now - 5_000]]);
+    expect(planSwarmLockRereads([info('a')], attempts, now)).toEqual({ due: new Map(), delay: 10_000 });
+    expect(planSwarmLockRereads([info('a')], attempts, now + 10_000).due.size).toBe(1);
+    expect(planSwarmLockRereads([], attempts, now).delay).toBeNull();
+  });
+
+  it('times a listed host by its stalest lock, with the same spacing', () => {
+    const swarms = [makeApexSnapshot({ lock: fresh }), makeApexSnapshot({ lock: null })];
+    expect(swarmListRecheckDelay(swarms, 'me', 0, now)).toBe(40_000);
+    expect(swarmListRecheckDelay([makeApexSnapshot({ lock })], 'me', now - 1_000, now)).toBe(14_000);
+    expect(swarmListRecheckDelay([makeApexSnapshot({ lock: null })], 'me', 0, now)).toBeNull();
+  });
+
+  it('never lets an older lock replace a newer one', () => {
+    const newer = { ...lock, fencingToken: 4 };
+    expect(isOlderSwarmLock(lock, newer)).toBe(true);
+    expect(isOlderSwarmLock(newer, lock)).toBe(false);
+    expect(isOlderSwarmLock(null, newer)).toBe(false);
+    const cached = makeApexSnapshot({ swarmId: 's1', hostId: 'h1', lock: newer });
+    const reread = makeApexSnapshot({ swarmId: 's1', hostId: 'h1', lock });
+    expect(refreshListedSwarms([cached], [reread])).toEqual([cached]);
+    expect(refreshListedSwarms([reread], [cached])[0].lock).toBe(newer);
+    expect(refreshListedSwarms([cached], [])).toEqual([]);
   });
 });

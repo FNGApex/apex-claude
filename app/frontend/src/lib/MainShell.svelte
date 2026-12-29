@@ -130,7 +130,10 @@
     type ThreadsState,
   } from './threads';
   import {
+    foldApexSwarm,
     hasLiveSwarmForThread,
+    isLocalSwarmHost,
+    keepRemoteSwarms,
     nonHealthyQuotaAccounts,
     resolveSwarmTabWorkingCount,
     worstQuotaStatus,
@@ -511,15 +514,7 @@
       return providerTiers;
     },
     onApexSwarmSnapshot(snap: ApexSwarmSnapshot) {
-      if (!snap.swarmId) return;
-      if (!snap.live) {
-        removeConcludedApexSwarmFromUI(snap.swarmId, snap.rootThreadId);
-        return;
-      }
-      apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
-      if (snap.watchdog) {
-        swarmWatchdog = snap.watchdog;
-      }
+      storeApexSwarm(snap);
     },
     onDaemonStatus(status: SwarmDaemonStatus) {
       swarmDaemonStatus = status;
@@ -814,6 +809,22 @@
         return tid !== '' && idsToClose.has(tid);
       }),
     );
+  }
+
+  /** Folds a snapshot into the shared map; returns the entry unless the swarm is gone. */
+  function storeApexSwarm(snap: ApexSwarmSnapshot): ApexSwarmSnapshot | null {
+    if (!snap.swarmId) return null;
+    const merged = foldApexSwarm(apexSwarmsById[snap.swarmId], snap);
+    if (!merged.live) {
+      removeConcludedApexSwarmFromUI(snap.swarmId, merged.rootThreadId);
+      return null;
+    }
+    apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: merged };
+    // The status bar shows this machine's load, not a remote host's.
+    if (snap.watchdog && isLocalSwarmHost(snap.hostId)) {
+      swarmWatchdog = snap.watchdog;
+    }
+    return merged;
   }
 
   function removeConcludedAgySwarmFromUI(threadId: string, swarmKey?: string): void {
@@ -1395,7 +1406,7 @@
             nextApex[snap.swarmId] = snap;
           }
         }
-        apexSwarmsById = nextApex;
+        apexSwarmsById = keepRemoteSwarms(apexSwarmsById, nextApex);
       }
       if (vcStatus) {
         voiceStatus = vcStatus;
@@ -1633,17 +1644,9 @@
       }
     });
     const offApexSwarm = client.onSwarmChanged((snap) => {
-      if (!snap.swarmId) return;
-      if (!snap.live) {
-        removeConcludedApexSwarmFromUI(snap.swarmId, snap.rootThreadId);
-        return;
-      }
-      apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
-      if (snap.watchdog) {
-        swarmWatchdog = snap.watchdog;
-      }
-      if (layoutHydrated) {
-        ensureApexSwarmTabForDetected(snap, false);
+      const stored = storeApexSwarm(snap);
+      if (stored && layoutHydrated) {
+        ensureApexSwarmTabForDetected(stored, false);
       }
     });
     const offSwarmWatchdog = client.onSwarmWatchdog((wd) => {
