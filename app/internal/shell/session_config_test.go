@@ -204,7 +204,7 @@ export function query({ prompt, options }) {
 		t.Fatalf("prompt 1 options = %+v", got1)
 	}
 
-	// Claude's session-scoped timers are disallowed exactly when ApexCode's MCP server is attached.
+	// Claude's question tool and session-scoped timers are disallowed exactly when ApexCode's MCP server is attached.
 	disallowed := func(sessionID string) []string {
 		t.Helper()
 		handler.reset()
@@ -219,14 +219,14 @@ export function query({ prompt, options }) {
 		}
 		return got.DisallowedTools
 	}
-	timers := []string{"CronCreate", "CronDelete", "CronList", "ScheduleWakeup"}
+	replaced := []string{"AskUserQuestion", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup"}
 	server := func(name string) acp.McpServer {
 		return acp.McpServer{Type: "http", Name: name, URL: "http://127.0.0.1:9/mcp"}
 	}
 	if got := disallowed(sess.SessionID); got != nil {
 		t.Fatalf("no MCP servers: disallowedTools = %v", got)
 	}
-	for name, want := range map[string][]string{"apexcode": timers, "other": nil} {
+	for name, want := range map[string][]string{"apexcode": replaced, "other": nil} {
 		s, err := client.NewSession(ctx, tmp, server(name))
 		if err != nil {
 			t.Fatal(err)
@@ -238,7 +238,7 @@ export function query({ prompt, options }) {
 	if _, err := client.LoadSession(ctx, "sdk-sess-2", tmp, server("apexcode")); err != nil {
 		t.Fatal(err)
 	}
-	if got := disallowed("sdk-sess-2"); !slices.Equal(got, timers) {
+	if got := disallowed("sdk-sess-2"); !slices.Equal(got, replaced) {
 		t.Fatalf("loaded session: disallowedTools = %v", got)
 	}
 
