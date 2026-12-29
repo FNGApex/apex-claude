@@ -1068,6 +1068,19 @@ func TestInstallEngineGPUBundleAndFallback(t *testing.T) {
 		assertClean(t, state)
 	})
 
+	t.Run("failed GPU reinstall keeps live GPU bundle", func(t *testing.T) {
+		srv := newEngineServer(t, map[string]map[string][]byte{cpu: cpuFiles}, nil)
+		state := t.TempDir()
+		release := filepath.Join(state, "voice", "bin", "Release")
+		writeTestFile(t, filepath.Join(release, "whisper-server.exe"), "gpu")
+		writeTestFile(t, filepath.Join(release, "ggml-cuda.dll"), "d")
+		st, err := newMgr(state, srv.URL).InstallEngine(context.Background())
+		if err == nil || !st.EngineAccelerated || st.LastError == "" || srv.paths() != cuda {
+			t.Fatalf("err = %v, status = %+v, requested %s", err, st, srv.paths())
+		}
+		assertClean(t, state)
+	})
+
 	t.Run("cancelled context does not fall back", func(t *testing.T) {
 		blocked := make(chan struct{}, 1)
 		srv := newEngineServer(t, map[string]map[string][]byte{cuda: nil, cpu: cpuFiles}, blocked)

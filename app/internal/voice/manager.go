@@ -554,6 +554,9 @@ func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr erro
 			break
 		}
 		if asset.Backend != "" {
+			if m.managedEngineBackend(hostOS, hostArch) == asset.Backend {
+				break // keep the working GPU engine rather than downgrade it to CPU
+			}
 			fallbackReason = shortReason("GPU engine install failed, installed CPU engine", installErr)
 		}
 	}
@@ -562,14 +565,15 @@ func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr erro
 	}
 	defer os.RemoveAll(stagingDir)
 
-	// Hold off transcriptions so none can restart the daemon while binaries are replaced.
+	// Hold off transcriptions and server starts (WarmUp) so none can restart the daemon
+	// while binaries are replaced.
 	m.transcribeMu.Lock()
 	defer m.transcribeMu.Unlock()
+	m.server.startSem <- struct{}{}
+	defer func() { <-m.server.startSem }()
 
 	// Stop any running managed daemon before replacing binaries (required on Windows file locks).
-	if m.server != nil {
-		m.server.Stop()
-	}
+	m.server.Stop()
 
 	if err := promoteDirectoryContents(stagingDir, binDir); err != nil {
 		installErr = fmt.Errorf("voice: install extracted binaries: %w", err)
@@ -605,6 +609,18 @@ func (m *Manager) stageEngine(ctx context.Context, baseURL string, asset engineA
 	return stagingDir, nil
 }
 
+// managedEngineBackend returns the GPU backend of the engine installed in binDir, or "".
+func (m *Manager) managedEngineBackend(goos, goarch string) string {
+	return EngineGPUBackend(goos, goarch, findBinaryInTree(m.binDir(), engineBinaryNames(goos)))
+}
+
+func engineBinaryNames(goos string) []string {
+	if goos == "windows" {
+		return []string{"whisper-server.exe", "whisper-cli.exe", "whisper-server", "whisper-cli"}
+	}
+	return []string{"whisper-server", "whisper-cli"}
+}
+
 func extractEngine(archivePath, stagingDir string, asset engineAsset, hostOS, hostArch string) error {
 	var err error
 	switch asset.Format {
@@ -620,11 +636,7 @@ func extractEngine(archivePath, stagingDir string, asset engineAsset, hostOS, ho
 	}
 
 	// Verify archive actually contains whisper-server or whisper-cli before replacing live binDir.
-	serverNames := []string{"whisper-server", "whisper-cli"}
-	if hostOS == "windows" {
-		serverNames = []string{"whisper-server.exe", "whisper-cli.exe", "whisper-server", "whisper-cli"}
-	}
-	binary := findBinaryInTree(stagingDir, serverNames)
+	binary := findBinaryInTree(stagingDir, engineBinaryNames(hostOS))
 	if binary == "" {
 		return errors.New("voice: downloaded archive did not contain whisper-server or whisper-cli")
 	}
