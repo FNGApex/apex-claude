@@ -27,6 +27,9 @@ func TestSplitModelAndEffort(t *testing.T) {
 		{"claude-opus-4-6:low", "max", "claude-opus-4-6", "max"},
 		{"claude-sonnet-4-6", "", "claude-sonnet-4-6", ""},
 		{"", "medium", "", "medium"},
+		{"mistral-medium", "", "mistral-medium", ""}, // a size, not an effort
+		{"mistral-medium:high", "", "mistral-medium", "high"},
+		{"grok-4.6:low", "", "grok-4.6", "low"},
 	}
 	for _, tc := range cases {
 		m, e := SplitModelAndEffort(tc.rawModel, tc.rawEffort)

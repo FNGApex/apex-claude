@@ -54,7 +54,8 @@ type pendingQuestion struct {
 // time after which the harness gives up on a tool call, measured on 2026-12-29 with a tool that never answers:
 // agy 1.6.5 after 180s, codex-acp 2.17.0 (Codex 0.179.0) after 300s, both regardless of progress notifications;
 // Claude Agent SDK 0.3.356 after 60s without response bytes, but not while the call streams (see mcpbroker's
-// serveEventStream). Other harnesses get a value below the common 60s limit.
+// serveEventStream). Other harnesses get a value below the common 60s limit, which is also the default of Mistral Vibe
+// 3.2.9 according to its source. Grok Build 1.0.122 waited out a call of 100s; its limit was not measured.
 func questionWaitFor(harness string) time.Duration {
 	switch harness {
 	case "claude":

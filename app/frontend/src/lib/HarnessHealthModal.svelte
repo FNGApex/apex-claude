@@ -192,7 +192,7 @@
 
           <div aria-live="polite">
             {#if loading && healthRows.length === 0}
-              <div class="empty-state">Probing agy, claude, codex…</div>
+              <div class="empty-state">Probing agy, claude, codex, grok, vibe…</div>
             {:else if healthRows.length === 0}
               <div class="empty-state">No harness status reported.</div>
             {:else}

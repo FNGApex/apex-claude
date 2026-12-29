@@ -44,6 +44,13 @@ func TestNormalizeModelFamily(t *testing.T) {
 		{"codex", "default", "codex"},
 		{"", "o3-mini", "codex"},
 		{"", "gpt-5", "codex"},
+		{"grok", "", "grok"},
+		{"grok-build", "default", "grok"},
+		{"grok", "grok-4.7", "grok"},
+		{"grok", "claude-sonnet-5-5", "sonnet"},
+		{"vibe", "", "mistral"},
+		{"mistral-vibe", "mistral-large-4-0", "mistral"},
+		{"vibe", "devstral-x", "mistral"},
 	}
 
 	for _, tc := range tests {
@@ -491,5 +498,40 @@ func TestAgyAndCodexUsageProbes(t *testing.T) {
 	}
 	if len(cWins) != 2 || math.Abs(cWins[0].Utilization-0.24) > 0.001 || math.Abs(cWins[1].Utilization-0.52) > 0.001 {
 		t.Fatalf("unexpected codex windows: %+v", cWins)
+	}
+}
+
+func TestGrokAndVibeRouting(t *testing.T) {
+	s := NewStore("")
+	efforts := map[string]string{"fast": "low", "standard": "medium", "deep": "high"}
+	for harness, family := range map[string]string{HarnessGrok: "grok", HarnessVibe: "mistral"} {
+		for tier, effort := range efforts {
+			dec, err := s.SelectForTier(RouteRequest{Tier: tier, Harness: harness})
+			if err != nil {
+				t.Fatalf("%s %s: %v", harness, tier, err)
+			}
+			got := dec.Selected
+			// "default" leaves the model to the CLI, so no id is made up here.
+			if got.Harness != harness || got.ModelFamily != family || got.Effort != effort || got.Model != "default" {
+				t.Errorf("%s %s = %+v", harness, tier, got)
+			}
+		}
+	}
+	// They come last, so a request without a harness is routed as before.
+	for tier := range efforts {
+		dec, err := s.SelectForTier(RouteRequest{Tier: tier})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h := dec.Selected.Harness; h == HarnessGrok || h == HarnessVibe {
+			t.Errorf("%s without a harness went to %s", tier, h)
+		}
+	}
+	for _, tier := range []string{"audit", "security"} {
+		for _, harness := range []string{HarnessGrok, HarnessVibe} {
+			if dec, err := s.SelectForTier(RouteRequest{Tier: tier, Harness: harness}); err == nil && dec.Selected.Harness == harness {
+				t.Errorf("%s must not be offered for %s", harness, tier)
+			}
+		}
 	}
 }

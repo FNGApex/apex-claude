@@ -31,10 +31,13 @@ describe('splitModelAndEffort', () => {
       model: 'claude-opus-4-6',
       effort: 'max',
     });
+    expect(splitModelAndEffort('mistral-medium')).toEqual({ model: 'mistral-medium', effort: '' });
+    expect(splitModelAndEffort('mistral-medium-high')).toEqual({ model: 'mistral-medium', effort: 'high' });
+    expect(splitModelAndEffort('grok-4.6:xhigh')).toEqual({ model: 'grok-4.6', effort: 'xhigh' });
   });
 
   it('returns no curated models before discovery and resolves live discovered models & efforts', () => {
-    for (const id of ['agy', 'claude', 'codex']) {
+    for (const id of ['agy', 'claude', 'codex', 'grok', 'vibe']) {
       expect(modelsForHarness(id, null)).toEqual([]);
       expect(effortsForHarness(id).every((e) => e.value !== '')).toBe(true);
     }

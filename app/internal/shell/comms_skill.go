@@ -24,7 +24,7 @@ metadata:
 
 # ApexCode Cross-ACP Communication
 
-Every ACP session running inside ApexCode is connected to the in-process ` + "`apexcode`" + ` MCP server with an authenticated per-thread identity. Use these tools to spawn and coordinate agents across ACP harnesses (` + "`agy`" + `, ` + "`claude`" + `, ` + "`codex`" + `).
+Every ACP session running inside ApexCode is connected to the in-process ` + "`apexcode`" + ` MCP server with an authenticated per-thread identity. Use these tools to spawn and coordinate agents across ACP harnesses (` + "`agy`" + `, ` + "`claude`" + `, ` + "`codex`" + `, ` + "`grok`" + `, ` + "`vibe`" + `).
 
 ## Choosing the right primitive
 
@@ -65,8 +65,8 @@ func CommsSessionPreamble() string {
 	return `<apexcode_comms>
 You are running inside ApexCode with the built-in "apexcode" MCP server attached.
 Cross-ACP communication primitives available to you:
-1. Top-Level Thread: call MCP tool "launch_thread" (optional: title, prompt, harness [agy|claude|codex], model, effort, workspaceId, cwd, skills) to start an independent peer thread. Communicate via "list_sessions" and "send_message" (no auto-report).
-2. Cross-ACP Subagent: call MCP tool "spawn_subagent" (brief, optional: title, role, harness [agy|claude|codex], model, effort, cwd, skills) to spawn a child subagent on ANY ACP harness. It auto-reports its final result back to you.
+1. Top-Level Thread: call MCP tool "launch_thread" (optional: title, prompt, harness [agy|claude|codex|grok|vibe], model, effort, workspaceId, cwd, skills) to start an independent peer thread. Communicate via "list_sessions" and "send_message" (no auto-report).
+2. Cross-ACP Subagent: call MCP tool "spawn_subagent" (brief, optional: title, role, harness [agy|claude|codex|grok|vibe], model, effort, cwd, skills) to spawn a child subagent on ANY ACP harness. It auto-reports its final result back to you.
 3. Internal Subagent: call MCP tool "spawn_internal_subagent" (brief, optional: title, role, model, effort, cwd, skills) to spawn a same-harness child subagent locked to your current ACP harness. It auto-reports its final result back to you.
 4. Peer messaging & workers: use "list_sessions" and "send_message" to coordinate across threads (defaults to soft non-interrupting steer when busy, or pass delivery="queue" for FIFO tail; top-level threads can message any thread across harnesses, while subagents/workers can only message their own parent; self-prompting is blocked), and "delegate_worker" / "worker_status" for git-worktree-isolated Apex workers.
 5. App control & guide: use "get_app_state", "configure_settings", "manage_app_window", and "manage_mcp_servers" to inspect or configure ApexCode; call the passive "read_apexcode_guide" tool whenever you need to understand how ApexCode works.
@@ -78,6 +78,7 @@ Cross-ACP communication primitives available to you:
 }
 
 // DefaultCommsSkillRoots returns the user-level skill roots read by ACP harnesses (Agents, Claude, Codex, Gemini).
+// Grok Build and Mistral Vibe read ~/.agents/skills themselves, so they need no root of their own.
 func DefaultCommsSkillRoots() []string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -228,6 +229,12 @@ func SyncAccountGlobalSkills(harnessID, accDir string) {
 			under("CODEX_HOME", ".codex", "skills"),
 			under("", ".agents", "skills"),
 		}
+	case "grok": // also reads ~/.agents/skills itself, whatever GROK_HOME is
+		dest = filepath.Join(accDir, "skills")
+		sources = []string{under("GROK_HOME", ".grok", "skills")}
+	case "vibe": // also reads ~/.agents/skills itself, whatever VIBE_HOME is
+		dest = filepath.Join(accDir, "skills")
+		sources = []string{under("VIBE_HOME", ".vibe", "skills")}
 	default:
 		return
 	}

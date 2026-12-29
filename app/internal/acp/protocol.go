@@ -303,6 +303,36 @@ type SessionModeState struct {
 type ModelInfo struct {
 	ModelID string `json:"modelId"`
 	Name    string `json:"name"`
+	// Efforts are the reasoning efforts of this model, when the agent reports them per model (Grok Build does).
+	Efforts []string `json:"-"`
+}
+
+// UnmarshalJSON also reads the efforts from `_meta.reasoningEfforts`. Agents may put anything in `_meta`, so
+// another shape there is ignored.
+func (m *ModelInfo) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		ModelID string          `json:"modelId"`
+		Name    string          `json:"name"`
+		Meta    json.RawMessage `json:"_meta"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*m = ModelInfo{ModelID: raw.ModelID, Name: raw.Name}
+	var meta struct {
+		ReasoningEfforts []struct {
+			Value string `json:"value"`
+		} `json:"reasoningEfforts"`
+	}
+	if len(raw.Meta) == 0 || json.Unmarshal(raw.Meta, &meta) != nil {
+		return nil
+	}
+	for _, e := range meta.ReasoningEfforts {
+		if e.Value != "" {
+			m.Efforts = append(m.Efforts, e.Value)
+		}
+	}
+	return nil
 }
 
 type SessionModelState struct {
@@ -605,6 +635,8 @@ const (
 	UpdateAvailableCommands = "available_commands_update"
 	UpdateConfigOption      = "config_option_update"
 	UpdateUsage             = "usage_update"
+	// UpdateAccountLimits is not part of ACP: ApexCode's Mistral Vibe bridge reports the account's limits with it.
+	UpdateAccountLimits = "_apexcode/account_limits"
 )
 
 // UsageCost reports optional cumulative session cost from an ACP usage_update notification.
@@ -620,6 +652,13 @@ type UsageUpdate struct {
 	Cost *UsageCost `json:"cost,omitempty"`
 }
 
+// AccountLimit is one usage limit of the agent's account, such as its "week" or "month".
+type AccountLimit struct {
+	Name        string  `json:"name"`
+	UsedPercent float64 `json:"usedPercent"`
+	ResetsAt    string  `json:"resetsAt"` // RFC 3339, or empty when the agent reports no time
+}
+
 // SessionUpdate is the decoded "update" of a session/update notification. Kind is the wire's sessionUpdate; exactly
 // the fields for that kind are set. Unknown kinds keep only Kind and Raw.
 type SessionUpdate struct {
@@ -632,6 +671,7 @@ type SessionUpdate struct {
 	AvailableCommands []AvailableCommand // available_commands_update
 	ConfigOptions     []ConfigOption     // config_option_update
 	Usage             *UsageUpdate       // usage_update
+	AccountLimits     []AccountLimit     // _apexcode/account_limits
 	Raw               json.RawMessage
 }
 
@@ -731,6 +771,14 @@ func (u *SessionUpdate) UnmarshalJSON(b []byte) error {
 			}
 		}
 		u.Usage = &UsageUpdate{Used: used, Size: size, Cost: v.Cost}
+	case UpdateAccountLimits:
+		var v struct {
+			Limits []AccountLimit `json:"limits"`
+		}
+		if err := json.Unmarshal(b, &v); err != nil {
+			return fmt.Errorf("%s: %w", u.Kind, err)
+		}
+		u.AccountLimits = v.Limits
 	}
 	return nil
 }

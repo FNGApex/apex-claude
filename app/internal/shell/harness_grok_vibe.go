@@ -1,0 +1,207 @@
+package shell
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"apex/app/internal/acp"
+)
+
+//go:embed vibe_app_server_acp.mjs
+var vibeBridgeScript []byte
+
+// vibeBridgeLaunch returns the command for a managed Mistral Vibe session: ApexCode's ACP bridge over the app server
+// of the installed Vibe. Vibe also has an ACP server of its own (`vibe-acp`), but that one cannot steer a running turn.
+// WSL, SSH and sandbox guests use it, because the bridge is not copied there. Grok Build needs no bridge.
+func vibeBridgeLaunch(installDir string) (command string, args []string, err error) {
+	server := resolveManagedBin(installDir, filepath.Join("venv", venvBinDir(), "vibe-app-server"))
+	if server == "" {
+		return "", nil, fmt.Errorf("%w: Mistral Vibe has no vibe-app-server; update it in Settings → Models", ErrHarnessNotInstalled)
+	}
+	node, err := acp.Resolve("node", acp.FallbackDirs())
+	if err != nil {
+		return "", nil, fmt.Errorf("node runtime not found for the Mistral Vibe bridge: %w", err)
+	}
+	bridge := filepath.Join(installDir, "vibe-app-server-acp.mjs")
+	if existing, rErr := os.ReadFile(bridge); rErr != nil || !bytes.Equal(existing, vibeBridgeScript) {
+		if err := writeFileAtomic(bridge, vibeBridgeScript, 0o755); err != nil {
+			return "", nil, fmt.Errorf("write the Mistral Vibe bridge: %w", err)
+		}
+	}
+	return node, []string{bridge, server}, nil
+}
+
+// grokLogin reports whether $GROK_HOME/auth.json holds an account login, and its email if there is one. The file maps
+// a scope to a credential. Anything that is not clearly an API key counts as a login.
+func grokLogin(grokHome string) (login bool, email string) {
+	if grokHome == "" {
+		return false, ""
+	}
+	data, err := os.ReadFile(filepath.Join(grokHome, "auth.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, ""
+	}
+	if err == nil && len(bytes.TrimSpace(data)) == 0 {
+		return false, ""
+	}
+	var entries map[string]struct {
+		AuthMode string `json:"auth_mode"`
+		Email    string `json:"email"`
+	}
+	if err != nil || json.Unmarshal(data, &entries) != nil {
+		return true, ""
+	}
+	for _, e := range entries {
+		if e.AuthMode != "api_key" {
+			login = true
+			email = firstNonEmpty(email, e.Email)
+		}
+	}
+	return login, email
+}
+
+func probeGrokAuth(accDir string) (bool, string) {
+	if login, email := grokLogin(accDir); login {
+		return true, firstNonEmpty(email, "xAI login")
+	}
+	if data, err := os.ReadFile(filepath.Join(accDir, "auth.json")); err == nil && bytes.Contains(data, []byte("api_key")) {
+		return true, "api key"
+	}
+	return false, ""
+}
+
+// vibeAccountEnv keeps the credentials of a Mistral Vibe account in its own directory. Vibe stores a key entered in its
+// setup in one OS keyring entry for the whole machine, so every account without its own key would share it. The only
+// switch for that is VIBE_TEST_DISABLE_KEYRING, which makes Vibe use $VIBE_HOME/.env (checked with vibe 3.2.9). An
+// account with a key saved in ApexCode does not need it: Vibe reads MISTRAL_API_KEY from the environment first.
+func vibeAccountEnv(accDir string) []string {
+	env := []string{"VIBE_HOME=" + accDir, "VIBE_TOKEN_STORE=file"}
+	if strings.TrimSpace(readAccountEnvFile(accDir)["MISTRAL_API_KEY"]) == "" {
+		env = append(env, "VIBE_TEST_DISABLE_KEYRING=1")
+	}
+	return env
+}
+
+func probeVibeAuth(accDir string) (bool, string) {
+	if data, err := os.ReadFile(filepath.Join(accDir, "oidc_tokens.json")); err == nil && len(bytes.TrimSpace(data)) > 2 {
+		return true, "Mistral account"
+	}
+	data, err := os.ReadFile(filepath.Join(accDir, ".env"))
+	if err != nil {
+		return false, ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, val, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "export "), "=")
+		if ok && strings.TrimSpace(key) == "MISTRAL_API_KEY" && strings.Trim(strings.TrimSpace(val), `"'`) != "" {
+			return true, "api key"
+		}
+	}
+	return false, ""
+}
+
+// buildEnvSignInCommand runs the harness's own sign-in with the account's environment.
+func buildEnvSignInCommand(spec harnessSpec, installDir, binPath, accDir string) string {
+	bin := firstNonEmpty(binPath, resolveManagedBin(installDir, spec.binRelPath))
+	if bin == "" {
+		return spec.signInCmd
+	}
+	_, args, _ := strings.Cut(spec.signInCmd, " ")
+	env := accountEnvPairs(spec.id, accDir)
+	parts := make([]string, 0, len(env)+1)
+	if runtime.GOOS == "windows" {
+		for _, kv := range env {
+			k, v, _ := strings.Cut(kv, "=")
+			parts = append(parts, "$env:"+k+"="+psQuote(v))
+		}
+		return strings.Join(append(parts, "& "+psQuote(bin)+" "+args), "; ")
+	}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		parts = append(parts, k+"="+shellQuote(v))
+	}
+	return strings.Join(append(parts, shellQuote(bin)+" "+args), " ")
+}
+
+// uvPythonVersion is the Python that Mistral's install guide for Vibe names. uv downloads it if it is missing.
+const uvPythonVersion = "3.14"
+
+func uvVenvDir(installDir string) string { return filepath.Join(installDir, "venv") }
+
+// installUVPackage installs a harness from PyPI into its own virtual environment. uv itself is never installed.
+func (m *HarnessManager) installUVPackage(ctx context.Context, spec harnessSpec, dir string, upgrade bool) (string, error) {
+	venv := uvVenvDir(dir)
+	install := []string{"pip", "install", "--python", venv}
+	if upgrade {
+		install = append(install, "--upgrade")
+	}
+	for _, args := range [][]string{
+		{"venv", "--allow-existing", "--python", uvPythonVersion, venv},
+		append(install, spec.pyPackage),
+	} {
+		out, err := m.runCmd(ctx, "uv", args...)
+		if err != nil {
+			if msg := strings.TrimSpace(string(out)); msg != "" {
+				return "", fmt.Errorf("uv %s for %s failed: %w (%s)", args[0], spec.pyPackage, err, msg)
+			}
+			return "", fmt.Errorf("uv %s for %s failed: %w", args[0], spec.pyPackage, err)
+		}
+	}
+	binPath := resolveManagedBin(dir, spec.binRelPath)
+	if binPath == "" {
+		return "", fmt.Errorf("installed package missing binary under %s", filepath.Join(dir, spec.binRelPath))
+	}
+	return binPath, nil
+}
+
+// readPyPackageVersion reads the version from the package's dist-info directory in the virtual environment. Running
+// the CLI for it would be slow, and `vibe-acp --version` does not start with the version.
+func readPyPackageVersion(installDir, pyPackage string) string {
+	if installDir == "" || pyPackage == "" {
+		return ""
+	}
+	prefix := strings.ReplaceAll(pyPackage, "-", "_") + "-"
+	for _, lib := range []string{
+		filepath.Join("Lib", "site-packages"),              // Windows
+		filepath.Join("lib", "python3.*", "site-packages"), // elsewhere
+	} {
+		found, _ := filepath.Glob(filepath.Join(uvVenvDir(installDir), lib, prefix+"*.dist-info"))
+		if len(found) > 0 {
+			return strings.TrimSuffix(strings.TrimPrefix(filepath.Base(found[0]), prefix), ".dist-info")
+		}
+	}
+	return ""
+}
+
+// latestPyPackageVersion asks uv for a newer version of the installed package. It returns installed when there is none.
+func (m *HarnessManager) latestPyPackageVersion(ctx context.Context, installDir, pyPackage, installed string) (string, error) {
+	out, err := m.runCmd(ctx, "uv", "pip", "list", "--outdated", "--format", "json", "--python", uvVenvDir(installDir))
+	if err != nil {
+		return "", err
+	}
+	// uv may print notes on stderr before the list.
+	start := bytes.IndexByte(out, '[')
+	if start < 0 {
+		return "", fmt.Errorf("unexpected uv output %q", strings.TrimSpace(string(out)))
+	}
+	var pkgs []struct {
+		Name          string `json:"name"`
+		LatestVersion string `json:"latest_version"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(out[start:])).Decode(&pkgs); err != nil {
+		return "", err
+	}
+	for _, p := range pkgs {
+		if p.Name == pyPackage {
+			return p.LatestVersion, nil
+		}
+	}
+	return installed, nil
+}

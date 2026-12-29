@@ -80,6 +80,8 @@ var (
 		"CLAUDE_API_KEY":        {},
 		"ANTIGRAVITY_API_KEY":   {},
 		"XAI_API_KEY":           {},
+		"GROK_CODE_XAI_API_KEY": {},
+		"MISTRAL_API_KEY":       {},
 		"OPENROUTER_API_KEY":    {},
 		"AWS_ACCESS_KEY_ID":     {},
 		"AWS_SECRET_ACCESS_KEY": {},
@@ -893,9 +895,9 @@ func validateOrchestrationConfig(o *OrchestrationConfig) error {
 			return err
 		}
 		switch h {
-		case "claude", "agy", "codex":
+		case "claude", "agy", "codex", "grok", "vibe":
 		default:
-			return fmt.Errorf("%w: invalid orchestration.quotaRouting.preferHarness %q (want claude, agy, or codex)", exit.Corrupt, h)
+			return fmt.Errorf("%w: invalid orchestration.quotaRouting.preferHarness %q (want claude, agy, codex, grok, or vibe)", exit.Corrupt, h)
 		}
 	}
 	return nil

@@ -29,7 +29,7 @@ type TierCandidate struct {
 	Model       string `json:"model"`
 	ModelFamily string `json:"modelFamily"`
 	Effort      string `json:"effort,omitempty"`
-	// ServiceTier is always ServiceTierStandard on a selected candidate, whatever the input says.
+	// ServiceTier is HarnessServiceTier on a selected candidate, whatever the input says.
 	ServiceTier string `json:"serviceTier,omitempty"`
 	Available   bool   `json:"available"`
 }
@@ -83,6 +83,8 @@ func DefaultProviderTiers() map[string]ProviderTier {
 				{Harness: HarnessClaude, ModelFamily: "haiku", Effort: "low"},
 				{Harness: HarnessAgy, ModelFamily: "helium", Effort: "low"},
 				{Harness: HarnessCodex, ModelFamily: "codex", Effort: CodexDefaultEffort},
+				{Harness: HarnessGrok, ModelFamily: "grok", Effort: "low"},
+				{Harness: HarnessVibe, ModelFamily: "mistral", Effort: "low"},
 			},
 		},
 		"standard": {
@@ -91,6 +93,8 @@ func DefaultProviderTiers() map[string]ProviderTier {
 				{Harness: HarnessClaude, ModelFamily: "sonnet"},
 				{Harness: HarnessAgy, ModelFamily: "helium"},
 				{Harness: HarnessCodex, ModelFamily: "codex", Effort: CodexDefaultEffort},
+				{Harness: HarnessGrok, ModelFamily: "grok", Effort: "medium"},
+				{Harness: HarnessVibe, ModelFamily: "mistral", Effort: "medium"},
 			},
 		},
 		"deep": {
@@ -99,6 +103,8 @@ func DefaultProviderTiers() map[string]ProviderTier {
 				{Harness: HarnessClaude, ModelFamily: "opus"},
 				{Harness: HarnessAgy, ModelFamily: "neon"},
 				{Harness: HarnessCodex, ModelFamily: "codex", Effort: CodexDefaultEffort},
+				{Harness: HarnessGrok, ModelFamily: "grok", Effort: "high"},
+				{Harness: HarnessVibe, ModelFamily: "mistral", Effort: "high"},
 			},
 		},
 		"audit": {
@@ -127,18 +133,24 @@ func DefaultCandidatesForTier(tier string) []TierCandidate {
 			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "haiku", ModelFamily: "haiku", Effort: "low", Available: true},
 			{Harness: HarnessAgy, AccountID: DefaultAccountID, Model: "Gemini Helium (Low)", ModelFamily: "helium", Effort: "low", Available: true},
 			{Harness: HarnessCodex, AccountID: DefaultAccountID, Model: CodexModel, ModelFamily: "codex", Effort: CodexDefaultEffort, Available: true},
+			{Harness: HarnessGrok, AccountID: DefaultAccountID, Model: "default", ModelFamily: "grok", Effort: "low", Available: true},
+			{Harness: HarnessVibe, AccountID: DefaultAccountID, Model: "default", ModelFamily: "mistral", Effort: "low", Available: true},
 		}
 	case "standard":
 		return []TierCandidate{
 			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "sonnet", ModelFamily: "sonnet", Effort: "medium", Available: true},
 			{Harness: HarnessAgy, AccountID: DefaultAccountID, Model: "Gemini Helium (High)", ModelFamily: "helium", Effort: "high", Available: true},
 			{Harness: HarnessCodex, AccountID: DefaultAccountID, Model: CodexModel, ModelFamily: "codex", Effort: CodexDefaultEffort, Available: true},
+			{Harness: HarnessGrok, AccountID: DefaultAccountID, Model: "default", ModelFamily: "grok", Effort: "medium", Available: true},
+			{Harness: HarnessVibe, AccountID: DefaultAccountID, Model: "default", ModelFamily: "mistral", Effort: "medium", Available: true},
 		}
 	case "deep":
 		return []TierCandidate{
 			{Harness: HarnessClaude, AccountID: DefaultAccountID, Model: "opus", ModelFamily: "opus", Effort: "high", Available: true},
 			{Harness: HarnessAgy, AccountID: DefaultAccountID, Model: "Gemini Neon (High)", ModelFamily: "neon", Effort: "high", Available: true},
 			{Harness: HarnessCodex, AccountID: DefaultAccountID, Model: CodexModel, ModelFamily: "codex", Effort: CodexDefaultEffort, Available: true},
+			{Harness: HarnessGrok, AccountID: DefaultAccountID, Model: "default", ModelFamily: "grok", Effort: "high", Available: true},
+			{Harness: HarnessVibe, AccountID: DefaultAccountID, Model: "default", ModelFamily: "mistral", Effort: "high", Available: true},
 		}
 	case "audit":
 		return []TierCandidate{
@@ -342,7 +354,7 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			}
 		}
 		c.Effort = AutoEffort(nh, c.Effort)
-		c.ServiceTier = ServiceTierStandard
+		c.ServiceTier = HarnessServiceTier(nh)
 
 		headroom, status, cooldownUntil, cooldownReason := effectiveQuota(byKey, nh, na, nf)
 		score := headroom

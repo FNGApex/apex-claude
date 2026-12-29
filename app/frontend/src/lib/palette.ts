@@ -528,6 +528,8 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
             { id: 'agy', name: 'Antigravity', badge: 'AGY', available: true },
             { id: 'claude', name: 'Claude', badge: 'CLD', available: true },
             { id: 'codex', name: 'Codex', badge: 'CDX', available: true },
+            { id: 'grok', name: 'Grok Build', badge: 'GRK', available: true },
+            { id: 'vibe', name: 'Mistral Vibe', badge: 'VIB', available: true },
           ];
     for (const agent of harnessList) {
       items.push({

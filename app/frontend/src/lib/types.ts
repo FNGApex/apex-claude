@@ -1300,7 +1300,7 @@ export interface ManagedHarnessStatus {
   id: string;
   name: string;
   badge: string;
-  installKind: 'npm' | 'binary';
+  installKind: 'npm' | 'claude-sdk' | 'uv' | 'binary';
   installPackage?: string;
   installSummary: string;
   installDir: string;

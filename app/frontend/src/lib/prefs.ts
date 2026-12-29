@@ -8,7 +8,9 @@ import type {
   UITheme,
 } from './types';
 
-export const USAGE_HARNESS_IDS = ['agy', 'claude', 'codex'] as const;
+export const USAGE_HARNESS_IDS = ['agy', 'claude', 'codex', 'grok', 'vibe'] as const;
+/** Shown until the user picks others: the providers whose limits ApexCode can always read. */
+const DEFAULT_USAGE_HARNESS_IDS = ['agy', 'claude', 'codex'] as const;
 
 export function normalizeThreadsUsagePrefs(raw: unknown): ThreadsUsagePrefs | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
@@ -54,7 +56,7 @@ export function resolveThreadsUsagePrefs(raw?: ThreadsUsagePrefs): {
     enabled: raw?.enabled !== false,
     show5h: raw?.show5h !== false,
     showWeekly: raw?.showWeekly !== false,
-    harnesses: raw?.harnesses && raw.harnesses.length > 0 ? [...raw.harnesses] : [...USAGE_HARNESS_IDS],
+    harnesses: raw?.harnesses && raw.harnesses.length > 0 ? [...raw.harnesses] : [...DEFAULT_USAGE_HARNESS_IDS],
   };
 }
 

@@ -33,6 +33,12 @@ func NormalizeEffort(raw string) string {
 	}
 }
 
+// isMistralSize reports whether "medium" after prefix is part of a model name, as in "mistral-medium".
+func isMistralSize(prefix, effort string) bool {
+	p := strings.ToLower(prefix)
+	return effort == "medium" && (strings.HasSuffix(p, "mistral") || strings.HasSuffix(p, "magistral"))
+}
+
 // SplitModelAndEffort separates a potentially combined model string (such as "claude-sonnet-4-6:high",
 // "o3 (medium)", or "claude-opus-4-6-max") into distinct (model, effort) values.
 // An explicit rawEffort always takes precedence over an embedded effort suffix.
@@ -77,7 +83,7 @@ func SplitModelAndEffort(rawModel, rawEffort string) (model string, effort strin
 			tail := strings.TrimSpace(model[idx+1:])
 			if parsed := NormalizeEffort(tail); parsed != "" {
 				prefix := strings.TrimSpace(model[:idx])
-				if prefix != "" {
+				if prefix != "" && !isMistralSize(prefix, parsed) {
 					model = prefix
 					if effort == "" {
 						effort = parsed

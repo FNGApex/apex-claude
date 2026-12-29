@@ -7,6 +7,8 @@ import {
   defaultUIPrefs,
   MAX_UI_SCALE,
   MIN_UI_SCALE,
+  normalizeThreadsUsagePrefs,
+  resolveThreadsUsagePrefs,
   stepUIScale,
   UI_SCALE_STEPS,
 } from './prefs';
@@ -102,5 +104,14 @@ describe('Settings sidebar layout', () => {
     for (const rule of overrides) {
       expect(rule.body).not.toMatch(/(?<![\w-])(width|max-width|flex|flex-shrink|flex-basis):/);
     }
+  });
+});
+
+describe('threads usage prefs', () => {
+  it('keeps the shown providers as they were and lets the user add Grok and Vibe', () => {
+    expect(resolveThreadsUsagePrefs(undefined).harnesses).toEqual(['agy', 'claude', 'codex']);
+    expect(normalizeThreadsUsagePrefs({ harnesses: ['Claude', 'grok', 'vibe', 'other', 'grok'] })).toEqual({
+      harnesses: ['claude', 'grok', 'vibe'],
+    });
   });
 });

@@ -223,7 +223,7 @@ func normalizeThreadsUsagePrefs(raw *ThreadsUsagePrefs) *ThreadsUsagePrefs {
 				continue
 			}
 			switch id {
-			case "agy", "claude", "codex":
+			case "agy", "claude", "codex", "grok", "vibe":
 				seen[id] = true
 				out.Harnesses = append(out.Harnesses, id)
 			}

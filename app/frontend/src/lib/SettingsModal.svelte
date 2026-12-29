@@ -41,6 +41,7 @@
     UI_THEMES,
     USAGE_HARNESS_IDS,
   } from './prefs';
+  import { isUsageUnavailable, missingUsageText } from './providerUsage';
   import {
     buildSettingsCommandCompletions,
     SETTINGS_TABS,
@@ -241,6 +242,18 @@
       }
     }
     return null;
+  }
+
+  function limitWindows(acc: AccountUsage): { label: string; win: UsageWindow }[] {
+    const byLabel: [string, string[]][] = [
+      ['5-hour', ['5h', '5-hour', '5hour']],
+      ['Weekly', ['7d', 'weekly', 'week']],
+      ['Monthly', ['month']],
+    ];
+    return byLabel.flatMap(([label, names]) => {
+      const win = findAccountWindow(acc, names);
+      return win ? [{ label, win }] : [];
+    });
   }
 
   function formatWindowReset(iso?: string): string {
@@ -1820,7 +1833,7 @@
           beginInstall(h);
           cmdText = '';
         } else {
-          error = `Unknown harness "${arg}". Try: agy, claude, codex`;
+          error = `Unknown harness "${arg}". Try: agy, claude, codex, grok, vibe`;
         }
         return;
       }
@@ -3319,10 +3332,7 @@
                         {#each effectiveUsageSnapshot.accounts as acc (usageAccountKey(acc))}
                           {@const accKey = usageAccountKey(acc)}
                           {@const isBusy = limitBusyKey === accKey}
-                          {@const win5h = findAccountWindow(acc, ['5h', '5-hour', '5hour'])}
-                          {@const winWeekly = findAccountWindow(acc, ['7d', 'weekly', 'week'])}
-                          {@const pct5h = win5h ? Math.round(Math.max(0, Math.min(1, win5h.utilization)) * 100) : null}
-                          {@const pctWeekly = winWeekly ? Math.round(Math.max(0, Math.min(1, winWeekly.utilization)) * 100) : null}
+                          {@const noUsage = isUsageUnavailable(acc)}
                           <li class="quota-row">
                             <div class="quota-row-top">
                               <div class="quota-id-group">
@@ -3335,11 +3345,11 @@
                                 {/if}
                                 <span
                                   class="status-pill"
-                                  class:pill-ok={acc.status === 'healthy'}
+                                  class:pill-ok={acc.status === 'healthy' && !noUsage}
                                   class:pill-warn={acc.status === 'constrained'}
                                   class:pill-err={acc.status === 'throttled' || acc.status === 'cooldown'}
                                 >
-                                  {acc.status}
+                                  {noUsage ? 'usage unavailable' : acc.status}
                                 </span>
                               </div>
                               {#if acc.status === 'cooldown'}
@@ -3356,47 +3366,29 @@
                               {/if}
                             </div>
 
-                            {#if pct5h !== null}
-                              {@const reset5h = formatWindowReset(win5h?.resetsAt)}
+                            {#each limitWindows(acc) as { label, win } (label)}
+                              {@const pct = Math.round(Math.max(0, Math.min(1, win.utilization)) * 100)}
+                              {@const reset = formatWindowReset(win.resetsAt)}
                               <div class="quota-bar-row">
-                                <span class="quota-win-label">5-hour</span>
-                                <div class="quota-bar-track" aria-label={`5-hour window ${pct5h}% used`}>
+                                <span class="quota-win-label">{label}</span>
+                                <div class="quota-bar-track" aria-label={`${label} window ${pct}% used`}>
                                   <div
                                     class="quota-bar-fill"
-                                    class:tone-ok={pct5h < 70}
-                                    class:tone-warn={pct5h >= 70 && pct5h < 90}
-                                    class:tone-err={pct5h >= 90}
-                                    style="width: {pct5h}%"
+                                    class:tone-ok={pct < 70}
+                                    class:tone-warn={pct >= 70 && pct < 90}
+                                    class:tone-err={pct >= 90}
+                                    style="width: {pct}%"
                                   ></div>
                                 </div>
                                 <span class="quota-pct mono-num">
-                                  {pct5h}% used ({100 - pct5h}% left){reset5h ? ` · ${reset5h}` : ''}
+                                  {pct}% used ({100 - pct}% left){reset ? ` · ${reset}` : ''}
                                 </span>
                               </div>
-                            {/if}
+                            {/each}
 
-                            {#if pctWeekly !== null}
-                              {@const resetWk = formatWindowReset(winWeekly?.resetsAt)}
-                              <div class="quota-bar-row">
-                                <span class="quota-win-label">Weekly</span>
-                                <div class="quota-bar-track" aria-label={`Weekly window ${pctWeekly}% used`}>
-                                  <div
-                                    class="quota-bar-fill"
-                                    class:tone-ok={pctWeekly < 70}
-                                    class:tone-warn={pctWeekly >= 70 && pctWeekly < 90}
-                                    class:tone-err={pctWeekly >= 90}
-                                    style="width: {pctWeekly}%"
-                                  ></div>
-                                </div>
-                                <span class="quota-pct mono-num">
-                                  {pctWeekly}% used ({100 - pctWeekly}% left){resetWk ? ` · ${resetWk}` : ''}
-                                </span>
-                              </div>
-                            {/if}
-
-                            {#if pct5h === null && pctWeekly === null && !acc.cooldownReason}
+                            {#if limitWindows(acc).length === 0 && !acc.cooldownReason}
                               <div class="quota-metrics">
-                                <span class="muted">No live 5h or weekly window reported yet</span>
+                                <span class="muted">{missingUsageText(acc.harness)}</span>
                               </div>
                             {/if}
 

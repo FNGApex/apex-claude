@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"apex/app/internal/acp"
 	"apex/internal/quota"
 )
 
@@ -107,14 +108,14 @@ func (s *UsageService) Store() *quota.Store {
 }
 
 // GetUsageSnapshot returns a freshly computed per-account snapshot containing
-// only real 5-hour and weekly provider windows and active cooldowns.
+// only real 5-hour, weekly and monthly provider windows and active cooldowns.
 func (s *UsageService) GetUsageSnapshot() quota.UsageSnapshot {
 	return s.accountSnapshot(s.store.Snapshot())
 }
 
 func isRealQuotaWindow(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "5h", "5-hour", "5hour", "7d", "weekly", "week":
+	case "5h", "5-hour", "5hour", "7d", "weekly", "week", "month":
 		return true
 	default:
 		return false
@@ -575,6 +576,27 @@ func (s *UsageService) RecordRateLimit(harness, accountID, model string, retryAf
 		return
 	}
 	s.store.RecordRateLimit(harness, accountID, model, retryAfter, reason)
+}
+
+// RecordAccountLimits stores the limits that a running agent reported for its account. Nothing is stored for a limit
+// that ApexCode does not know. An account that may go on past its allowance at extra cost still counts as used up.
+func (s *UsageService) RecordAccountLimits(harness, accountID string, limits []acp.AccountLimit) {
+	var windows []quota.UsageWindow
+	for _, l := range limits {
+		w := quota.UsageWindow{Name: l.Name, Utilization: l.UsedPercent / 100, Source: "agent"}
+		switch l.Name {
+		case "week":
+			w.Name = "7d"
+		case "month":
+		default:
+			continue
+		}
+		w.ResetsAt, _ = time.Parse(time.RFC3339, l.ResetsAt)
+		windows = append(windows, w)
+	}
+	if len(windows) > 0 {
+		s.store.UpdateWindows(harness, accountID, quota.WildcardFamily, windows)
+	}
 }
 
 // ServiceShutdown stops any in-flight or periodic probe cleanly.

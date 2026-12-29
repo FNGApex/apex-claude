@@ -453,6 +453,8 @@ describe('cross-ACP apex-swarmd helpers', () => {
     expect(swarmHarnessBadge('agy')).toBe('[AGY]');
     expect(swarmHarnessBadge('claude')).toBe('[CLD]');
     expect(swarmHarnessBadge('codex')).toBe('[CDX]');
+    expect(swarmHarnessBadge('grok')).toBe('[GRK]');
+    expect(swarmHarnessBadge('mistral-vibe')).toBe('[VIB]');
     expect(swarmHarnessBadge('')).toBe('');
   });
 

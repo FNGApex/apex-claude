@@ -785,7 +785,7 @@ export function swarmRoleTone(role: string): SwarmRoleTone {
 }
 
 /**
- * Canonical bracketed harness badge (`[AGY]`, `[CLD]`, `[CDX]`).
+ * Canonical bracketed harness badge (`[AGY]`, `[CLD]`, `[CDX]`, `[GRK]`, `[VIB]`).
  */
 export function swarmHarnessBadge(harness?: string): string {
   const h = (harness ?? '').trim().toLowerCase();
@@ -793,6 +793,8 @@ export function swarmHarnessBadge(harness?: string): string {
   if (h === 'agy' || h === 'antigravity') return '[AGY]';
   if (h === 'claude' || h === 'claude-code' || h === 'claudecode') return '[CLD]';
   if (h === 'codex') return '[CDX]';
+  if (h === 'grok' || h === 'grok-build') return '[GRK]';
+  if (h === 'vibe' || h === 'mistral-vibe') return '[VIB]';
   return `[${h.slice(0, 3).toUpperCase()}]`;
 }
 

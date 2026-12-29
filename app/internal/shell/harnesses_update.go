@@ -170,6 +170,9 @@ func detectInstalledHarnessVersion(ctx context.Context, spec harnessSpec, instal
 			return extractSemver(v)
 		}
 	}
+	if v := readPyPackageVersion(installDir, spec.pyPackage); v != "" {
+		return extractSemver(v)
+	}
 	if v := strings.TrimSpace(recordedVersion); v != "" {
 		return extractSemver(v)
 	}
@@ -259,6 +262,20 @@ func (m *HarnessManager) checkSingleHarnessUpdate(ctx context.Context, status Ma
 			info.Note = fmt.Sprintf("Update available for %s", spec.npmPackage)
 		} else if latest != "" {
 			info.Note = "Up to date"
+		}
+		return info
+
+	case "uv":
+		latest, err := m.latestPyPackageVersion(checkCtx, status.InstallDir, spec.pyPackage, installedVer)
+		if err != nil {
+			info.Note = fmt.Sprintf("Could not check PyPI for %s: %v", spec.pyPackage, err)
+			return info
+		}
+		info.LatestVersion = latest
+		info.UpdateAvailable = isNewerVersion(installedVer, latest)
+		info.Note = "Up to date"
+		if info.UpdateAvailable {
+			info.Note = fmt.Sprintf("Update available for %s", spec.pyPackage)
 		}
 		return info
 
@@ -365,6 +382,12 @@ func (m *HarnessManager) UpdateHarness(ctx context.Context, harnessID string) (H
 			return HarnessUpdateResult{}, fmt.Errorf("updated package missing binary under %s", filepath.Join(dir, spec.binRelPath))
 		}
 
+	case "uv":
+		var err error
+		if binPath, err = m.installUVPackage(ctx, spec, dir, true); err != nil {
+			return HarnessUpdateResult{}, err
+		}
+
 	case "binary":
 		if err := m.downloadManagedBinary(ctx, spec, dir); err != nil {
 			return HarnessUpdateResult{}, err
@@ -381,6 +404,9 @@ func (m *HarnessManager) UpdateHarness(ctx context.Context, harnessID string) (H
 	var newVer string
 	if spec.npmPackage != "" {
 		newVer = extractSemver(readNPMPackageVersion(dir, spec.npmPackage))
+	}
+	if newVer == "" {
+		newVer = extractSemver(readPyPackageVersion(dir, spec.pyPackage))
 	}
 	if newVer == "" {
 		newVer = extractSemver(probeBinaryVersion(ctx, binPath))

@@ -137,6 +137,7 @@ type thread struct {
 	onSwarmHint    func()                                        // called when an agy tool call hints at swarm activity; nil for none
 	onUsage        func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64)
 	onRateLimit    func(harness, accountID, model string, retryAfter time.Duration, reason string)
+	onLimits       func(harness, accountID string, limits []acp.AccountLimit)
 	prepareLaunch  func(ctx context.Context, agent acp.AgentConfig, hostCwd string) (envexec.LaunchSpec, error)
 	remoteBranch   func(ctx context.Context, guestCwd string) string
 	remoteFiles    func(ctx context.Context, guestCwd, query string, limit int) ([]FileMatch, bool, error)
@@ -2800,6 +2801,15 @@ func (t *thread) dispatchPromptSteerBatch(
 
 // onUpdate records a session/update from the client of generation gen.
 func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
+	if n.Update.Kind == acp.UpdateAccountLimits {
+		t.mu.Lock()
+		current, harness, accountID := t.gen == gen, t.harness, t.accountID
+		t.mu.Unlock()
+		if current && t.onLimits != nil {
+			t.onLimits(harness, accountID, n.Update.AccountLimits)
+		}
+		return
+	}
 	var (
 		agentTitle        string
 		swarmHint         bool
@@ -3059,7 +3069,8 @@ func selectBypassMode(modes *acp.SessionModeState) string {
 	if modes == nil || len(modes.AvailableModes) == 0 {
 		return ""
 	}
-	// Priority order across ACP harnesses: Claude (bypassPermissions, dontAsk), AGY (turbo, yolo), Codex (full-access, full-auto).
+	// Priority order across ACP harnesses: Claude (bypassPermissions, dontAsk), AGY (turbo, yolo), Codex (full-access, full-auto),
+	// Vibe (auto-approve). Grok Build has no modes: its approvals arrive as permission requests.
 	preferredIDs := []string{
 		"bypasspermissions",
 		"bypass",
@@ -3069,6 +3080,7 @@ func selectBypassMode(modes *acp.SessionModeState) string {
 		"full_access",
 		"full-auto",
 		"full_auto",
+		"auto-approve",
 		"dontask",
 	}
 	for _, want := range preferredIDs {
@@ -3113,6 +3125,7 @@ func isBypassModeID(mode string) bool {
 		lower == "full_access" ||
 		lower == "full-auto" ||
 		lower == "full_auto" ||
+		lower == "auto-approve" ||
 		lower == "dontask"
 }
 

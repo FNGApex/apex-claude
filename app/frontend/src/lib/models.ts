@@ -47,6 +47,18 @@ export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[
     { value: 'ultra', label: 'Ultra' },
     { value: 'persistent', label: 'Persistent' },
   ],
+  // Only until a model reports its own levels.
+  grok: [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+    { value: 'xhigh', label: 'XHigh' },
+  ],
+  vibe: [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' },
+  ],
 };
 
 export interface ProviderAccountOption {
@@ -339,7 +351,8 @@ export function splitModelAndEffort(
       const parsed = normalizeEffort(model.slice(idx + 1));
       if (parsed) {
         const prefix = model.slice(0, idx).trim();
-        if (prefix) {
+        // "medium" is part of the name in "mistral-medium".
+        if (prefix && !(parsed === 'medium' && /(mistral|magistral)$/i.test(prefix))) {
           return { model: prefix, effort: effort || parsed };
         }
       }

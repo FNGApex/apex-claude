@@ -38,6 +38,10 @@ func resolveACPHarness(raw string) (string, []string, error) {
 		return "codex-acp", nil, nil
 	case "agy":
 		return "agy", []string{"acp", "--stdio"}, nil
+	case "grok":
+		return "grok", []string{"--no-auto-update", "agent", "stdio"}, nil
+	case "vibe":
+		return "vibe-acp", nil, nil
 	}
 	if raw == "" || len(raw) > 64 {
 		return "", nil, remoteproto.NewRPCError(remoteproto.CodeInvalidParams, "invalid harness name")

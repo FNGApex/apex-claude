@@ -432,6 +432,10 @@ func defaultProbeProviderModels(ctx context.Context, cfg acp.AgentConfig) (*acp.
 	}
 	defer os.RemoveAll(tmpDir)
 
+	if cfg.ID == "vibe" {
+		// Otherwise Vibe starts the MCP servers of the user's config just to list the models.
+		cfg.Env = append(slices.Clone(cfg.Env), "VIBE_ENABLE_MCP=false", "VIBE_ENABLE_CONNECTORS=false")
+	}
 	client, err := acp.Start(cfg, tmpDir, noopACPHandler{})
 	if err != nil {
 		return nil, err
@@ -454,9 +458,29 @@ func defaultProbeProviderModels(ctx context.Context, cfg acp.AgentConfig) (*acp.
 	return mergeConfigOptionModels(sess.Models, sess.ConfigOptions), nil
 }
 
+// expandModelEfforts adds a "model:effort" variant for each effort that an agent reports per model. scanACPModels folds
+// them back into the efforts of that model.
+func expandModelEfforts(models *acp.SessionModelState) *acp.SessionModelState {
+	if models == nil {
+		return nil
+	}
+	out := *models
+	out.AvailableModels = nil
+	for _, mi := range models.AvailableModels {
+		out.AvailableModels = append(out.AvailableModels, mi)
+		for _, raw := range mi.Efforts {
+			if e := NormalizeEffort(raw); e != "" {
+				out.AvailableModels = append(out.AvailableModels, acp.ModelInfo{ModelID: mi.ModelID + ":" + e, Name: mi.Name})
+			}
+		}
+	}
+	return &out
+}
+
 // mergeConfigOptionModels extracts model and effort choices from ACP configOptions when legacy sess.Models is absent
 // or incomplete.
 func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOption) *acp.SessionModelState {
+	models = expandModelEfforts(models)
 	var modelOpt *acp.ConfigOption
 	var effortOpt *acp.ConfigOption
 	for i := range opts {

@@ -1901,8 +1901,10 @@
                   <img src={antigravityIcon} alt="" class="brand-icon" width="15" height="15" draggable="false" />
                 {:else if entry.harnessId === 'claude'}
                   <img src={claudeIcon} alt="" class="brand-icon" width="15" height="15" draggable="false" />
-                {:else}
+                {:else if entry.harnessId === 'codex'}
                   <img src={codexIcon} alt="" class="brand-icon codex-icon" width="15" height="15" draggable="false" />
+                {:else}
+                  <span class="harness-text-icon" aria-hidden="true" translate="no">{harnessBadge(entry.harnessId, agents)}</span>
                 {/if}
                 {#if entry.showLabel}
                   <span class="harness-acc-label">{entry.accountLabel}</span>
@@ -2723,6 +2725,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .harness-text-icon {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 600;
+    line-height: 1;
+    color: var(--fg);
   }
 
   .brand-icon {

@@ -398,7 +398,7 @@ command -v codex-acp >/dev/null 2>&1 && echo "AGENT:codex" || true%s`,
 		res.GuestWorkDirOK = true
 	}
 	if len(res.AvailableAgents) == 0 {
-		res.Warnings = append(res.Warnings, "no ACP agent harnesses (agy, claude-agent-acp, codex-acp) found on guest PATH")
+		res.Warnings = append(res.Warnings, "no ACP agent harnesses (agy, claude-agent-acp, codex-acp, grok, vibe-acp) found on guest PATH")
 	}
 	if len(mounts) > 0 && target == config.EnvTart {
 		res.Status.Mounts = mounts
@@ -633,7 +633,7 @@ func (m *Manager) probeViaHelperDaemon(ctx context.Context, spec WorkspaceSpec, 
 		res.GitBranch = br
 	}
 	if len(res.AvailableAgents) == 0 {
-		res.Warnings = append(res.Warnings, "no ACP agent harnesses (agy, claude-agent-acp, codex-acp) found on daemon PATH")
+		res.Warnings = append(res.Warnings, "no ACP agent harnesses (agy, claude-agent-acp, codex-acp, grok, vibe-acp) found on daemon PATH")
 	}
 	if len(mounts) > 0 {
 		st.Mounts = mounts

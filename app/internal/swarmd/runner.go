@@ -854,7 +854,7 @@ func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, mode
 		Model:       m,
 		ModelFamily: quota.NormalizeModelFamily(normH, m),
 		Effort:      quota.AutoEffort(normH, eff),
-		ServiceTier: quota.ServiceTierStandard,
+		ServiceTier: quota.HarnessServiceTier(normH),
 		Available:   true,
 	}, nil
 }

@@ -10,6 +10,15 @@ import (
 // reasoning effort and to Apex capability tiers, of which one is also named "fast".
 const ServiceTierStandard = "standard"
 
+// HarnessServiceTier returns the service tier that ApexCode can vouch for on a harness. It is empty for Grok Build: xAI
+// documents Fast as the default for some models on some plans, and no switch for it was found.
+func HarnessServiceTier(harness string) string {
+	if NormalizeHarness(harness) == HarnessGrok {
+		return ""
+	}
+	return ServiceTierStandard
+}
+
 // Codex runs only as CodexModel, at CodexDefaultEffort or CodexMaxAutoEffort.
 const (
 	CodexModel         = "gpt-6.3-astra"

@@ -138,6 +138,9 @@ func probeOneHarness(ctx context.Context, a AgentConfig, opt HealthOptions) Harn
 	}
 
 	base.Version = version
+	if a.ID == "vibe" {
+		base.Version = vibeVersion(rawOut)
+	}
 	if authed, hint := checkAuthHint(a.ID, opt.Getenv, opt.HomeDir, opt.ConfigDir); !authed {
 		base.Status = HealthAuthNeeded
 		base.Detail = hint
@@ -146,6 +149,16 @@ func probeOneHarness(ctx context.Context, a AgentConfig, opt HealthOptions) Harn
 	base.Status = HealthReady
 	base.Detail = "ready"
 	return base
+}
+
+// vibeVersion reads the output of `vibe-acp --version`. It ends in the version, but starts with the path of the
+// program, which the CLI wraps over several lines.
+func vibeVersion(out string) string {
+	fields := strings.Fields(stripANSI(out))
+	if len(fields) == 0 {
+		return ""
+	}
+	return truncateRunes("vibe-acp "+fields[len(fields)-1], 120)
 }
 
 func isNetworkRunner(path string) (string, bool) {
@@ -270,6 +283,27 @@ func checkAuthHint(id string, getenv func(string) string, homeDir, configDir str
 			return true, ""
 		}
 		return false, "no Codex login detected; sign in via Settings → Models or run codex login"
+
+	case "grok":
+		if hasPath(
+			joinIf(strings.TrimSpace(getenv("GROK_HOME")), "auth.json"),
+			joinIf(homeDir, ".grok", "auth.json"),
+		) {
+			return true, ""
+		}
+		return false, "no Grok login detected; sign in via Settings → Models or run grok login"
+
+	case "vibe":
+		vibeHome := strings.TrimSpace(getenv("VIBE_HOME"))
+		if hasPath(
+			joinIf(vibeHome, ".env"),
+			joinIf(vibeHome, "oidc_tokens.json"),
+			joinIf(homeDir, ".vibe", ".env"),
+			joinIf(homeDir, ".vibe", "oidc_tokens.json"),
+		) {
+			return true, ""
+		}
+		return false, "no Mistral Vibe credentials file detected (a login in the OS keyring is not checked); sign in via Settings → Models or run vibe-acp --setup"
 
 	default:
 		return true, ""

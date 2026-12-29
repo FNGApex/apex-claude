@@ -38,6 +38,14 @@ func TestAutoModelAllowsOnlyAstraForCodex(t *testing.T) {
 	}
 }
 
+func TestHarnessServiceTier(t *testing.T) {
+	for harness, want := range map[string]string{"claude": "standard", "codex": "standard", "agy": "standard", "vibe": "standard", "grok-build": ""} {
+		if got := HarnessServiceTier(harness); got != want {
+			t.Errorf("HarnessServiceTier(%s) = %q, want %q", harness, got, want)
+		}
+	}
+}
+
 func TestTierRoutingLocksServiceTierAndEffort(t *testing.T) {
 	s := NewStore("")
 	for tier, def := range DefaultProviderTiers() {
@@ -51,7 +59,7 @@ func TestTierRoutingLocksServiceTierAndEffort(t *testing.T) {
 						t.Fatalf("%s/%s: %v", tier, m.Harness, err)
 					}
 					sel := dec.Selected
-					if sel.ServiceTier != ServiceTierStandard || sel.Effort == EffortPersistent {
+					if sel.ServiceTier != HarnessServiceTier(m.Harness) || sel.Effort == EffortPersistent {
 						t.Errorf("%s/%s selected %+v", tier, m.Harness, sel)
 					}
 					if m.Harness == HarnessCodex && (sel.Model != CodexModel || !slices.Contains([]string{"high", "xhigh"}, sel.Effort)) {

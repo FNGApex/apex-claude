@@ -40,7 +40,7 @@ func TestResolveSearchesFallbackDirsAfterPath(t *testing.T) {
 }
 
 func TestRegistryAndOverride(t *testing.T) {
-	for _, id := range []string{"agy", "claude", "codex"} {
+	for _, id := range []string{"agy", "claude", "codex", "grok", "vibe"} {
 		t.Setenv(OverrideEnv(id), "")
 	}
 	t.Setenv(EnvCommandOverride, "")
@@ -49,10 +49,10 @@ func TestRegistryAndOverride(t *testing.T) {
 	for _, a := range agents {
 		ids, badges = append(ids, a.ID), append(badges, a.Badge)
 	}
-	if got := strings.Join(ids, ","); got != "agy,claude,codex" {
+	if got := strings.Join(ids, ","); got != "agy,claude,codex,grok,vibe" {
 		t.Fatalf("registry ids = %s", got)
 	}
-	if got := strings.Join(badges, ","); got != "AGY,CLD,CDX" {
+	if got := strings.Join(badges, ","); got != "AGY,CLD,CDX,GRK,VIB" {
 		t.Fatalf("badges = %s", got)
 	}
 	if agents[0].Command != "agy" || len(agents[0].Args) != 2 || agents[0].Args[0] != "acp" || agents[0].Args[1] != "--stdio" {
