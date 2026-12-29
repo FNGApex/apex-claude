@@ -35,6 +35,11 @@ type SwarmDaemonStatus struct {
 	Version  string `json:"version"`
 	StateDir string `json:"stateDir"`
 	Error    string `json:"error,omitempty"`
+
+	ClientID     string `json:"clientId,omitempty"`
+	NetworkMode  string `json:"networkMode,omitempty"`
+	HostName     string `json:"hostName,omitempty"`
+	AdvertiseURL string `json:"advertiseUrl,omitempty"`
 }
 
 // CreateSwarmRequest creates a new persistent elastic cross-ACP swarm in apex-swarmd.
@@ -55,19 +60,27 @@ type SwarmFeatureRequest struct {
 	PreferredHarness string `json:"preferredHarness,omitempty"`
 }
 
-// SwarmService bridges ApexCode's RPC server and SessionManager to the standalone
-// persistent apex-swarmd daemon strictly over HTTP JSON-RPC 2.0 + SSE via swarm.Client.
+// SwarmService bridges ApexCode's RPC server and SessionManager to apex-swarmd, on this
+// machine and on paired hosts, strictly over HTTP JSON-RPC 2.0 + SSE via swarm.Client.
 //
-// Invariant: ServiceShutdown cancels ONLY the local SSE listener goroutine and NEVER
-// kills or signals apex-swarmd, so swarms survive TUI closes and restarts.
+// Invariant: ServiceShutdown releases this frontend's locks and stops its listeners, and
+// NEVER kills or signals a daemon or a swarm, so swarms survive TUI closes and restarts.
 type SwarmService struct {
 	mu       sync.RWMutex
 	stateDir string
 	emitter  Emitter
 	sessions *SessionManager
 	client        *swarm.Client
+	closed        bool
 	roots         map[string]string           // swarmID -> rootThreadID cache
 	deliveredHITL map[string]map[int]struct{} // swarmID -> delivered HITL seqs
+	refusedAcks   map[string]int              // swarmID -> highest HITL seq whose ack a lock refused
+
+	hosts swarmHostSet
+	locks *swarmLockKeeper
+
+	identityMu sync.Mutex
+	clientID   string
 
 	findBin  func() string
 	ensureFn func(ctx context.Context, stateDir, binaryPath string) (*swarm.Client, swarm.DaemonInfo, error)
@@ -95,8 +108,11 @@ func NewSwarmService(stateDir string, emitter Emitter) *SwarmService {
 		sseCancel:     cancel,
 		sseWake:       make(chan struct{}, 1),
 		sseDone:       make(chan struct{}),
+		locks:         newSwarmLockKeeper(),
 	}
 	go svc.runSSELoop()
+	// A registry error is reported by ListHosts and AddHost.
+	_ = svc.loadSwarmHosts()
 	return svc
 }
 
@@ -105,6 +121,17 @@ func (s *SwarmService) SetSessionManager(m *SessionManager) {
 	s.mu.Lock()
 	s.sessions = m
 	s.mu.Unlock()
+	if m == nil {
+		return
+	}
+	// Streams that connected before now had no one to tell.
+	s.goBG(func() {
+		for _, host := range s.hostStatuses() {
+			if host.Connected {
+				s.swarmHostReconnected(host.Profile.ID)
+			}
+		}
+	})
 }
 
 // StateDir returns the configured state directory.
@@ -119,16 +146,23 @@ func (s *SwarmService) wakeSSE() {
 	}
 }
 
-// ServiceShutdown cancels ONLY the local SSE listener goroutine.
+// ServiceShutdown releases held locks and stops the event listeners.
 // It NEVER kills, signals, or stops apex-swarmd so swarms keep running across TUI restarts.
 func (s *SwarmService) ServiceShutdown() error {
 	s.stopOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), swarmHostReleaseTimeout)
+		s.closeHostLocks(ctx)
+		cancel()
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
 		if s.sseCancel != nil {
 			s.sseCancel()
 		}
 		if s.sseDone != nil {
 			<-s.sseDone
 		}
+		s.stopSwarmHosts()
 		s.bgWG.Wait()
 	})
 	return nil
@@ -137,6 +171,7 @@ func (s *SwarmService) ServiceShutdown() error {
 func (s *SwarmService) runSSELoop() {
 	defer close(s.sseDone)
 	backoff := swarmdSSEBaseBackoff
+	lastID := ""
 
 	for {
 		if s.sseCtx.Err() != nil {
@@ -144,6 +179,7 @@ func (s *SwarmService) runSSELoop() {
 		}
 		client := s.tryConnect()
 		if client == nil {
+			s.refreshLocalHost(nil)
 			select {
 			case <-s.sseCtx.Done():
 				return
@@ -155,13 +191,16 @@ func (s *SwarmService) runSSELoop() {
 			continue
 		}
 
+		if !s.localHostConnected() {
+			s.refreshLocalHost(client)
+		}
 		started := time.Now()
 		s.bgWG.Add(1)
 		go func(c *swarm.Client) {
 			defer s.bgWG.Done()
 			s.flushUnackedHITL(c)
 		}(client)
-		_ = client.StreamEvents(s.sseCtx, s.handleDaemonEvent)
+		s.streamSwarmEvents(s.sseCtx, localSwarmHostID, client, &lastID, s.handleDaemonEvent, 0)
 		if s.sseCtx.Err() != nil {
 			return
 		}
@@ -199,14 +238,13 @@ func (s *SwarmService) handleDaemonEvent(ev swarm.DaemonEvent) {
 			if !snap.Live {
 				delete(s.roots, snap.SwarmID)
 				delete(s.deliveredHITL, snap.SwarmID)
+				delete(s.refusedAcks, snap.SwarmID)
 			} else if snap.RootThreadID != "" {
 				s.roots[snap.SwarmID] = snap.RootThreadID
 			}
 			s.mu.Unlock()
 		}
-		if s.emitter != nil {
-			s.emitter.Emit(EventSwarmChanged, snap)
-		}
+		s.handleHostEvent(localSwarmHostID, ev)
 	case "watchdog.updated":
 		var wd swarm.HardwareSnapshot
 		if err := json.Unmarshal(ev.Data, &wd); err != nil {
@@ -221,6 +259,8 @@ func (s *SwarmService) handleDaemonEvent(ev swarm.DaemonEvent) {
 			return
 		}
 		s.deliverHITL(msg)
+	default:
+		s.handleHostEvent(localSwarmHostID, ev)
 	}
 }
 
@@ -309,14 +349,32 @@ func (s *SwarmService) ackHITLAsync(client *swarm.Client, swarmID string, seq in
 	if s.sseCtx.Err() != nil {
 		return
 	}
+	var err error
 	if client == nil {
-		_ = s.AckHITL(swarmID, seq)
-		return
+		err = s.AckHITL(swarmID, seq)
+	} else {
+		err = s.callLocalFenced(client, swarmID, "swarm.hitl.ack", map[string]any{"swarmId": swarmID, "upToSeq": seq}, nil)
 	}
-	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
-	defer cancel()
-	params := map[string]any{"swarmId": swarmID, "upToSeq": seq}
-	_ = client.Call(ctx, "swarm.hitl.ack", params, nil)
+	// The message stays claimed, so it is not delivered twice; the ack is retried when the lock frees up.
+	if errors.Is(err, swarm.ErrSwarmLocked) {
+		s.mu.Lock()
+		if s.refusedAcks == nil {
+			s.refusedAcks = make(map[string]int)
+		}
+		s.refusedAcks[swarmID] = max(s.refusedAcks[swarmID], seq)
+		s.mu.Unlock()
+	}
+}
+
+// retryHITLAck makes one more attempt at an ack a lock refused.
+func (s *SwarmService) retryHITLAck(swarmID string) {
+	s.mu.Lock()
+	seq, ok := s.refusedAcks[swarmID]
+	delete(s.refusedAcks, swarmID)
+	s.mu.Unlock()
+	if ok {
+		s.goBG(func() { _ = s.AckHITL(swarmID, seq) })
+	}
 }
 
 func (s *SwarmService) flushUnackedHITL(client *swarm.Client) {
@@ -437,9 +495,41 @@ func (s *SwarmService) ensureClient() (*swarm.Client, swarm.DaemonInfo, error) {
 	return c, info, nil
 }
 
+// callLocalFenced sends one lock-fenced mutation to the local daemon, presenting our lease if we hold it. Its error is
+// final: the daemon may have applied the call, and writing to the store instead would bypass the lock.
+func (s *SwarmService) callLocalFenced(client *swarm.Client, swarmID, method string, params map[string]any, out any) error {
+	held, _ := s.ownedHostLock(localSwarmHostID, swarmID)
+	if held.LockID != "" {
+		params["lockId"] = held.LockID
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+	defer cancel()
+	err := client.Call(ctx, method, params, out)
+	if swarmRPCCode(err) == swarmLockedCode && held.LockID != "" {
+		s.hostLockRejected(localSwarmHostID, swarmID, held.LockID)
+	}
+	return hostCallError(err, client)
+}
+
+// checkLocalLock fences a write made straight to the store. A live daemon that misses the ping looks absent, so another
+// client may well hold the lock.
+func (s *SwarmService) checkLocalLock(swarmID string) error {
+	held, _ := s.ownedHostLock(localSwarmHostID, swarmID)
+	err := swarm.NewStore(s.stateDir).ValidateLock(swarmID, held.LockID)
+	if held.LockID != "" && errors.Is(err, swarm.ErrSwarmLocked) {
+		s.hostLockRejected(localSwarmHostID, swarmID, held.LockID)
+	}
+	return err
+}
+
+func (st *SwarmDaemonStatus) setNetwork(info swarm.DaemonInfo) {
+	st.NetworkMode, st.HostName, st.AdvertiseURL = info.NetworkMode, info.HostName, info.AdvertiseURL
+}
+
 // DaemonStatus checks whether apex-swarmd is currently reachable without launching it.
 func (s *SwarmService) DaemonStatus() SwarmDaemonStatus {
 	st := SwarmDaemonStatus{StateDir: s.stateDir}
+	st.ClientID, _, _ = s.clientIdentity()
 	info, err := swarm.ReadDaemonInfo(s.stateDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -450,6 +540,7 @@ func (s *SwarmService) DaemonStatus() SwarmDaemonStatus {
 	st.URL = info.URL
 	st.PID = info.PID
 	st.Version = info.Version
+	st.setNetwork(info)
 
 	c := s.tryConnect()
 	if c == nil {
@@ -461,30 +552,37 @@ func (s *SwarmService) DaemonStatus() SwarmDaemonStatus {
 	st.URL = ci.URL
 	st.PID = ci.PID
 	st.Version = ci.Version
+	st.setNetwork(ci)
 	return st
 }
 
 // EnsureDaemon reuses a live apex-swarmd or launches one detached so it survives TUI exit.
 func (s *SwarmService) EnsureDaemon() (SwarmDaemonStatus, error) {
+	clientID, _, _ := s.clientIdentity()
 	_, info, err := s.ensureClient()
 	if err != nil {
 		return SwarmDaemonStatus{
 			Running:  false,
 			StateDir: s.stateDir,
 			Error:    err.Error(),
+			ClientID: clientID,
 		}, err
 	}
-	return SwarmDaemonStatus{
+	st := SwarmDaemonStatus{
 		Running:  true,
 		URL:      info.URL,
 		PID:      info.PID,
 		Version:  info.Version,
 		StateDir: s.stateDir,
-	}, nil
+		ClientID: clientID,
+	}
+	st.setNetwork(info)
+	return st, nil
 }
 
 // ListSwarms returns all persistent swarms from apex-swarmd or falls back to the local store.
 func (s *SwarmService) ListSwarms() ([]swarm.SwarmSnapshot, error) {
+	mark := s.lockReadMark()
 	if c := s.tryConnect(); c != nil {
 		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
 		defer cancel()
@@ -494,6 +592,8 @@ func (s *SwarmService) ListSwarms() ([]swarm.SwarmSnapshot, error) {
 				out = []swarm.SwarmSnapshot{}
 			}
 			s.cacheRoots(out)
+			s.tagLocal(out)
+			s.observeReadLocks(localSwarmHostID, out, mark)
 			return out, nil
 		}
 	}
@@ -505,7 +605,15 @@ func (s *SwarmService) ListSwarms() ([]swarm.SwarmSnapshot, error) {
 		out = []swarm.SwarmSnapshot{}
 	}
 	s.cacheRoots(out)
+	s.tagLocal(out)
+	s.observeReadLocks(localSwarmHostID, out, mark)
 	return out, nil
+}
+
+func (s *SwarmService) tagLocal(snaps []swarm.SwarmSnapshot) {
+	for i := range snaps {
+		s.tagSnapshot(&snaps[i], localSwarmHostID)
+	}
 }
 
 func (s *SwarmService) cacheRoots(snaps []swarm.SwarmSnapshot) {
@@ -520,6 +628,7 @@ func (s *SwarmService) cacheRoots(snaps []swarm.SwarmSnapshot) {
 
 // GetSwarm returns one swarm snapshot from apex-swarmd or falls back to the local store.
 func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
+	mark := s.lockReadMark()
 	if c := s.tryConnect(); c != nil {
 		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
 		defer cancel()
@@ -530,6 +639,8 @@ func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
 				s.roots[snap.SwarmID] = snap.RootThreadID
 				s.mu.Unlock()
 			}
+			s.tagSnapshot(&snap, localSwarmHostID)
+			s.observeReadLock(localSwarmHostID, snap.SwarmID, snap.Lock, mark)
 			return snap, nil
 		}
 	}
@@ -542,6 +653,8 @@ func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
 		s.roots[snap.SwarmID] = snap.RootThreadID
 		s.mu.Unlock()
 	}
+	s.tagSnapshot(&snap, localSwarmHostID)
+	s.observeReadLock(localSwarmHostID, snap.SwarmID, snap.Lock, mark)
 	return snap, nil
 }
 
@@ -557,6 +670,23 @@ func (s *SwarmService) CreateSwarm(req CreateSwarmRequest) (swarm.SwarmSnapshot,
 	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
 	defer cancel()
 
+	var snap swarm.SwarmSnapshot
+	if err := c.Call(ctx, "swarm.create", createSwarmParams(req), &snap); err != nil {
+		return swarm.SwarmSnapshot{}, err
+	}
+	if snap.SwarmID != "" && snap.RootThreadID != "" {
+		s.mu.Lock()
+		s.roots[snap.SwarmID] = snap.RootThreadID
+		s.mu.Unlock()
+	}
+	s.tagSnapshot(&snap, localSwarmHostID)
+	if s.emitter != nil && snap.SwarmID != "" {
+		s.emitter.Emit(EventSwarmChanged, snap)
+	}
+	return snap, nil
+}
+
+func createSwarmParams(req CreateSwarmRequest) map[string]any {
 	params := map[string]any{
 		"title": strings.TrimSpace(req.Title),
 	}
@@ -569,20 +699,7 @@ func (s *SwarmService) CreateSwarm(req CreateSwarmRequest) (swarm.SwarmSnapshot,
 	if ph := strings.TrimSpace(req.PreferredHarness); ph != "" {
 		params["preferredHarness"] = ph
 	}
-
-	var snap swarm.SwarmSnapshot
-	if err := c.Call(ctx, "swarm.create", params, &snap); err != nil {
-		return swarm.SwarmSnapshot{}, err
-	}
-	if snap.SwarmID != "" && snap.RootThreadID != "" {
-		s.mu.Lock()
-		s.roots[snap.SwarmID] = snap.RootThreadID
-		s.mu.Unlock()
-	}
-	if s.emitter != nil && snap.SwarmID != "" {
-		s.emitter.Emit(EventSwarmChanged, snap)
-	}
-	return snap, nil
+	return params
 }
 
 // SubmitRequest ensures apex-swarmd is running and submits a feature request to a swarm.
@@ -597,8 +714,6 @@ func (s *SwarmService) SubmitRequest(req SwarmFeatureRequest) (swarm.FeatureTask
 	if err != nil {
 		return swarm.FeatureTask{}, err
 	}
-	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
-	defer cancel()
 
 	params := map[string]any{
 		"swarmId": strings.TrimSpace(req.SwarmID),
@@ -618,20 +733,18 @@ func (s *SwarmService) SubmitRequest(req SwarmFeatureRequest) (swarm.FeatureTask
 	}
 
 	var ft swarm.FeatureTask
-	if err := c.Call(ctx, "swarm.request", params, &ft); err != nil {
+	if err := s.callLocalFenced(c, strings.TrimSpace(req.SwarmID), "swarm.request", params, &ft); err != nil {
 		return swarm.FeatureTask{}, err
 	}
 	return ft, nil
 }
 
-// PostBoard posts a message to a swarm's persistent board (RPC if live, else local store fallback).
+// PostBoard posts a message to a swarm's persistent board (RPC if live, else the local store).
 func (s *SwarmService) PostBoard(swarmID, agent, text, channel string) (swarm.PostResult, error) {
 	if strings.TrimSpace(agent) == "" {
 		agent = swarm.RoleHITL
 	}
 	if c := s.tryConnect(); c != nil {
-		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
-		defer cancel()
 		params := map[string]any{
 			"swarmId": swarmID,
 			"agent":   agent,
@@ -639,9 +752,13 @@ func (s *SwarmService) PostBoard(swarmID, agent, text, channel string) (swarm.Po
 			"channel": channel,
 		}
 		var res swarm.PostResult
-		if err := c.Call(ctx, "swarm.post", params, &res); err == nil {
-			return res, nil
+		if err := s.callLocalFenced(c, swarmID, "swarm.post", params, &res); err != nil {
+			return swarm.PostResult{}, err
 		}
+		return res, nil
+	}
+	if err := s.checkLocalLock(swarmID); err != nil {
+		return swarm.PostResult{}, err
 	}
 	return swarm.NewStore(s.stateDir).PostMessage(swarmID, agent, text, channel)
 }
@@ -782,12 +899,10 @@ func (s *SwarmService) ListHITL(swarmID string, includeDelivered bool) ([]swarm.
 // AckHITL marks HITL messages up to upToSeq as delivered.
 func (s *SwarmService) AckHITL(swarmID string, upToSeq int) error {
 	if c := s.tryConnect(); c != nil {
-		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
-		defer cancel()
-		params := map[string]any{"swarmId": swarmID, "upToSeq": upToSeq}
-		if err := c.Call(ctx, "swarm.hitl.ack", params, nil); err == nil {
-			return nil
-		}
+		return s.callLocalFenced(c, swarmID, "swarm.hitl.ack", map[string]any{"swarmId": swarmID, "upToSeq": upToSeq}, nil)
+	}
+	if err := s.checkLocalLock(swarmID); err != nil {
+		return err
 	}
 	_, err := swarm.NewStore(s.stateDir).AckHITL(swarmID, upToSeq)
 	return err
@@ -839,6 +954,7 @@ func (s *SwarmService) ListArchivedSwarms() ([]swarm.SwarmSnapshot, error) {
 			if out == nil {
 				out = []swarm.SwarmSnapshot{}
 			}
+			s.tagLocal(out)
 			return out, nil
 		}
 	}
@@ -849,6 +965,7 @@ func (s *SwarmService) ListArchivedSwarms() ([]swarm.SwarmSnapshot, error) {
 	if out == nil {
 		out = []swarm.SwarmSnapshot{}
 	}
+	s.tagLocal(out)
 	return out, nil
 }
 
@@ -857,16 +974,18 @@ func (s *SwarmService) ListArchivedSwarms() ([]swarm.SwarmSnapshot, error) {
 // prevent context leak while keeping the swarm live.
 func (s *SwarmService) ArchiveCheckpoint(swarmID string) (swarm.ArchiveCheckpoint, error) {
 	if c := s.tryConnect(); c != nil {
-		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
-		defer cancel()
 		var resp struct {
 			Archived   bool                    `json:"archived"`
 			Checkpoint swarm.ArchiveCheckpoint `json:"checkpoint"`
 		}
 		params := map[string]any{"swarmId": swarmID, "force": true}
-		if err := c.Call(ctx, "swarm.archive.checkpoint", params, &resp); err == nil {
-			return resp.Checkpoint, nil
+		if err := s.callLocalFenced(c, swarmID, "swarm.archive.checkpoint", params, &resp); err != nil {
+			return swarm.ArchiveCheckpoint{}, err
 		}
+		return resp.Checkpoint, nil
+	}
+	if err := s.checkLocalLock(swarmID); err != nil {
+		return swarm.ArchiveCheckpoint{}, err
 	}
 	st := swarm.NewStore(s.stateDir)
 	cp, archived, err := st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
@@ -875,6 +994,7 @@ func (s *SwarmService) ArchiveCheckpoint(swarmID string) (swarm.ArchiveCheckpoin
 	}
 	if archived && s.emitter != nil {
 		if snap, sErr := st.LoadSwarm(swarmID); sErr == nil {
+			s.tagSnapshot(&snap, localSwarmHostID)
 			s.emitter.Emit(EventSwarmChanged, snap)
 		}
 	}
@@ -885,17 +1005,20 @@ func (s *SwarmService) ArchiveCheckpoint(swarmID string) (swarm.ArchiveCheckpoin
 // swarms into <stateDir>/swarms-archive/<swarmId>/, and notifies connected UIs to remove it.
 func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmMeta, error) {
 	if c := s.tryConnect(); c != nil {
-		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
-		defer cancel()
 		params := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(reflectionID)}
 		var meta swarm.SwarmMeta
-		if err := c.Call(ctx, "swarm.conclude", params, &meta); err == nil {
-			s.mu.Lock()
-			delete(s.roots, swarmID)
-			delete(s.deliveredHITL, swarmID)
-			s.mu.Unlock()
-			return meta, nil
+		if err := s.callLocalFenced(c, swarmID, "swarm.conclude", params, &meta); err != nil {
+			return swarm.SwarmMeta{}, err
 		}
+		s.forgetHostLock(localSwarmHostID, swarmID)
+		s.mu.Lock()
+		delete(s.roots, swarmID)
+		delete(s.deliveredHITL, swarmID)
+		s.mu.Unlock()
+		return meta, nil
+	}
+	if err := s.checkLocalLock(swarmID); err != nil {
+		return swarm.SwarmMeta{}, err
 	}
 	st := swarm.NewStore(s.stateDir)
 	meta, err := st.ConcludeSwarm(swarmID, strings.TrimSpace(reflectionID))
@@ -908,6 +1031,7 @@ func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmM
 	s.mu.Unlock()
 	if s.emitter != nil {
 		if snap, sErr := st.LoadSwarm(swarmID); sErr == nil {
+			s.tagSnapshot(&snap, localSwarmHostID)
 			s.emitter.Emit(EventSwarmChanged, snap)
 		}
 	}
