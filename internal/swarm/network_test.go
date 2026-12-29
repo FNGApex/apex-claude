@@ -185,6 +185,54 @@ func TestClientPingInfo(t *testing.T) {
 	}
 }
 
+func TestClientRejectsMissingRPCResult(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"error":null}`} {
+		t.Run(body, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, body)
+			}))
+			defer server.Close()
+			c := NewClient(DaemonInfo{URL: server.URL})
+			if err := c.ReleaseLock(t.Context(), "s", "l", "c", false); err == nil {
+				t.Error("release accepted a missing result")
+			}
+			if _, err := c.GetLock(t.Context(), "s"); err == nil {
+				t.Error("status treated a missing result as unlocked")
+			}
+		})
+	}
+}
+
+func TestClientRejectsEmptyLockAndPowerResults(t *testing.T) {
+	for _, result := range []string{`{}`, `null`, `{"clientId":"c"}`} {
+		t.Run(result, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"result":%s}`, result)
+			}))
+			defer server.Close()
+			c := NewClient(DaemonInfo{URL: server.URL})
+			ctx := t.Context()
+			if _, err := c.AcquireLock(ctx, "s", "c", "", "", 60, false); err == nil {
+				t.Error("acquire accepted a missing lockId")
+			}
+			if _, err := c.HeartbeatLock(ctx, "s", "l", "c", 60); err == nil {
+				t.Error("heartbeat accepted a missing lockId")
+			}
+			if result != "null" {
+				if _, err := c.GetLock(ctx, "s"); err == nil {
+					t.Error("status accepted a missing lockId")
+				}
+			}
+			if _, err := c.SleepSwarm(ctx, "s", "", "l"); err == nil {
+				t.Error("sleep accepted empty metadata")
+			}
+			if _, err := c.WakeSwarm(ctx, "s", "l"); err == nil {
+				t.Error("wake accepted empty metadata")
+			}
+		})
+	}
+}
+
 func TestClientLockAndPowerRPC(t *testing.T) {
 	const lease = `{"lockId":"l","fencingToken":9}`
 	want := []struct {
