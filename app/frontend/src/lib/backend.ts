@@ -1562,6 +1562,33 @@ export function formatError(err: unknown): string {
   return 'Unexpected backend error';
 }
 
+const REDACTED = '[redacted]';
+
+/**
+ * `formatError` for text that may be shown or logged: strips the given secrets and anything
+ * shaped like a credential, collapses whitespace and caps the length.
+ */
+export function formatSafeError(err: unknown, secrets: readonly string[] = []): string {
+  let text = formatError(err);
+  // Longest first, so a secret containing another one is not left half visible.
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+    if (secret) text = text.split(secret).join(REDACTED);
+  }
+  text = text
+    // "bearer token" and "bearer authentication" are prose, not a credential.
+    .replace(/\b(bearer\s+)(?!(?:token|auth|authentication)\b)[^\s"',;]+/gi, `$1${REDACTED}`)
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/\s?#"']*@/gi, `$1${REDACTED}@`)
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*\?)[^\s#"'<>]+/gi, `$1${REDACTED}`)
+    .replace(/(\/[^\s?#"'<>]*\?)(?=[^\s#"'<>]*=)[^\s#"'<>]+/g, `$1${REDACTED}`)
+    .replace(
+      /((?:token|secret|password|authorization|lockId)(?:\\?["'])?\s*[:=]\s*)(?:\\"(?:(?!\\").)*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\\?["'])?(?:(?:bearer|basic|digest|token)\s+)?(?:\[redacted\]|[^\s,;&}\])"']+))/gi,
+      `$1${REDACTED}`,
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length > 300 ? `${text.slice(0, 299)}…` : text;
+}
+
 const APEX_ERROR_CODES: ReadonlySet<ApexErrorCode> = new Set<ApexErrorCode>([
   'usage',
   'not-found',
@@ -2627,7 +2654,8 @@ function isSwarmPowerState(value: unknown): value is SwarmPowerState {
 
 export function normalizeSwarmLock(raw: unknown): SwarmLock | null {
   const src = unwrapEventData(raw);
-  if (!isRecord(src) || !asString(src.lockId) || !asString(src.clientId) || !asString(src.swarmId)) {
+  // The lockId is a credential that the host redacts outside the acquire response.
+  if (!isRecord(src) || !asString(src.clientId) || !asString(src.swarmId)) {
     return null;
   }
   const lock: SwarmLock = {
@@ -2639,6 +2667,7 @@ export function normalizeSwarmLock(raw: unknown): SwarmLock | null {
     expiresAt: asString(src.expiresAt),
     ttlSeconds: asNonNegInt(src.ttlSeconds),
     fencingToken: asNonNegInt(src.fencingToken),
+    checkedAt: Date.now(),
   };
   if (typeof src.clientLabel === 'string') lock.clientLabel = src.clientLabel;
   if (typeof src.sessionId === 'string') lock.sessionId = src.sessionId;
@@ -3026,6 +3055,8 @@ export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
     snap.autoSleepAfterSec = asNonNegInt(rec.autoSleepAfterSec);
   }
   if (rec.lock !== undefined) snap.lock = normalizeSwarmLock(rec.lock);
+  // Go marshals an empty slice as null, so only a missing key means the array was left out.
+  if (rec.members === undefined || rec.posts === undefined) snap.partial = true;
   if (typeof rec.rootThreadId === 'string' && rec.rootThreadId) {
     snap.rootThreadId = rec.rootThreadId;
   }
@@ -6780,6 +6811,9 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
     };
   }
 
+  // Like the daemon, only the acquire response carries the lockId.
+  const redactLock = (lock: SwarmLock): SwarmLock => ({ ...lock, lockId: '' });
+
   function publishSwarm(snap: ApexSwarmSnapshot) {
     const session = snap.rootThreadId && sessions.get(snap.rootThreadId);
     if (session && session.remoteSwarmId === snap.swarmId) {
@@ -7093,6 +7127,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           const swarmId = String(args[0] ?? 'sw-mock');
           return swarms.get(swarmId) ?? normalizeApexSwarmSnapshot({
             swarmId, title: 'Mock Swarm', live: true, elastic: true, hostId: local.id,
+            members: [], posts: [],
           });
         }
         case SWARM_METHODS.createSwarm:
@@ -7104,6 +7139,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             swarmId: `sw-${++nextId}`, title: req.title || 'Swarm', rootThreadId: req.rootThreadId,
             repoPaths: req.repoPaths, createdAt: new Date().toISOString(), live: true, elastic: true,
             hostId: host.id, hostName: host.name, powerState: 'awake', lock: null,
+            members: [], posts: [],
           });
           swarms.set(snap.swarmId, snap);
           emit(EVENT_SWARM_HOSTS_CHANGED, listHosts());
@@ -7116,9 +7152,10 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         case SWARM_METHODS.releaseSwarmLock: {
           const snap = getHostSwarm(String(args[0]), String(args[1]));
           if (methodName === SWARM_METHODS.acquireSwarmLock) {
-            snap.lock = acquireLock(snap, args[2] === true);
+            const lock = acquireLock(snap, args[2] === true);
+            snap.lock = redactLock(lock);
             publishSwarm(snap);
-            return snap.lock;
+            return lock;
           }
           if (methodName === SWARM_METHODS.releaseSwarmLock) {
             snap.lock = null;
@@ -7142,7 +7179,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           const snap = getHostSwarm(host.id, req.swarmId);
           const threadId = snap.rootThreadId || `thread-${snap.swarmId}`;
           const sessionId = `session-${snap.swarmId}`;
-          snap.lock = { ...acquireLock(snap, req.forceTakeover), sessionId };
+          snap.lock = { ...redactLock(acquireLock(snap, req.forceTakeover)), sessionId };
           snap.rootThreadId = threadId;
           snap.hostSessionId = sessionId;
           const session = normalizeSessionSnapshot({

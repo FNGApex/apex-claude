@@ -2,7 +2,7 @@
   import { getContext, tick, untrack } from 'svelte';
   import ApexLogo from './ApexLogo.svelte';
   import { isApexAgentSkill } from './apex';
-  import { formatError, harnessBadge, type BackendClient } from './backend';
+  import { formatError, formatSafeError, harnessBadge, type BackendClient } from './backend';
   import { copyTextToClipboard } from './clipboard';
   import CollapsibleBlock from './CollapsibleBlock.svelte';
   import {
@@ -77,13 +77,18 @@
     shouldAutoFocusComposer,
   } from './tuiNav';
   import {
+    applyLiveSwarmLock,
     buildAgySwarmCommand,
+    fetchLiveSwarm,
+    hasOpenModal,
+    hostedCommandNotice,
     hostModeLabel,
     isCrossAcpSwarmIntent,
     isSwarmBoardCommand,
     nonHealthyQuotaAccounts,
-    swarmLockState,
+    swarmLockKey,
     swarmPowerLabel,
+    visibleVaultRequests,
     worstQuotaStatus,
   } from './swarm';
   import type {
@@ -200,15 +205,27 @@
     return name ? mode + ': ' + name : mode;
   });
   let sleeping = $derived(host.swarmPowerState === 'sleeping');
-  let holder = $derived(
-    host.lockHolderLabel || host.swarmLock?.clientLabel || host.swarmLock?.clientId || 'another client',
+  function lockHolder(info: ThreadInfo): string {
+    return info.lockHolderLabel || info.swarmLock?.clientLabel || info.swarmLock?.clientId || 'another client';
+  }
+  // An unknown own client id makes every lock foreign, so taking it still needs a confirmation.
+  function isForeignLock(info: ThreadInfo): boolean {
+    const clientId = info.swarmLock?.clientId;
+    return !info.lockOwned && Boolean(clientId) && clientId !== swarmQuotaCtx?.daemonStatus?.clientId;
+  }
+  let holder = $derived(lockHolder(host));
+  let foreignLock = $derived(isForeignLock(host));
+  let lockStatus = $derived(
+    host.lockOwned ? 'Locked'
+      : foreignLock ? 'Locked by ' + holder
+      : host.swarmLock?.clientId ? 'Lock not held'
+      : 'Lock holder unknown',
   );
   let hostAction = $state<'lock' | 'detach' | 'power' | null>(null);
   let confirmingLock = $state<string | null>(null);
-  let lockKey = $derived(host.swarmLock ? threadId + ':' + host.swarmLock.lockId : null);
-  // A suspended window can receive input before the expiry timer has run.
+  let lockKey = $derived(host.swarmLock?.clientId ? threadId + ':' + swarmLockKey(host.swarmLock) : null);
   function isViewOnly(): boolean {
-    return hosted && (!host.lockOwned || hostAction === 'detach' || swarmLockState(host.swarmLock).expired);
+    return hosted && (!host.lockOwned || hostAction === 'detach');
   }
   let viewOnly = $derived(isViewOnly());
 
@@ -216,7 +233,9 @@
     if (hostAction || !hosted || (action === 'power' && isViewOnly())) return;
     const tid = threadId;
     const target = host;
-    const force = action === 'lock' && swarmLockState(target.swarmLock).status !== 'unlocked';
+    const targetHostId = hostId;
+    const targetSwarmId = swarmId;
+    const force = action === 'lock' && isForeignLock(target);
     if (force && confirmingLock !== lockKey) {
       confirmingLock = lockKey;
       return;
@@ -229,15 +248,15 @@
       if (action === 'detach') {
         await client.detachHostSession(tid);
         change = { lockOwned: false, swarmLock: null, lockHolderLabel: undefined };
-      } else if (!swarmId) {
+      } else if (!targetSwarmId) {
         throw new Error('Missing swarm ID. Reattach from Swarm Hosts.');
       } else if (action === 'lock') {
-        const lock = await client.acquireSwarmLock(hostId, swarmId, force);
-        change = { swarmLock: lock, lockOwned: true, lockHolderLabel: undefined };
+        await acquireLock(tid, target, targetHostId, targetSwarmId, force);
+        return;
       } else {
         const snapshot = sleeping
-          ? await client.wakeSwarm(hostId, swarmId)
-          : await client.sleepSwarm(hostId, swarmId);
+          ? await client.wakeSwarm(targetHostId, targetSwarmId)
+          : await client.sleepSwarm(targetHostId, targetSwarmId);
         change = { swarmPowerState: snapshot.powerState };
       }
       // A newer roster can arrive before the RPC completes. Keep its ownership.
@@ -245,9 +264,43 @@
         hostThreads.set(tid, { ...target, ...change });
       }
     } catch (err) {
-      if (tid === threadId) localError = formatError(err);
+      if (tid === threadId) localError = formatSafeError(err);
     } finally {
       hostAction = null;
+    }
+  }
+
+  async function acquireLock(
+    tid: string,
+    target: ThreadInfo,
+    targetHostId: string,
+    targetSwarmId: string,
+    force: boolean,
+  ): Promise<void> {
+    try {
+      const lock = await client.acquireSwarmLock(targetHostId, targetSwarmId, force);
+      // The entry may have been replaced meanwhile. Only a newer lock outranks this one.
+      const latest = hostThreads?.get(tid);
+      if (latest && (latest.swarmLock?.fencingToken ?? 0) <= lock.fencingToken) {
+        hostThreads.set(tid, {
+          ...latest,
+          swarmLock: { ...lock, lockId: '' },
+          lockOwned: true,
+          lockHolderLabel: undefined,
+        });
+      }
+    } catch (err) {
+      const live = await fetchLiveSwarm(client, targetHostId, targetSwarmId).catch(() => null);
+      if (live) {
+        if (hostThreads?.get(tid) === target) {
+          hostThreads.set(tid, applyLiveSwarmLock(target, live.lock));
+        }
+        const latest = hostThreads?.get(tid);
+        if (!force && latest && isForeignLock(latest)) {
+          throw new Error(`Session locked by ${lockHolder(latest)}. Use Take Over Lock to take it.`);
+        }
+      }
+      throw err;
     }
   }
 
@@ -265,6 +318,7 @@
   let localNotice = $state<string | null>(null);
   let pinnedToBottom = $state(true);
   let lastThreadId = $state(untrack(() => threadId));
+  let threadSwitches = 0;
 
   // Push-to-talk local Voice Mode state (100% local whisper.cpp, persisted at module scope)
   let voiceTranscriptEl = $state<HTMLDivElement | null>(null);
@@ -295,9 +349,7 @@
   });
 
   let matchingVaultRequests = $derived(
-    pendingVaultRequests.filter(
-      (req) => req.threadId === threadId || (!req.threadId && focused),
-    ),
+    visibleVaultRequests(pendingVaultRequests, { threadId, focused, viewOnly }),
   );
   let activeVaultRequest = $derived(matchingVaultRequests[0] ?? null);
 
@@ -335,8 +387,12 @@
     void toggleManualVoiceRecording(threadId);
   }
 
-  async function handleApproveVaultRequest(payload: VaultRequestApprovePayload): Promise<void> {
-    if (isViewOnly()) return;
+  async function handleApproveVaultRequest(
+    req: VaultEntryRequest,
+    payload: VaultRequestApprovePayload,
+  ): Promise<void> {
+    // A thread's own request belongs to the lock holder; a global one can be answered from any view.
+    if (req.threadId && isViewOnly()) return;
     if (resolvingVaultReqId === payload.requestId) return;
     resolvingVaultReqId = payload.requestId;
     vaultReqError = null;
@@ -353,10 +409,9 @@
     }
   }
 
-  async function handleDenyVaultRequest(reason: string): Promise<void> {
-    if (isViewOnly()) return;
-    const req = activeVaultRequest;
-    if (!req || resolvingVaultReqId === req.id) return;
+  async function handleDenyVaultRequest(req: VaultEntryRequest, reason: string): Promise<void> {
+    if (req.threadId && isViewOnly()) return;
+    if (resolvingVaultReqId === req.id) return;
     resolvingVaultReqId = req.id;
     vaultReqError = null;
     try {
@@ -1147,6 +1202,7 @@
         );
       }
       lastThreadId = threadId;
+      threadSwitches += 1;
       const nextDraft = getThreadDraft(threadId);
       promptText = nextDraft.text;
       attachedFiles = [...nextDraft.files];
@@ -1184,9 +1240,7 @@
         isLivePreviewEnabled: () => voiceStatus?.config.livePreview ?? true,
         getContext: () => ({
           voiceEnabled: !viewOnly && (voiceStatus?.config.enabled ?? true),
-          modalOpen:
-            typeof document !== 'undefined' &&
-            Boolean(document.querySelector('[aria-modal="true"]')),
+          modalOpen: hasOpenModal(),
           composerElement: promptEl ?? null,
           composerValue: promptText,
         }),
@@ -1812,10 +1866,36 @@
 
   async function handleSubmit(mode: PromptDeliveryMode = 'soft'): Promise<void> {
     if (isViewOnly()) return;
-    const submittingThread = threadId;
+    const targetThreadId = threadId;
+    const targetCwd = effectiveCwd;
+    const targetHarness = threadHarness;
+    const isHosted = hosted;
+    const switchesAtSubmit = threadSwitches;
     const raw = promptText;
     const trimmed = raw.trim();
     const skillsToSend = [...selectedSkills];
+
+    // Puts a failed send back where it came from and reports whether the composer took it.
+    // Omit `files` when the send left the attachments in place.
+    function restoreFailedSend(composerText: string, draftText: string, files?: string[]): boolean {
+      // The switch effect saves the composer under lastThreadId, so that decides where to write.
+      const inComposer = lastThreadId === targetThreadId;
+      const draft = inComposer
+        ? { text: promptText, files: attachedFiles }
+        : getThreadDraft(targetThreadId);
+      // After a switch, anything the user wrote there since is newer than the failed send.
+      if (threadSwitches !== switchesAtSubmit && (draft.text || (files && draft.files.length > 0))) {
+        return false;
+      }
+      const text = inComposer ? composerText : draftText;
+      if (inComposer) {
+        promptText = text;
+        if (files) attachedFiles = files;
+        void tick().then(resizePrompt);
+      }
+      setThreadDraft(targetThreadId, text, files ?? draft.files);
+      return inComposer;
+    }
 
     // Shell mode (`!` prefix or interactive shellMode) runs locally in the project cwd
     // regardless of ACP agent state (idle, busy, or stopped) and never sends to the LLM.
@@ -1823,12 +1903,17 @@
     if (isShellSubmit) {
       const shellCmd = (shellMode ? trimmed : trimmed.slice(1)).trim();
       if (!shellCmd) return;
+      const blocked = hostedCommandNotice(isHosted, 'shell');
+      if (blocked) {
+        localNotice = blocked;
+        return;
+      }
       pushPromptHistory(`!${shellCmd}`);
       historyCursor = { index: null, draft: '' };
       pulledQueuedText = null;
       promptText = '';
       shellMode = false;
-      clearThreadDraft(threadId);
+      clearThreadDraft(targetThreadId);
       slashMenuDismissed = false;
       fileMenuItems = [];
       fileMenuDismissed = false;
@@ -1836,12 +1921,11 @@
       pinnedToBottom = true;
       void tick().then(resizePrompt);
       try {
-        await client.runShellCommand(threadId, shellCmd);
+        await client.runShellCommand(targetThreadId, shellCmd);
       } catch (err) {
-        promptText = shellCmd;
-        shellMode = true;
-        void tick().then(resizePrompt);
-        localError = formatError(err);
+        // A draft keeps no shell mode, so it needs the `!` to stay a shell command.
+        if (restoreFailedSend(shellCmd, `!${shellCmd}`)) shellMode = true;
+        if (threadId === targetThreadId) localError = formatError(err);
       }
       return;
     }
@@ -1849,6 +1933,14 @@
     if (!trimmed && skillsToSend.length === 0) return;
 
     const cmd = skillsToSend.length === 0 ? parseSlashCommand(trimmed) : null;
+    // These run on this machine, so a hosted thread keeps the composer as it is.
+    if (cmd?.kind === 'improve' || (cmd?.kind === 'swarm' && !isSwarmBoardCommand(cmd.goal))) {
+      const blocked = hostedCommandNotice(isHosted, cmd.kind);
+      if (blocked) {
+        localNotice = blocked;
+        return;
+      }
+    }
     if (cmd && cmd.kind !== 'unknown') {
       pushPromptHistory(trimmed);
       historyCursor = { index: null, draft: '' };
@@ -1887,10 +1979,10 @@
             return;
           }
           try {
-            await client.renameThread(threadId, cmd.title);
-            localError = null;
+            await client.renameThread(targetThreadId, cmd.title);
+            if (threadId === targetThreadId) localError = null;
           } catch (err) {
-            localError = formatError(err);
+            if (threadId === targetThreadId) localError = formatError(err);
           }
           return;
         case 'mode': {
@@ -1911,9 +2003,9 @@
           configBusy = true;
           localError = null;
           try {
-            await client.setModel(threadId, cmd.modelId);
+            await client.setModel(targetThreadId, cmd.modelId);
           } catch (err) {
-            localError = formatError(err);
+            if (threadId === targetThreadId) localError = formatError(err);
           } finally {
             configBusy = false;
           }
@@ -1940,20 +2032,23 @@
         }
         case 'swarm': {
           const liveApexSwarm = effectiveApexSwarm?.live ? effectiveApexSwarm : null;
-          const liveAgySwarm = threadHarness === 'agy' && agySwarm?.exists && agySwarm.live ? agySwarm : null;
+          const liveAgySwarm = targetHarness === 'agy' && agySwarm?.exists && agySwarm.live ? agySwarm : null;
 
           if (isSwarmBoardCommand(cmd.goal)) {
-            if (liveApexSwarm || liveAgySwarm) {
-              onOpenSwarm?.(threadId);
+            // A hosted thread's swarm is on its host, so a local Antigravity swarm does not count.
+            if (liveApexSwarm || (!isHosted && liveAgySwarm)) {
+              onOpenSwarm?.(targetThreadId);
               return;
             }
-            localNotice = 'No active swarm for this thread. Run /swarm <task> to start one.';
+            localNotice = isHosted
+              ? 'No swarm is loaded for this thread. Load it from Swarm Hosts.'
+              : 'No active swarm for this thread. Run /swarm <task> to start one.';
             return;
           }
 
           const intent = isCrossAcpSwarmIntent(
             cmd.goal,
-            threadHarness,
+            targetHarness,
             Boolean(liveApexSwarm),
           );
 
@@ -1982,20 +2077,18 @@
             localError = null;
             pinnedToBottom = true;
             try {
-              await client.submitPrompt(threadId, swarmPrompt, filesToSend, 'soft');
-              localNotice = 'Antigravity /swarm started';
+              await client.submitPrompt(targetThreadId, swarmPrompt, filesToSend, 'soft');
+              if (threadId === targetThreadId) localNotice = 'Antigravity /swarm started';
             } catch (err) {
-              promptText = raw;
-              attachedFiles = filesToSend;
-              void tick().then(resizePrompt);
-              localError = formatError(err);
+              restoreFailedSend(raw, raw, filesToSend);
+              if (threadId === targetThreadId) localError = formatError(err);
             }
             return;
           }
 
           if (!intent.cleanGoal) {
             if (liveApexSwarm) {
-              onOpenSwarm?.(threadId);
+              onOpenSwarm?.(targetThreadId);
             } else {
               localError = 'Usage: /swarm [--apex] <task>';
             }
@@ -2005,36 +2098,35 @@
           localError = null;
           try {
             const daemonSt = await client.ensureSwarmDaemon();
-            if (threadId !== submittingThread || isViewOnly()) return;
             swarmQuotaCtx?.onDaemonStatus(daemonSt);
             let targetSwarm = liveApexSwarm;
             if (!targetSwarm) {
               targetSwarm = await client.createApexSwarm({
                 title: intent.cleanGoal.slice(0, 64),
-                rootThreadId: threadId,
-                repoPaths: effectiveCwd ? [effectiveCwd] : [],
-                preferredHarness: threadHarness,
+                rootThreadId: targetThreadId,
+                repoPaths: targetCwd ? [targetCwd] : [],
+                preferredHarness: targetHarness,
               });
-              if (threadId !== submittingThread || isViewOnly()) return;
               swarmQuotaCtx?.onApexSwarmSnapshot(targetSwarm);
             }
             const task = await client.submitSwarmRequest({
               swarmId: targetSwarm.swarmId,
               prompt: intent.cleanGoal,
               title: intent.cleanGoal.slice(0, 64),
-              repoPath: effectiveCwd || targetSwarm.repoPaths[0] || '',
-              preferredHarness: threadHarness,
+              repoPath: targetCwd || targetSwarm.repoPaths[0] || '',
+              preferredHarness: targetHarness,
             });
             void client
               .getApexSwarm(targetSwarm.swarmId)
               .then((updated) => swarmQuotaCtx?.onApexSwarmSnapshot(updated))
               .catch(() => {});
-            onOpenSwarm?.(targetSwarm.rootThreadId || targetSwarm.swarmId);
-            localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId}) — queued feature ${task.id}`;
+            if (threadId === targetThreadId) {
+              onOpenSwarm?.(targetSwarm.rootThreadId || targetSwarm.swarmId);
+              localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId}) — queued feature ${task.id}`;
+            }
           } catch (err) {
-            promptText = raw;
-            void tick().then(resizePrompt);
-            localError = formatError(err);
+            restoreFailedSend(raw, raw);
+            if (threadId === targetThreadId) localError = formatError(err);
           }
           return;
         }
@@ -2045,15 +2137,17 @@
           localError = null;
           try {
             const [stats, digest] = await Promise.all([
-              client.getReflectionStats(effectiveCwd).catch(() => null),
-              client.getReflectionDigest(effectiveCwd, 'pending', swarmFilterId),
+              client.getReflectionStats(targetCwd).catch(() => null),
+              client.getReflectionDigest(targetCwd, 'pending', swarmFilterId),
             ]);
             if (
               (stats && stats.pending === 0 && !swarmFilterId) ||
               !digest.trim() ||
               digest.includes('_No matching reflections._')
             ) {
-              localNotice = 'No pending sign-off reflections found for an improvement cycle.';
+              if (threadId === targetThreadId) {
+                localNotice = 'No pending sign-off reflections found for an improvement cycle.';
+              }
               return;
             }
             const improvePrompt = [
@@ -2066,11 +2160,14 @@
             ]
               .filter((line, idx) => idx > 1 || line.length > 0)
               .join('\n');
-            if (threadId !== submittingThread || isViewOnly()) return;
-            await client.submitPrompt(threadId, improvePrompt, [], 'soft');
-            localNotice = 'Improvement cycle submitted with pending reflections digest.';
+            await client.submitPrompt(targetThreadId, improvePrompt, [], 'soft');
+            if (threadId === targetThreadId) {
+              localNotice = 'Improvement cycle submitted with pending reflections digest.';
+            }
           } catch (err) {
-            localError = formatError(err);
+            // The command stays cleared while its error is on screen; after a switch it goes back to the draft.
+            if (threadId === targetThreadId) localError = formatError(err);
+            else restoreFailedSend(raw, raw);
           }
           return;
         }
@@ -2118,7 +2215,7 @@
     promptText = '';
     selectedSkills = [];
     attachedFiles = [];
-    clearThreadDraft(threadId);
+    clearThreadDraft(targetThreadId);
     fileMenuItems = [];
     fileMenuDismissed = false;
     void tick().then(resizePrompt);
@@ -2126,14 +2223,12 @@
     pinnedToBottom = true;
 
     try {
-      await client.submitPrompt(threadId, fullPrompt, filesToSend, mode);
+      await client.submitPrompt(targetThreadId, fullPrompt, filesToSend, mode);
     } catch (err) {
-      promptText = raw;
-      selectedSkills = skillsToSend;
-      attachedFiles = filesToSend;
-      setThreadDraft(threadId, raw, filesToSend);
-      void tick().then(resizePrompt);
-      localError = formatError(err);
+      // A draft keeps no skill chips, so it takes the prompt with the skills written out.
+      const draftText = skillsToSend.length > 0 ? fullPrompt : raw;
+      if (restoreFailedSend(raw, draftText, filesToSend)) selectedSkills = skillsToSend;
+      if (threadId === targetThreadId) localError = formatError(err);
     }
   }
 
@@ -2470,6 +2565,7 @@
   }
 
   function handleGlobalKeydown(event: KeyboardEvent): void {
+    if (hasOpenModal()) return;
     // Only the focused pane's active canvas consumes global hotkeys.
     if (!focused) {
       return;
@@ -2741,8 +2837,8 @@
       >
         {sleeping ? 'Wake' : 'Sleep'}
       </button>
-      <span class="pill truncate" class:owned={host.lockOwned} title={host.lockOwned ? 'Locked by you' : host.swarmLock ? holder : 'Unlocked'}>
-        {host.lockOwned ? 'Locked' : host.swarmLock ? 'Locked by ' + holder : 'Unlocked'}
+      <span class="pill truncate" class:owned={host.lockOwned} title={host.lockOwned ? 'Locked by you' : lockStatus}>
+        {lockStatus}
       </span>
       <button type="button" class="pill-btn" disabled={!!hostAction} onclick={() => void handleHostAction('detach')}>
         Detach
@@ -3349,9 +3445,11 @@
       {#if hosted && !host.lockOwned}
         <div class="host-notice" role="status">
           <span>
-            {host.swarmLock ? 'Session locked by ' + holder : 'Session unlocked'} — view-only
+            {foreignLock ? 'Session locked by ' + holder
+              : host.swarmLock?.clientId ? 'Your session lock is not active here'
+              : 'No lock holder is known'} — view-only
           </span>
-          {#if lockKey && confirmingLock === lockKey}
+          {#if foreignLock && confirmingLock === lockKey}
             <span>Take the lock from the current holder?</span>
             <button type="button" class="pill-btn danger" onclick={() => void handleHostAction('lock')}>
               Confirm takeover
@@ -3364,7 +3462,7 @@
               disabled={!!hostAction || !swarmId}
               onclick={() => void handleHostAction('lock')}
             >
-              {host.swarmLock ? 'Take Over Lock' : 'Acquire Lock'}
+              {foreignLock ? 'Take Over Lock' : 'Acquire Lock'}
             </button>
           {/if}
         </div>
@@ -3382,16 +3480,23 @@
         />
       {/if}
 
-      {#if activeVaultRequest && !viewOnly}
-        <VaultRequestPrompt
-          request={activeVaultRequest}
-          queueCount={matchingVaultRequests.length}
-          busy={resolvingVaultReqId === activeVaultRequest.id}
-          error={vaultReqError}
-          onApprove={handleApproveVaultRequest}
-          onDeny={handleDenyVaultRequest}
-        />
+      {#if activePermission && viewOnly}
+        <div class="host-notice" role="status">
+          <span>Permission requested: {activePermission.title}. The lock holder has to answer.</span>
+        </div>
       {/if}
+
+      <!-- Keyed by id so Approve and Deny act on the request that was on screen. -->
+      {#each matchingVaultRequests.slice(0, 1) as shown (shown.id)}
+        <VaultRequestPrompt
+          request={shown}
+          queueCount={matchingVaultRequests.length}
+          busy={resolvingVaultReqId === shown.id}
+          error={vaultReqError}
+          onApprove={(payload) => handleApproveVaultRequest(shown, payload)}
+          onDeny={(reason) => handleDenyVaultRequest(shown, reason)}
+        />
+      {/each}
 
       {#if slashMenuItems.length > 0 && !viewOnly}
         <div class="slash-menu" role="listbox" aria-label="Slash commands and skills">
