@@ -282,10 +282,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 0 12px;
-    height: var(--topbar-min-height, 36px);
-    min-height: var(--topbar-min-height, 36px);
+    gap: var(--topbar-gap, 8px);
+    /* Window-control geometry mirrors MainShell: the native maximize hit test uses one layout. */
+    padding: 0 var(--topbar-gap, 8px);
+    height: var(--topbar-min-height, 38px);
+    min-height: var(--topbar-min-height, 38px);
+    max-height: var(--topbar-min-height, 38px);
     background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     flex-shrink: 0;
@@ -312,13 +314,14 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    flex-shrink: 0;
     --wails-draggable: no-drag;
     -webkit-app-region: no-drag;
   }
 
   .win-ctrl-btn {
     width: 28px;
-    height: 24px;
+    height: var(--topbar-pill-height, 30px);
     padding: 0;
     border-radius: var(--radius-sm, 6px);
     display: inline-flex;

@@ -77,6 +77,7 @@ type Config struct {
 	Language         string `json:"language"`
 	CustomBinaryPath string `json:"customBinaryPath,omitempty"`
 	CustomServerURL  string `json:"customServerUrl,omitempty"`
+	GPUAcceleration  string `json:"gpuAcceleration,omitempty"` // "auto" | "gpu" | "cpu"
 }
 
 // Status is the live snapshot of the local voice engine, models, and download state.
@@ -94,6 +95,16 @@ type Status struct {
 	Models           []ModelInfo `json:"models"`
 	LastError        string      `json:"lastError,omitempty"`
 	PlatformHint     string      `json:"platformHint,omitempty"`
+
+	// GPUAvailable reports that a GPU engine can be used on this machine.
+	GPUAvailable  bool   `json:"gpuAvailable"`
+	GPUBackend    string `json:"gpuBackend,omitempty"`
+	GPUDeviceName string `json:"gpuDeviceName,omitempty"`
+	// EngineAccelerated reports that the installed engine bundle carries a GPU
+	// backend usable here, independent of the configured mode and any fallback.
+	EngineAccelerated bool `json:"engineAccelerated"`
+	// GPUFallbackReason says why CPU is used instead of the GPU. It is not an error.
+	GPUFallbackReason string `json:"gpuFallbackReason,omitempty"`
 }
 
 // VoiceStatus is an alias for Status.
@@ -186,6 +197,8 @@ func DefaultConfig() Config {
 		LivePreview: true,
 		HoldDelayMs: DefaultHoldDelayMs,
 		Language:    DefaultLanguage,
+
+		GPUAcceleration: GPUModeAuto,
 	}
 }
 
@@ -225,6 +238,15 @@ func NormalizeConfig(cfg Config) (Config, error) {
 		if _, err := ValidateLocalServerURL(out.CustomServerURL); err != nil {
 			return Config{}, err
 		}
+	}
+
+	out.GPUAcceleration = strings.ToLower(strings.TrimSpace(out.GPUAcceleration))
+	switch out.GPUAcceleration {
+	case "":
+		out.GPUAcceleration = GPUModeAuto
+	case GPUModeAuto, GPUModeGPU, GPUModeCPU:
+	default:
+		return Config{}, fmt.Errorf("voice: invalid gpuAcceleration %q (expected auto, gpu or cpu)", cfg.GPUAcceleration)
 	}
 
 	return out, nil

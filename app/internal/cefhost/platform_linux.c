@@ -15,6 +15,25 @@ void cefhost_platform_init_app(const char* app_name) {
     (void)app_name;
 }
 
+static double parse_env_scale(const char* name) {
+    const char* s = getenv(name);
+    if (!s || !*s) return 0.0;
+    char* end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0') return 0.0;
+    return (v > 1.0 && v <= 5.0) ? v : 0.0; /* also rejects NaN and infinity */
+}
+
+double cefhost_platform_env_scale_factor(void) {
+    /* Wayland compositors supply the scale themselves. */
+    const char* wl = getenv("WAYLAND_DISPLAY");
+    if (wl && *wl) return 0.0;
+    const char* session = getenv("XDG_SESSION_TYPE");
+    if (session && strcmp(session, "wayland") == 0) return 0.0;
+    double v = parse_env_scale("GDK_SCALE");
+    return v > 0.0 ? v : parse_env_scale("QT_SCALE_FACTOR");
+}
+
 int cefhost_platform_app_is_active(void) {
     const char* bg = getenv("APEXCODE_BACKGROUND");
     if (bg && strcmp(bg, "1") == 0) return 0;

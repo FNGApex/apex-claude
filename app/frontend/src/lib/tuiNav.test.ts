@@ -12,6 +12,16 @@ import {
   stepLinearFocus,
   type RectLike,
 } from './tuiNav';
+import { listLeaves, subagentTab } from './layout';
+import {
+  createInitialTabStrip,
+  focusOrOpenThreadInParentScreen,
+  focusOrOpenThreadScreen,
+  getScreenOwnerThreadId,
+  openSubagentInParentScreen,
+  type TabStripState,
+  type WorkspaceTab,
+} from './tabs';
 
 interface MockElement {
   id: string;
@@ -904,5 +914,46 @@ describe('shouldAutoFocusComposer', () => {
         activeElement: inTrigger,
       }),
     ).toBe(true);
+  });
+});
+
+describe('child threads and native subagents open in the parent Screen', () => {
+  const parents: Record<string, string> = { child: 'parent' };
+  const parentOf = (id: string): string | undefined => parents[id];
+  const sub = subagentTab('parent', 'sa-1', 'Scout');
+  const tabIds = (screen: WorkspaceTab): string[] =>
+    listLeaves(screen.layout.root).flatMap((leaf) => leaf.tabs);
+
+  const withParentAndOther = (): TabStripState =>
+    focusOrOpenThreadScreen(focusOrOpenThreadScreen(createInitialTabStrip(), 'parent'), 'other');
+
+  it('adds a child thread to the existing parent Screen', () => {
+    const strip = focusOrOpenThreadInParentScreen(withParentAndOther(), 'child', parentOf);
+    expect(strip.tabs).toHaveLength(2);
+    expect(strip.activeTabId).toBe(strip.tabs[0].id);
+    expect(tabIds(strip.tabs[0])).toEqual(['parent', 'child']);
+    expect(getScreenOwnerThreadId(strip.tabs[0])).toBe('parent');
+  });
+
+  it('creates the parent Screen first when a child thread has none', () => {
+    const strip = focusOrOpenThreadInParentScreen(createInitialTabStrip(), 'child', parentOf);
+    expect(strip.tabs).toHaveLength(1);
+    expect(tabIds(strip.tabs[0])).toEqual(['parent', 'child']);
+    expect(getScreenOwnerThreadId(strip.tabs[0])).toBe('parent');
+  });
+
+  it('adds a native subagent to the existing parent Screen', () => {
+    const strip = openSubagentInParentScreen(withParentAndOther(), sub, parentOf);
+    expect(strip.tabs).toHaveLength(2);
+    expect(strip.activeTabId).toBe(strip.tabs[0].id);
+    expect(tabIds(strip.tabs[0])).toEqual(['parent', sub.id]);
+    expect(getScreenOwnerThreadId(strip.tabs[0])).toBe('parent');
+  });
+
+  it('creates the parent Screen first when a native subagent has none', () => {
+    const strip = openSubagentInParentScreen(createInitialTabStrip(), sub, parentOf);
+    expect(strip.tabs).toHaveLength(1);
+    expect(tabIds(strip.tabs[0])).toEqual(['parent', sub.id]);
+    expect(getScreenOwnerThreadId(strip.tabs[0])).toBe('parent');
   });
 });

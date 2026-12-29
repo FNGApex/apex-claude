@@ -41,6 +41,9 @@ func TestStubHostSafeDefaults(t *testing.T) {
 	if err := h.OpenWindow("w1", "t", "http://127.0.0.1:1", Rect{Width: 800, Height: 600}, 400, 300, false); err == nil {
 		t.Fatal("expected stub OpenWindow to return error")
 	}
+	if err := h.SetWindowMinSize("main", 640, 400); err == nil {
+		t.Fatal("expected stub SetWindowMinSize to return error")
+	}
 	if got := h.GetDisplays(); len(got) != 0 {
 		t.Fatalf("expected nil displays on stub, got %v", got)
 	}

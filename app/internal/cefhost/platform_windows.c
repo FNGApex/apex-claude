@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dwmapi.h>
+#include <math.h>
 #include <objbase.h>
 #include <shobjidl.h>
 #include <stdio.h>
@@ -92,6 +93,13 @@ static void load_app_icons_once(void) {
 static const wchar_t* kApexOrigWndProcProp = L"ApexCodeOrigWndProc";
 static const wchar_t* kApexChildOrigProcProp = L"ApexCodeChildOrigWndProc";
 static const wchar_t* kApexParentHwndProp = L"ApexCodeParentHwnd";
+static const wchar_t* kApexMinSizeProp = L"ApexCodeMinSizeDip"; /* MAKELONG(min_w, min_h) in DIP */
+
+static double g_zoom_factor = 1.0; /* TID_UI only, like the window procs that read it */
+
+void cefhost_platform_set_zoom_factor(double factor) {
+    g_zoom_factor = factor > 0.0 ? factor : 1.0;
+}
 
 static UINT get_window_dpi_safe(HWND hwnd) {
     typedef UINT(WINAPI* GetDpiForWindowFn)(HWND);
@@ -111,22 +119,54 @@ static UINT get_window_dpi_safe(HWND hwnd) {
     return 96;
 }
 
+/* Mirrors the MainShell/SettingsShell topbar, whose right edge reads minimize, maximize, close.
+ * DIP at every uiScale: 48 topbar height, 8 right padding, 36 button height (vertically centered).
+ * CSS px, so also scaled by the page zoom: 28 button width, 2 gap between buttons. */
+CEFHOST_API void cefhost_max_button_rect(int client_w, int dpi, const double* zoom_factor, cefhost_rect_t* out) {
+    if (!zoom_factor || !out) return;
+    double dip = (double)dpi / 96.0;
+    double css = dip * *zoom_factor;
+    double right = client_w - 8.0 * dip - (28.0 + 2.0) * css; /* skip padding, close button and gap */
+    double left = right - 28.0 * css;
+    double top = (48.0 - 36.0) / 2.0 * dip;
+    double bottom = top + 36.0 * dip;
+    out->x = (int)floor(left + 0.5);
+    out->y = (int)floor(top + 0.5);
+    out->w = (int)floor(right + 0.5) - out->x;
+    out->h = (int)floor(bottom + 0.5) - out->y;
+}
+
 static int is_point_in_max_button(HWND top_hwnd, LPARAM screen_lparam) {
     if (!top_hwnd) return 0;
     POINT pt = { (int)(short)LOWORD(screen_lparam), (int)(short)HIWORD(screen_lparam) };
     ScreenToClient(top_hwnd, &pt);
     RECT rc;
     if (!GetClientRect(top_hwnd, &rc)) return 0;
-    double scale = (double)get_window_dpi_safe(top_hwnd) / 96.0;
-    /* Top-right Maximize button in MainShell/SettingsShell (28px wide, left of Close button). */
-    int right_pad = (int)(10.0 * scale);
-    int btn_w = (int)(28.0 * scale);
-    int btn_gap = (int)(2.0 * scale);
-    int max_right = rc.right - right_pad - btn_w - btn_gap;
-    int max_left = max_right - btn_w;
-    int top_y = (int)(4.0 * scale);
-    int bot_y = (int)(40.0 * scale);
-    return (pt.x >= max_left && pt.x <= max_right && pt.y >= top_y && pt.y <= bot_y) ? 1 : 0;
+    cefhost_rect_t btn = {0, 0, 0, 0};
+    cefhost_max_button_rect(rc.right, (int)get_window_dpi_safe(top_hwnd), &g_zoom_factor, &btn);
+    return (pt.x >= btn.x && pt.x < btn.x + btn.w && pt.y >= btn.y && pt.y < btn.y + btn.h) ? 1 : 0;
+}
+
+/* Sets the minimum tracking size from the shell's DIP minimum, capped to the monitor's work area. This replaces
+ * Chromium's value, which comes from the same DIP minimum but uses the wrong display's scale while a minimized
+ * window is being restored, so the window would come back too large. */
+static void set_min_track_size(HWND hwnd, MINMAXINFO* mmi) {
+    DWORD packed = (DWORD)(ULONG_PTR)GetPropW(hwnd, kApexMinSizeProp);
+    if (!packed || !mmi) return;
+    int dpi = (int)get_window_dpi_safe(hwnd);
+    LONG min_w = MulDiv(LOWORD(packed), dpi, 96);
+    LONG min_h = MulDiv(HIWORD(packed), dpi, 96);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        LONG work_w = mi.rcWork.right - mi.rcWork.left;
+        LONG work_h = mi.rcWork.bottom - mi.rcWork.top;
+        if (min_w > work_w) min_w = work_w;
+        if (min_h > work_h) min_h = work_h;
+    }
+    mmi->ptMinTrackSize.x = min_w;
+    mmi->ptMinTrackSize.y = min_h;
 }
 
 static LRESULT CALLBACK apexcode_child_rwh_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -184,8 +224,14 @@ static LRESULT CALLBACK apexcode_win_subclass_proc(HWND hwnd, UINT msg, WPARAM w
     }
     if (msg == WM_NCDESTROY) {
         RemovePropW(hwnd, kApexOrigWndProcProp);
+        RemovePropW(hwnd, kApexMinSizeProp);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
         return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_GETMINMAXINFO) {
+        LRESULT res = CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+        set_min_track_size(hwnd, (MINMAXINFO*)lParam);
+        return res;
     }
     if (msg == WM_PARENTNOTIFY && LOWORD(wParam) == WM_CREATE) {
         subclass_render_children(hwnd);
@@ -239,18 +285,30 @@ void cefhost_platform_configure_window(void* raw_hwnd) {
     subclass_render_children(hwnd);
 }
 
-void cefhost_platform_set_window_bounds(void* raw_hwnd, int x, int y, int w, int h, int has_pos) {
+void cefhost_platform_set_window_min_size(void* raw_hwnd, int min_w, int min_h) {
     HWND hwnd = (HWND)raw_hwnd;
-    if (!hwnd || w <= 0 || h <= 0) return;
-    /* Scale DIP size to physical pixels for the window's DPI; coordinates in virtual screen space. */
-    double scale = (double)get_window_dpi_safe(hwnd) / 96.0;
-    int pw = (int)(w * scale + 0.5);
-    int ph = (int)(h * scale + 0.5);
+    if (!hwnd || min_w <= 0 || min_h <= 0) return;
+    if (min_w > 0xFFFF) min_w = 0xFFFF;
+    if (min_h > 0xFFFF) min_h = 0xFFFF;
+    SetPropW(hwnd, kApexMinSizeProp, (HANDLE)(ULONG_PTR)(DWORD)MAKELONG(min_w, min_h));
+}
+
+void cefhost_platform_set_window_bounds(void* raw_hwnd, int px, int py, int pw, int ph, int has_pos) {
+    HWND hwnd = (HWND)raw_hwnd;
+    if (!hwnd || pw <= 0 || ph <= 0) return;
     UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
     if (!has_pos) {
         flags |= SWP_NOMOVE;
     }
-    SetWindowPos(hwnd, NULL, x, y, pw, ph, flags);
+    SetWindowPos(hwnd, NULL, px, py, pw, ph, flags);
+    if (!has_pos) return;
+    /* Crossing to a monitor with another DPI delivers WM_DPICHANGED inside SetWindowPos, and Chromium answers
+     * by applying a rescaled rect. The window is on the target monitor now, so the exact rect sticks. */
+    RECT rc;
+    if (GetWindowRect(hwnd, &rc) &&
+        (rc.left != px || rc.top != py || rc.right - rc.left != pw || rc.bottom - rc.top != ph)) {
+        SetWindowPos(hwnd, NULL, px, py, pw, ph, flags);
+    }
 }
 
 int cefhost_platform_app_is_active(void) {

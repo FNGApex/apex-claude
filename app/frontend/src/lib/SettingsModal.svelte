@@ -4569,7 +4569,8 @@
   }
 
   .modal {
-    width: min(940px, calc(100vw - 48px));
+    width: min(1060px, calc(100vw - 48px));
+    min-width: min(1040px, calc(100vw - 32px));
     height: min(680px, calc(100vh - 56px));
     max-width: 100%;
     max-height: 92vh;
@@ -4604,6 +4605,7 @@
 
   .settings-shell {
     flex: 1 1 auto;
+    min-width: 0;
     min-height: 0;
     display: flex;
     overflow: hidden;
@@ -4775,6 +4777,11 @@
     gap: 0;
   }
 
+  /* Wrap long model ids so the tier table never scrolls sideways; the tier name stays whole. */
+  .apex-drawers-wrap :global(.tier-table td:not(:first-child)) {
+    overflow-wrap: anywhere;
+  }
+
   .local-onboarding-layer {
     position: fixed;
     inset: 0;
@@ -4813,6 +4820,7 @@
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+    flex: 1 1 160px;
   }
 
   .pane-heading {
@@ -4838,6 +4846,7 @@
     gap: 8px;
     min-width: 0;
     flex-shrink: 0;
+    margin-left: auto;
   }
 
   .settings-cmd-wrap {
@@ -5028,8 +5037,10 @@
   /* Scrollable Body */
   .modal-body {
     flex: 1 1 auto;
+    min-width: 0;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     overscroll-behavior: contain;
     padding: 20px 24px 28px;
   }
@@ -5039,6 +5050,38 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
+  }
+
+  /* VaultPane content that would otherwise overflow sideways beside the sidebar. Only long
+     values break mid-word; dates, pills and headers keep their words whole. */
+  .modal-body-flush :global(.data-table td),
+  .modal-body-flush :global(.data-table td .truncate) {
+    white-space: normal;
+  }
+
+  .modal-body-flush :global(.data-table th),
+  .modal-body-flush :global(.data-table td) {
+    padding-inline: 6px;
+  }
+
+  .modal-body-flush :global(.data-table td:nth-child(2)),
+  .modal-body-flush :global(.data-table .col-caller),
+  .modal-body-flush :global(.data-table .col-cred > span:not(.pill)),
+  .modal-body-flush :global(.data-table .col-target),
+  .modal-body-flush :global(.data-table .mono-cell),
+  .modal-body-flush :global(.data-table code) {
+    overflow-wrap: anywhere;
+  }
+
+  .modal-body-flush :global(.data-table .pill) {
+    white-space: nowrap;
+  }
+
+  .modal-body-flush :global(.discovered-name),
+  .modal-body-flush :global(.totp-issuer),
+  .modal-body-flush :global(.totp-account) {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .body-inner {
@@ -6522,40 +6565,8 @@
     white-space: nowrap;
   }
 
-  /* Responsive Collapse for Narrow Embedded Split Panes */
+  /* Content reflow for narrow containers; the sidebar stays a left column. */
   @container settings-modal (max-width: 660px) {
-    .settings-shell {
-      flex-direction: column;
-    }
-
-    .settings-sidebar {
-      width: 100%;
-      flex-direction: row;
-      align-items: center;
-      border-right: none;
-      border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-      padding: 8px 12px;
-      gap: 10px;
-      overflow-x: auto;
-      overflow-y: hidden;
-    }
-
-    .sidebar-brand {
-      display: none;
-    }
-
-    .tab-nav {
-      flex-direction: row;
-      gap: 4px;
-    }
-
-    .tab-nav button {
-      width: auto;
-      white-space: nowrap;
-      padding: 5px 9px;
-      font-size: 12px;
-    }
-
     .modal-head {
       padding: 10px 14px;
     }
@@ -6584,6 +6595,25 @@
 
     .shortcut-row span {
       text-align: left;
+    }
+  }
+
+  /* Beside the sidebar VaultPane is under 640px here and stacks its list over the detail.
+     Scroll the pair together so a short window cannot clip the detail away. */
+  @container settings-modal (max-width: 847.98px) {
+    .modal-body-flush :global(.vault-split) {
+      overflow-y: auto;
+    }
+
+    /* The list can fill the visible area, so the wheel must carry on past its end. */
+    .modal-body-flush :global(.vault-rail) {
+      flex-shrink: 0;
+      overscroll-behavior: auto;
+    }
+
+    .modal-body-flush :global(.vault-detail) {
+      flex: 0 0 auto;
+      overflow: visible;
     }
   }
 

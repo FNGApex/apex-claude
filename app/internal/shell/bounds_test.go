@@ -2,6 +2,7 @@ package shell
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -278,6 +279,27 @@ func TestFitBounds(t *testing.T) {
 				t.Fatalf("FitBounds = %+v, want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestScaleDim(t *testing.T) {
+	for _, c := range []struct {
+		scale float64
+		want  int
+	}{{0, 1040}, {-2, 1040}, {0.8, 1040}, {1, 1040}, {1.1, 1144}, {1.25, 1300}, {1.001, 1042}, {math.NaN(), 1040}, {math.Inf(1), 1040}, {1e300, maxDim}} {
+		if got := scaleDim(1040, c.scale); got != c.want {
+			t.Errorf("scaleDim(1040, %v) = %d, want %d", c.scale, got, c.want)
+		}
+	}
+}
+
+func TestFitBoundsCapsScaledSettingsToSmallWorkArea(t *testing.T) {
+	screens := []ScreenArea{{ID: "P", WorkArea: Rect{Width: 1280, Height: 680}, Primary: true}}
+	got := FitBounds(nil, screens,
+		scaleDim(settingsWidth, 1.5), scaleDim(settingsHeight, 1.5),
+		scaleDim(settingsMinWidth, 1.5), scaleDim(settingsMinHeight, 1.5))
+	if want := (Placement{ScreenID: "P", Width: 1280, Height: 680, Centered: true}); got != want {
+		t.Fatalf("FitBounds = %+v, want %+v", got, want)
 	}
 }
 

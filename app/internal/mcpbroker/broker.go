@@ -95,6 +95,12 @@ const (
 	ToolQuotaSelect      = "quota_select"
 	ToolReflectionList   = "reflection_list"
 	ToolReflectionDigest = "reflection_digest"
+
+	// BackgroundCommandBackend tools.
+	ToolRunBackgroundCommand = "run_background_command"
+	ToolBgCommandStatus      = "bg_command_status"
+	ToolBgCommandOutput      = "bg_command_output"
+	ToolBgCommandStop        = "bg_command_stop"
 )
 
 // ServerInstructions is returned in MCP initialize responses so every ACP agent knows how to use ApexCode's
@@ -111,7 +117,8 @@ const ServerInstructions = `ApexCode provides native cross-ACP communication and
 - swarm_start / swarm_request / swarm_status / swarm_post / swarm_read / swarm_conclude: Manage persistent elastic cross-ACP swarms hosted by apex-swarmd.
 - quota_status / quota_select: Inspect provider usage headroom/cooldowns and select the best equivalent harness/model for a capability tier.
 - reflection_list / reflection_digest: List sign-off reflections or generate a Markdown digest for improvement cycles.
-When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.`
+When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.
+- When listed in tools/list: run_background_command / bg_command_status / bg_command_output / bg_command_stop run long shell commands (builds, tests, servers) without blocking. End your turn instead of polling; ApexCode wakes you when the command exits or its notifyOnPattern matches.`
 
 // ErrBrokerClosed is returned when issuing tokens on a closed broker.
 var ErrBrokerClosed = errors.New("mcpbroker: broker closed")
@@ -663,6 +670,109 @@ type ToolsParityBackend interface {
 	RequestSecret(ctx context.Context, callerThreadID string, args RequestSecretArgs) (any, error)
 }
 
+// Background command states reported by BgCommandInfo.Status.
+const (
+	BgStatusRunning  = "running"
+	BgStatusExited   = "exited"    // exit code 0
+	BgStatusFailed   = "failed"    // non-zero exit code, or the process could not be waited for
+	BgStatusStopped  = "stopped"   // ended by bg_command_stop
+	BgStatusTimedOut = "timed_out" // killed after timeoutSeconds
+)
+
+// RunBackgroundCommandArgs are the arguments to run_background_command.
+type RunBackgroundCommandArgs struct {
+	Command         string `json:"command"`
+	Cwd             string `json:"cwd,omitempty"` // default: the caller thread's cwd
+	Label           string `json:"label,omitempty"`
+	TimeoutSeconds  int    `json:"timeoutSeconds,omitempty"`  // 0 = no timeout, max 86400
+	NotifyOnExit    *bool  `json:"notifyOnExit,omitempty"`    // default true
+	NotifyOnPattern string `json:"notifyOnPattern,omitempty"` // RE2; wakes the caller once on the first matching line
+}
+
+// RunBackgroundCommandResult is returned by run_background_command as soon as the process has started.
+type RunBackgroundCommandResult struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Command   string `json:"command"`
+	Cwd       string `json:"cwd"`
+	PID       int    `json:"pid"`
+	Status    string `json:"status"`
+	LogPath   string `json:"logPath"`
+	StartedAt string `json:"startedAt"` // RFC 3339
+}
+
+// BgCommandStatusArgs are the arguments to bg_command_status.
+type BgCommandStatusArgs struct {
+	ID        string `json:"id,omitempty"`        // empty lists every command of the caller thread
+	TailLines *int   `json:"tailLines,omitempty"` // default 20
+}
+
+// BgCommandInfo describes one background command.
+type BgCommandInfo struct {
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	Command        string `json:"command"`
+	Cwd            string `json:"cwd"`
+	PID            int    `json:"pid"`
+	Status         string `json:"status"`
+	ExitCode       *int   `json:"exitCode"` // null while running or when unknown
+	DurationMs     int64  `json:"durationMs"`
+	LogPath        string `json:"logPath"`
+	StartedAt      string `json:"startedAt"`
+	FinishedAt     string `json:"finishedAt,omitempty"`
+	PatternMatched bool   `json:"patternMatched"`
+	Tail           string `json:"tail"`
+}
+
+// BgCommandList is returned by bg_command_status without an id.
+type BgCommandList struct {
+	Tasks []BgCommandInfo `json:"tasks"`
+}
+
+// BgCommandOutputArgs are the arguments to bg_command_output. OffsetBytes and TailLines are mutually exclusive.
+type BgCommandOutputArgs struct {
+	ID          string `json:"id"`
+	OffsetBytes *int64 `json:"offsetBytes,omitempty"` // default 0
+	MaxBytes    int    `json:"maxBytes,omitempty"`    // default 32768, cap 262144
+	TailLines   *int   `json:"tailLines,omitempty"`
+}
+
+// BgCommandOutputResult is one slice of a background command's combined stdout and stderr log.
+type BgCommandOutputResult struct {
+	ID              string `json:"id"`
+	Status          string `json:"status"`
+	LogPath         string `json:"logPath"`
+	TotalBytes      int64  `json:"totalBytes"` // bytes in the log now
+	OffsetBytes     int64  `json:"offsetBytes"`
+	NextOffsetBytes int64  `json:"nextOffsetBytes"`
+	Truncated       bool   `json:"truncated"`           // log bytes in the requested range were left out of output
+	LogCapped       bool   `json:"logCapped,omitempty"` // the log reached its size limit; later output was not stored
+	Output          string `json:"output"`
+}
+
+// BgCommandStopArgs are the arguments to bg_command_stop.
+type BgCommandStopArgs struct {
+	ID    string `json:"id"`
+	Force bool   `json:"force,omitempty"` // skip the graceful termination period
+}
+
+// BgCommandStopResult is the final state of a stopped background command.
+type BgCommandStopResult struct {
+	ID         string `json:"id"`
+	Status     string `json:"status"`
+	ExitCode   *int   `json:"exitCode"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+// BackgroundCommandBackend is an optional Backend extension; its tools are listed only when implemented.
+// BgCommandStatus returns a BgCommandInfo when args.ID is set, else a BgCommandList.
+type BackgroundCommandBackend interface {
+	RunBackgroundCommand(ctx context.Context, callerThreadID string, args RunBackgroundCommandArgs) (RunBackgroundCommandResult, error)
+	BgCommandStatus(ctx context.Context, callerThreadID string, args BgCommandStatusArgs) (any, error)
+	BgCommandOutput(ctx context.Context, callerThreadID string, args BgCommandOutputArgs) (BgCommandOutputResult, error)
+	BgCommandStop(ctx context.Context, callerThreadID string, args BgCommandStopArgs) (BgCommandStopResult, error)
+}
+
 // Broker is an in-process Streamable HTTP MCP server bound to 127.0.0.1:<ephemeral>.
 type Broker struct {
 	backend    Backend
@@ -1023,6 +1133,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		if _, ok := b.backend.(ToolsParityBackend); ok {
 			tools = append(tools, parityToolDefinitions()...)
 		}
+		if _, ok := b.backend.(BackgroundCommandBackend); ok {
+			tools = append(tools, backgroundCommandToolDefinitions()...)
+		}
 		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
 			tools = append(tools, swarmQuotaToolDefinitions()...)
 		}
@@ -1210,6 +1323,18 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 			return invoke(ctx, callerID, name, rawArgs, p.HTMLRender)
 		case ToolRequestSecret:
 			return invoke(ctx, callerID, name, rawArgs, p.RequestSecret)
+		}
+	}
+	if p, ok := b.backend.(BackgroundCommandBackend); ok {
+		switch name {
+		case ToolRunBackgroundCommand:
+			return invoke(ctx, callerID, name, rawArgs, p.RunBackgroundCommand)
+		case ToolBgCommandStatus:
+			return invoke(ctx, callerID, name, rawArgs, p.BgCommandStatus)
+		case ToolBgCommandOutput:
+			return invoke(ctx, callerID, name, rawArgs, p.BgCommandOutput)
+		case ToolBgCommandStop:
+			return invoke(ctx, callerID, name, rawArgs, p.BgCommandStop)
 		}
 	}
 	return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
@@ -1958,6 +2083,49 @@ func parityToolDefinitions() []toolDefinition {
 			"saveToVault": prop("boolean", "Also store it in the vault."),
 			"timeoutSec":  prop("integer", "How long to wait."),
 		}, "label")},
+	}
+}
+
+func backgroundCommandToolDefinitions() []toolDefinition {
+	bounded := func(desc string, lo, hi int) map[string]any {
+		p := prop("integer", desc)
+		p["minimum"] = lo
+		if hi > 0 {
+			p["maximum"] = hi
+		}
+		return p
+	}
+	id := prop("string", "Command id returned by run_background_command.")
+	return []toolDefinition{
+		{ToolRunBackgroundCommand, "Start a long-running shell command (build, test suite, server, watcher) in the background and return immediately. " +
+			"End your turn instead of polling: ApexCode wakes you with the exit code and output tail when it finishes. " +
+			"The whole process tree ends when the shell exits or is stopped, so run servers in the foreground of the command and do not daemonize them. " +
+			"Runs in PowerShell on Windows, /bin/sh elsewhere. Not available to sandboxed, non-local or remote-hosted threads.", objectSchema(map[string]any{
+			"command":         prop("string", "Shell command to run."),
+			"cwd":             prop("string", "Working directory (default: your thread's cwd)."),
+			"label":           prop("string", "Optional short label."),
+			"timeoutSeconds":  bounded("Kill the command after this many seconds; 0 (default) = no timeout, max 86400.", 0, 86400),
+			"notifyOnExit":    prop("boolean", "Wake you when the command finishes (default true)."),
+			"notifyOnPattern": prop("string", "RE2 regex; wakes you once on the first matching stdout or stderr line (e.g. a server's ready message)."),
+		}, "command")},
+		{ToolBgCommandStatus, "Inspect your background commands: status, exit code, duration and output tail. " +
+			"Statuses: running, exited (exit code 0), failed (non-zero), stopped (by bg_command_stop), timed_out. " +
+			"Omit id to list your own commands. Do not poll while waiting; end your turn and ApexCode wakes you.", objectSchema(map[string]any{
+			"id":        prop("string", "Command id; omit to list all of your commands."),
+			"tailLines": bounded("Output lines to include per command (default 20).", 0, 0),
+		})},
+		{ToolBgCommandOutput, "Read a slice of a background command's combined stdout and stderr log. " +
+			"Page forward by passing the returned nextOffsetBytes as offsetBytes, or use tailLines for the end of the log. " +
+			"offsetBytes and tailLines are mutually exclusive.", objectSchema(map[string]any{
+			"id":          id,
+			"offsetBytes": bounded("Byte offset to read from (default 0). Not with tailLines.", 0, 0),
+			"maxBytes":    bounded("Most bytes to return (default 32768, cap 262144).", 1, 262144),
+			"tailLines":   bounded("Return the last N lines. Not with offsetBytes.", 0, 0),
+		}, "id")},
+		{ToolBgCommandStop, "Stop a background command and its whole process tree. Stopping suppresses the exit wake-up.", objectSchema(map[string]any{
+			"id":    id,
+			"force": prop("boolean", "Skip the graceful termination period."),
+		}, "id")},
 	}
 }
 

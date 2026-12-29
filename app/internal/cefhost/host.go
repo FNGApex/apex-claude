@@ -15,14 +15,16 @@ type Rect struct {
 	Height int
 }
 
-// Display describes one physical monitor's usable work area in DIP coordinates.
+// Display describes one physical monitor's usable work area in DIP coordinates. ScaleFactor is the monitor's
+// device scale factor (physical pixels per DIP, e.g. 1.5 at 150%); it is 0 when the host does not report one.
 type Display struct {
-	ID      int64
-	X       int
-	Y       int
-	Width   int
-	Height  int
-	Primary bool
+	ID          int64
+	X           int
+	Y           int
+	Width       int
+	Height      int
+	Primary     bool
+	ScaleFactor float64
 }
 
 // Config configures the CEF desktop host runtime.
