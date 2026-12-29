@@ -975,6 +975,7 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 		}
 	}
 
+	_ = r.store.TouchSwarmActivity(opts.SwarmID)
 	r.notifySwarm(opts.SwarmID)
 	return persisted, nil
 }
