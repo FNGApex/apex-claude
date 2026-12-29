@@ -24,6 +24,17 @@ export interface GlobalTuiNavOptions {
   getActiveScope?: () => HTMLElement | null;
 }
 
+export interface AutoFocusComposerOptions {
+  focused: boolean;
+  hasPendingPermission?: boolean;
+  hasPendingVaultRequest?: boolean;
+  hasTextSelection?: boolean;
+  activeElement?: unknown;
+  promptEl?: unknown;
+  focusedBlockId?: string | null;
+  modalOpen?: boolean;
+}
+
 const TEXT_INPUT_TYPES = new Set([
   '',
   'text',
@@ -392,6 +403,143 @@ function hasNonEmptyTextSelection(): boolean {
   }
   const sel = window.getSelection();
   return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+}
+
+const SWALLOWING_ROLES = new Set(['dialog', 'menu', 'listbox', 'combobox']);
+
+const SWALLOWING_ANCESTOR_SELECTOR =
+  '[role="dialog"], [role="menu"], [role="listbox"], [role="combobox"], [data-swallows-keys="true"], [aria-modal="true"], .cm-editor, [data-tui-native-arrows]';
+
+const COLLAPSIBLE_OR_BLOCK_SELECTOR =
+  '[data-slot="collapsible-block"], [data-slot="collapsible-trigger"], [data-block-id]';
+
+/**
+ * Returns true when `el` (other than `promptEl`) is an interactive control or
+ * sits inside a container that swallows global keybinds (inputs, selects,
+ * editors, dialogs, menus, listboxes, comboboxes, modals, or explicit opt-outs).
+ */
+export function elementSwallowsKeybinds(el: unknown, promptEl?: unknown): boolean {
+  const node = asElementLike(el) as (ElementLike & { parentElement?: unknown }) | null;
+  if (!node) return false;
+  if (promptEl && el === promptEl) return false;
+
+  const tag = (node.tagName ?? '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+
+  if (node.isContentEditable === true) {
+    return true;
+  }
+  const contentEditable = node.getAttribute?.('contenteditable');
+  if (
+    contentEditable === '' ||
+    contentEditable === 'true' ||
+    contentEditable === 'plaintext-only'
+  ) {
+    return true;
+  }
+
+  const role = node.getAttribute?.('role');
+  if (role && SWALLOWING_ROLES.has(role)) {
+    return true;
+  }
+  if (node.getAttribute?.('aria-modal') === 'true') {
+    return true;
+  }
+  if (node.getAttribute?.('data-swallows-keys') === 'true') {
+    return true;
+  }
+
+  if (typeof node.closest === 'function') {
+    if (node.closest(SWALLOWING_ANCESTOR_SELECTOR)) {
+      return true;
+    }
+  } else if (node.parentElement) {
+    return elementSwallowsKeybinds(node.parentElement, promptEl);
+  }
+
+  return false;
+}
+
+/**
+ * Returns true when `el` is a collapsible/stream block element or lives inside one.
+ */
+export function isInsideCollapsibleOrStreamBlock(el: unknown): boolean {
+  if (!el || typeof el !== 'object') return false;
+  const node = el as ElementLike & { parentElement?: unknown };
+
+  const slot = node.getAttribute?.('data-slot');
+  if (slot === 'collapsible-block' || slot === 'collapsible-trigger') {
+    return true;
+  }
+  if (node.hasAttribute?.('data-block-id')) {
+    return true;
+  }
+
+  if (typeof node.closest === 'function') {
+    return Boolean(node.closest(COLLAPSIBLE_OR_BLOCK_SELECTOR));
+  }
+  if (node.parentElement) {
+    return isInsideCollapsibleOrStreamBlock(node.parentElement);
+  }
+  return false;
+}
+
+function hasVisibleAriaModal(): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return false;
+  }
+  const modals = document.querySelectorAll<HTMLElement>('[aria-modal="true"]');
+  for (let i = modals.length - 1; i >= 0; i--) {
+    const modal = modals[i];
+    if (
+      modal.getAttribute?.('aria-modal') === 'true' &&
+      isVisibleFocusableElement(modal)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure guard deciding whether the In-TUI composer should auto-focus when its
+ * tab/view becomes focused.
+ */
+export function shouldAutoFocusComposer(opts: AutoFocusComposerOptions): boolean {
+  if (!opts.focused) return false;
+
+  const modalOpen =
+    opts.modalOpen !== undefined ? Boolean(opts.modalOpen) : hasVisibleAriaModal();
+  if (modalOpen) return false;
+
+  if (opts.hasPendingPermission || opts.hasPendingVaultRequest) return false;
+
+  const hasSelection =
+    opts.hasTextSelection !== undefined
+      ? Boolean(opts.hasTextSelection)
+      : hasNonEmptyTextSelection();
+  if (hasSelection) return false;
+
+  const active =
+    'activeElement' in opts
+      ? opts.activeElement
+      : typeof document !== 'undefined'
+        ? document.activeElement
+        : null;
+
+  if (elementSwallowsKeybinds(active, opts.promptEl)) return false;
+
+  if (
+    opts.focusedBlockId != null &&
+    opts.focusedBlockId !== '' &&
+    isInsideCollapsibleOrStreamBlock(active)
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 /**
