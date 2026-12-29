@@ -40,6 +40,7 @@ type HostSession struct {
 	MemberSession
 	ACPSessionID string
 	Loaded       bool
+	Notice       string // shown in the transcript, if any
 	Configure    func(ctx context.Context, id, value string) error
 }
 
@@ -83,9 +84,15 @@ func (f hostACPFactory) Start(ctx context.Context, spec HostSessionSpec, handler
 			return nil, err
 		}
 	}
-	applySwarmSessionConfig(initCtx, client, &resp, spec.Model, spec.Effort)
+	options := applySwarmSessionConfig(initCtx, client, &resp, spec.Model, spec.Effort)
+	notice := ""
+	if quota.NormalizeHarness(spec.Harness) == quota.HarnessCodex {
+		model := cmp.Or(matchSwarmConfigOptionValue(findSwarmConfigOption(options, "model"), spec.Model), spec.Model)
+		if err := acp.CheckModelAndEffort(options, model, spec.Effort); err != nil {
+			notice = "Codex settings not applied: " + err.Error()
+		}
+	}
 	sid := resp.SessionID
-	options := resp.ConfigOptions
 	configure := func(ctx context.Context, id, value string) error {
 		names := []string{id}
 		if id == "effort" {
@@ -118,7 +125,7 @@ func (f hostACPFactory) Start(ctx context.Context, spec HostSessionSpec, handler
 		<-client.Done()
 		spec.OnExit(client.ExitErr())
 	}()
-	return &HostSession{MemberSession: &acpSession{client: client, sessionID: sid}, ACPSessionID: sid, Loaded: loaded, Configure: configure}, nil
+	return &HostSession{MemberSession: &acpSession{client: client, sessionID: sid}, ACPSessionID: sid, Loaded: loaded, Notice: notice, Configure: configure}, nil
 }
 
 type HostSessionManager struct {
@@ -827,6 +834,9 @@ func (r *hostRun) launch(spec HostSessionSpec) {
 			err = s.m.d.store.TouchSwarmActivity(s.snap.SwarmID)
 			if err == nil {
 				err = s.record(swarm.HostSessionEvent{Kind: "state", Text: s.snap.State})
+			}
+			if err == nil && session.Notice != "" {
+				err = s.record(swarm.HostSessionEvent{Kind: "system", Text: session.Notice})
 			}
 		}
 		if err != nil {

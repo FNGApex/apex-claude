@@ -17,6 +17,7 @@ import (
 	"apex/app/internal/acp"
 	"apex/app/internal/envexec"
 	"apex/internal/config"
+	"apex/internal/quota"
 )
 
 // Session errors; the frontend sees their messages as promise rejections.
@@ -154,6 +155,7 @@ type thread struct {
 	accountID      string
 	requestedModel string
 	effort         string
+	agentStarted   bool // launched by another agent, which holds Codex to quota.AutoModel and quota.AutoEffort
 	parentThreadID string
 	workerID       string
 	workerRepoPath string
@@ -672,6 +674,10 @@ func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
 func (t *thread) getModelAndEffort() (string, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.agentStarted && quota.NormalizeHarness(t.harness) == quota.HarnessCodex {
+		// The agent may have reported other values since. A restart returns to the rule.
+		return quota.CodexModel, quota.AutoEffort(t.harness, t.effort)
+	}
 	return t.requestedModel, t.effort
 }
 
@@ -1210,13 +1216,13 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 
 	reqModel, reqEffort := t.getModelAndEffort()
 	reqModel, reqEffort = launchModelAndEffort(harness, reqModel, reqEffort)
-	appliedModel, appliedEffort, updatedConfig := applyInitialSessionConfig(ctx, client, sessID, sessModels, sessConfig, reqModel, reqEffort)
+	appliedModel, appliedEffort, updatedConfig, configErr := applyInitialSessionConfig(ctx, client, sessID, sessModels, sessConfig, reqModel, reqEffort)
 	if len(updatedConfig) > 0 {
 		sessConfig = updatedConfig
 	}
 
 	t.mu.Lock()
-	autoApprove := t.autoApprovePermissions
+	autoApprove, agentStarted := t.autoApprovePermissions, t.agentStarted
 	t.mu.Unlock()
 
 	var appliedMode string
@@ -1254,6 +1260,11 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 				}
 			}
 		}
+	}
+
+	configErr = checkCodexSession(harness, sessConfig, reqModel, reqEffort, configErr)
+	if configErr != nil && agentStarted {
+		return SessionSnapshot{}, t.failStart(p, client, fmt.Errorf("codex settings not applied: %w", configErr))
 	}
 
 	var firstTurn *queuedTurn
@@ -1305,6 +1316,9 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		t.syncFromConfigOptionsLocked()
 		evs := []SessionEvent{
 			{Kind: EvSystem, Message: startMsg},
+		}
+		if configErr != nil {
+			evs = append(evs, SessionEvent{Kind: EvSystem, Message: "Codex settings not applied: " + configErr.Error()})
 		}
 		if sandboxMode != "" {
 			sandboxMsg := fmt.Sprintf("sandbox active: %s", sandboxMode)
@@ -3253,6 +3267,7 @@ func (t *thread) persistedMeta() persistedThread {
 		Effort:         t.effort,
 		Archived:       t.archived,
 		ArchivedAt:     t.archivedAt,
+		AgentStarted:   t.agentStarted,
 		ParentThreadID: t.parentThreadID,
 		WorkerID:       t.workerID,
 		WorkerRepoPath: t.workerRepoPath,

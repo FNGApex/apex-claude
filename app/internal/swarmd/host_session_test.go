@@ -24,6 +24,7 @@ import (
 type hostTestFactory struct {
 	starts chan *hostTestChild
 	load   bool
+	notice string
 	block  atomic.Bool
 }
 
@@ -42,7 +43,7 @@ func (f *hostTestFactory) Start(ctx context.Context, spec HostSessionSpec, h acp
 	if loaded {
 		id = spec.ACPSessionID
 	}
-	return &HostSession{MemberSession: c, ACPSessionID: id, Loaded: loaded,
+	return &HostSession{MemberSession: c, ACPSessionID: id, Loaded: loaded, Notice: f.notice,
 		Configure: func(_ context.Context, id, value string) error { c.settings <- id + "=" + value; return nil },
 	}, nil
 }

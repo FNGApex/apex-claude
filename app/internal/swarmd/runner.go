@@ -1977,10 +1977,8 @@ func applyMemberSessionConfig(ctx context.Context, client *acp.Client, resp *acp
 	if quota.NormalizeHarness(spec.Harness) != quota.HarnessCodex {
 		return nil
 	}
-	for name, want := range map[string]string{"model": model, "thought_level": effort} {
-		if opt := findSwarmConfigOption(opts, name); opt != nil && !strings.EqualFold(opt.CurrentValue, want) {
-			return fmt.Errorf("codex member %q runs with %s %q, want %q", spec.Name, name, opt.CurrentValue, want)
-		}
+	if err := acp.CheckModelAndEffort(opts, model, effort); err != nil {
+		return fmt.Errorf("codex member %q: %w", spec.Name, err)
 	}
 	return nil
 }
