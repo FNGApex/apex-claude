@@ -184,6 +184,9 @@ func (s *AppService) SaveUIPrefs(prefs UIPrefs) error {
 	if z, ok := s.emitter.(ZoomApplier); ok {
 		z.SetAllZoom(normalized.UIScale)
 	}
+	if s.windows != nil {
+		s.windows.SetUIScale(normalized.UIScale)
+	}
 	if s.emitter != nil {
 		s.emitter.Emit(EventUIPrefsChanged, normalized)
 	}
