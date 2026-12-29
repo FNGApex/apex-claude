@@ -674,6 +674,9 @@ func (s *SwarmService) swarmHostReconnected(hostID string) {
 	if sessions := s.sessionManager(); sessions != nil {
 		sessions.remoteHostConnected(hostID)
 	}
+	if hostID != localSwarmHostID {
+		s.emit(EventSwarmHostHarness, SwarmHostHarnessEvent{HostID: hostID, Resync: true})
+	}
 }
 
 // handleHostEvent applies the events common to local and remote hosts. It must not block on the network: the daemon
@@ -723,6 +726,8 @@ func (s *SwarmService) handleHostEvent(hostID string, ev swarm.DaemonEvent) {
 		if sessions := s.sessionManager(); sessions != nil {
 			sessions.remoteSessionState(hostID, snap)
 		}
+	case swarm.EventHarnessLogin, swarm.EventHarnessChanged:
+		s.handleHostHarnessEvent(hostID, ev)
 	}
 }
 

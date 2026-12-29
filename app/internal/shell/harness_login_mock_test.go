@@ -1,0 +1,246 @@
+package shell
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The mock harness CLIs are the test executable, run with this variable set to a scenario. They print what the real
+// CLIs printed when their sign-in was started in a sandbox.
+const (
+	mockLoginEnv   = "APEX_TEST_LOGIN"      // the scenario, see runMockHarness
+	mockLoginDir   = "APEX_TEST_LOGIN_DIR"  // a file named "approved" there means that the operator confirmed the code
+	mockLoginAlive = "APEX_TEST_LOGIN_ADDR" // each process of a sign-in keeps a connection to this address open
+)
+
+const (
+	mockGoodCode = "good-code-7Qx#state-91"
+	mockLeak     = "LEAKED-PROCESS-OUTPUT"
+	mockToken    = "sk-mock-credential-5521"
+)
+
+const (
+	mockCodexURL  = "https://auth.openai.com/codex/device"
+	mockClaudeURL = "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=xyz"
+	mockGrokURL   = "https://accounts.x.ai/oauth2/device?user_code=VGB5-A5AR"
+	mockVibeURL   = "https://auth.mistral.ai/device?user_code=WXYZ-1234"
+	mockAgyURL    = "https://accounts.google.com/o/oauth2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=xyz"
+)
+
+func mockHoldOpen() {
+	addr := os.Getenv(mockLoginAlive)
+	if addr == "" {
+		return
+	}
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		os.Exit(97)
+	}
+	go func() { _, _ = io.Copy(io.Discard, conn) }()
+}
+
+func mockApproved() {
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(os.Getenv(mockLoginDir), "approved")); err == nil {
+			return
+		}
+	}
+	os.Exit(96)
+}
+
+func mockSave(parts ...string) {
+	path := filepath.Join(parts...)
+	if os.MkdirAll(filepath.Dir(path), 0o700) != nil || os.WriteFile(path, []byte(mockCredential(filepath.Base(path))), 0o600) != nil {
+		os.Exit(95)
+	}
+}
+
+func mockCredential(name string) string {
+	switch name {
+	case "auth.json":
+		return `{"auth_mode":"chatgpt","tokens":{"access_token":"` + mockToken + `"}}`
+	case "acp-auth-state.json":
+		return `{"methodId":"oauth-personal"}`
+	}
+	return `{"token":"` + mockToken + `"}`
+}
+
+// runMockHarness plays a harness CLI. Scenarios: "ok"; "silent" never shows a page; "no-login" succeeds without saving
+// a login; "evil" sends the operator to another site; "crash" fails before it shows a page.
+func runMockHarness() {
+	scenario := os.Getenv(mockLoginEnv)
+	args := os.Args[1:]
+	has := func(arg string) bool { return slices.Contains(args, arg) }
+	switch {
+	case has("grandchild"):
+		mockHoldOpen()
+		time.Sleep(time.Minute)
+		return
+	case has("status") || has("--status") || has("logout"):
+		if has("auth") {
+			_, err := os.Stat(filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json"))
+			fmt.Printf(`{"loggedIn":%v,"email":"mock@example.com"}`, err == nil)
+			return
+		}
+		if scenario == "shared" {
+			fmt.Println("Signed in as shared@example.com (Google)")
+			return
+		}
+		fmt.Println("Not logged in")
+		os.Exit(1)
+	}
+
+	mockHoldOpen()
+	child := exec.Command(os.Args[0], "grandchild")
+	child.Stdout = os.Stdout // a daemonized helper can keep the output open
+	if child.Start() != nil {
+		os.Exit(94)
+	}
+	fmt.Fprintln(os.Stderr, mockLeak, os.Environ())
+	fmt.Println(mockLeak, mockToken)
+	switch scenario {
+	case "silent":
+		time.Sleep(time.Minute)
+	case "crash":
+		fmt.Fprintln(os.Stderr, "Error: error sending request for url (https://auth.example.com/"+mockLeak+")")
+		os.Exit(1)
+	case "evil":
+		fmt.Println("Open https://openai.com.evil.example/login?x=" + mockLeak + "\nTOG8-E1N33")
+		time.Sleep(time.Minute)
+	}
+	device := func(save ...string) {
+		mockApproved()
+		if scenario != "no-login" {
+			mockSave(save...)
+		}
+	}
+	paste := func(save ...string) {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != mockGoodCode {
+			fmt.Fprintf(os.Stderr, "Couldn't log in: That code wasn't accepted. invalid_grant: %s\n", line)
+			os.Exit(1)
+		}
+		if scenario != "no-login" {
+			mockSave(save...)
+		}
+	}
+	switch {
+	case has("--no-auto-update"):
+		fmt.Fprintf(os.Stderr, "To sign in, open this URL in your browser:\n\n  %s\n\nand confirm this code:\n\n  VGB5-A5AR\n\n", mockGrokURL)
+		device(os.Getenv("GROK_HOME"), "auth.json")
+	case has("--device-auth"):
+		// The real CLI drops the login that $CODEX_HOME has before it asks for a new one.
+		_ = os.Remove(filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"))
+		fmt.Printf("\nFollow these steps to sign in with ChatGPT using device code authorization:\n\n1. Open this link in your browser and sign in to your account\n   \x1b[94m%s\x1b[0m\n", mockCodexURL)
+		time.Sleep(20 * time.Millisecond)
+		fmt.Print("\n2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n   \x1b[94mTOG8-E1N33\x1b[0m\n\n")
+		device(os.Getenv("CODEX_HOME"), "auth.json")
+	case has("acp"):
+		fmt.Printf("Open this URL to sign in:\n%s\nPaste the code: ", mockAgyURL)
+		dir := args[slices.Index(args, "--gemini-dir")+1]
+		paste(dir, "antigravity-cli", "antigravity-oauth-token")
+		if scenario != "no-login" {
+			mockSave(dir, "antigravity-cli", "cache", "acp-auth-state.json")
+		}
+	case has("auth"):
+		fmt.Printf("Opening browser to sign in…\nIf the browser didn't open, visit: %s\nPaste code here if prompted > ", mockClaudeURL)
+		paste(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json")
+	default:
+		mockVibeServer(scenario)
+	}
+}
+
+func mockVibeServer(scenario string) {
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		var req struct {
+			ID     int            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &req) != nil {
+			os.Exit(93)
+		}
+		var res any
+		switch req.Method {
+		case "initialize":
+			res = map[string]any{"protocolVersion": 1}
+		case "initialized":
+			continue
+		case "setup/oidc-start":
+			res = map[string]any{"attemptId": "attempt-1"}
+		case "setup/oidc-poll":
+			poll := map[string]any{"status": "waiting", "verificationUriComplete": mockVibeURL, "userCode": "WXYZ-1234", "expiresIn": 599}
+			if _, err := os.Stat(filepath.Join(os.Getenv(mockLoginDir), "approved")); err == nil {
+				poll["status"] = "completed"
+				if scenario != "no-login" {
+					mockSave(os.Getenv("VIBE_HOME"), "oidc_tokens.json")
+				}
+			}
+			res = poll
+		}
+		line, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		fmt.Printf("{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":%q}\n%s\n", mockLeak, line)
+	}
+}
+
+// installMockHarnesses puts the mock CLIs where the managed harnesses of a state directory are.
+func installMockHarnesses(t *testing.T, stateDir string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewHarnessManager(stateDir, nil)
+	write := func(path, content string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shim := func(path string) {
+		if runtime.GOOS == "windows" { // what npm installs
+			write(path+".cmd", "@\""+self+"\" %*\r\n")
+		} else {
+			write(path, "#!/bin/sh\nexec "+shellQuote(self)+" \"$@\"\n")
+		}
+	}
+	shim(filepath.Join(m.installDir("agy"), "agy"))
+	shim(filepath.Join(m.installDir("codex"), "node_modules", ".bin", "codex-acp"))
+	shim(filepath.Join(m.installDir("codex"), "node_modules", ".bin", "codex"))
+	shim(filepath.Join(m.installDir("grok"), "node_modules", "@xai-official", "grok", "bin", "grok-native"))
+	shim(filepath.Join(m.installDir("vibe"), "venv", venvBinDir(), "vibe-acp"))
+	shim(filepath.Join(m.installDir("vibe"), "venv", venvBinDir(), "vibe-app-server"))
+
+	write(claudeSDKEntryPath(m.installDir("claude")), "")
+	write(filepath.Join(m.installDir("claude"), "claude-sdk-acp.mjs"), "")
+	platform := strings.NewReplacer("windows", "win32", "amd64", "x64").Replace(runtime.GOOS + "-" + runtime.GOARCH)
+	claude := filepath.Join(m.installDir("claude"), "node_modules", "@anthropic-ai", "claude-agent-sdk-"+platform, "claude")
+	if runtime.GOOS != "windows" {
+		shim(claude)
+	} else if err := os.MkdirAll(filepath.Dir(claude), 0o700); err != nil {
+		t.Fatal(err)
+	} else if err := copyExecutableAtomic(self, claude+".exe"); err != nil {
+		t.Fatal(err)
+	}
+	// Never fall back to a real CLI of this machine.
+	if got := resolveClaudeCLI(m.installDir("claude")); !strings.HasPrefix(got, stateDir) {
+		t.Fatalf("claude resolves to %s", got)
+	}
+	if got, _ := resolveCodexCLI(m.installDir("codex")); !strings.HasPrefix(got, stateDir) {
+		t.Fatalf("codex resolves to %s", got)
+	}
+}

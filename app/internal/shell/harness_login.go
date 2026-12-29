@@ -1,0 +1,827 @@
+package shell
+
+import (
+	"bufio"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"apex/internal/swarm"
+)
+
+const (
+	loginTimeout       = 15 * time.Minute // no longer than the device codes are valid
+	loginPromptTimeout = time.Minute      // until the sign-in page is known
+	loginOutputLimit   = 64 << 10
+	loginsFile         = "logins.json"
+
+	loginStoppedByHost = "The host's apex-swarmd stopped before the sign-in finished. Start again."
+)
+
+// HarnessLogins manages the harness accounts of this machine for a remote operator and runs the harnesses' own sign-in
+// commands. apex-swarmd serves it over its operator RPCs.
+//
+// What a sign-in command prints and what the operator pastes stay in here: callers get only parsed prompts and fixed
+// messages.
+type HarnessLogins struct {
+	m    *HarnessManager
+	file string // the last state of every account's sign-in; empty = memory only
+
+	publishMu sync.Mutex // orders harness.changed events; taken before mu
+
+	mu       sync.Mutex
+	emit     func(event string, payload any)
+	seq      int64
+	latest   map[loginKey]*harnessLogin
+	removing map[loginKey]bool
+	open     bool
+	running  sync.WaitGroup // Add only under mu while open
+
+	timeout, promptTimeout, pollInterval time.Duration // shortened by tests
+}
+
+type loginKey struct{ harness, account string }
+
+type harnessLogin struct {
+	st swarm.HarnessLogin // guarded by HarnessLogins.mu
+
+	stop       chan struct{} // closed to end it early
+	stopReason swarm.HarnessLoginState
+	stopMsg    string
+	stopped    bool // guarded by HarnessLogins.mu, like the two above
+	input      chan string
+	done       chan struct{} // closed once st is final
+}
+
+// NewHarnessLogins serves the accounts of m. Call Start before using it.
+func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
+	l := &HarnessLogins{
+		m: m, latest: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
+		timeout: loginTimeout, promptTimeout: loginPromptTimeout, pollInterval: 2 * time.Second,
+	}
+	if m.root != "" {
+		l.file = filepath.Join(m.root, loginsFile)
+	}
+	return l
+}
+
+// Start loads the last sign-in states and accepts requests. The caller must own the state directory by now. emit gets
+// the swarm.EventHarness* events in order and must not block.
+func (l *HarnessLogins) Start(emit func(event string, payload any)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.emit, l.open = emit, true
+	if l.file == "" {
+		return
+	}
+	// Left behind if the daemon was killed during a sign-in.
+	stale, _ := filepath.Glob(filepath.Join(l.m.root, "accounts", "*", "*", loginStagingPrefix+"*"))
+	for _, dir := range stale {
+		_ = os.RemoveAll(dir)
+	}
+	data, err := os.ReadFile(l.file)
+	if err != nil {
+		return
+	}
+	var saved []swarm.HarnessLogin
+	if json.Unmarshal(data, &saved) != nil {
+		return
+	}
+	for _, st := range saved {
+		st.Prompt, st.AcceptsInput, st.ExpiresAt = nil, false, ""
+		if !st.State.Final() {
+			st.State, st.Message = swarm.HarnessLoginFailed, loginStoppedByHost
+		}
+		lg := &harnessLogin{st: st, done: make(chan struct{})}
+		close(lg.done)
+		l.latest[loginKey{st.Harness, st.AccountID}] = lg
+		l.seq = max(l.seq, st.Seq)
+	}
+}
+
+// Close ends every running sign-in with its processes and refuses new ones.
+func (l *HarnessLogins) Close() {
+	l.mu.Lock()
+	l.open = false
+	for _, lg := range l.latest {
+		l.stopLocked(lg, swarm.HarnessLoginCancelled, loginStoppedByHost)
+	}
+	l.mu.Unlock()
+	l.running.Wait()
+}
+
+// --- Accounts ---
+
+// List returns every harness with its accounts, and the latest sign-in of each account.
+func (l *HarnessLogins) List() swarm.HostHarnessList {
+	out := swarm.HostHarnessList{Harnesses: []swarm.HostHarness{}}
+	for _, h := range l.m.ListHarnesses() {
+		out.Harnesses = append(out.Harnesses, l.hostHarness(h))
+	}
+	out.Logins = l.Logins()
+	return out
+}
+
+func (l *HarnessLogins) hostHarness(h ManagedHarnessStatus) swarm.HostHarness {
+	out := swarm.HostHarness{
+		ID: h.ID, Name: h.Name, Badge: h.Badge, Installed: h.Installed, BinPath: h.BinPath, Version: h.Version,
+		ActiveAccountID: h.ActiveAccountID, Accounts: []swarm.HostHarnessAccount{},
+	}
+	if h.Installed {
+		out.LoginNote = l.m.loginUnsupported(h.ID, h.BinPath)
+		out.LoginSupported = out.LoginNote == ""
+	} else {
+		out.LoginNote = "Not installed on this host."
+	}
+	for _, a := range h.Accounts {
+		out.Accounts = append(out.Accounts, swarm.HostHarnessAccount{
+			ID: a.ID, Label: a.Label, Active: a.Active, AuthStatus: a.AuthStatus, AuthDetail: a.AuthDetail,
+			HasAPIKey: a.HasAPIKey, CreatedAt: a.CreatedAt, Shared: sharedLogin(a),
+		})
+	}
+	return out
+}
+
+// sharedLogin reports whether a is ready only because of a login of the whole machine, which `agy login` makes.
+func sharedLogin(a HarnessAccount) bool {
+	if a.Harness != "agy" || a.AuthStatus != "ready" || a.HasAPIKey {
+		return false
+	}
+	own, _ := agyAccountAuth(a.ConfigDir)
+	return !own
+}
+
+// publishHarness emits the current state of one harness.
+func (l *HarnessLogins) publishHarness(harnessID string) {
+	l.publishMu.Lock()
+	defer l.publishMu.Unlock()
+	l.mu.Lock()
+	open := l.open
+	l.mu.Unlock()
+	if !open {
+		return // the probes would only delay the shutdown
+	}
+	for _, h := range l.m.listHarnesses(harnessID) {
+		state := l.hostHarness(h)
+		l.mu.Lock()
+		if l.emit != nil {
+			l.emit(swarm.EventHarnessChanged, state)
+		}
+		l.mu.Unlock()
+	}
+}
+
+func harnessRequestError(err error) error {
+	switch {
+	case errors.Is(err, ErrUnknownHarness):
+		return swarm.HarnessError("unknown harness")
+	case errors.Is(err, ErrUnknownAccount):
+		return swarm.HarnessError("this account no longer exists on the host")
+	case errors.Is(err, ErrEmptyAccountLabel):
+		return swarm.HarnessError("enter a name for the account")
+	}
+	return err
+}
+
+// ActiveAccountID returns the account that new sessions of a harness use by default.
+func (l *HarnessLogins) ActiveAccountID(harnessID string) string {
+	return l.m.ActiveAccountID(harnessID)
+}
+
+// AddAccount creates an account without a login.
+func (l *HarnessLogins) AddAccount(harnessID, label string) (swarm.HostHarnessAccount, error) {
+	label = strings.TrimSpace(label)
+	if len(label) > 100 || strings.ContainsFunc(label, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return swarm.HostHarnessAccount{}, swarm.HarnessError("the account name must be one line of at most 100 characters")
+	}
+	if _, ok := specByID(harnessID); !ok || harnessID == "" {
+		return swarm.HostHarnessAccount{}, swarm.HarnessError("unknown harness")
+	}
+	a, err := l.m.AddAccount(harnessID, label)
+	if err != nil {
+		return swarm.HostHarnessAccount{}, harnessRequestError(err)
+	}
+	l.publishHarness(harnessID)
+	return swarm.HostHarnessAccount{ID: a.ID, Label: a.Label, Active: a.Active, AuthStatus: a.AuthStatus, CreatedAt: a.CreatedAt}, nil
+}
+
+// SetActiveAccount makes an account the default of its harness for new sessions.
+func (l *HarnessLogins) SetActiveAccount(harnessID, accountID string) error {
+	if err := l.m.SetActiveAccount(harnessID, accountID); err != nil {
+		return harnessRequestError(err)
+	}
+	l.publishHarness(harnessID)
+	return nil
+}
+
+// RemoveAccount cancels the account's sign-in, if one runs, and deletes the account with its credentials.
+func (l *HarnessLogins) RemoveAccount(harnessID, accountID string) error {
+	key := loginKey{harnessID, accountID}
+	l.mu.Lock()
+	l.removing[key] = true // no new sign-in may start in the directory from here on
+	lg := l.latest[key]
+	if lg != nil {
+		l.stopLocked(lg, swarm.HarnessLoginCancelled, "The account was removed.")
+	}
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		delete(l.removing, key)
+		l.mu.Unlock()
+	}()
+	if lg != nil {
+		<-lg.done
+	}
+	if err := l.m.RemoveAccount(harnessID, accountID); err != nil {
+		return harnessRequestError(err)
+	}
+	l.mu.Lock()
+	delete(l.latest, key)
+	l.saveLocked()
+	l.mu.Unlock()
+	l.publishHarness(harnessID)
+	return nil
+}
+
+// --- Sign-ins ---
+
+// Logins returns the latest sign-in of each account, oldest first.
+func (l *HarnessLogins) Logins() []swarm.HarnessLogin {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.loginsLocked()
+}
+
+func (l *HarnessLogins) loginsLocked() []swarm.HarnessLogin {
+	out := make([]swarm.HarnessLogin, 0, len(l.latest))
+	for _, lg := range l.latest {
+		out = append(out, lg.st)
+	}
+	slices.SortFunc(out, func(a, b swarm.HarnessLogin) int { return cmp.Compare(a.Seq, b.Seq) })
+	return out
+}
+
+func (l *HarnessLogins) findLocked(loginID string) (*harnessLogin, error) {
+	for _, lg := range l.latest {
+		if loginID != "" && lg.st.LoginID == loginID {
+			return lg, nil
+		}
+	}
+	return nil, swarm.ErrHarnessLoginUnknown
+}
+
+// Login returns one sign-in.
+func (l *HarnessLogins) Login(loginID string) (swarm.HarnessLogin, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lg, err := l.findLocked(loginID)
+	if err != nil {
+		return swarm.HarnessLogin{}, err
+	}
+	return lg.st, nil
+}
+
+// loginTarget is an account that can be signed in.
+type loginTarget struct {
+	spec                     loginSpec
+	harness, accDir, binPath string
+}
+
+func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error) {
+	var none loginTarget
+	install, ok := l.m.harnessInstall(harnessID)
+	if !ok {
+		return none, swarm.HarnessError("unknown harness")
+	}
+	if !install.Installed {
+		return none, swarm.HarnessError(install.Name + " is not installed on the host")
+	}
+	if note := l.m.loginUnsupported(harnessID, install.BinPath); note != "" {
+		return none, swarm.HarnessError(note)
+	}
+	accDir := l.m.resolveAccountDir(harnessID, accountID)
+	if accountID == "" || accDir == "" {
+		return none, swarm.HarnessError("this account no longer exists on the host")
+	}
+	if accountHasAPIKey(accDir) {
+		return none, swarm.HarnessError("this account uses a saved API key, which would win over a sign-in; add another account")
+	}
+	return loginTarget{spec: loginSpecs[harnessID], harness: harnessID, accDir: accDir, binPath: install.BinPath}, nil
+}
+
+// StartLogin starts the harness's own sign-in command for an account. An account has at most one running sign-in; a
+// second start returns a *swarm.HarnessLoginActiveError. Sessions that already use the account keep what they loaded.
+func (l *HarnessLogins) StartLogin(harnessID, accountID string) (swarm.HarnessLogin, error) {
+	key := loginKey{harnessID, accountID}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	t, err := l.target(harnessID, accountID)
+	if err != nil {
+		return swarm.HarnessLogin{}, err
+	}
+	switch old := l.latest[key]; {
+	case !l.open:
+		return swarm.HarnessLogin{}, swarm.HarnessError("the host's apex-swarmd is shutting down")
+	case l.removing[key]:
+		return swarm.HarnessLogin{}, swarm.HarnessError("this account is being removed")
+	case old != nil && !old.st.State.Final():
+		return swarm.HarnessLogin{}, &swarm.HarnessLoginActiveError{Current: old.st}
+	}
+	now := time.Now().UTC()
+	lg := &harnessLogin{
+		st: swarm.HarnessLogin{
+			LoginID: randomSwarmID("login-", 16), Harness: harnessID, AccountID: accountID,
+			State: swarm.HarnessLoginStarting, StartedAt: now.Format(time.RFC3339),
+			ExpiresAt: now.Add(l.timeout).Format(time.RFC3339),
+		},
+		stop: make(chan struct{}), input: make(chan string, 1), done: make(chan struct{}),
+	}
+	l.latest[key] = lg
+	l.running.Add(1)
+	l.publishLocked(lg)
+	l.saveLocked()
+	go l.run(lg, t)
+	return lg.st, nil
+}
+
+// SubmitLogin passes the code from the sign-in page to the waiting sign-in command.
+func (l *HarnessLogins) SubmitLogin(loginID, input string) (swarm.HarnessLogin, error) {
+	input, err := cleanLoginInput(input)
+	if err != nil {
+		return swarm.HarnessLogin{}, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lg, err := l.findLocked(loginID)
+	if err != nil {
+		return swarm.HarnessLogin{}, err
+	}
+	if !lg.st.AcceptsInput {
+		return swarm.HarnessLogin{}, swarm.HarnessError("this sign-in is not waiting for a code")
+	}
+	lg.st.AcceptsInput, lg.st.State = false, swarm.HarnessLoginVerifying
+	lg.input <- input // never blocks: AcceptsInput is set once per sign-in
+	l.publishLocked(lg)
+	return lg.st, nil
+}
+
+// CancelLogin ends a sign-in and returns its final state. An ended sign-in stays as it is.
+func (l *HarnessLogins) CancelLogin(loginID string) (swarm.HarnessLogin, error) {
+	l.mu.Lock()
+	lg, err := l.findLocked(loginID)
+	if err != nil {
+		l.mu.Unlock()
+		return swarm.HarnessLogin{}, err
+	}
+	l.stopLocked(lg, swarm.HarnessLoginCancelled, "")
+	l.mu.Unlock()
+	<-lg.done // its processes are being killed
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return lg.st, nil
+}
+
+func (l *HarnessLogins) stopLocked(lg *harnessLogin, reason swarm.HarnessLoginState, msg string) {
+	if lg.stopped || lg.st.State.Final() {
+		return
+	}
+	lg.stopped, lg.stopReason, lg.stopMsg = true, reason, msg
+	close(lg.stop)
+}
+
+// publishLocked stamps a change of lg and emits it.
+func (l *HarnessLogins) publishLocked(lg *harnessLogin) {
+	now := time.Now().UTC()
+	l.seq = max(l.seq+1, now.UnixMilli()) // also increases across daemon restarts
+	lg.st.Seq, lg.st.UpdatedAt = l.seq, now.Format(time.RFC3339)
+	if l.emit != nil {
+		l.emit(swarm.EventHarnessLogin, lg.st)
+	}
+}
+
+// saveLocked keeps the states, but not the prompts, for after a restart. It is best effort.
+func (l *HarnessLogins) saveLocked() {
+	if l.file == "" {
+		return
+	}
+	list := l.loginsLocked()
+	for i := range list {
+		list[i].Prompt, list[i].AcceptsInput = nil, false
+	}
+	if data, err := json.MarshalIndent(list, "", "  "); err == nil {
+		_ = writeFileAtomic(l.file, data, 0o600)
+	}
+}
+
+func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
+	defer l.running.Done()
+	state, msg := l.attempt(lg, t)
+	l.mu.Lock()
+	lg.st.State, lg.st.Message = state, msg
+	lg.st.Prompt, lg.st.AcceptsInput, lg.st.ExpiresAt = nil, false, ""
+	l.publishLocked(lg)
+	l.saveLocked()
+	l.mu.Unlock()
+	close(lg.done)
+	l.publishHarness(t.harness)
+}
+
+const loginStagingPrefix = ".login-"
+
+// attempt runs one sign-in to its end. Its processes are gone when it returns.
+func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessLoginState, string) {
+	dir := t.accDir
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return swarm.HarnessLoginFailed, "The host could not prepare the account directory."
+	}
+	if t.spec.staged {
+		var err error
+		if dir, err = os.MkdirTemp(t.accDir, loginStagingPrefix); err != nil {
+			return swarm.HarnessLoginFailed, "The host could not prepare the account directory."
+		}
+		defer os.RemoveAll(dir)
+	}
+	bin, args, env := l.m.loginCommand(t.harness, t.binPath, dir)
+	if bin == "" {
+		return swarm.HarnessLoginFailed, "The sign-in program of this harness is missing on the host."
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = os.TempDir()
+	cmd.Env = loginEnviron(bin, env)
+
+	var ok bool
+	var msg string
+	if t.spec.appServer {
+		ok, msg = l.runAppServer(lg, cmd, t.spec)
+	} else {
+		ok, msg = l.runCommand(lg, cmd, t.spec)
+	}
+	if !ok {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if lg.stopped {
+			return lg.stopReason, lg.stopMsg
+		}
+		return swarm.HarnessLoginFailed, msg
+	}
+
+	l.mu.Lock()
+	lg.st.State, lg.st.Prompt, lg.st.AcceptsInput = swarm.HarnessLoginVerifying, nil, false
+	l.publishLocked(lg)
+	l.mu.Unlock()
+	if !l.ownLogin(t.harness, dir) {
+		return swarm.HarnessLoginFailed, "The sign-in command finished, but the host does not see a login for this account."
+	}
+	if t.spec.staged {
+		// One rename: the account has either its old login or the new one.
+		if err := os.Rename(filepath.Join(dir, t.spec.credential), filepath.Join(t.accDir, t.spec.credential)); err != nil {
+			return swarm.HarnessLoginFailed, "The host could not save the new login. The account keeps its old one."
+		}
+		if !l.ownLogin(t.harness, t.accDir) {
+			return swarm.HarnessLoginFailed, "The sign-in command finished, but the host does not see a login for this account."
+		}
+	}
+	return swarm.HarnessLoginSucceeded, ""
+}
+
+// ownLogin asks the usual auth probe whether dir holds a login of its own.
+func (l *HarnessLogins) ownLogin(harnessID, dir string) bool {
+	for try := range 3 { // a probe runs the CLI with a short timeout, which a busy host can miss
+		if try > 0 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		if ok, _ := l.m.probeAuth(harnessID, dir); ok {
+			return !sharedLogin(HarnessAccount{Harness: harnessID, ConfigDir: dir, AuthStatus: "ready"})
+		}
+	}
+	return false
+}
+
+// setPrompt shows the operator what to do. expiresIn is 0 if the harness does not say how long the code is valid.
+func (l *HarnessLogins) setPrompt(lg *harnessLogin, p *swarm.HarnessLoginPrompt, expiresIn time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if expiresIn > 0 && expiresIn < l.timeout {
+		lg.st.ExpiresAt = time.Now().UTC().Add(expiresIn).Format(time.RFC3339)
+	}
+	lg.st.State, lg.st.Prompt = swarm.HarnessLoginWaiting, p
+	lg.st.AcceptsInput = p.Kind == swarm.HarnessPromptPasteCode
+	l.publishLocked(lg)
+}
+
+// loginProcess is a running sign-in command with its descendants.
+type loginProcess struct {
+	proc  *bgProcess
+	stdin io.WriteCloser
+	exit  chan struct{} // closed once the whole tree is gone
+	cmd   *exec.Cmd
+}
+
+func startLoginProcess(cmd *exec.Cmd) (*loginProcess, error) {
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.WaitDelay = bgDrainTimeout // for output held open by a descendant
+	proc, err := startBgProcess(cmd)
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	p := &loginProcess{proc: proc, stdin: stdin, exit: make(chan struct{}), cmd: cmd}
+	go func() {
+		defer close(p.exit)
+		_ = cmd.Wait()
+		proc.finish()
+	}()
+	return p, nil
+}
+
+// kill ends the tree and waits until it is gone.
+func (p *loginProcess) kill() {
+	p.proc.terminate(true)
+	<-p.exit
+}
+
+// loginOutput keeps the start of what a sign-in command prints, in memory only.
+type loginOutput struct {
+	mu   sync.Mutex
+	data []byte
+	more chan struct{} // has a value after new output
+}
+
+func (o *loginOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	o.data = append(o.data, p[:min(len(p), loginOutputLimit-len(o.data))]...)
+	o.mu.Unlock()
+	select {
+	case o.more <- struct{}{}:
+	default:
+	}
+	return len(p), nil
+}
+
+func (o *loginOutput) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return string(o.data)
+}
+
+// timeUp stops lg because it took too long.
+func (l *HarnessLogins) timeUp(lg *harnessLogin, msg string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stopLocked(lg, swarm.HarnessLoginTimedOut, msg)
+}
+
+const (
+	loginNoPrompt = "The sign-in command did not show a sign-in page that ApexCode recognizes. Update the harness or apex-swarmd on the host."
+	loginTooLong  = "Nobody finished the sign-in in time. Start again to get a new code."
+)
+
+// runCommand runs a sign-in command that prints its prompt. ok means that the command reported success.
+func (l *HarnessLogins) runCommand(lg *harnessLogin, cmd *exec.Cmd, spec loginSpec) (ok bool, msg string) {
+	out := &loginOutput{more: make(chan struct{}, 1)}
+	cmd.Stdout, cmd.Stderr = out, out
+	p, err := startLoginProcess(cmd)
+	if err != nil {
+		return false, "The host could not start the sign-in command."
+	}
+	overall, prompt := time.NewTimer(l.timeout), time.NewTimer(l.promptTimeout)
+	defer overall.Stop()
+	defer prompt.Stop()
+	prompted, killed := false, false
+	for ended := false; !ended; {
+		select {
+		case <-out.more:
+			if !prompted {
+				if found := parseLoginPrompt(spec, out.String()); found != nil {
+					prompted = true
+					l.setPrompt(lg, found, 0)
+				}
+			}
+		case input := <-lg.input:
+			// An error means that the command is ending, which p.exit reports.
+			_, _ = io.WriteString(p.stdin, input+"\n")
+		case <-prompt.C:
+			if !prompted {
+				l.timeUp(lg, loginNoPrompt)
+			}
+		case <-overall.C:
+			l.timeUp(lg, loginTooLong)
+		case <-lg.stop:
+			select {
+			case <-p.exit:
+			default:
+				killed = true
+				p.kill()
+			}
+			ended = true
+		case <-p.exit:
+			ended = true
+		}
+	}
+	// A command that finished just before it was stopped has already saved the new login. On Windows the exit code of a
+	// killed tree says nothing.
+	if killed && runtime.GOOS == "windows" {
+		return false, loginFailedMessage
+	}
+	if cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		return true, ""
+	}
+	return false, loginFailure(out.String())
+}
+
+// --- vibe-app-server ---
+
+type appServerReply struct {
+	ID     int             `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
+}
+
+type vibeLoginPoll struct {
+	Status                  string `json:"status"`
+	ErrorReason             string `json:"errorReason"`
+	VerificationURI         string `json:"verificationUri"`
+	VerificationURIComplete string `json:"verificationUriComplete"`
+	UserCode                string `json:"userCode"`
+	ExpiresIn               int    `json:"expiresIn"`
+}
+
+const appServerExitGrace = 3 * time.Second
+
+const vibeAppServerProtocol = 1 // the same as in vibe_app_server_acp.mjs
+
+// runAppServer signs in through the setup RPCs of vibe-app-server. ok means that it reported a completed sign-in.
+func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec loginSpec) (ok bool, msg string) {
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	p, err := startLoginProcess(cmd)
+	if err != nil {
+		return false, "The host could not start the sign-in command."
+	}
+	replies := make(chan appServerReply)
+	quit := make(chan struct{})
+	go func() {
+		<-p.exit
+		_ = pw.Close()
+	}()
+	go func() {
+		defer close(replies)
+		lines := bufio.NewScanner(pr)
+		lines.Buffer(nil, 1<<20)
+		for lines.Scan() {
+			var r appServerReply
+			if json.Unmarshal(lines.Bytes(), &r) != nil || r.ID == 0 {
+				continue // a notification or a log line
+			}
+			select {
+			case replies <- r:
+			case <-quit:
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = pr.Close() // before the kill: the output copy of cmd must not block
+		close(quit)
+		p.kill()
+	}()
+
+	overall := time.NewTimer(l.timeout)
+	defer overall.Stop()
+	prompt := time.NewTimer(l.promptTimeout)
+	defer prompt.Stop()
+	prompted, nextID := false, 0
+	errStopped := errors.New("stopped")
+	send := func(msg map[string]any) error {
+		msg["jsonrpc"] = "2.0"
+		data, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		_, err = p.stdin.Write(append(data, '\n'))
+		return err
+	}
+	// wait returns the reply with the given id, or nil after d if id is 0.
+	wait := func(id int, d time.Duration) (json.RawMessage, error) {
+		var pause <-chan time.Time
+		if id == 0 {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			pause = timer.C
+		}
+		for {
+			select {
+			case r, open := <-replies:
+				if !open {
+					return nil, io.ErrUnexpectedEOF
+				}
+				if id != 0 && r.ID == id {
+					if len(r.Error) > 0 && string(r.Error) != "null" {
+						return nil, fmt.Errorf("app server refused request %d", id)
+					}
+					return r.Result, nil
+				}
+			case <-pause:
+				return nil, nil
+			case <-prompt.C:
+				if !prompted {
+					l.timeUp(lg, loginNoPrompt)
+				}
+			case <-overall.C:
+				l.timeUp(lg, loginTooLong)
+			case <-lg.stop:
+				return nil, errStopped
+			}
+		}
+	}
+	call := func(method string, params, result any) error {
+		nextID++
+		if err := send(map[string]any{"id": nextID, "method": method, "params": params}); err != nil {
+			return err
+		}
+		raw, err := wait(nextID, 0)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, result)
+	}
+
+	var hello struct {
+		ProtocolVersion int `json:"protocolVersion"`
+	}
+	client := map[string]any{"clientInfo": map[string]any{"name": "apexcode", "version": "1"}, "capabilities": map[string]any{}}
+	if err := call("initialize", client, &hello); err != nil {
+		return false, loginFailedMessage
+	}
+	if hello.ProtocolVersion != vibeAppServerProtocol {
+		return false, "This apex-swarmd does not support the installed Mistral Vibe version. Update both on the host."
+	}
+	var attempt struct {
+		AttemptID string `json:"attemptId"`
+	}
+	if err := send(map[string]any{"method": "initialized", "params": map[string]any{}}); err != nil {
+		return false, loginFailedMessage
+	}
+	if err := call("setup/oidc-start", map[string]any{"flow": "device"}, &attempt); err != nil || attempt.AttemptID == "" {
+		return false, loginFailedMessage
+	}
+	for {
+		var poll vibeLoginPoll
+		if err := call("setup/oidc-poll", map[string]any{"attemptId": attempt.AttemptID}, &poll); err != nil {
+			return false, loginFailedMessage
+		}
+		switch poll.Status {
+		case "completed":
+			// Let it end by itself: it may still be writing its files.
+			_ = p.stdin.Close()
+			for grace := time.After(appServerExitGrace); ; {
+				select {
+				case _, open := <-replies:
+					if !open {
+						return true, ""
+					}
+				case <-grace:
+					return true, ""
+				}
+			}
+		case "failed":
+			return false, vibeLoginFailure(poll.ErrorReason)
+		}
+		page := signInURL(firstNonEmpty(poll.VerificationURIComplete, poll.VerificationURI), spec.hosts)
+		if !prompted && page != "" && userCodeRe.MatchString(poll.UserCode) {
+			prompted = true
+			l.setPrompt(lg, &swarm.HarnessLoginPrompt{Kind: spec.kind, URL: page, UserCode: poll.UserCode},
+				time.Duration(poll.ExpiresIn)*time.Second)
+		}
+		if _, err := wait(0, l.pollInterval); err != nil {
+			return false, loginFailedMessage
+		}
+	}
+}
+
+func vibeLoginFailure(reason string) string {
+	switch reason {
+	case "access_denied":
+		return "The sign-in was declined in the browser."
+	case "timeout", "browser_timeout":
+		return "The code expired. Start again to get a new one."
+	case "network_error":
+		return "The host could not reach the sign-in service. Check its network connection."
+	case "storage_error":
+		return "The host could not save the new login."
+	}
+	return loginFailedMessage
+}

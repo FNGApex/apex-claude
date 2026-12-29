@@ -19,6 +19,7 @@ import (
 	"unicode/utf16"
 
 	"apex/app/internal/acp"
+	"apex/internal/store"
 )
 
 //go:embed claude_sdk_acp.mjs
@@ -320,6 +321,7 @@ type HarnessManager struct {
 	probeModels func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error)
 
 	mu              sync.Mutex
+	registryStamp   registryStamp // of the registry.json that the fields below were loaded from or saved to
 	nextAccountID   int
 	installs        map[string]persistedHarnessInstall
 	activeAccounts  map[string]string
@@ -497,6 +499,7 @@ func (m *HarnessManager) resolveAccountDir(harnessID, accountID string) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncLocked()
 	if accountID == "" {
 		accountID = m.activeAccounts[harnessID]
 	}
@@ -512,11 +515,36 @@ func (m *HarnessManager) resolveAccountDir(harnessID, accountID string) string {
 }
 
 func (m *HarnessManager) load() {
-	p := m.registryPath()
-	if p == "" {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.syncLocked()
+}
+
+// registryStamp tells one written registry.json from another.
+type registryStamp struct {
+	modTime time.Time
+	size    int64
+}
+
+func (m *HarnessManager) registryStampNow() (registryStamp, bool) {
+	info, err := os.Stat(m.registryPath())
+	if err != nil {
+		return registryStamp{}, false
+	}
+	return registryStamp{modTime: info.ModTime(), size: info.Size()}, true
+}
+
+// syncLocked loads registry.json if another process changed it: the desktop app and apex-swarmd can share a state
+// directory, and each has its own HarnessManager.
+func (m *HarnessManager) syncLocked() {
+	if m.registryPath() == "" {
 		return
 	}
-	data, err := os.ReadFile(p)
+	stamp, ok := m.registryStampNow()
+	if !ok || stamp == m.registryStamp {
+		return
+	}
+	data, err := os.ReadFile(m.registryPath())
 	if err != nil {
 		return
 	}
@@ -524,16 +552,35 @@ func (m *HarnessManager) load() {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.registryStamp = stamp
 	m.nextAccountID = f.NextAccountID
-	if f.Installs != nil {
-		m.installs = f.Installs
+	m.installs, m.activeAccounts = f.Installs, f.ActiveAccounts
+	if m.installs == nil {
+		m.installs = map[string]persistedHarnessInstall{}
 	}
-	if f.ActiveAccounts != nil {
-		m.activeAccounts = f.ActiveAccounts
+	if m.activeAccounts == nil {
+		m.activeAccounts = map[string]string{}
 	}
 	m.accounts = f.Accounts
+}
+
+// lockForChange locks m.mu for a change that ends in saveLocked. It also keeps other processes from changing the
+// registry meanwhile, and starts from what they wrote.
+func (m *HarnessManager) lockForChange() (unlock func()) {
+	var fl *store.FileLock
+	if m.root != "" {
+		// Without the lock the change is still made: a stuck process must not block account changes.
+		fl, _ = store.Lock(store.LockPath(m.root, "harness-registry"), 5*time.Second)
+	}
+	m.mu.Lock()
+	m.registryStamp = registryStamp{} // two writes in a row can have the same size and time
+	m.syncLocked()
+	return func() {
+		m.mu.Unlock()
+		if fl != nil {
+			fl.Release()
+		}
+	}
 }
 
 func (m *HarnessManager) saveLocked() error {
@@ -559,7 +606,13 @@ func (m *HarnessManager) saveLocked() error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	if stamp, ok := m.registryStampNow(); ok {
+		m.registryStamp = stamp
+	}
+	return nil
 }
 
 func (m *HarnessManager) emitChanged() {
@@ -578,7 +631,13 @@ func (m *HarnessManager) emitChangedWith(list []ManagedHarnessStatus) {
 // Snapshots registry state under m.mu and runs filesystem/CLI probes outside the lock so concurrent
 // ResolveLaunch / ListModels / swarm-watcher callers are never blocked by subprocess probes.
 func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
+	return m.listHarnesses("")
+}
+
+// listHarnesses lists one harness, or all of them if only is empty.
+func (m *HarnessManager) listHarnesses(only string) []ManagedHarnessStatus {
 	m.mu.Lock()
+	m.syncLocked()
 	installs := make(map[string]persistedHarnessInstall, len(m.installs))
 	for k, v := range m.installs {
 		installs[k] = v
@@ -593,28 +652,12 @@ func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
 
 	out := make([]ManagedHarnessStatus, 0, len(managedHarnessSpecs))
 	for _, spec := range managedHarnessSpecs {
+		if only != "" && spec.id != only {
+			continue
+		}
 		dir := m.installDir(spec.id)
 		rec := installs[spec.id]
-		binPath := rec.BinPath
-		if binPath != "" {
-			if st, err := os.Stat(binPath); err != nil || st.IsDir() {
-				binPath = ""
-			}
-		}
-		if binPath == "" && dir != "" {
-			binPath = resolveManagedBin(dir, spec.binRelPath)
-		}
-		installed := false
-		if spec.installKind == "claude-sdk" {
-			installed = isClaudeSDKInstalled(dir)
-			if installed {
-				binPath = filepath.Join(dir, spec.binRelPath)
-			}
-		} else if binPath != "" {
-			if st, err := os.Stat(binPath); err == nil && !st.IsDir() {
-				installed = true
-			}
-		}
+		binPath, installed := m.installedBin(spec, rec.BinPath)
 
 		detectedSrc := ""
 		if spec.installKind == "binary" {
@@ -704,6 +747,47 @@ func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
 		})
 	}
 	return out
+}
+
+// harnessMeta is the install state of one harness.
+type harnessMeta struct {
+	Name, BinPath string
+	Installed     bool
+}
+
+// harnessInstall returns the install state of one harness without probing its accounts, or false if it is unknown.
+func (m *HarnessManager) harnessInstall(harnessID string) (harnessMeta, bool) {
+	spec, ok := specByID(harnessID)
+	if !ok || harnessID == "" {
+		return harnessMeta{}, false
+	}
+	m.mu.Lock()
+	m.syncLocked()
+	binPath := m.installs[spec.id].BinPath
+	m.mu.Unlock()
+	binPath, installed := m.installedBin(spec, binPath)
+	return harnessMeta{Name: spec.name, BinPath: binPath, Installed: installed}, true
+}
+
+// installedBin finds the program of a harness, preferring the recorded path.
+func (m *HarnessManager) installedBin(spec harnessSpec, recorded string) (binPath string, installed bool) {
+	dir := m.installDir(spec.id)
+	binPath = recorded
+	if binPath != "" {
+		if st, err := os.Stat(binPath); err != nil || st.IsDir() {
+			binPath = ""
+		}
+	}
+	if binPath == "" && dir != "" {
+		binPath = resolveManagedBin(dir, spec.binRelPath)
+	}
+	if spec.installKind == "claude-sdk" {
+		if installed = isClaudeSDKInstalled(dir); installed {
+			binPath = filepath.Join(dir, spec.binRelPath)
+		}
+		return binPath, installed
+	}
+	return binPath, binPath != ""
 }
 
 // AgentInfos maps managed harness status to the AgentInfo roster used by SessionManager and the frontend.
@@ -833,7 +917,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		ver = probeBinaryVersion(ctx, binPath)
 	}
 
-	m.mu.Lock()
+	unlock := m.lockForChange()
 	m.installs[spec.id] = persistedHarnessInstall{
 		Installed:   true,
 		BinPath:     binPath,
@@ -861,7 +945,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		m.activeAccounts[spec.id] = accID
 	}
 	_ = m.saveLocked()
-	m.mu.Unlock()
+	unlock()
 
 	list := m.ListHarnesses()
 	m.emitChangedWith(list)
@@ -885,10 +969,10 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 			return fmt.Errorf("remove harness dir: %w", err)
 		}
 	}
-	m.mu.Lock()
+	unlock := m.lockForChange()
 	delete(m.installs, spec.id)
 	_ = m.saveLocked()
-	m.mu.Unlock()
+	unlock()
 	m.emitChanged()
 	return nil
 }
@@ -904,13 +988,13 @@ func (m *HarnessManager) AddAccount(harnessID, label string) (HarnessAccount, er
 		return HarnessAccount{}, ErrEmptyAccountLabel
 	}
 
-	m.mu.Lock()
+	unlock := m.lockForChange()
 	m.nextAccountID++
 	accID := fmt.Sprintf("acc-%d", m.nextAccountID)
 	accDir := m.accountDir(spec.id, accID)
 	if accDir != "" {
 		if err := os.MkdirAll(accDir, 0o700); err != nil {
-			m.mu.Unlock()
+			unlock()
 			return HarnessAccount{}, fmt.Errorf("create account dir: %w", err)
 		}
 	}
@@ -926,7 +1010,7 @@ func (m *HarnessManager) AddAccount(harnessID, label string) (HarnessAccount, er
 	}
 	active := m.activeAccounts[spec.id] == accID
 	_ = m.saveLocked()
-	m.mu.Unlock()
+	unlock()
 
 	m.emitChanged()
 	return HarnessAccount{
@@ -946,7 +1030,7 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
-	m.mu.Lock()
+	unlock := m.lockForChange()
 	found := false
 	for _, a := range m.accounts {
 		if a.Harness == spec.id && a.ID == accountID {
@@ -955,12 +1039,12 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 		}
 	}
 	if !found {
-		m.mu.Unlock()
+		unlock()
 		return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 	}
 	m.activeAccounts[spec.id] = accountID
 	_ = m.saveLocked()
-	m.mu.Unlock()
+	unlock()
 	m.emitChanged()
 	m.emitModels()
 	return nil
@@ -972,7 +1056,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
-	m.mu.Lock()
+	unlock := m.lockForChange()
 	idx := -1
 	for i, a := range m.accounts {
 		if a.Harness == spec.id && a.ID == accountID {
@@ -981,7 +1065,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		}
 	}
 	if idx < 0 {
-		m.mu.Unlock()
+		unlock()
 		return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 	}
 	m.accounts = append(m.accounts[:idx], m.accounts[idx+1:]...)
@@ -1001,7 +1085,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 	}
 	accDir := m.accountDir(spec.id, accountID)
 	_ = m.saveLocked()
-	m.mu.Unlock()
+	unlock()
 
 	if accDir != "" {
 		if spec.id == "claude" {
@@ -1020,6 +1104,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
 	m.mu.Lock()
+	m.syncLocked()
 	found := false
 	for _, a := range m.accounts {
 		if a.Harness == spec.id && a.ID == accountID {
@@ -1069,6 +1154,7 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 		return SignInResult{}, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
 	m.mu.Lock()
+	m.syncLocked()
 	found := false
 	for _, a := range m.accounts {
 		if a.Harness == spec.id && a.ID == accountID {
@@ -1122,6 +1208,7 @@ func (m *HarnessManager) ActiveAccountID(harnessID string) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncLocked()
 	return strings.TrimSpace(m.activeAccounts[spec.id])
 }
 
@@ -1133,6 +1220,7 @@ func (m *HarnessManager) ListAccountsMeta() []HarnessAccount {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.syncLocked()
 	out := make([]HarnessAccount, 0, len(m.accounts))
 	for _, a := range m.accounts {
 		out = append(out, HarnessAccount{
@@ -1160,6 +1248,7 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	}
 
 	m.mu.Lock()
+	m.syncLocked()
 	rec := m.installs[spec.id]
 	binPath := rec.BinPath
 	if binPath == "" && m.root != "" {
@@ -1234,6 +1323,9 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	if spec.id == "agy" {
 		if v := strings.TrimSpace(accEnv["ANTIGRAVITY_API_KEY"]); v != "" && strings.TrimSpace(accEnv["GEMINI_API_KEY"]) == "" {
 			env = append(env, "GEMINI_API_KEY="+v)
+		}
+		if agyKeepsLoginInFile(accDir) {
+			env = append(env, agyFileStorageEnv()...)
 		}
 	}
 	if spec.id == "codex" {
@@ -1573,15 +1665,18 @@ func probeAgyAuthWithBin(binPath, accDir string) (bool, string) {
 	return ok, detail
 }
 
-func probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unified bool) {
-	// Per-account Antigravity ACP auth state written by legacy `agy acp --login`.
+// agyAccountAuth reports a login that `agy acp --login` saved in the account's own directory.
+func agyAccountAuth(accDir string) (bool, string) {
+	if accDir == "" {
+		return false, ""
+	}
 	statePath := filepath.Join(accDir, "antigravity-cli", "cache", "acp-auth-state.json")
 	if data, err := os.ReadFile(statePath); err == nil {
 		var st struct {
 			MethodID string `json:"methodId"`
 		}
 		if json.Unmarshal(data, &st) == nil && strings.TrimSpace(st.MethodID) != "" {
-			return true, strings.TrimSpace(st.MethodID), false
+			return true, strings.TrimSpace(st.MethodID)
 		}
 	}
 	// Fallback files written by Google OAuth / Antigravity CLI inside --gemini-dir / --app-data-dir.
@@ -1591,8 +1686,15 @@ func probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unifi
 		filepath.Join(accDir, "antigravity-cli", "jetski_state.pbtxt"),
 	} {
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 2 {
-			return true, "oauth", false
+			return true, "oauth"
 		}
+	}
+	return false, ""
+}
+
+func probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unified bool) {
+	if ok, detail := agyAccountAuth(accDir); ok {
+		return true, detail, false
 	}
 	// Modern Antigravity CLI (>= 1.5.28) stores a unified Google OAuth session in OS keyring;
 	// `agy login --status` is the official non-interactive status probe.

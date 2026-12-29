@@ -24,6 +24,10 @@ func TestMain(m *testing.M) {
 		runCustomTestAgent()
 		os.Exit(0)
 	}
+	if os.Getenv(mockLoginEnv) != "" {
+		runMockHarness()
+		os.Exit(0)
+	}
 	acptest.Intercept()
 	os.Exit(m.Run())
 }

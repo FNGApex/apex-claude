@@ -28,6 +28,9 @@ const (
 	// EventSwarmHostsChanged broadcasts the full []SwarmHostStatus after a host is added, removed, or changes
 	// connectivity. It never carries bearer tokens.
 	EventSwarmHostsChanged = "swarm:hosts-changed"
+	// EventSwarmHostHarness broadcasts a SwarmHostHarnessEvent when a harness account or sign-in of a paired host
+	// changes.
+	EventSwarmHostHarness = "swarm:host-harness"
 	// EventSwarmWatchdog broadcasts updated swarm.HardwareSnapshot telemetry from apex-swarmd.
 	EventSwarmWatchdog = "swarm:watchdog"
 	// EventSwarmHITL broadcasts new swarm.HITLMessage notifications from apex-swarmd.

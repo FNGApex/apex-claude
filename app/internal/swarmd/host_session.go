@@ -1072,6 +1072,19 @@ func (m *HostSessionManager) ShouldResume(id string) bool {
 	return resume
 }
 
+// account returns what the host session of a swarm runs on. The harness is empty if it has none.
+func (m *HostSessionManager) account(id string) (harness, accountID string) {
+	s, err := m.session(id)
+	if err != nil {
+		return "", ""
+	}
+	_ = s.call(func() error {
+		harness, accountID = s.snap.Harness, s.snap.AccountID
+		return nil
+	})
+	return harness, accountID
+}
+
 func (m *HostSessionManager) Busy(id string) bool {
 	m.mu.Lock()
 	s := m.sessions[id]

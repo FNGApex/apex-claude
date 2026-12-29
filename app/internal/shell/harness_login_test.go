@@ -1,0 +1,652 @@
+package shell
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"apex/internal/swarm"
+)
+
+type loginRig struct {
+	t        *testing.T
+	stateDir string
+	approve  string
+	m        *HarnessManager
+	l        *HarnessLogins
+
+	mu     sync.Mutex
+	events []emittedEvent
+	conns  []net.Conn
+	alive  int
+}
+
+// newLoginRig runs HarnessLogins with the mock CLIs in the given scenario.
+func newLoginRig(t *testing.T, scenario string) *loginRig {
+	t.Helper()
+	r := &loginRig{t: t, stateDir: t.TempDir(), approve: t.TempDir()}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			r.conns = append(r.conns, conn)
+			r.alive++
+			r.mu.Unlock()
+			go func() {
+				_, _ = io.Copy(io.Discard, conn) // ends with the process
+				r.mu.Lock()
+				r.alive--
+				r.mu.Unlock()
+			}()
+		}
+	}()
+	installMockHarnesses(t, r.stateDir)
+	t.Setenv(mockLoginEnv, scenario)
+	t.Setenv(mockLoginDir, r.approve)
+	t.Setenv(mockLoginAlive, ln.Addr().String())
+	r.open()
+	return r
+}
+
+func (r *loginRig) open() {
+	r.m = NewHarnessManager(r.stateDir, nil)
+	r.l = NewHarnessLogins(r.m)
+	r.l.pollInterval = 20 * time.Millisecond
+	r.l.Start(func(event string, payload any) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.events = append(r.events, emittedEvent{event, payload})
+	})
+	r.t.Cleanup(r.l.Close)
+}
+
+func (r *loginRig) account(harness string) string {
+	r.t.Helper()
+	a, err := r.l.AddAccount(harness, "Work")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return a.ID
+}
+
+func (r *loginRig) start(harness, account string) swarm.HarnessLogin {
+	r.t.Helper()
+	st, err := r.l.StartLogin(harness, account)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return st
+}
+
+// wait polls the sign-in until ok accepts it.
+func (r *loginRig) wait(id string, ok func(swarm.HarnessLogin) bool) swarm.HarnessLogin {
+	r.t.Helper()
+	var st swarm.HarnessLogin
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		var err error
+		if st, err = r.l.Login(id); err != nil {
+			r.t.Fatal(err)
+		}
+		if ok(st) {
+			return st
+		}
+	}
+	r.t.Fatalf("sign-in is stuck: %+v", st)
+	return st
+}
+
+func hasPrompt(st swarm.HarnessLogin) bool { return st.Prompt != nil }
+func isFinal(st swarm.HarnessLogin) bool   { return st.State.Final() }
+
+func (r *loginRig) confirm() {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(r.approve, "approved"), nil, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *loginRig) processes() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.alive
+}
+
+// waitProcesses waits until n mock processes of sign-ins are alive.
+func (r *loginRig) waitProcesses(n int) {
+	r.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); r.processes() != n; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("%d sign-in processes are alive, want %d", r.processes(), n)
+		}
+	}
+}
+
+func (r *loginRig) harness(id string) swarm.HostHarness {
+	r.t.Helper()
+	for _, h := range r.l.List().Harnesses {
+		if h.ID == id {
+			return h
+		}
+	}
+	r.t.Fatalf("no harness %s", id)
+	return swarm.HostHarness{}
+}
+
+func (r *loginRig) status(harness, account string) string {
+	r.t.Helper()
+	for _, a := range r.harness(harness).Accounts {
+		if a.ID == account {
+			return a.AuthStatus
+		}
+	}
+	return "gone"
+}
+
+// assertNoSecrets looks for process output, credentials and pasted codes in everything that leaves the engine.
+func (r *loginRig) assertNoSecrets(more ...string) {
+	r.t.Helper()
+	saved, _ := os.ReadFile(filepath.Join(r.stateDir, "harnesses", loginsFile))
+	list, _ := json.Marshal(r.l.List())
+	r.mu.Lock()
+	events, _ := json.Marshal(func() (out []any) {
+		for _, e := range r.events {
+			out = append(out, e.data)
+		}
+		return out
+	}())
+	r.mu.Unlock()
+	if len(events) < 10 {
+		r.t.Fatal("no events were recorded")
+	}
+	all := strings.Join(append(more, string(saved), string(list), string(events)), "\n")
+	for _, secret := range []string{mockLeak, mockToken, mockGoodCode, "bad-code", mockLoginEnv, "invalid_grant"} {
+		if strings.Contains(all, secret) {
+			r.t.Errorf("%q leaked: %s", secret, all)
+		}
+	}
+}
+
+func loginHarnesses() []string {
+	all := []string{"claude", "codex", "grok", "vibe"}
+	if runtime.GOOS == "linux" {
+		all = append(all, "agy")
+	}
+	return all
+}
+
+func TestHarnessLoginSucceeds(t *testing.T) {
+	want := map[string]swarm.HarnessLoginPrompt{
+		"claude": {Kind: swarm.HarnessPromptPasteCode, URL: mockClaudeURL},
+		"codex":  {Kind: swarm.HarnessPromptDeviceCode, URL: mockCodexURL, UserCode: "TOG8-E1N33"},
+		"grok":   {Kind: swarm.HarnessPromptDeviceCode, URL: mockGrokURL, UserCode: "VGB5-A5AR"},
+		"vibe":   {Kind: swarm.HarnessPromptDeviceCode, URL: mockVibeURL, UserCode: "WXYZ-1234"},
+		"agy":    {Kind: swarm.HarnessPromptPasteCode, URL: mockAgyURL},
+	}
+	for _, harness := range loginHarnesses() {
+		t.Run(harness, func(t *testing.T) {
+			r := newLoginRig(t, "ok")
+			acc, other := r.account(harness), r.account(harness)
+			first := r.start(harness, acc)
+			if first.State != swarm.HarnessLoginStarting || first.LoginID == "" || first.ExpiresAt == "" {
+				t.Fatalf("start: %+v", first)
+			}
+			st := r.wait(first.LoginID, hasPrompt)
+			if *st.Prompt != want[harness] || st.State != swarm.HarnessLoginWaiting ||
+				st.AcceptsInput != (st.Prompt.Kind == swarm.HarnessPromptPasteCode) {
+				t.Fatalf("prompt: %+v %+v", st, st.Prompt)
+			}
+			if got := r.status(harness, acc); got != "auth-needed" {
+				t.Fatalf("status before the sign-in is confirmed: %s", got)
+			}
+			if st.AcceptsInput {
+				if st, err := r.l.SubmitLogin(st.LoginID, "  "+mockGoodCode+"\n"); err != nil || st.AcceptsInput || st.State != swarm.HarnessLoginVerifying {
+					t.Fatalf("submit: %+v %v", st, err)
+				}
+				if _, err := r.l.SubmitLogin(st.LoginID, mockGoodCode); err == nil {
+					t.Fatal("a second code was accepted")
+				}
+			} else {
+				if _, err := r.l.SubmitLogin(st.LoginID, mockGoodCode); err == nil {
+					t.Fatal("a device-code sign-in accepted a pasted code")
+				}
+				r.confirm()
+			}
+			st = r.wait(first.LoginID, isFinal)
+			if st.State != swarm.HarnessLoginSucceeded || st.Prompt != nil || st.AcceptsInput || st.Message != "" {
+				t.Fatalf("final: %+v", st)
+			}
+			if a, b := r.status(harness, acc), r.status(harness, other); a != "ready" || b != "auth-needed" {
+				t.Fatalf("signed in: %s, other account: %s", a, b)
+			}
+			r.waitProcesses(0)
+
+			// The refreshed account state follows the end of the sign-in.
+			isReady := func(e emittedEvent) bool {
+				h, ok := e.data.(swarm.HostHarness)
+				return ok && slices.ContainsFunc(h.Accounts, func(a swarm.HostHarnessAccount) bool {
+					return a.ID == acc && a.AuthStatus == "ready"
+				})
+			}
+			var events []emittedEvent
+			for deadline := time.Now().Add(10 * time.Second); !slices.ContainsFunc(events, isReady); time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("no harness.changed event with the ready account")
+				}
+				r.mu.Lock()
+				events = slices.Clone(r.events)
+				r.mu.Unlock()
+			}
+			var last swarm.HarnessLogin
+			for _, e := range events {
+				if v, ok := e.data.(swarm.HarnessLogin); ok {
+					if v.Seq <= last.Seq {
+						t.Fatalf("seq went from %d to %d", last.Seq, v.Seq)
+					}
+					last = v
+				} else if isReady(e) && !last.State.Final() {
+					t.Fatal("the account was reported ready before the sign-in ended")
+				}
+			}
+			if last != st {
+				t.Fatalf("last event: %+v", last)
+			}
+			r.assertNoSecrets()
+			if stale, _ := filepath.Glob(filepath.Join(r.m.accountDir(harness, acc), loginStagingPrefix+"*")); len(stale) > 0 {
+				t.Errorf("left behind: %v", stale)
+			}
+		})
+	}
+}
+
+func TestHarnessLoginRejectedCode(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	acc := r.account("claude")
+	st := r.wait(r.start("claude", acc).LoginID, hasPrompt)
+	var texts []string
+	for _, bad := range []string{"", "  ", "bad-code with spaces", "bad-code\nsecond", "bad-code" + strings.Repeat("x", 5000), "bad-codé"} {
+		_, err := r.l.SubmitLogin(st.LoginID, bad)
+		if err == nil {
+			t.Fatalf("%q was accepted", bad)
+		}
+		texts = append(texts, err.Error())
+	}
+	if _, err := r.l.SubmitLogin(st.LoginID, "bad-code"); err != nil {
+		t.Fatal(err)
+	}
+	st = r.wait(st.LoginID, isFinal)
+	if st.State != swarm.HarnessLoginFailed || !strings.Contains(st.Message, "not accepted") {
+		t.Fatalf("final: %+v", st)
+	}
+	if _, err := r.l.SubmitLogin(st.LoginID, mockGoodCode); err == nil {
+		t.Fatal("an ended sign-in accepted a code")
+	}
+	r.waitProcesses(0)
+	r.assertNoSecrets(texts...)
+}
+
+func TestHarnessLoginFailures(t *testing.T) {
+	for _, tc := range []struct {
+		scenario, harness string
+		state             swarm.HarnessLoginState
+		message           string
+	}{
+		{"silent", "claude", swarm.HarnessLoginTimedOut, loginNoPrompt},
+		{"silent", "vibe", swarm.HarnessLoginTimedOut, loginNoPrompt},
+		{"evil", "codex", swarm.HarnessLoginTimedOut, loginNoPrompt},
+		{"crash", "grok", swarm.HarnessLoginFailed, "The host could not reach the sign-in service. Check its network connection."},
+		{"crash", "vibe", swarm.HarnessLoginFailed, loginFailedMessage},
+		// Exit code 0 is not enough: the probe has to see the login.
+		{"no-login", "codex", swarm.HarnessLoginFailed, "The sign-in command finished, but the host does not see a login for this account."},
+		{"no-login", "vibe", swarm.HarnessLoginFailed, "The sign-in command finished, but the host does not see a login for this account."},
+	} {
+		t.Run(tc.scenario+"/"+tc.harness, func(t *testing.T) {
+			r := newLoginRig(t, tc.scenario)
+			r.confirm()
+			if tc.state == swarm.HarnessLoginTimedOut {
+				r.l.promptTimeout = 1500 * time.Millisecond
+			}
+			acc := r.account(tc.harness)
+			st := r.wait(r.start(tc.harness, acc).LoginID, isFinal)
+			if st.State != tc.state || st.Message != tc.message {
+				t.Fatalf("final: %+v", st)
+			}
+			if got := r.status(tc.harness, acc); got != "auth-needed" {
+				t.Fatalf("status: %s", got)
+			}
+			r.waitProcesses(0)
+			r.assertNoSecrets()
+		})
+	}
+}
+
+// Every way to end a sign-in early kills the CLI with its descendants and keeps the login that the account had.
+func TestHarnessLoginEndedEarly(t *testing.T) {
+	files := map[string][]string{
+		"claude": {".credentials.json"}, "codex": {"auth.json"}, "grok": {"auth.json"}, "vibe": {"oidc_tokens.json"},
+		"agy": {"antigravity-cli/antigravity-oauth-token", "antigravity-cli/cache/acp-auth-state.json"},
+	}
+	for _, harness := range loginHarnesses() {
+		for _, how := range []string{"cancel", "timeout", "shutdown", "remove"} {
+			t.Run(harness+"/"+how, func(t *testing.T) {
+				r := newLoginRig(t, "ok")
+				if how == "timeout" {
+					r.l.timeout = 3 * time.Second
+				}
+				acc := r.account(harness)
+				dir := r.m.accountDir(harness, acc)
+				old := map[string]string{}
+				for _, name := range files[harness] {
+					path := filepath.Join(dir, filepath.FromSlash(name))
+					old[path] = strings.ReplaceAll(mockCredential(filepath.Base(path)), mockToken, "sk-old-login")
+					if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, []byte(old[path]), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := r.status(harness, acc); got != "ready" {
+					t.Fatalf("seeded login: %s", got)
+				}
+				st := r.wait(r.start(harness, acc).LoginID, hasPrompt)
+				r.waitProcesses(2) // the CLI and its child
+
+				state, msg := swarm.HarnessLoginCancelled, ""
+				switch how {
+				case "cancel":
+					got, err := r.l.CancelLogin(st.LoginID)
+					if err != nil || got.State != state {
+						t.Fatalf("cancel: %+v %v", got, err)
+					}
+					if again, err := r.l.CancelLogin(st.LoginID); err != nil || again != got {
+						t.Fatalf("second cancel: %+v %v", again, err)
+					}
+				case "timeout":
+					state, msg = swarm.HarnessLoginTimedOut, loginTooLong
+				case "shutdown":
+					msg = loginStoppedByHost
+					r.l.Close()
+					if _, err := r.l.StartLogin(harness, acc); err == nil {
+						t.Fatal("a sign-in started after Close")
+					}
+				case "remove":
+					if err := r.l.RemoveAccount(harness, acc); err != nil {
+						t.Fatal(err)
+					}
+					r.waitProcesses(0)
+					if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("account directory: %v", err)
+					}
+					if _, err := r.l.Login(st.LoginID); !errors.Is(err, swarm.ErrHarnessLoginUnknown) {
+						t.Fatalf("sign-in of a removed account: %v", err)
+					}
+					return
+				}
+				st = r.wait(st.LoginID, isFinal)
+				if st.State != state || st.Message != msg || st.Prompt != nil || st.AcceptsInput {
+					t.Fatalf("final: %+v", st)
+				}
+				r.waitProcesses(0)
+				for path, want := range old {
+					if got, err := os.ReadFile(path); err != nil || string(got) != want {
+						t.Errorf("the old login changed: %q %v", got, err)
+					}
+				}
+				if how != "shutdown" {
+					if got := r.status(harness, acc); got != "ready" {
+						t.Errorf("status: %s", got)
+					}
+				}
+				if stale, _ := filepath.Glob(filepath.Join(dir, loginStagingPrefix+"*")); len(stale) > 0 {
+					t.Errorf("left behind: %v", stale)
+				}
+				r.assertNoSecrets()
+			})
+		}
+	}
+}
+
+func TestHarnessLoginOnePerAccount(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	a, b := r.account("claude"), r.account("claude")
+	first := r.start("claude", a)
+	_, err := r.l.StartLogin("claude", a)
+	var active *swarm.HarnessLoginActiveError
+	if !errors.As(err, &active) || active.Current.LoginID != first.LoginID {
+		t.Fatalf("second start: %v", err)
+	}
+	other := r.wait(r.start("claude", b).LoginID, hasPrompt)
+	r.wait(first.LoginID, hasPrompt)
+	if _, err := r.l.CancelLogin(first.LoginID); err != nil {
+		t.Fatal(err)
+	}
+	second := r.wait(r.start("claude", a).LoginID, hasPrompt)
+
+	// Whatever still refers to the replaced sign-in must not reach the new one.
+	if _, err := r.l.SubmitLogin(first.LoginID, mockGoodCode); !errors.Is(err, swarm.ErrHarnessLoginUnknown) {
+		t.Fatalf("late submit: %v", err)
+	}
+	if _, err := r.l.CancelLogin(first.LoginID); !errors.Is(err, swarm.ErrHarnessLoginUnknown) {
+		t.Fatalf("late cancel: %v", err)
+	}
+	for _, id := range []string{other.LoginID, second.LoginID} {
+		if st, err := r.l.Login(id); err != nil || !st.AcceptsInput {
+			t.Fatalf("%+v %v", st, err)
+		}
+	}
+	if got := r.l.Logins(); len(got) != 2 {
+		t.Fatalf("logins: %+v", got)
+	}
+}
+
+func TestHarnessLoginRefused(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	key, plain := r.account("grok"), r.account("grok")
+	if err := r.m.SetAccountAPIKey("grok", key, "xai-key"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range [][2]string{{"grok", key}, {"grok", ""}, {"grok", "acc-99"}, {"grok", "../grok/" + plain}, {"claude", plain}, {"nope", plain}, {"", plain}} {
+		_, err := r.l.StartLogin(tc[0], tc[1])
+		if swarm.SafeHarnessMessage(err, "unsafe") == "unsafe" {
+			t.Errorf("start %v: %v", tc, err)
+		}
+	}
+	for _, label := range []string{"", " ", "a\nb", strings.Repeat("x", 101)} {
+		if _, err := r.l.AddAccount("grok", label); swarm.SafeHarnessMessage(err, "unsafe") == "unsafe" {
+			t.Errorf("label %q: %v", label, err)
+		}
+	}
+	for _, err := range []error{r.l.RemoveAccount("grok", "acc-99"), r.l.SetActiveAccount("grok", "acc-99"), r.l.SetActiveAccount("nope", key)} {
+		if swarm.SafeHarnessMessage(err, "unsafe") == "unsafe" {
+			t.Error(err)
+		}
+	}
+	if err := os.RemoveAll(r.m.installDir("codex")); err != nil {
+		t.Fatal(err)
+	}
+	if h := r.harness("codex"); h.Installed || h.LoginSupported || h.LoginNote == "" {
+		t.Errorf("not installed: %+v", h)
+	}
+	if h := r.harness("agy"); h.LoginSupported != (runtime.GOOS == "linux") || h.LoginSupported == (h.LoginNote != "") {
+		t.Errorf("agy: %+v", h)
+	}
+	if runtime.GOOS != "linux" {
+		if _, err := r.l.StartLogin("agy", r.account("agy")); err == nil {
+			t.Error("agy sign-in started")
+		}
+	}
+}
+
+func TestHarnessLoginSurvivesRestart(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	acc := r.account("codex")
+	st := r.wait(r.start("codex", acc).LoginID, hasPrompt)
+	file := filepath.Join(r.stateDir, "harnesses", loginsFile)
+	saved, err := os.ReadFile(file)
+	if err != nil || strings.Contains(string(saved), "TOG8") || strings.Contains(string(saved), "https:") {
+		t.Fatalf("saved state: %s %v", saved, err)
+	}
+	r.l.Close()
+	// As if the daemon had been killed instead.
+	if err := os.WriteFile(file, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(r.m.accountDir("codex", acc), loginStagingPrefix+"123")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.open()
+	got, err := r.l.Login(st.LoginID)
+	if err != nil || got.State != swarm.HarnessLoginFailed || got.Message != loginStoppedByHost {
+		t.Fatalf("after the restart: %+v %v", got, err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging directory: %v", err)
+	}
+	if next := r.start("codex", acc); next.Seq <= st.Seq {
+		t.Fatalf("seq went back from %d to %d", st.Seq, next.Seq)
+	}
+}
+
+// A machine-wide Google login makes every agy account usable, but it is not the account's own.
+func TestHarnessListMarksSharedAgyLogin(t *testing.T) {
+	r := newLoginRig(t, "shared")
+	acc := r.account("agy")
+	if a := r.harness("agy").Accounts[0]; a.ID != acc || a.AuthStatus != "ready" || !a.Shared {
+		t.Fatalf("shared: %+v", a)
+	}
+	if r.l.ownLogin("agy", r.m.accountDir("agy", acc)) {
+		t.Fatal("the shared login counts as the account's own")
+	}
+	state := filepath.Join(r.m.accountDir("agy", acc), "antigravity-cli", "cache", "acp-auth-state.json")
+	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte(mockCredential("acp-auth-state.json")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if a := r.harness("agy").Accounts[0]; a.AuthStatus != "ready" || a.Shared {
+		t.Fatalf("own: %+v", a)
+	}
+}
+
+// The desktop app and apex-swarmd each have a HarnessManager on the same directory.
+func TestHarnessManagersShareRegistry(t *testing.T) {
+	dir := t.TempDir()
+	noProbe := func(string, string) (bool, string) { return false, "" }
+	a, b := NewHarnessManager(dir, nil), NewHarnessManager(dir, nil)
+	a.probeAuth, b.probeAuth = noProbe, noProbe
+	var wg sync.WaitGroup
+	for i, m := range []*HarnessManager{a, b, a, b, a, b} {
+		wg.Go(func() {
+			if _, err := m.AddAccount("grok", fmt.Sprint("n", i)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	ids := map[string]bool{}
+	for _, acc := range a.ListAccountsMeta() {
+		ids[acc.ID] = true
+	}
+	if len(ids) != 6 {
+		t.Fatalf("accounts of a: %v", ids)
+	}
+	var first string
+	for id := range ids {
+		first = id
+	}
+	if err := b.SetActiveAccount("grok", first); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.ActiveAccountID("grok"); got != first {
+		t.Fatalf("active account of a: %q, want %q", got, first)
+	}
+	if err := a.RemoveAccount("grok", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetActiveAccount("grok", first); !errors.Is(err, ErrUnknownAccount) {
+		t.Fatalf("removed account in b: %v", err)
+	}
+}
+
+func TestParseLoginPrompt(t *testing.T) {
+	codex, claude := loginSpecs["codex"], loginSpecs["claude"]
+	for name, tc := range map[string]struct {
+		spec loginSpec
+		out  string
+		want string
+	}{
+		"incomplete url":  {claude, "visit: https://claude.com/oauth/auth", ""},
+		"complete url":    {claude, "visit: https://claude.com/oauth/authorize?a=b\nPaste", "https://claude.com/oauth/authorize?a=b"},
+		"code missing":    {codex, mockCodexURL + "\n", ""},
+		"code incomplete": {codex, mockCodexURL + "\nTOG8-E1", ""},
+		"code":            {codex, mockCodexURL + "\r\n \x1b[94mTOG8-E1N33\x1b[0m \r\n", mockCodexURL + " TOG8-E1N33"},
+		"code first":      {codex, "TOG8-E1N33\n" + mockCodexURL + "\n", ""},
+		"other site":      {codex, "https://openai.com.evil.example/\nTOG8-E1N33\n", ""},
+		"hyperlink":       {claude, "\x1b]8;;https://evil.example/\x07https://claude.ai/x\x1b]8;;\x07\n", "https://claude.ai/x"},
+	} {
+		got := ""
+		if p := parseLoginPrompt(tc.spec, tc.out); p != nil {
+			got = strings.TrimSpace(p.URL + " " + p.UserCode)
+		}
+		if got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestSignInURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		mockClaudeURL:                            true,
+		mockAgyURL:                               true,
+		"http://claude.com/x":                    false,
+		"https://claude.com:8443/x":              false,
+		"https://user@claude.com/x":              false,
+		"https://notclaude.com/x":                false,
+		"https://claude.com/x#access_token=1":    false,
+		"https://claude.com/x?access_token=1":    false,
+		"https://claude.com/x?code_verifier=1":   false,
+		"https://claude.com/x\"onclick=":         false,
+		"javascript:alert(1)//https://claude.ai": false,
+		"https://claude.com/x?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback": false,
+		"https://claude.com/x?redirect_uri=https%3A%2F%2F127.0.0.1%2Fcallback":        false,
+		"": false,
+	} {
+		if got := signInURL(raw, []string{"claude.com", "claude.ai", "google.com"}); (got == raw && raw != "") != ok {
+			t.Errorf("%s: %q", raw, got)
+		}
+	}
+}
+
+func TestLoginEnviron(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "host-token")
+	t.Setenv("DISPLAY", ":0")
+	env := loginEnviron("/opt/x/claude", []string{"CLAUDE_CONFIG_DIR=/acc"})
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CLAUDE_CODE_OAUTH_TOKEN=") || strings.HasPrefix(kv, "DISPLAY=") {
+			t.Errorf("kept %s", kv)
+		}
+	}
+	if !slices.Contains(env, "CLAUDE_CONFIG_DIR=/acc") || !slices.Contains(env, "BROWSER=false") {
+		t.Errorf("missing variables: %v", env)
+	}
+}
