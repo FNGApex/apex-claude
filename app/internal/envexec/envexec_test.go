@@ -670,6 +670,25 @@ func TestRemoteFSProbeAndGitStatus(t *testing.T) {
 	}
 }
 
+func TestGuestAgentsAreLockedToStandardServiceTier(t *testing.T) {
+	mgr := NewManagerWithRunner(t.TempDir(), nil, nil, newFakeRunner(), "windows")
+	for _, target := range []config.EnvironmentConfig{
+		{Target: config.EnvRemote, Host: "example.com", User: "dev", WorkDir: "/work"},
+		{Target: config.EnvWSL, Distro: "Ubuntu", WorkDir: "/work"},
+	} {
+		spec := WorkspaceSpec{WorkspaceID: "ws-tier", RepoRoot: t.TempDir(), Config: target}
+		for id, want := range map[string]string{"claude": "CLAUDE_CODE_DISABLE_FAST_MODE", "codex": `"fast_mode":false`} {
+			launch, err := mgr.PrepareACPLaunch(context.Background(), spec, acp.AgentConfig{ID: id}, spec.RepoRoot, nil, nil)
+			if err != nil {
+				t.Fatalf("%s/%s: %v", target.Target, id, err)
+			}
+			if args := strings.Join(launch.AgentConfig.Args, " "); !strings.Contains(args, want) {
+				t.Errorf("%s/%s: guest command lacks %s: %s", target.Target, id, want, args)
+			}
+		}
+	}
+}
+
 func TestSecurityAuditRegressions(t *testing.T) {
 	t.Run("UserKnownHostsFile quoted with spaces in stateDir", func(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "Application Support", "ApexCode")

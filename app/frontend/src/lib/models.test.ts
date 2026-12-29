@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   defaultEffortForHarness,
+  defaultEffortOptions,
   defaultModelForHarness,
   effortsForHarness,
   effortsForModel,
   modelsForAccount,
   modelsForHarness,
+  normalizeDefaultEffort,
   providerAccountOptions,
   splitModelAndEffort,
 } from './models';
@@ -76,6 +78,31 @@ describe('splitModelAndEffort', () => {
     ]);
     expect(defaultModelForHarness('agy', undefined, repo)).toBe('gemini-4-neon');
     expect(defaultEffortForHarness('agy', { agy: { defaultEffort: 'xhigh' } }, 'gemini-4-neon', repo)).toBe('xhigh');
+  });
+
+  it('defaults Codex to high and never defaults to persistent', () => {
+    expect(defaultEffortForHarness('codex')).toBe('high');
+    expect(defaultEffortForHarness('codex', { codex: { defaultEffort: 'xhigh' } })).toBe('xhigh');
+    expect(defaultEffortForHarness('codex', { codex: { defaultEffort: 'persistent' } })).toBe('high');
+    const repo: ModelRepositorySnapshot = {
+      version: 1,
+      path: '/tmp/models.json',
+      providers: [
+        {
+          harnessId: 'codex',
+          name: 'Codex',
+          models: [
+            { id: 'only-persistent', name: 'P', source: 'acp', enabled: true, efforts: ['persistent'] },
+          ],
+        },
+      ],
+    };
+    expect(defaultEffortForHarness('codex', {}, 'only-persistent', repo)).toBe('high');
+    expect(defaultEffortOptions('codex', '').map((o) => o.value)).not.toContain('persistent');
+    expect(normalizeDefaultEffort('Persistent')).toBe('');
+    expect(normalizeDefaultEffort('xhigh')).toBe('xhigh');
+    // It stays available to pick by hand.
+    expect(effortsForModel('codex', 'gpt-6.3-astra').map((o) => o.value)).toContain('persistent');
   });
 
   it('expands multi-account providers and isolates models per account', () => {

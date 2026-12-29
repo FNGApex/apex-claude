@@ -42,6 +42,8 @@ type Client struct {
 
 	closeOnce sync.Once
 	closing   chan struct{}
+
+	tierIDs sync.Map // ids of the service tier options that the agent has shown
 }
 
 // Start spawns the agent in dir and connects to its stdio. The process is the agent's to end: it exits on its own,
@@ -69,7 +71,7 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 	if d := filepath.Dir(cfg.Command); d != "" && d != "." {
 		extraDirs = append(extraDirs, d)
 	}
-	cmd.Env = append(EnrichedEnviron(extraDirs...), cfg.Env...)
+	cmd.Env = LockServiceTierEnv(cfg.ID, append(EnrichedEnviron(extraDirs...), cfg.Env...))
 	setProcAttr(cmd)
 
 	// Own pipes, not cmd.*Pipe: Wait must not close our read ends or wait on copies that a grandchild holding the
@@ -97,7 +99,7 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 
 	c := &Client{cmd: cmd, stderr: newTailBuffer(8 << 10), done: make(chan struct{}), closing: make(chan struct{})}
 	go func() { _, _ = io.Copy(c.stderr, stderrR); _ = stderrR.Close() }()
-	c.conn = NewConn(stdoutR, stdinW, &rpcAdapter{h: h})
+	c.conn = NewConn(stdoutR, stdinW, &rpcAdapter{h: h, c: c})
 
 	started = true
 	go func() {
@@ -146,6 +148,11 @@ func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers ...McpSe
 	if resp.SessionID == "" {
 		return resp, errors.New("session/new: agent returned no sessionId")
 	}
+	opts, err := c.enforceServiceTier(ctx, resp.SessionID, resp.ConfigOptions)
+	if err != nil {
+		return resp, fmt.Errorf("session/new: %w", err)
+	}
+	resp.ConfigOptions = opts
 	return resp, nil
 }
 
@@ -172,6 +179,11 @@ func (c *Client) LoadSession(ctx context.Context, sessionID, cwd string, mcpServ
 	if resp.SessionID == "" {
 		resp.SessionID = sessionID
 	}
+	opts, err := c.enforceServiceTier(ctx, resp.SessionID, resp.ConfigOptions)
+	if err != nil {
+		return resp, fmt.Errorf("session/load: %w", err)
+	}
+	resp.ConfigOptions = opts
 	return resp, nil
 }
 
@@ -288,8 +300,20 @@ func (c *Client) SetModel(ctx context.Context, sessionID, modelID string) error 
 	return nil
 }
 
-// SetConfigOption updates one ACP session config option (e.g. model, thought_level, mode) and returns the full updated list.
+// SetConfigOption updates one ACP session config option (e.g. model, thought_level, mode) and returns the full updated
+// list, without service tier options. It refuses to select a service tier other than standard.
 func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID, value string) ([]ConfigOption, error) {
+	if err := c.checkServiceTier(configID, value); err != nil {
+		return nil, fmt.Errorf("session/set_config_option: %w", err)
+	}
+	opts, err := c.setConfigOption(ctx, sessionID, configID, value)
+	if err != nil {
+		return nil, err
+	}
+	return c.enforceServiceTier(ctx, sessionID, opts)
+}
+
+func (c *Client) setConfigOption(ctx context.Context, sessionID, configID, value string) ([]ConfigOption, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, errors.New("session/set_config_option: empty sessionId")
 	}
@@ -387,7 +411,10 @@ func (c *Client) explain(err error) error {
 	}
 }
 
-type rpcAdapter struct{ h Handler }
+type rpcAdapter struct {
+	h Handler
+	c *Client
+}
 
 func (a *rpcAdapter) HandleNotification(method string, params json.RawMessage) {
 	if method != MethodSessionUpdate {
@@ -396,6 +423,14 @@ func (a *rpcAdapter) HandleNotification(method string, params json.RawMessage) {
 	var n SessionNotification
 	if err := json.Unmarshal(params, &n); err != nil {
 		return // a malformed update cannot be shown; skip it rather than kill the session
+	}
+	if n.Update.Kind == UpdateConfigOption {
+		opts := n.Update.ConfigOptions
+		visible, raised := a.c.takeServiceTier(opts)
+		n.Update.ConfigOptions = visible
+		if len(raised) > 0 {
+			go a.c.resetServiceTier(n.SessionID, opts) // a call would block this goroutine, which reads its reply
+		}
 	}
 	a.h.SessionUpdate(n)
 }
