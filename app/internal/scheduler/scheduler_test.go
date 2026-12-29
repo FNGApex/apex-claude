@@ -371,3 +371,37 @@ func TestStartStop(t *testing.T) {
 	}
 	m.Stop()
 }
+
+func TestDurationSeconds(t *testing.T) {
+	now := at("2026-01-01 00:00:00")
+	m, r := newTestManager(t, t.TempDir(), &now)
+
+	// Reject negative or ambiguous durationSeconds.
+	if _, err := m.Create(CreateRequest{Prompt: "p", DurationSeconds: -5}); err == nil {
+		t.Fatal("negative durationSeconds: want error")
+	}
+	if _, err := m.Create(CreateRequest{Prompt: "p", DurationSeconds: 60, RunAt: "2026-01-01T00:05:00Z"}); err == nil {
+		t.Fatal("both durationSeconds and runAt: want error")
+	}
+
+	task := mustCreate(t, m, CreateRequest{ThreadID: "t8", Title: "Check server", Prompt: "check status", DurationSeconds: 180})
+	wantNext := at("2026-01-01 00:03:00")
+	if !task.NextRunAt.Equal(wantNext) {
+		t.Fatalf("NextRunAt = %v, want %v", task.NextRunAt, wantNext)
+	}
+
+	now = at("2026-01-01 00:02:59")
+	mustTick(t, m, now)
+	if len(r.fired) != 0 {
+		t.Fatal("fired early")
+	}
+
+	now = wantNext
+	mustTick(t, m, now)
+	if len(r.fired) != 1 || r.fired[0].ID != task.ID {
+		t.Fatalf("fired = %+v, want task %s", r.fired, task.ID)
+	}
+	if len(m.List("t8")) != 0 {
+		t.Fatalf("one-shot task should be removed after firing, got %+v", m.List("t8"))
+	}
+}

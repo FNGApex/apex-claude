@@ -115,13 +115,14 @@ func (m *SessionManager) ScheduleTask(_ context.Context, callerThreadID string, 
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {
 	case "", "create":
 		return p.CreateSchedule(scheduler.CreateRequest{
-			ThreadID:       callerThreadID,
-			Title:          args.Title,
-			Prompt:         args.Prompt,
-			CronExpression: args.CronExpression,
-			RunAt:          args.RunAt,
-			MaxIterations:  args.MaxIterations,
-			ExactTiming:    args.ExactTiming,
+			ThreadID:        callerThreadID,
+			Title:           args.Title,
+			Prompt:          args.Prompt,
+			CronExpression:  args.CronExpression,
+			RunAt:           args.RunAt,
+			DurationSeconds: args.DurationSeconds,
+			MaxIterations:   args.MaxIterations,
+			ExactTiming:     args.ExactTiming,
 		})
 	case "list":
 		return map[string]any{"tasks": p.ListSchedules(callerThreadID)}, nil

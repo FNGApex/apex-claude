@@ -625,14 +625,15 @@ type CIRerunArgs struct {
 
 // ScheduleTaskArgs are the arguments to schedule_task.
 type ScheduleTaskArgs struct {
-	Action         string `json:"action"` // create | list | pause | resume | delete
-	ID             string `json:"id,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Prompt         string `json:"prompt,omitempty"`
-	CronExpression string `json:"cronExpression,omitempty"`
-	RunAt          string `json:"runAt,omitempty"`
-	MaxIterations  int    `json:"maxIterations,omitempty"`
-	ExactTiming    bool   `json:"exactTiming,omitempty"`
+	Action          string `json:"action"` // create | list | pause | resume | delete
+	ID              string `json:"id,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
+	CronExpression  string `json:"cronExpression,omitempty"`
+	RunAt           string `json:"runAt,omitempty"`
+	DurationSeconds int    `json:"durationSeconds,omitempty"`
+	MaxIterations   int    `json:"maxIterations,omitempty"`
+	ExactTiming     bool   `json:"exactTiming,omitempty"`
 }
 
 // HTMLPreviewArgs are the arguments to html_preview.
@@ -2056,15 +2057,16 @@ func parityToolDefinitions() []toolDefinition {
 			"runId":      prop("string", "CI run id."),
 			"failedOnly": prop("boolean", "Rerun only failed jobs."),
 		}, "runId")},
-		{ToolScheduleTask, "Create, list, pause, resume or delete scheduled prompts.", objectSchema(map[string]any{
-			"action":         prop("string", "Operation.", "create", "list", "pause", "resume", "delete"),
-			"id":             prop("string", "Schedule id (pause, resume, delete)."),
-			"title":          prop("string", "Schedule title."),
-			"prompt":         prop("string", "Prompt to run."),
-			"cronExpression": prop("string", "Recurring cron schedule."),
-			"runAt":          prop("string", "One-time run time."),
-			"maxIterations":  prop("integer", "Stop after this many runs."),
-			"exactTiming":    prop("boolean", "Disable timing jitter."),
+		{ToolScheduleTask, "Create, list, pause, resume or delete non-blocking background timers and cron schedules. Returns immediately so the thread stays idle and interactive; ApexCode wakes the thread in the background when due. Always prefer this over built-in blocking schedule/sleep tools.", objectSchema(map[string]any{
+			"action":          prop("string", "Operation.", "create", "list", "pause", "resume", "delete"),
+			"id":              prop("string", "Schedule id (pause, resume, delete)."),
+			"title":           prop("string", "Schedule title."),
+			"prompt":          prop("string", "Prompt to run when due."),
+			"durationSeconds": prop("integer", "One-shot delay in seconds from now (alternative to runAt or cronExpression)."),
+			"cronExpression":  prop("string", "Recurring cron schedule."),
+			"runAt":           prop("string", "One-time RFC3339 run time."),
+			"maxIterations":   prop("integer", "Stop after this many runs."),
+			"exactTiming":     prop("boolean", "Disable timing jitter."),
 		}, "action")},
 		{ToolHTMLPreview, "Create an HTML preview from inline HTML or a file.", objectSchema(map[string]any{
 			"title":    prop("string", "Preview title."),

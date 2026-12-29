@@ -41,9 +41,10 @@ Every ACP session running inside ApexCode is connected to the in-process ` + "`a
 - ` + "`send_message`" + `: send a direct message by ` + "`threadId`" + ` or unique title. Wakes idle sessions immediately; when busy, defaults to soft non-interrupting ` + "`steer`" + ` (front-of-queue priority delivery that does not cancel the active turn or block the sender; pass ` + "`delivery: \"queue\"`" + ` for FIFO tail queueing). Top-level threads can message any peer or child thread across harnesses; subagents and workers can only message their own parent thread.
 - ` + "`worker_status`" + `: inspect live status and latest output of your delegated workers.
 
-## Background commands
+## Background commands & non-blocking schedules
 
 - ` + "`run_background_command`" + ` / ` + "`bg_command_status`" + ` / ` + "`bg_command_output`" + ` / ` + "`bg_command_stop`" + ` (when listed): run long shell commands without blocking. End your turn instead of polling; ApexCode wakes you when the command finishes.
+- ` + "`schedule_task`" + ` (when listed): create non-blocking background timers (` + "`durationSeconds`" + ` or ` + "`runAt`" + `) or recurring ` + "`cronExpression`" + ` schedules, then end your turn immediately so the thread stays idle and interactive. Always prefer ` + "`schedule_task`" + ` over built-in blocking ` + "`schedule`" + ` / sleep tools, which hold the ACP turn open.
 
 ## Persistent cross-ACP swarms, quota & reflections
 
@@ -65,6 +66,7 @@ Cross-ACP communication primitives available to you:
 5. App control & guide: use "get_app_state", "configure_settings", "manage_app_window", and "manage_mcp_servers" to inspect or configure ApexCode; call the passive "read_apexcode_guide" tool whenever you need to understand how ApexCode works.
 6. Persistent swarms, quota & reflections: use "swarm_start", "swarm_request", "swarm_status", "swarm_post", "swarm_read", "swarm_conclude" for apex-swarmd cross-ACP swarms; "quota_status" / "quota_select" for cross-provider headroom routing; and "reflection_list" / "reflection_digest" for sign-off reflections.
 7. Background commands (when listed): use "run_background_command" for long builds, tests or servers, then end your turn instead of polling; ApexCode wakes you when it finishes. Inspect or end them with "bg_command_status", "bg_command_output" and "bg_command_stop".
+8. Non-blocking timers & schedules (when listed): ALWAYS use "schedule_task" (action="create" with durationSeconds, runAt, or cronExpression) instead of built-in "schedule" or shell sleep, then end your turn immediately so the thread stays idle and interactive; ApexCode wakes the thread in the background when due.
 </apexcode_comms>`
 }
 

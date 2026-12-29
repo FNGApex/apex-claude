@@ -48,13 +48,14 @@ type Task struct {
 
 // CreateRequest describes a new task.
 type CreateRequest struct {
-	ThreadID       string `json:"threadId"`
-	Title          string `json:"title"`
-	Prompt         string `json:"prompt"`
-	CronExpression string `json:"cronExpression,omitempty"`
-	RunAt          string `json:"runAt,omitempty"`
-	ExactTiming    bool   `json:"exactTiming"`
-	MaxIterations  int    `json:"maxIterations,omitempty"`
+	ThreadID        string `json:"threadId"`
+	Title           string `json:"title"`
+	Prompt          string `json:"prompt"`
+	CronExpression  string `json:"cronExpression,omitempty"`
+	RunAt           string `json:"runAt,omitempty"`
+	DurationSeconds int    `json:"durationSeconds,omitempty"`
+	ExactTiming     bool   `json:"exactTiming"`
+	MaxIterations   int    `json:"maxIterations,omitempty"`
 }
 
 type stateFile struct {
@@ -112,8 +113,21 @@ func (m *Manager) Create(req CreateRequest) (Task, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return Task{}, errors.New("scheduler: prompt is required")
 	}
-	if (req.CronExpression == "") == (req.RunAt == "") {
-		return Task{}, errors.New("scheduler: set exactly one of cronExpression and runAt")
+	if req.DurationSeconds < 0 {
+		return Task{}, errors.New("scheduler: durationSeconds must not be negative")
+	}
+	modes := 0
+	if req.CronExpression != "" {
+		modes++
+	}
+	if req.RunAt != "" {
+		modes++
+	}
+	if req.DurationSeconds > 0 {
+		modes++
+	}
+	if modes != 1 {
+		return Task{}, errors.New("scheduler: set exactly one of cronExpression, runAt, or durationSeconds")
 	}
 	if req.MaxIterations < 0 {
 		return Task{}, errors.New("scheduler: maxIterations must not be negative")
@@ -121,13 +135,17 @@ func (m *Manager) Create(req CreateRequest) (Task, error) {
 	var raw [8]byte
 	_, _ = rand.Read(raw[:]) // crypto/rand.Read never fails.
 	now := m.now()
+	runAt := req.RunAt
+	if req.DurationSeconds > 0 {
+		runAt = now.Add(time.Duration(req.DurationSeconds) * time.Second).UTC().Format(time.RFC3339)
+	}
 	t := Task{
 		ID:             "sched-" + hex.EncodeToString(raw[:]),
 		ThreadID:       req.ThreadID,
 		Title:          req.Title,
 		Prompt:         req.Prompt,
 		CronExpression: req.CronExpression,
-		RunAt:          req.RunAt,
+		RunAt:          runAt,
 		ExactTiming:    req.ExactTiming,
 		MaxIterations:  req.MaxIterations,
 		CreatedAt:      now,
