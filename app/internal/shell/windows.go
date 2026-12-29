@@ -5,6 +5,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"sync"
@@ -58,12 +59,13 @@ const (
 	detachedMinHeight = 320
 )
 
-// Settings window geometry, in DIP.
+// Settings window geometry, in DIP at UI scale 1; scaleDim grows it with the UI scale so the page keeps at least
+// settingsMinWidth CSS px.
 const (
-	settingsWidth     = 960
-	settingsHeight    = 680
-	settingsMinWidth  = 640
-	settingsMinHeight = 460
+	settingsWidth     = 1080
+	settingsHeight    = 740
+	settingsMinWidth  = 1040
+	settingsMinHeight = 560
 	settingsTitle     = "Settings — ApexCode"
 )
 
@@ -125,6 +127,13 @@ type Host interface {
 	Emit(event string, data any)
 }
 
+// MinSizeSetter is optionally implemented by a Host that can change an open window's minimum size. The host clamps it
+// to the window's work area and grows a smaller window. SetWindowMinSize is called under minSizeMu (and no other lock)
+// and must not call back.
+type MinSizeSetter interface {
+	SetWindowMinSize(id string, minW, minH int) error
+}
+
 // ThreadLookup resolves a thread's current title; an unknown thread is an error. SessionManager implements it.
 type ThreadLookup interface {
 	ThreadTitle(id string) (string, error)
@@ -168,13 +177,14 @@ type window struct {
 //
 // Locking: mu guards the roster and is never held across a Host, ThreadLookup or BoundsStore call that can block.
 // emitMu serializes emits so the last event always carries the newest roster (emitMu -> mu). titleMu serializes
-// native retitles so the newest title always lands last (titleMu -> mu). BoundsStore's own lock is taken only with
-// mu released.
+// native retitles so the newest title always lands last (titleMu -> mu), and minSizeMu does the same for minimum
+// window sizes (minSizeMu -> mu). BoundsStore's own lock is taken only with mu released.
 type WindowManager struct {
 	host Host
 
-	emitMu  sync.Mutex
-	titleMu sync.Mutex
+	emitMu    sync.Mutex
+	titleMu   sync.Mutex
+	minSizeMu sync.Mutex
 
 	mu             sync.Mutex
 	threads        ThreadLookup
@@ -187,6 +197,7 @@ type WindowManager struct {
 	threadBounds   map[string]Bounds // last bounds of each thread's window, this run only
 	closedThread   map[string]bool   // tombstones: thread ids are never reused, so a closed one never detaches
 	shuttingDown   bool
+	uiScale        float64 // active UI scale; sizes the Settings window
 }
 
 func NewWindowManager(host Host, mainTitle string) *WindowManager {
@@ -198,6 +209,7 @@ func NewWindowManager(host Host, mainTitle string) *WindowManager {
 		byThread:     map[string]string{},
 		threadBounds: map[string]Bounds{},
 		closedThread: map[string]bool{},
+		uiScale:      DefaultUIScale,
 	}
 }
 
@@ -213,6 +225,37 @@ func (m *WindowManager) SetBoundsStore(s *BoundsStore) {
 	m.mu.Lock()
 	m.store = s
 	m.mu.Unlock()
+}
+
+// SetUIScale records the active UI scale, which sizes the Settings window from its next open, and re-applies the
+// minimum size of an open one (lower as well as higher). A scale that is not a positive finite number counts as 1.
+func (m *WindowManager) SetUIScale(scale float64) {
+	if !(scale > 0) || math.IsInf(scale, 0) {
+		scale = DefaultUIScale
+	}
+	m.mu.Lock()
+	m.uiScale = scale
+	m.mu.Unlock()
+	m.syncSettingsMinSize()
+}
+
+// syncSettingsMinSize pushes the current scale's minimum to an open Settings window. minSizeMu makes concurrent pushes
+// land in order, each reading the newest scale. An opening window is left to OpenSettingsWindow's reconcile.
+func (m *WindowManager) syncSettingsMinSize() {
+	host, ok := m.host.(MinSizeSetter)
+	if !ok {
+		return
+	}
+	m.minSizeMu.Lock()
+	defer m.minSizeMu.Unlock()
+	m.mu.Lock()
+	w := m.windows[SettingsWindowID]
+	open := w != nil && !w.opening && !m.shuttingDown
+	scale := m.uiScale
+	m.mu.Unlock()
+	if open {
+		_ = host.SetWindowMinSize(SettingsWindowID, scaleDim(settingsMinWidth, scale), scaleDim(settingsMinHeight, scale))
+	}
 }
 
 // SetWindowClosedHandler registers a callback invoked when a non-main window is closed by the user (not on Shutdown).
@@ -486,16 +529,17 @@ func (m *WindowManager) OpenSettingsWindow(tab string) (WindowInfo, error) {
 		opening: true,
 	}
 	m.addLocked(w)
+	scale := m.uiScale
 	m.mu.Unlock()
 
 	spec := WindowSpec{
 		ID:        SettingsWindowID,
 		Title:     settingsTitle,
 		URL:       SettingsURL(tab),
-		Width:     settingsWidth,
-		Height:    settingsHeight,
-		MinWidth:  settingsMinWidth,
-		MinHeight: settingsMinHeight,
+		Width:     scaleDim(settingsWidth, scale),
+		Height:    scaleDim(settingsHeight, scale),
+		MinWidth:  scaleDim(settingsMinWidth, scale),
+		MinHeight: scaleDim(settingsMinHeight, scale),
 	}
 	if err := m.host.OpenWindow(spec); err != nil {
 		m.forgetEntry(SettingsWindowID, w)
@@ -508,11 +552,15 @@ func (m *WindowManager) OpenSettingsWindow(tab string) (WindowInfo, error) {
 		w.opening = false
 	}
 	info := w.info
+	rescaled := m.uiScale != scale
 	m.mu.Unlock()
 	if !still {
 		m.forgetEntry(SettingsWindowID, w)
 		_ = m.host.CloseWindow(SettingsWindowID)
 		return WindowInfo{}, ErrShuttingDown
+	}
+	if rescaled { // SetUIScale skipped the window while it was opening
+		m.syncSettingsMinSize()
 	}
 	m.emit()
 	return info, nil

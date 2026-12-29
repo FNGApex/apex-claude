@@ -3,6 +3,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -402,10 +403,10 @@ func TestOpenSettingsWindowSingletonAndReopen(t *testing.T) {
 		ID:        SettingsWindowID,
 		Title:     "Settings — ApexCode",
 		URL:       "/?window=settings&id=settings&tab=vault",
-		Width:     960,
-		Height:    680,
-		MinWidth:  640,
-		MinHeight: 460,
+		Width:     1080,
+		Height:    740,
+		MinWidth:  1040,
+		MinHeight: 560,
 	}
 	if h.opened[0] != wantSpec {
 		t.Fatalf("opened spec = %+v, want %+v", h.opened[0], wantSpec)
@@ -611,5 +612,107 @@ func TestOpenMainPaneEmitsAndFocusesMain(t *testing.T) {
 	}
 	if h.paneEvents[0].Mode != "split" || h.paneEvents[1].Mode != "active" {
 		t.Fatalf("paneEvents modes = %q, %q; want split, active", h.paneEvents[0].Mode, h.paneEvents[1].Mode)
+	}
+}
+
+// minSizeHost is a fakeHost that also implements MinSizeSetter.
+type minSizeHost struct {
+	fakeHost
+	mins []string // "id=WxH" per SetWindowMinSize
+}
+
+func (h *minSizeHost) SetWindowMinSize(id string, minW, minH int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.mins = append(h.mins, fmt.Sprintf("%s=%dx%d", id, minW, minH))
+	return nil
+}
+
+func TestSettingsGeometryFollowsUIScale(t *testing.T) {
+	cases := []struct {
+		scale            float64
+		w, h, minW, minH int
+	}{
+		{0.8, 1080, 740, 1040, 560},
+		{1.0, 1080, 740, 1040, 560},
+		{1.25, 1350, 925, 1300, 700},
+		{1.5, 1620, 1110, 1560, 840},
+		{math.NaN(), 1080, 740, 1040, 560},
+		{math.Inf(1), 1080, 740, 1040, 560},
+	}
+	for _, c := range cases {
+		h := &minSizeHost{}
+		m := NewWindowManager(h, "ApexCode")
+		m.SetUIScale(c.scale)
+		if _, err := m.OpenSettingsWindow(""); err != nil {
+			t.Fatal(err)
+		}
+		got := h.opened[0]
+		if got.Width != c.w || got.Height != c.h || got.MinWidth != c.minW || got.MinHeight != c.minH {
+			t.Errorf("scale %v: spec = %dx%d min %dx%d, want %dx%d min %dx%d", c.scale,
+				got.Width, got.Height, got.MinWidth, got.MinHeight, c.w, c.h, c.minW, c.minH)
+		}
+		if len(h.mins) != 0 {
+			t.Errorf("scale %v: unexpected min size calls %v", c.scale, h.mins)
+		}
+	}
+}
+
+func TestSetUIScaleEnforcesOpenSettingsMinimum(t *testing.T) {
+	h := &minSizeHost{}
+	m := NewWindowManager(h, "ApexCode")
+	m.SetUIScale(1.5) // closed: nothing to enforce
+	if len(h.mins) != 0 {
+		t.Fatalf("closed window got min sizes %v", h.mins)
+	}
+	if _, err := m.OpenSettingsWindow(""); err != nil {
+		t.Fatal(err)
+	}
+	m.SetUIScale(2)
+	m.SetUIScale(1.25) // a decrease relaxes the minimum
+	want := []string{"settings=2080x1120", "settings=1300x700"}
+	if !slices.Equal(h.mins, want) {
+		t.Fatalf("min sizes = %v, want %v", h.mins, want)
+	}
+	m.Closed(SettingsWindowID)
+	m.SetUIScale(1)
+	if !slices.Equal(h.mins, want) {
+		t.Fatalf("closed window got min sizes %v", h.mins)
+	}
+}
+
+func TestSetUIScaleWhileSettingsIsOpening(t *testing.T) {
+	h := &minSizeHost{}
+	m := NewWindowManager(h, "ApexCode")
+	h.openHook = func(WindowSpec) {
+		m.SetUIScale(1.5)
+		if len(h.mins) != 0 {
+			t.Errorf("opening window got min sizes %v", h.mins)
+		}
+	}
+	if _, err := m.OpenSettingsWindow(""); err != nil {
+		t.Fatal(err)
+	}
+	if h.opened[0].MinWidth != 1040 {
+		t.Fatalf("spec min width = %d, want 1040", h.opened[0].MinWidth)
+	}
+	if want := []string{"settings=1560x840"}; !slices.Equal(h.mins, want) {
+		t.Fatalf("min sizes = %v, want %v", h.mins, want)
+	}
+}
+
+func TestSaveUIPrefsSendsScaleToSettingsWindow(t *testing.T) {
+	h := &minSizeHost{}
+	s := NewAppService(NewWindowManager(h, "ApexCode"), t.TempDir())
+	if _, err := s.OpenSettingsWindow(""); err != nil {
+		t.Fatal(err)
+	}
+	prefs := DefaultUIPrefs()
+	prefs.UIScale = 1.1
+	if err := s.SaveUIPrefs(prefs); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"settings=1144x616"}; !slices.Equal(h.mins, want) {
+		t.Fatalf("min sizes = %v, want %v", h.mins, want)
 	}
 }

@@ -34,6 +34,8 @@ type cefShellHost struct {
 	startedCh    chan struct{}
 }
 
+var _ shell.MinSizeSetter = (*cefShellHost)(nil)
+
 func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost {
 	h := &cefShellHost{
 		rpc:           rpc,
@@ -125,7 +127,12 @@ func (h *cefShellHost) OpenWindow(spec shell.WindowSpec) error {
 		}
 	}
 	targetURL := h.rpc.URL() + spec.URL
-	return h.cef.OpenWindow(spec.ID, spec.Title, targetURL, bounds, spec.MinWidth, spec.MinHeight, hasPos)
+	// FitBounds caps the size to the work area; cap the minimum with it so a scaled one cannot exceed the monitor.
+	return h.cef.OpenWindow(spec.ID, spec.Title, targetURL, bounds, min(spec.MinWidth, p.Width), min(spec.MinHeight, p.Height), hasPos)
+}
+
+func (h *cefShellHost) SetWindowMinSize(id string, minW, minH int) error {
+	return h.cef.SetWindowMinSize(id, minW, minH)
 }
 
 func (h *cefShellHost) RestoreMainBounds(saved *shell.Bounds, defW, defH, minW, minH int) {

@@ -50,7 +50,15 @@ typedef struct cefhost_display {
     int width;
     int height;
     int is_primary;
+    float device_scale_factor; /* physical pixels per DIP; 0 when unknown */
 } cefhost_display_t;
+
+typedef struct cefhost_rect {
+    int x;
+    int y;
+    int w;
+    int h;
+} cefhost_rect_t;
 
 #ifdef CEFHOST_BUILD_DLL
 typedef struct cefhost_callbacks {
@@ -90,6 +98,7 @@ CEFHOST_API int cefhost_set_window_title(const char* id, const char* title);
 CEFHOST_API int cefhost_minimize_window(const char* id);
 CEFHOST_API int cefhost_toggle_maximize_window(const char* id);
 CEFHOST_API int cefhost_set_window_bounds(const char* id, int x, int y, int width, int height, int has_pos);
+CEFHOST_API int cefhost_set_window_min_size(const char* id, int min_w, int min_h);
 CEFHOST_API int cefhost_get_displays(cefhost_display_t* out, int max_count);
 CEFHOST_API void cefhost_set_all_zoom(double zoom_level);
 CEFHOST_API void cefhost_set_all_zoom_ptr(const double* zoom_level);
@@ -181,7 +190,18 @@ int cefhost_platform_embedded_container_info(void* container_handle,
 #endif
 #if defined(_WIN32)
 void cefhost_platform_configure_window(void* hwnd);
-void cefhost_platform_set_window_bounds(void* hwnd, int x, int y, int w, int h, int has_pos);
+/* Physical screen pixels. With has_pos == 0 only the size is applied. */
+void cefhost_platform_set_window_bounds(void* hwnd, int px, int py, int pw, int ph, int has_pos);
+/* Shell page zoom as a linear factor (1.0 == 100%), used by the maximize-button hit test. */
+void cefhost_platform_set_zoom_factor(double factor);
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+/* Minimum window size in DIP. */
+void cefhost_platform_set_window_min_size(void* window_handle, int min_w, int min_h);
+#endif
+#if defined(__linux__)
+/* Scale requested via GDK_SCALE / QT_SCALE_FACTOR on X11, or 0 when none applies. */
+double cefhost_platform_env_scale_factor(void);
 #endif
 
 /* URL guard helper (exposed for unit tests too). */
@@ -189,6 +209,14 @@ CEFHOST_API int cefhost_is_blocked_shell_url(const char* url, int shell_rpc_port
 
 /* Embedded overlay guard helpers (exposed for unit tests too). */
 CEFHOST_API int cefhost_should_show_embedded_on_focus(int has_bounds, int w, int h, int bg_mode);
+
+/* Grows r to at least min_w x min_h (capped to work) and shifts each grown axis back inside work.
+ * Never shrinks. Returns 1 when r changed (exposed for unit tests too). */
+CEFHOST_API int cefhost_grow_rect_to_min(cefhost_rect_t* r, const cefhost_rect_t* work, int min_w, int min_h);
+#if defined(_WIN32)
+/* Maximize-button rect in physical client pixels (exposed for unit tests too). */
+CEFHOST_API void cefhost_max_button_rect(int client_w, int dpi, const double* zoom_factor, cefhost_rect_t* out);
+#endif
 
 /* Child process launch circuit breaker helpers (exposed for unit tests). */
 CEFHOST_API void cefhost_reset_child_launch_tracker(void);

@@ -345,6 +345,14 @@ static NSWindow* resolve_nswindow(void* handle) {
     return nil;
 }
 
+/* Called on TID_UI, which is the main thread. */
+void cefhost_platform_set_window_min_size(void* window_handle, int min_w, int min_h) {
+    @autoreleasepool {
+        NSWindow* win = resolve_nswindow(window_handle);
+        if (win) [win setContentMinSize:NSMakeSize(min_w, min_h)];
+    }
+}
+
 static BOOL view_is_inside_embedded_host(NSView* v) {
     NSView* cur = v;
     while (cur) {

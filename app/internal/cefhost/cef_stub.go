@@ -49,6 +49,9 @@ func (h *Host) ToggleMaximizeWindow(id string) error { return errUnavailable }
 // SetWindowBounds returns errUnavailable on the stub Host.
 func (h *Host) SetWindowBounds(id string, bounds Rect, hasPos bool) error { return errUnavailable }
 
+// SetWindowMinSize returns errUnavailable on the stub Host.
+func (h *Host) SetWindowMinSize(id string, minW, minH int) error { return errUnavailable }
+
 // GetDisplays returns nil on the stub Host.
 func (h *Host) GetDisplays() []Display { return nil }
 

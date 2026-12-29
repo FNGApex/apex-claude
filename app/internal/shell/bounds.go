@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,6 +39,15 @@ const maxDim = 100_000
 func (b Bounds) valid() bool {
 	return b.ScreenID != "" && b.Width > 0 && b.Height > 0 && b.Width <= maxDim && b.Height <= maxDim &&
 		b.X >= -maxDim && b.X <= maxDim && b.Y >= -maxDim && b.Y <= maxDim
+}
+
+// scaleDim grows a DIP dimension designed at UI scale 1 to hold the same CSS px at scale, rounding up. Scales of 1 or
+// less, and non-finite ones, keep base. The tolerance absorbs float error (1040 * 1.1 is 1144, not 1145).
+func scaleDim(base int, scale float64) int {
+	if !(scale > 1) || math.IsInf(scale, 0) {
+		return base
+	}
+	return int(min(math.Ceil(float64(base)*scale-1e-6), maxDim))
 }
 
 // ScreenArea is one monitor as FitBounds sees it: its id and its work area in absolute DIP.
