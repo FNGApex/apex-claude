@@ -2,6 +2,7 @@ import { parseMessageSegments } from './markdown';
 import {
   computeLineDiff,
   isCollapsibleBlock,
+  toolDisplayTitle,
   type DisplayBlock,
   type StreamBlock,
 } from './stream';
@@ -130,7 +131,7 @@ export function getBlockSearchTexts(block: StreamBlock): string[] {
     case 'thought':
       return [block.text];
     case 'tool_call': {
-      const parts: string[] = [block.title];
+      const parts: string[] = [toolDisplayTitle(block)];
       if (block.rawInput !== undefined && block.rawInput !== null) {
         parts.push(formatToolJsonForSearch(block.rawInput));
       }

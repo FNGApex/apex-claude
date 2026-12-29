@@ -15,6 +15,7 @@ import {
   setAllCollapsible,
   summarizeA2ABody,
   toggleBlock,
+  toolDisplayTitle,
   toolStatusLabel,
   type A2AMessageBlock,
   type DiffBlock,
@@ -1136,5 +1137,76 @@ describe('groupToolBlocks and nextDisplayBlockFocus', () => {
     };
     const hydrated = hydrateSnapshot(snap);
     expect(hydrated.queuedPrompts).toEqual([{ id: 'q9', text: 'hydrated prompt', mode: 'interrupt' }]);
+  });
+
+  it('prefers agent-provided tool summaries across Gemini, Claude, and Codex while preserving subagent titles', () => {
+    // Gemini / Antigravity run_command provides rawInput.toolSummary while title is the full script.
+    expect(
+      toolDisplayTitle({
+        title: 'Get-Disk | Select-Object Number\nGet-Volume',
+        rawInput: { CommandLine: 'Get-Disk...', toolSummary: 'Inspect disk volumes' },
+      }),
+    ).toBe('Inspect disk volumes');
+
+    // Claude Bash / MCP tools provide rawInput.description or rawInput.summary.
+    expect(
+      toolDisplayTitle({
+        title: 'Bash',
+        rawInput: { command: 'go test ./...', description: 'Run Go unit tests' },
+      }),
+    ).toBe('Run Go unit tests');
+
+    expect(
+      toolDisplayTitle({
+        title: 'mcp_tool',
+        rawInput: { summary: 'Fetch workspace metadata' },
+      }),
+    ).toBe('Fetch workspace metadata');
+
+    // [subagent] titles stay intact.
+    expect(
+      toolDisplayTitle({
+        title: '[subagent] Audit frontend UI',
+        rawInput: { description: 'Audit frontend UI' },
+      }),
+    ).toBe('[subagent] Audit frontend UI');
+
+    // Falls back to ACP title when no summary is present.
+    expect(
+      toolDisplayTitle({
+        title: 'File internal/quota/quota.go',
+        rawInput: { Path: 'internal/quota/quota.go' },
+      }),
+    ).toBe('File internal/quota/quota.go');
+
+    // groupToolBlocks uses toolDisplayTitle for previewTitle.
+    let state = createInitialSessionState();
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'tc-1',
+        title: 'File a.go',
+        status: 'completed',
+      }),
+    );
+    state = applySessionEvent(
+      state,
+      ev({
+        seq: 2,
+        kind: 'tool_call',
+        toolCallId: 'tc-2',
+        title: 'long multi-line powershell script...',
+        status: 'completed',
+        rawInput: { CommandLine: 'long...', toolSummary: 'Check disk partitions' },
+      }),
+    );
+    const grouped = groupToolBlocks(state.blocks);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]).toMatchObject({
+      kind: 'tool_group',
+      previewTitle: 'Check disk partitions',
+    });
   });
 });

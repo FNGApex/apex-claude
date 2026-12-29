@@ -5,6 +5,7 @@
   import { countMatchesInText, formatToolJsonForSearch } from './search';
   import {
     computeLineDiff,
+    toolDisplayTitle,
     toolStatusLabel,
     type DisplayCollapsibleBlock,
     type ToolCallBlock,
@@ -84,7 +85,7 @@
     }
     let cursor = blockMatchOffset;
     const title = cursor;
-    cursor += countMatchesInText(block.title, searchQuery);
+    cursor += countMatchesInText(toolDisplayTitle(block), searchQuery);
 
     const input = cursor;
     if (block.rawInput !== undefined && block.rawInput !== null) {
@@ -219,9 +220,10 @@
       {#if block.toolKind}
         <span class="kind-pill">{block.toolKind}</span>
       {/if}
-      <span class="summary-text">
+      {@const displayTitle = toolDisplayTitle(block)}
+      <span class="summary-text" title={displayTitle !== block.title ? block.title : undefined}>
         <HighlightedText
-          text={block.title}
+          text={displayTitle}
           query={searchQuery}
           baseMatchIndex={toolOffsets.title}
           {activeMatchIndex}

@@ -202,6 +202,45 @@ export function isDisplayCollapsibleBlock(block: DisplayBlock): block is Display
 }
 
 /**
+ * Extracts a concise agent-provided tool summary from `rawInput` when present.
+ * Supports:
+ * - Gemini / Antigravity (`agy`): `rawInput.toolSummary` / `tool_summary`
+ * - Claude (`Bash`, `Agent`, `Task`, MCP): `rawInput.description` / `summary`
+ * - Codex / MCP tools: `rawInput.summary` / `toolSummary` / `description`
+ */
+export function extractToolSummary(rawInput: unknown): string {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return '';
+  }
+  const rec = rawInput as Record<string, unknown>;
+  for (const key of ['toolSummary', 'tool_summary', 'summary', 'description'] as const) {
+    const val = rec[key];
+    if (typeof val !== 'string') continue;
+    const cleaned = val.replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    return cleaned.length > 140 ? `${cleaned.slice(0, 139)}…` : cleaned;
+  }
+  return '';
+}
+
+/**
+ * Resolves the preferred human-readable title for displaying a tool call card
+ * or collapsed tool-group preview, favoring an explicit agent-provided summary
+ * while keeping canonical `[subagent]` labels intact.
+ */
+export function toolDisplayTitle(block: Pick<ToolCallBlock, 'title' | 'rawInput'>): string {
+  const title = (block.title || '').trim();
+  if (title.toLowerCase().startsWith('[subagent]')) {
+    return title;
+  }
+  const summary = extractToolSummary(block.rawInput);
+  if (summary) {
+    return summary;
+  }
+  return block.title;
+}
+
+/**
  * Condenses runs containing 2+ `tool_call` blocks (bridging interleaved `thought` blocks and
  * tool-owned `diff` blocks) into a single `ToolGroupBlock` with a stable ID (`tool_group:<firstId>`).
  * Isolated single tool calls and trailing non-owned thoughts/diffs stay ungrouped.
@@ -280,22 +319,23 @@ export function groupToolBlocks(
 
     for (const item of included) {
       if (item.kind === 'tool_call') {
-        lastToolTitle = item.title;
+        const displayTitle = toolDisplayTitle(item);
+        lastToolTitle = displayTitle;
         switch (item.status) {
           case 'completed':
             counts.ok++;
             break;
           case 'failed':
             counts.err++;
-            lastFailedTitle = item.title;
+            lastFailedTitle = displayTitle;
             break;
           case 'in_progress':
             counts.running++;
-            lastRunningTitle = item.title;
+            lastRunningTitle = displayTitle;
             break;
           case 'pending':
             counts.pending++;
-            lastPendingTitle = item.title;
+            lastPendingTitle = displayTitle;
             break;
         }
       } else if (item.kind === 'thought') {

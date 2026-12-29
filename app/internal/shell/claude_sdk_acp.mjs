@@ -476,6 +476,19 @@ async function handlePrompt(id, params) {
         continue;
       }
 
+      if (msg.type === 'tool_use_summary') {
+        const summary = typeof msg.summary === 'string' ? msg.summary.replace(/\s+/g, ' ').trim() : '';
+        const ids = Array.isArray(msg.preceding_tool_use_ids) ? msg.preceding_tool_use_ids : [];
+        if (summary && ids.length === 1 && typeof ids[0] === 'string' && ids[0]) {
+          sendUpdate(sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: ids[0],
+            title: summary,
+          });
+        }
+        continue;
+      }
+
       if (msg.type === 'assistant' && msg.message && Array.isArray(msg.message.content)) {
         const parentToolId = typeof msg.parent_tool_use_id === 'string' && msg.parent_tool_use_id ? msg.parent_tool_use_id : '';
         if (!parentToolId && msg.message.usage && typeof msg.message.usage === 'object') {
@@ -525,16 +538,43 @@ async function handlePrompt(id, params) {
             if (!seenTools.has(block.id)) {
               seenTools.add(block.id);
               const toolName = String(block.name || 'tool');
+              const inputObj = block.input && typeof block.input === 'object' ? block.input : {};
               const isNativeSubagent = toolName === 'Agent' || toolName === 'Task';
-              const desc =
-                isNativeSubagent && block.input && typeof block.input === 'object'
-                  ? String(block.input.description || block.input.subagent_type || '').trim()
-                  : '';
+              const lowerName = toolName.toLowerCase();
+              let toolKind = 'other';
+              if (lowerName === 'read' || lowerName === 'read_file') toolKind = 'read';
+              else if (lowerName === 'edit' || lowerName === 'write' || lowerName === 'notebookedit' || lowerName === 'multiedit') toolKind = 'edit';
+              else if (lowerName === 'bash' || lowerName === 'run_command') toolKind = 'execute';
+              else if (lowerName === 'grep' || lowerName === 'glob' || lowerName === 'search') toolKind = 'search';
+              else if (lowerName === 'webfetch' || lowerName === 'websearch') toolKind = 'fetch';
+
+              const explicitSummary = String(
+                inputObj.toolSummary || inputObj.tool_summary || inputObj.summary || inputObj.description || '',
+              )
+                .replace(/\s+/g, ' ')
+                .trim();
+
+              let title = toolName;
+              if (isNativeSubagent) {
+                const desc = explicitSummary || String(inputObj.subagent_type || '').trim();
+                title = desc ? `[subagent] ${desc}` : toolName;
+              } else if (explicitSummary) {
+                title = explicitSummary.length > 140 ? `${explicitSummary.slice(0, 139)}…` : explicitSummary;
+              } else if (typeof inputObj.file_path === 'string' && inputObj.file_path.trim()) {
+                const base = inputObj.file_path.trim().split(/[\\/]/).pop() || inputObj.file_path.trim();
+                title = `${toolName} ${base}`;
+              } else if (typeof inputObj.pattern === 'string' && inputObj.pattern.trim()) {
+                title = `${toolName} ${inputObj.pattern.trim().slice(0, 80)}`;
+              } else if (lowerName === 'bash' && typeof inputObj.command === 'string' && inputObj.command.trim()) {
+                const firstLine = inputObj.command.trim().split(/\r?\n/)[0].trim();
+                title = firstLine.length > 100 ? `${firstLine.slice(0, 99)}…` : firstLine;
+              }
+
               sendUpdate(sessionId, {
                 sessionUpdate: 'tool_call',
                 toolCallId: String(block.id),
-                title: isNativeSubagent && desc ? `[subagent] ${desc}` : toolName,
-                kind: 'other',
+                title,
+                kind: toolKind,
                 status: 'in_progress',
                 rawInput: block.input ?? {},
               });
