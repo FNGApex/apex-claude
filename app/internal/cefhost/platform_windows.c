@@ -147,8 +147,10 @@ static int is_point_in_max_button(HWND top_hwnd, LPARAM screen_lparam) {
     return (pt.x >= btn.x && pt.x < btn.x + btn.w && pt.y >= btn.y && pt.y < btn.y + btn.h) ? 1 : 0;
 }
 
-/* Raises the minimum tracking size to the shell's DIP minimum, capped to the monitor's work area. */
-static void raise_min_track_size(HWND hwnd, MINMAXINFO* mmi) {
+/* Sets the minimum tracking size from the shell's DIP minimum, capped to the monitor's work area. This replaces
+ * Chromium's value, which comes from the same DIP minimum but uses the wrong display's scale while a minimized
+ * window is being restored, so the window would come back too large. */
+static void set_min_track_size(HWND hwnd, MINMAXINFO* mmi) {
     DWORD packed = (DWORD)(ULONG_PTR)GetPropW(hwnd, kApexMinSizeProp);
     if (!packed || !mmi) return;
     int dpi = (int)get_window_dpi_safe(hwnd);
@@ -163,8 +165,8 @@ static void raise_min_track_size(HWND hwnd, MINMAXINFO* mmi) {
         if (min_w > work_w) min_w = work_w;
         if (min_h > work_h) min_h = work_h;
     }
-    if (mmi->ptMinTrackSize.x < min_w) mmi->ptMinTrackSize.x = min_w;
-    if (mmi->ptMinTrackSize.y < min_h) mmi->ptMinTrackSize.y = min_h;
+    mmi->ptMinTrackSize.x = min_w;
+    mmi->ptMinTrackSize.y = min_h;
 }
 
 static LRESULT CALLBACK apexcode_child_rwh_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -228,7 +230,7 @@ static LRESULT CALLBACK apexcode_win_subclass_proc(HWND hwnd, UINT msg, WPARAM w
     }
     if (msg == WM_GETMINMAXINFO) {
         LRESULT res = CallWindowProcW(orig, hwnd, msg, wParam, lParam);
-        raise_min_track_size(hwnd, (MINMAXINFO*)lParam);
+        set_min_track_size(hwnd, (MINMAXINFO*)lParam);
         return res;
     }
     if (msg == WM_PARENTNOTIFY && LOWORD(wParam) == WM_CREATE) {

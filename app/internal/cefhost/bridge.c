@@ -596,6 +596,7 @@ typedef struct window_entry {
     cef_window_t* window;
     cef_browser_t* browser;
     int min_w, min_h;   /* requested minimum size (DIP); 0 = use the delegate's initial value */
+    int next_min_w, next_min_h; /* minimum waiting for a maximized/minimized/fullscreen window to be restored; 0 = none */
     int work_w, work_h; /* work area size (DIP) of the window's current display; 0 = unknown */
     struct window_entry* next;
 } window_entry_t;
@@ -2187,6 +2188,7 @@ static void CEF_CALLBACK apex_wd_on_window_created(cef_window_delegate_t* self, 
     window_entry_t* existing = find_window_locked(d->id);
     if (existing) {
         existing->min_w = existing->min_h = 0;
+        existing->next_min_w = existing->next_min_h = 0;
         existing->work_w = has_work ? work.width : 0;
         existing->work_h = has_work ? work.height : 0;
         if (existing->window) {
@@ -2326,6 +2328,35 @@ static void CEF_CALLBACK apex_wd_on_window_destroyed(cef_window_delegate_t* self
     cef_release(window);
 }
 
+static int is_window_normal(cef_window_t* win) {
+    return !win->is_maximized(win) && !win->is_minimized(win) && !win->is_fullscreen(win);
+}
+
+static void ui_apply_pending_min_size(void* raw);
+
+/* Schedules a minimum size that was held back by ui_set_min_size once the window is restored. Deferred to the
+ * next UI turn because the restore that triggers it is still being processed. */
+static void schedule_pending_min_size(const char* id, cef_window_t* win) {
+    mtx_lock(&g_mu);
+    window_entry_t* w = find_window_locked(id);
+    int pending = (w && w->next_min_w > 0) ? 1 : 0;
+    mtx_unlock(&g_mu);
+    if (!pending || !is_window_normal(win)) return;
+    char* id_copy = dup_str(id);
+    if (post_ui_delayed_task(ui_apply_pending_min_size, id_copy, 0) != 0) free(id_copy);
+}
+
+/* A restore does not always change the bounds, so activation is a second trigger. */
+static void CEF_CALLBACK apex_wd_on_activation_changed(
+    cef_window_delegate_t* self,
+    cef_window_t* window,
+    int active) {
+    if (window && active) {
+        schedule_pending_min_size(((apex_win_delegate_t*)self)->id, window);
+    }
+    cef_release(window);
+}
+
 static void CEF_CALLBACK apex_wd_on_bounds_changed(
     cef_window_delegate_t* self,
     cef_window_t* window,
@@ -2353,6 +2384,7 @@ static void CEF_CALLBACK apex_wd_on_bounds_changed(
             goCEFOnWindowBoundsChanged(d->id, new_bounds->x, new_bounds->y,
                                        new_bounds->width, new_bounds->height, display_id);
         }
+        schedule_pending_min_size(d->id, window);
     }
     cef_release(window);
 }
@@ -2508,6 +2540,7 @@ static void ui_open_window(void* raw) {
     wd->base.on_window_closing = apex_wd_on_window_closing;
     wd->base.on_window_destroyed = apex_wd_on_window_destroyed;
     wd->base.on_window_bounds_changed = apex_wd_on_bounds_changed;
+    wd->base.on_window_activation_changed = apex_wd_on_activation_changed;
     wd->base.get_initial_bounds = apex_wd_get_initial_bounds;
     wd->base.get_initial_show_state = apex_wd_get_initial_show_state;
     wd->base.is_frameless = apex_wd_is_frameless;
@@ -2659,46 +2692,83 @@ CEFHOST_API int cefhost_grow_rect_to_min(cefhost_rect_t* r, const cefhost_rect_t
     return (grew_w || grew_h) ? 1 : 0;
 }
 
+/* Makes min_w x min_h the minimum of a normal window and grows the window if it is smaller. */
+static void apply_window_min_size(cef_window_t* win, const char* id, int min_w, int min_h) {
+    cef_rect_t wa = {0, 0, 0, 0};
+    int has_work = get_window_work_area(win, &wa);
+    mtx_lock(&g_mu);
+    window_entry_t* w = find_window_locked(id);
+    if (w) {
+        w->min_w = min_w;
+        w->min_h = min_h;
+        w->next_min_w = w->next_min_h = 0;
+        if (has_work) {
+            w->work_w = wa.width;
+            w->work_h = wa.height;
+        }
+    }
+    mtx_unlock(&g_mu);
+
+#if defined(_WIN32)
+    /* The window proc caps this to whichever monitor the window is on. */
+    cefhost_platform_set_window_min_size((void*)win->get_window_handle(win), min_w, min_h);
+#elif defined(__APPLE__)
+    cefhost_platform_set_window_min_size((void*)win->get_window_handle(win),
+                                         (has_work && min_w > wa.width) ? wa.width : min_w,
+                                         (has_work && min_h > wa.height) ? wa.height : min_h);
+#endif
+
+    if (has_work) {
+        cef_view_t* v = &win->base.base;
+        cef_rect_t cur = v->get_bounds(v);
+        cefhost_rect_t r = {cur.x, cur.y, cur.width, cur.height};
+        cefhost_rect_t work = {wa.x, wa.y, wa.width, wa.height};
+        if (cefhost_grow_rect_to_min(&r, &work, min_w, min_h)) {
+            apply_window_bounds(win, r.x, r.y, r.w, r.h, 1);
+        }
+    }
+}
+
+static void ui_apply_pending_min_size(void* raw) {
+    char* id = (char*)raw;
+    cef_window_t* win = retain_window(id);
+    if (win) {
+        int min_w = 0, min_h = 0;
+        mtx_lock(&g_mu);
+        window_entry_t* w = find_window_locked(id);
+        if (w) {
+            min_w = w->next_min_w;
+            min_h = w->next_min_h;
+        }
+        mtx_unlock(&g_mu);
+        if (min_w > 0 && !win->is_closed(win) && is_window_normal(win)) {
+            apply_window_min_size(win, id, min_w, min_h);
+        }
+        cef_release(win);
+    }
+    free(id);
+}
+
 static void ui_set_min_size(void* raw) {
     win_str_arg_t* a = (win_str_arg_t*)raw;
     cef_window_t* win = retain_window(a->id);
     if (win) {
         if (!win->is_closed(win)) {
-            cef_rect_t wa = {0, 0, 0, 0};
-            int has_work = get_window_work_area(win, &wa);
-            mtx_lock(&g_mu);
-            window_entry_t* w = find_window_locked(a->id);
-            if (w) {
-                w->min_w = a->w;
-                w->min_h = a->h;
-                if (has_work) {
-                    w->work_w = wa.width;
-                    w->work_h = wa.height;
+            if (is_window_normal(win)) {
+                apply_window_min_size(win, a->id, a->w, a->h);
+            } else {
+                /* Were it applied now, the OS would enforce it during the restore by growing the window in place,
+                 * past the screen edge or onto a display with another scale. */
+                mtx_lock(&g_mu);
+                window_entry_t* w = find_window_locked(a->id);
+                if (w) {
+                    w->next_min_w = a->w;
+                    w->next_min_h = a->h;
                 }
-            }
-            mtx_unlock(&g_mu);
-
-#if defined(_WIN32)
-            /* The window proc caps this to whichever monitor the window is on. */
-            cefhost_platform_set_window_min_size((void*)win->get_window_handle(win), a->w, a->h);
-#elif defined(__APPLE__)
-            cefhost_platform_set_window_min_size((void*)win->get_window_handle(win),
-                                                 (has_work && a->w > wa.width) ? wa.width : a->w,
-                                                 (has_work && a->h > wa.height) ? wa.height : a->h);
-#endif
-
-            if (has_work && !win->is_maximized(win) && !win->is_minimized(win) && !win->is_fullscreen(win)) {
-                cef_view_t* v = &win->base.base;
-                cef_rect_t cur = v->get_bounds(v);
-                cefhost_rect_t r = {cur.x, cur.y, cur.width, cur.height};
-                cefhost_rect_t work = {wa.x, wa.y, wa.width, wa.height};
-                if (cefhost_grow_rect_to_min(&r, &work, a->w, a->h)) {
-                    apply_window_bounds(win, r.x, r.y, r.w, r.h, 1);
-                }
+                mtx_unlock(&g_mu);
             }
         }
-        cef_base_ref_counted_t* wb = (cef_base_ref_counted_t*)win;
-        wb->release(wb);
+        cef_release(win);
     }
     free_win_str_arg(a);
 }
