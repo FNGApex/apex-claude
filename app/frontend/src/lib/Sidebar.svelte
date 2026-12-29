@@ -13,6 +13,7 @@
     resolveThreadsUsagePrefs,
     USAGE_HARNESS_IDS,
   } from './prefs';
+  import { missingUsageText } from './providerUsage';
   import {
     extractNativeSubagents,
     nativeSubagentBadge,
@@ -423,6 +424,7 @@
     name: string;
     win5h: UsageWindow | null;
     winWeekly: UsageWindow | null;
+    winMonthly: UsageWindow | null;
     pct5hUsed: number | null;
     pctWeeklyUsed: number | null;
     cooldown: boolean;
@@ -477,12 +479,17 @@
     if (row.cooldown) {
       lines.push(`Cooldown: ${row.cooldownReason || 'rate limited'}`);
     }
+    // Neither provider reports a 5-hour limit, so its absence is not listed.
+    const alwaysListed = row.harness !== 'grok' && row.harness !== 'vibe';
+    if (!alwaysListed && !row.win5h && !row.winWeekly && !row.winMonthly) {
+      lines.push(missingUsageText(row.harness));
+    }
     if (row.pct5hUsed !== null) {
       const reset = formatResetRelative(row.win5h?.resetsAt);
       lines.push(
         `5-hour limit: ${row.pct5hUsed}% used (${100 - row.pct5hUsed}% left)${reset ? ` · ${reset}` : ''}`,
       );
-    } else {
+    } else if (alwaysListed) {
       lines.push('5-hour limit: no live window yet');
     }
     if (row.pctWeeklyUsed !== null) {
@@ -490,8 +497,13 @@
       lines.push(
         `Weekly limit: ${row.pctWeeklyUsed}% used (${100 - row.pctWeeklyUsed}% left)${reset ? ` · ${reset}` : ''}`,
       );
-    } else {
+    } else if (alwaysListed) {
       lines.push('Weekly limit: no live window yet');
+    }
+    if (row.winMonthly) {
+      const pct = Math.round(Math.max(0, Math.min(1, row.winMonthly.utilization)) * 100);
+      const reset = formatResetRelative(row.winMonthly.resetsAt);
+      lines.push(`Monthly limit: ${pct}% used (${100 - pct}% left)${reset ? ` · ${reset}` : ''}`);
     }
     if (row.totalTokens > 0 || row.costUsd > 0) {
       const tokStr =
@@ -511,6 +523,8 @@
       agy: 'Antigravity',
       claude: 'Claude Code',
       codex: 'Codex',
+      grok: 'Grok Build',
+      vibe: 'Mistral Vibe',
     };
     return resolvedUsage.harnesses.map((h) => {
       const matching = allAccounts.filter((a) => a.harness.toLowerCase() === h);
@@ -518,6 +532,7 @@
       const scoped = activeAcc ? [activeAcc] : matching;
       const win5h = pickUsageWindow(scoped, ['5h', 'five_hour', '5_hour']);
       const winWeekly = pickUsageWindow(scoped, ['7d', 'weekly', 'seven_day', '7_day']);
+      const winMonthly = pickUsageWindow(scoped, ['month']);
       const cooldownAcc = scoped.find((a) => a.status === 'cooldown');
       const totalTokens = scoped.reduce((acc, a) => acc + (a.totalTokens || 0), 0);
       const costUsd = scoped.reduce((acc, a) => acc + (a.costUsd || 0), 0);
@@ -527,6 +542,7 @@
         name: agents.find((a) => a.id === h)?.name ?? nameMap[h] ?? h,
         win5h,
         winWeekly,
+        winMonthly,
         pct5hUsed: win5h ? Math.round(Math.max(0, Math.min(1, win5h.utilization)) * 100) : null,
         pctWeeklyUsed: winWeekly
           ? Math.round(Math.max(0, Math.min(1, winWeekly.utilization)) * 100)

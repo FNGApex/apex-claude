@@ -57,6 +57,8 @@ const FALLBACK_HARNESSES: Pick<ManagedHarnessStatus, 'id' | 'name' | 'installed'
   { id: 'agy', name: 'Antigravity', installed: false },
   { id: 'claude', name: 'Claude Code', installed: false },
   { id: 'codex', name: 'Codex', installed: false },
+  { id: 'grok', name: 'Grok Build', installed: false },
+  { id: 'vibe', name: 'Mistral Vibe', installed: false },
 ];
 
 export function buildSettingsCommandCompletions(

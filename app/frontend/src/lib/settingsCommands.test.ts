@@ -130,5 +130,7 @@ describe('buildSettingsCommandCompletions', () => {
 
     const installs = buildSettingsCommandCompletions('install cod', baseCtx);
     expect(installs[0]?.command).toBe('/install codex');
+    const before = buildSettingsCommandCompletions('install ', { ...baseCtx, harnesses: [] });
+    expect(before.map((i) => i.command)).toEqual(expect.arrayContaining(['/install grok', '/install vibe']));
   });
 });

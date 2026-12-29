@@ -455,6 +455,8 @@
                       <option value="codex">Codex</option>
                       <option value="claude">Claude</option>
                       <option value="agy">Antigravity</option>
+                      <option value="grok">Grok Build</option>
+                      <option value="vibe">Mistral Vibe</option>
                     </select>
                   </label>
                   <div class="row">

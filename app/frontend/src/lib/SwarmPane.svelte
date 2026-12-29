@@ -1963,7 +1963,7 @@
       <div class="empty-card">
         <div class="empty-title">No swarm detected</div>
         <p class="empty-copy">
-          Run <code translate="no">/swarm &lt;task&gt;</code> in any Claude, Codex, or Antigravity thread
+          Run <code translate="no">/swarm &lt;task&gt;</code> in any Claude, Codex, Antigravity, Grok Build or Mistral Vibe thread
           (or <code translate="no">/swarm --apex &lt;task&gt;</code> for a persistent cross-ACP swarm) to start one.
         </p>
         {#if effectiveDaemonStatus && !effectiveDaemonStatus.running}

@@ -972,6 +972,8 @@ const DEFAULT_BADGES: Record<string, string> = {
   agy: 'AGY',
   claude: 'CLD',
   codex: 'CDX',
+  grok: 'GRK',
+  vibe: 'VIB',
 };
 
 export function harnessBadge(harness: string, agents?: AgentInfo[]): string {
@@ -6884,7 +6886,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             guestOs: 'Linux aarch64',
             guestWorkDirOk: true,
             gitBranch: 'main',
-            availableAgents: ['agy', 'claude', 'codex'],
+            availableAgents: ['agy', 'claude', 'codex', 'grok', 'vibe'],
             helperInstalled: true,
             helperVersion: '0.1.0-mock',
             helperPath: '/home/admin/.apex/bin/apex-remote',
@@ -7317,6 +7319,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
                 { harness: 'claude', modelFamily: 'haiku', effort: 'low' },
                 { harness: 'agy', modelFamily: 'helium', effort: 'low' },
                 { harness: 'codex', modelFamily: 'codex', effort: 'low' },
+                { harness: 'grok', modelFamily: 'grok', effort: 'low' },
+                { harness: 'vibe', modelFamily: 'mistral', effort: 'low' },
               ],
             },
             {
@@ -7325,6 +7329,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
                 { harness: 'claude', modelFamily: 'sonnet' },
                 { harness: 'agy', modelFamily: 'helium' },
                 { harness: 'codex', modelFamily: 'codex' },
+                { harness: 'grok', modelFamily: 'grok', effort: 'medium' },
+                { harness: 'vibe', modelFamily: 'mistral', effort: 'medium' },
               ],
             },
             {
@@ -7333,6 +7339,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
                 { harness: 'claude', modelFamily: 'opus' },
                 { harness: 'agy', modelFamily: 'neon' },
                 { harness: 'codex', modelFamily: 'codex' },
+                { harness: 'grok', modelFamily: 'grok', effort: 'high' },
+                { harness: 'vibe', modelFamily: 'mistral', effort: 'high' },
               ],
             },
             {

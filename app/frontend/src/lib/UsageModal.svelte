@@ -54,6 +54,8 @@
 </script>
 
 <script lang="ts">
+  import { isCostUnknown } from './providerUsage';
+
   interface Props {
     open: boolean;
     snapshot: UsageStatsSnapshot | null;
@@ -327,7 +329,9 @@
             <div class="kpi-card">
               <span class="kpi-label">Estimated Cost</span>
               <strong class="kpi-value mono">{formatCost(snapshot?.totalEstimatedCostUsd ?? 0)}</strong>
-              <span class="kpi-meta">ACP reported + token pricing</span>
+              <span class="kpi-meta">
+                ACP reported + token pricing{models.some(isCostUnknown) ? ', without unpriced models' : ''}
+              </span>
             </div>
             <div class="kpi-card">
               <span class="kpi-label">Completed Turns</span>
@@ -529,7 +533,11 @@
                         <td class="num mono muted">{formatTokens(row.outputTokens)}</td>
                         <td class="num mono muted">{formatTokens(row.cachedTokens)}</td>
                         <td class="num mono strong">{formatTokens(row.totalTokens)}</td>
-                        <td class="num mono">{formatCost(row.estimatedCostUsd)}</td>
+                        {#if isCostUnknown(row)}
+                          <td class="num mono muted" title="No published price for this model">—</td>
+                        {:else}
+                          <td class="num mono">{formatCost(row.estimatedCostUsd)}</td>
+                        {/if}
                       </tr>
                     {/each}
                   </tbody>
