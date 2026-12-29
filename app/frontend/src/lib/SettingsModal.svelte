@@ -6598,6 +6598,23 @@
     }
   }
 
+  /* Beside the sidebar VaultPane is under 640px here and stacks its list over the detail.
+     Scroll the pair together so a short window cannot clip the detail away. */
+  @container settings-modal (max-width: 847.98px) {
+    .modal-body-flush :global(.vault-split) {
+      overflow-y: auto;
+    }
+
+    .modal-body-flush :global(.vault-rail) {
+      flex-shrink: 0;
+    }
+
+    .modal-body-flush :global(.vault-detail) {
+      flex: 0 0 auto;
+      overflow: visible;
+    }
+  }
+
   @keyframes settings-fade-in {
     from {
       opacity: 0;
