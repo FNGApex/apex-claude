@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 const (
 	configFileVersion = 1
 	maxConfigFileSize = 64 << 10
+	gpuPrimeTimeout   = 3 * time.Minute
 )
 
 var (
@@ -65,6 +67,17 @@ type Manager struct {
 
 	writeMu sync.Mutex // serializes atomic config.json writes
 	server  *whisperServer
+
+	gpuProbe func(goos, goarch string) GPUInfo
+	gpuOnce  sync.Once
+	gpu      GPUInfo // cached probe result; read through gpuInfo
+
+	// Guarded by mu. gpuEpoch changes whenever the fallback state is reset, so
+	// requests that started earlier cannot record a stale fallback.
+	gpuEpoch           uint64
+	gpuRuntimeFallback string
+	gpuInstallFallback string
+	primeWG            sync.WaitGroup // silent JIT priming requests
 
 	// Preview cancellation + final-priority serialization:
 	// Final transcriptions cancel any in-flight preview immediately so Spacebar release
@@ -135,6 +148,15 @@ func WithIdleTimeout(d time.Duration) ManagerOption {
 	}
 }
 
+// WithGPUProbe overrides GPU detection (for testing).
+func WithGPUProbe(fn func(goos, goarch string) GPUInfo) ManagerOption {
+	return func(m *Manager) {
+		if fn != nil {
+			m.gpuProbe = fn
+		}
+	}
+}
+
 // NewManager creates a local voice Manager rooted at <stateDir>/voice/.
 func NewManager(stateDir string, emitter Emitter, opts ...ManagerOption) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -148,6 +170,7 @@ func NewManager(stateDir string, emitter Emitter, opts ...ManagerOption) *Manage
 		loopbackHTTP:  loopbackHTTP,
 		emitter:       emitter,
 		cfg:           DefaultConfig(),
+		gpuProbe:      ProbeGPU,
 		baseCtx:       ctx,
 		baseCancel:    cancel,
 	}
@@ -319,9 +342,23 @@ func (m *Manager) Status() Status {
 	lastErr := m.lastError
 	hostOS := m.hostOS
 	lookPath := m.lookPath
+	hostArch := m.hostArch
+	fallbackReason := m.gpuRuntimeFallback
+	if fallbackReason == "" {
+		fallbackReason = m.gpuInstallFallback
+	}
 	m.mu.RUnlock()
 
+	gpu := m.gpuInfo()
 	eng := discoverEngine(cfg, m.binDir(), hostOS, lookPath)
+	bundle := ""
+	if eng.Installed && eng.Kind != EngineKindCustomURL {
+		bundle = EngineGPUBackend(hostOS, hostArch, eng.Binary)
+	}
+	gpuAvailable, gpuBackend := gpu.Available, gpu.Backend
+	if bundle == GPUBackendVulkan && gpu.VulkanLoader {
+		gpuAvailable, gpuBackend = true, GPUBackendVulkan
+	}
 	models := make([]ModelInfo, 0, len(modelCatalog))
 	activeReady := false
 	for _, spec := range modelCatalog {
@@ -370,7 +407,24 @@ func (m *Manager) Status() Status {
 		Models:           models,
 		LastError:        lastErr,
 		PlatformHint:     platformHintFor(hostOS, eng.Installed),
+
+		GPUAvailable:      gpuAvailable,
+		GPUBackend:        gpuBackend,
+		GPUDeviceName:     gpu.DeviceName,
+		EngineAccelerated: bundle != "" && gpuAvailable && bundle == gpuBackend,
+		GPUFallbackReason: fallbackReason,
 	}
+}
+
+// gpuInfo probes the GPU once per Manager. It must not be called with m.mu held.
+func (m *Manager) gpuInfo() GPUInfo {
+	m.gpuOnce.Do(func() {
+		m.mu.RLock()
+		goos, goarch := m.hostOS, m.hostArch
+		m.mu.RUnlock()
+		m.gpu = m.gpuProbe(goos, goarch)
+	})
+	return m.gpu
 }
 
 // UpdateConfig validates and atomically persists cfg, restarting/stopping the warm daemon if needed.
@@ -391,14 +445,21 @@ func (m *Manager) UpdateConfig(cfg Config) (Status, error) {
 	prev := m.cfg
 	m.cfg = clean
 	m.lastError = ""
+	gpuModeChanged := clean.GPUAcceleration != prev.GPUAcceleration
+	if gpuModeChanged {
+		m.gpuEpoch++
+		m.gpuRuntimeFallback = ""
+	}
 	m.mu.Unlock()
 
 	if err := m.persistConfig(clean); err != nil {
 		return m.Status(), err
 	}
 
-	// Stop warm daemon if disabled, switched to custom URL, model changed, or binary changed.
+	// Stop warm daemon if disabled, switched to custom URL, model changed, binary changed,
+	// or the GPU mode changed.
 	if !clean.Enabled ||
+		gpuModeChanged ||
 		clean.ModelID != prev.ModelID ||
 		clean.CustomBinaryPath != prev.CustomBinaryPath ||
 		clean.CustomServerURL != prev.CustomServerURL {
@@ -413,7 +474,8 @@ func (m *Manager) UpdateConfig(cfg Config) (Status, error) {
 }
 
 // InstallEngine downloads and safely extracts the pinned MIT-licensed whisper.cpp release
-// for the current OS/architecture into <stateDir>/voice/bin/.
+// for the current OS/architecture into <stateDir>/voice/bin/. A GPU bundle is tried first
+// where one applies, falling back to the CPU bundle if it cannot be installed.
 func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr error) {
 	if m == nil {
 		return Status{}, ErrManagerClosed
@@ -421,6 +483,7 @@ func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr erro
 	if m.stateDir == "" {
 		return m.Status(), errors.New("voice: stateDir is not configured")
 	}
+	gpu := m.gpuInfo()
 
 	m.mu.Lock()
 	if m.closed {
@@ -433,7 +496,7 @@ func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr erro
 		m.mu.Unlock()
 		return m.Status(), ErrDownloadInProgress
 	}
-	asset, err := engineAssetFor(hostOS, hostArch)
+	candidates, err := engineAssetCandidates(hostOS, hostArch, m.cfg.GPUAcceleration, gpu)
 	if err != nil {
 		m.lastError = err.Error()
 		m.mu.Unlock()
@@ -468,49 +531,40 @@ func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr erro
 		m.emitStatus()
 	}()
 
-	if err := os.MkdirAll(m.voiceDir(), 0o755); err != nil {
-		installErr = err
-		return Status{}, installErr
-	}
-
-	tmpArchive := filepath.Join(m.voiceDir(), fmt.Sprintf(".engine-%s.part", randomHex(6)))
-	defer os.Remove(tmpArchive)
-
-	downloadURL := strings.TrimRight(baseURL, "/") + "/" + asset.Filename
-	if err := m.downloadFileWithProgress(dlCtx, downloadURL, tmpArchive, 0); err != nil {
-		installErr = fmt.Errorf("voice: download whisper.cpp engine: %w", err)
-		return Status{}, installErr
-	}
-
 	binDir := m.binDir()
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		installErr = err
 		return Status{}, installErr
 	}
-	stagingDir := filepath.Join(binDir, ".staging-"+randomHex(6))
-	defer os.RemoveAll(stagingDir)
 
-	switch asset.Format {
-	case "zip":
-		installErr = ExtractZipSafe(tmpArchive, stagingDir)
-	case "tar.gz":
-		installErr = ExtractTarGzSafe(tmpArchive, stagingDir)
-	default:
-		installErr = fmt.Errorf("voice: unsupported archive format %q", asset.Format)
+	var stagingDir, fallbackReason string
+	for i, asset := range candidates {
+		if i > 0 {
+			m.mu.Lock()
+			m.downloadProgress = 0
+			m.mu.Unlock()
+			m.emitStatus()
+		}
+		stagingDir, installErr = m.stageEngine(dlCtx, baseURL, asset, hostOS, hostArch)
+		if installErr == nil {
+			break
+		}
+		if ctxErr := dlCtx.Err(); ctxErr != nil {
+			installErr = fmt.Errorf("voice: install whisper.cpp engine: %w", ctxErr)
+			break
+		}
+		if asset.Backend != "" {
+			fallbackReason = shortReason("GPU engine install failed, installed CPU engine", installErr)
+		}
 	}
 	if installErr != nil {
 		return Status{}, installErr
 	}
+	defer os.RemoveAll(stagingDir)
 
-	// Verify archive actually contains whisper-server or whisper-cli before replacing live binDir.
-	serverNames := []string{"whisper-server", "whisper-cli"}
-	if hostOS == "windows" {
-		serverNames = []string{"whisper-server.exe", "whisper-cli.exe", "whisper-server", "whisper-cli"}
-	}
-	if findBinaryInTree(stagingDir, serverNames) == "" {
-		installErr = errors.New("voice: downloaded archive did not contain whisper-server or whisper-cli")
-		return Status{}, installErr
-	}
+	// Hold off transcriptions so none can restart the daemon while binaries are replaced.
+	m.transcribeMu.Lock()
+	defer m.transcribeMu.Unlock()
 
 	// Stop any running managed daemon before replacing binaries (required on Windows file locks).
 	if m.server != nil {
@@ -522,7 +576,62 @@ func (m *Manager) InstallEngine(ctx context.Context) (st Status, installErr erro
 		return Status{}, installErr
 	}
 
+	m.mu.Lock()
+	m.gpuEpoch++
+	m.gpuRuntimeFallback = ""
+	m.gpuInstallFallback = fallbackReason
+	m.mu.Unlock()
+
 	return Status{}, nil
+}
+
+// stageEngine downloads, extracts and verifies one release asset into a new staging
+// directory under binDir. Nothing is left behind on failure.
+func (m *Manager) stageEngine(ctx context.Context, baseURL string, asset engineAsset, hostOS, hostArch string) (string, error) {
+	tmpArchive := filepath.Join(m.voiceDir(), fmt.Sprintf(".engine-%s.part", randomHex(6)))
+	defer os.Remove(tmpArchive)
+
+	downloadURL := strings.TrimRight(baseURL, "/") + "/" + asset.Filename
+	if err := m.downloadFileWithProgress(ctx, downloadURL, tmpArchive, 0); err != nil {
+		return "", fmt.Errorf("voice: download whisper.cpp engine: %w", err)
+	}
+
+	stagingDir := filepath.Join(m.binDir(), ".staging-"+randomHex(6))
+	err := extractEngine(tmpArchive, stagingDir, asset, hostOS, hostArch)
+	if err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return "", err
+	}
+	return stagingDir, nil
+}
+
+func extractEngine(archivePath, stagingDir string, asset engineAsset, hostOS, hostArch string) error {
+	var err error
+	switch asset.Format {
+	case "zip":
+		err = ExtractZipSafe(archivePath, stagingDir)
+	case "tar.gz":
+		err = ExtractTarGzSafe(archivePath, stagingDir)
+	default:
+		err = fmt.Errorf("voice: unsupported archive format %q", asset.Format)
+	}
+	if err != nil {
+		return err
+	}
+
+	// Verify archive actually contains whisper-server or whisper-cli before replacing live binDir.
+	serverNames := []string{"whisper-server", "whisper-cli"}
+	if hostOS == "windows" {
+		serverNames = []string{"whisper-server.exe", "whisper-cli.exe", "whisper-server", "whisper-cli"}
+	}
+	binary := findBinaryInTree(stagingDir, serverNames)
+	if binary == "" {
+		return errors.New("voice: downloaded archive did not contain whisper-server or whisper-cli")
+	}
+	if asset.Backend != "" && EngineGPUBackend(hostOS, hostArch, binary) != asset.Backend {
+		return fmt.Errorf("voice: downloaded archive did not contain the %s backend", asset.Backend)
+	}
+	return nil
 }
 
 // DownloadModel downloads a Whisper GGML model from Hugging Face into <stateDir>/voice/models/.
@@ -654,11 +763,16 @@ func (m *Manager) WarmUp(ctx context.Context) (Status, error) {
 		return m.Status(), nil
 	}
 
-	if _, err := m.server.EnsureStarted(ctx, eng.Binary, mPath); err != nil {
+	run := m.gpuRunFor(eng)
+	baseURL, proc, err := m.startServer(ctx, &run, eng.Binary, mPath)
+	if err != nil {
 		m.setLastError(err.Error())
 		return m.Status(), err
 	}
 	m.setLastError("")
+	if !run.noGPU && run.bundle == GPUBackendCUDA {
+		m.primeGPU(proc, baseURL, spec.ID, cfg.Language)
+	}
 	return m.Status(), nil
 }
 
@@ -783,16 +897,9 @@ func (m *Manager) TranscribeWAV(ctx context.Context, wavBytes []byte, opts Trans
 	case EngineKindCustomURL:
 		rawText, err = transcribeHTTP(reqCtx, m.loopbackHTTP, eng.Binary, wavBytes, modelID, runOpts, true)
 	case EngineKindServer:
-		baseURL, startErr := m.server.EnsureStarted(reqCtx, eng.Binary, mPath)
-		if startErr != nil {
-			err = startErr
-		} else {
-			m.server.Touch()
-			rawText, err = transcribeHTTP(reqCtx, m.loopbackHTTP, baseURL, wavBytes, modelID, runOpts, false)
-			m.server.Touch()
-		}
+		rawText, err = m.transcribeServer(reqCtx, m.gpuRunFor(eng), eng.Binary, mPath, wavBytes, modelID, runOpts)
 	case EngineKindCLI:
-		rawText, err = transcribeCLI(reqCtx, eng.Binary, mPath, wavBytes, runOpts)
+		rawText, err = m.transcribeWithCLI(reqCtx, m.gpuRunFor(eng), eng.Binary, mPath, wavBytes, runOpts)
 	default:
 		err = errors.New("voice: no transcription engine available")
 	}
@@ -845,6 +952,147 @@ func (m *Manager) Shutdown() {
 	if m.server != nil {
 		m.server.Stop()
 	}
+	m.primeWG.Wait()
+}
+
+// gpuRun is the GPU decision for one launch of a managed engine.
+type gpuRun struct {
+	noGPU       bool   // pass --no-gpu
+	canFallBack bool   // "auto" mode with an accelerated engine
+	bundle      string // GPU backend of the engine bundle
+	epoch       uint64
+}
+
+func (m *Manager) gpuRunFor(eng discoveredEngine) gpuRun {
+	m.mu.RLock()
+	mode, goos, goarch := m.cfg.GPUAcceleration, m.hostOS, m.hostArch
+	fellBack := m.gpuRuntimeFallback != ""
+	epoch := m.gpuEpoch
+	m.mu.RUnlock()
+
+	run := gpuRun{bundle: EngineGPUBackend(goos, goarch, eng.Binary), epoch: epoch}
+	run.noGPU = mode == GPUModeCPU || (mode == GPUModeAuto && fellBack)
+	run.canFallBack = mode == GPUModeAuto && !run.noGPU && run.bundle != ""
+	return run
+}
+
+func (m *Manager) recordGPUFallback(epoch uint64, prefix string, cause error) {
+	m.mu.Lock()
+	if m.gpuEpoch != epoch {
+		m.mu.Unlock()
+		return
+	}
+	m.gpuRuntimeFallback = shortReason(prefix, cause)
+	m.mu.Unlock()
+	m.emitStatus()
+}
+
+// shortReason renders prefix and the last line of cause as one bounded line.
+func shortReason(prefix string, cause error) string {
+	lines := strings.Split(strings.TrimSpace(cause.Error()), "\n")
+	detail := []rune(strings.TrimSpace(lines[len(lines)-1]))
+	if len(detail) > 160 {
+		detail = detail[:160]
+	}
+	return prefix + ": " + string(detail)
+}
+
+// startServer ensures a warm whisper-server, retrying once without the GPU when
+// run allows it. run is updated to describe the server actually started.
+func (m *Manager) startServer(ctx context.Context, run *gpuRun, binary, model string) (string, *serverProc, error) {
+	baseURL, proc, err := m.server.EnsureStarted(ctx, binary, model, run.noGPU)
+	if err == nil || !run.canFallBack || ctx.Err() != nil || errors.Is(err, errServerStopped) {
+		return baseURL, proc, err
+	}
+	gpuErr := err
+	baseURL, proc, err = m.server.EnsureStarted(ctx, binary, model, true)
+	if err != nil {
+		return "", nil, err
+	}
+	run.noGPU, run.canFallBack = true, false
+	m.recordGPUFallback(run.epoch, "GPU start failed, using CPU", gpuErr)
+	return baseURL, proc, nil
+}
+
+func (m *Manager) transcribeServer(ctx context.Context, run gpuRun, binary, model string, wav []byte, modelID string, opts TranscribeOptions) (string, error) {
+	post := func(baseURL string) (string, error) {
+		m.server.Touch()
+		defer m.server.Touch()
+		return transcribeHTTP(ctx, m.loopbackHTTP, baseURL, wav, modelID, opts, false)
+	}
+
+	baseURL, proc, err := m.startServer(ctx, &run, binary, model)
+	if err != nil {
+		return "", err
+	}
+	text, gpuErr := post(baseURL)
+	if gpuErr == nil || !run.canFallBack || ctx.Err() != nil || !proc.crashed(ctx) {
+		return text, gpuErr
+	}
+
+	baseURL, _, err = m.server.EnsureStarted(ctx, binary, model, true)
+	if err != nil {
+		return "", err
+	}
+	text, err = post(baseURL)
+	if err != nil {
+		return "", err
+	}
+	m.recordGPUFallback(run.epoch, "GPU server died, using CPU", gpuErr)
+	return text, nil
+}
+
+func (m *Manager) transcribeWithCLI(ctx context.Context, run gpuRun, binary, model string, wav []byte, opts TranscribeOptions) (string, error) {
+	text, gpuErr := transcribeCLI(ctx, binary, model, wav, opts, run.noGPU)
+	if gpuErr == nil || !run.canFallBack || ctx.Err() != nil {
+		return text, gpuErr
+	}
+	text, err := transcribeCLI(ctx, binary, model, wav, opts, true)
+	if err != nil {
+		return "", err
+	}
+	m.recordGPUFallback(run.epoch, "GPU transcription failed, using CPU", gpuErr)
+	return text, nil
+}
+
+// primeGPU sends one second of silence to a freshly started CUDA server so the
+// driver's first-run JIT compile does not delay the first real request.
+func (m *Manager) primeGPU(proc *serverProc, baseURL, modelID, language string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || !proc.primed.CompareAndSwap(false, true) {
+		return
+	}
+	baseCtx := m.baseCtx
+	m.primeWG.Add(1)
+	go func() {
+		defer m.primeWG.Done()
+		ctx, cancel := context.WithTimeout(baseCtx, gpuPrimeTimeout)
+		defer cancel()
+		m.server.Touch()
+		// Best effort: the result and any error are discarded.
+		_, _ = transcribeHTTP(ctx, m.loopbackHTTP, baseURL, silentWAV(16000), modelID, TranscribeOptions{Language: language}, false)
+		m.server.Touch()
+	}()
+}
+
+// silentWAV returns a 16 kHz mono 16-bit PCM WAV holding samples of silence.
+func silentWAV(samples int) []byte {
+	dataBytes := samples * 2
+	buf := make([]byte, 44+dataBytes)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataBytes))
+	copy(buf[8:16], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1) // PCM
+	binary.LittleEndian.PutUint16(buf[22:24], 1) // mono
+	binary.LittleEndian.PutUint32(buf[24:28], 16000)
+	binary.LittleEndian.PutUint32(buf[28:32], 32000)
+	binary.LittleEndian.PutUint16(buf[32:34], 2)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataBytes))
+	return buf
 }
 
 func (m *Manager) setLastError(msg string) {
