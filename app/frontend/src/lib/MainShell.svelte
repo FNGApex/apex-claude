@@ -950,7 +950,11 @@
   ): void {
     const tab = subagentTab(parentThreadId, subagentId, label || 'Subagent');
     const ancestors = [parentThreadId, ...threadAncestry(parentThreadId, parentOf)];
-    const detachedHost = detachedHostFor(ancestors);
+    // The subagent tab sits beside its parent, so a detached parent hosts it even when a
+    // further ancestor is open here.
+    const detachedHost = isElsewhereDetached(parentThreadId)
+      ? parentThreadId
+      : detachedHostFor(ancestors);
     if (detachedHost) {
       const own = findScreenWithTab(tabStrip, tab.id);
       if (own) {
