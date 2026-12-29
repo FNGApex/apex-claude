@@ -41,6 +41,9 @@ const EnvCommandOverride = "APEXCODE_ACP_COMMAND"
 // ErrUnknownAgent is returned for an id that is not in the registry.
 var ErrUnknownAgent = errors.New("unknown agent")
 
+// ErrAccountUnavailable means that the harness account of a session cannot be used. No other login may take its place.
+var ErrAccountUnavailable = errors.New("the harness account is not available")
+
 // registry is the harness list. Each entry's commands are tried in order; the first that resolves wins.
 var registry = []AgentConfig{
 	{ID: "agy", Name: "Antigravity", Badge: "AGY", Command: "agy", Args: []string{"acp", "--stdio"}},

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { formatSafeError, type BackendClient } from './backend';
+  import SwarmHostHarnesses from './SwarmHostHarnesses.svelte';
   import {
     hostModeLabel,
     mergeApexSwarmSnapshot,
@@ -471,6 +472,7 @@
                   creating = true;
                 }}>New Swarm on Host</button>
               {/if}
+              {#if id !== 'local'}<SwarmHostHarnesses {client} host={profile} />{/if}
             </div>
           {/if}
         </section>

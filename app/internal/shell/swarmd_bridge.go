@@ -66,10 +66,10 @@ type SwarmFeatureRequest struct {
 // Invariant: ServiceShutdown releases this frontend's locks and stops its listeners, and
 // NEVER kills or signals a daemon or a swarm, so swarms survive TUI closes and restarts.
 type SwarmService struct {
-	mu       sync.RWMutex
-	stateDir string
-	emitter  Emitter
-	sessions *SessionManager
+	mu            sync.RWMutex
+	stateDir      string
+	emitter       Emitter
+	sessions      *SessionManager
 	client        *swarm.Client
 	closed        bool
 	roots         map[string]string           // swarmID -> rootThreadID cache
@@ -84,6 +84,7 @@ type SwarmService struct {
 
 	findBin  func() string
 	ensureFn func(ctx context.Context, stateDir, binaryPath string) (*swarm.Client, swarm.DaemonInfo, error)
+	openURL  func(string) error // opens a page in the operator's browser
 
 	stopOnce  sync.Once
 	sseCtx    context.Context
@@ -104,6 +105,7 @@ func NewSwarmService(stateDir string, emitter Emitter) *SwarmService {
 		deliveredHITL: make(map[string]map[int]struct{}),
 		findBin:       findDaemonBinary,
 		ensureFn:      swarm.EnsureDaemon,
+		openURL:       openInBrowser,
 		sseCtx:        ctx,
 		sseCancel:     cancel,
 		sseWake:       make(chan struct{}, 1),

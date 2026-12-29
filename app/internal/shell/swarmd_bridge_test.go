@@ -762,13 +762,13 @@ func TestSwarmHITLDedupeAndReconnectFlush(t *testing.T) {
 	stateDir := t.TempDir()
 	token := "dedupe-token-123"
 	var (
-		mu             sync.Mutex
-		hitlAllParams  []bool
-		ackedSeqs      []int
-		sseConns       atomic.Int32
-		sseEvents      = make(chan swarm.DaemonEvent, 16)
-		done           = make(chan struct{})
-		snap           = swarm.SwarmSnapshot{
+		mu            sync.Mutex
+		hitlAllParams []bool
+		ackedSeqs     []int
+		sseConns      atomic.Int32
+		sseEvents     = make(chan swarm.DaemonEvent, 16)
+		done          = make(chan struct{})
+		snap          = swarm.SwarmSnapshot{
 			SwarmID:      "swarm-dedupe-1",
 			Title:        "Dedupe Swarm",
 			RootThreadID: "t-dedupe",
@@ -969,6 +969,7 @@ type testSwarmHost struct {
 // startTestSwarmHost runs a real daemon. It must only ever listen on loopback.
 func startTestSwarmHost(t *testing.T, edit ...func(*swarmd.Config)) *testSwarmHost {
 	t.Helper()
+	t.Setenv("APEX_LEASE_DIR", t.TempDir()) // its watchdog reads the leases
 	h := &testSwarmHost{sessions: &stubHostSessionFactory{}}
 	h.cfg = swarmd.Config{
 		StateDir: t.TempDir(), ListenAddr: "127.0.0.1:0", Token: testHostToken, WatchdogInterval: time.Hour,
@@ -2454,6 +2455,9 @@ func TestSwarmHostRPCSurface(t *testing.T) {
 		"ListHosts": 0, "AddHost": 1, "RemoveHost": 1, "TestHost": 1, "GetHostInfo": 1, "GetLocalPairingInfo": 0,
 		"ListHostSwarms": 1, "CreateSwarmOnHost": 2, "SleepSwarm": 2, "WakeSwarm": 2, "SetAutoSleep": 3,
 		"AcquireSwarmLock": 3, "ReleaseSwarmLock": 2, "AttachHostSession": 1, "DetachHostSession": 1,
+		"ListHostHarnesses": 1, "AddHostHarnessAccount": 3, "RemoveHostHarnessAccount": 3, "SetActiveHostHarnessAccount": 3,
+		"StartHostHarnessLogin": 3, "HostHarnessLogins": 1, "SubmitHostHarnessLogin": 3, "CancelHostHarnessLogin": 2,
+		"OpenHostHarnessLogin": 2,
 	}
 	service := reflect.TypeOf(&SwarmService{})
 	for name, params := range want {

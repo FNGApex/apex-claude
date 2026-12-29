@@ -69,6 +69,7 @@ type Config struct {
 	DefaultAutoSleep        time.Duration
 	DefaultRepoPath         string
 	HarnessesProvider       func() []map[string]any
+	HarnessHost             HarnessHost // serves harness.*; nil if this daemon does not manage harnesses
 	HostSessionFactory      HostSessionFactory
 	Token                   string
 	Version                 string
@@ -93,6 +94,7 @@ type Daemon struct {
 	watchdog     *swarm.Watchdog
 	runner       *Runner
 	hostSessions *HostSessionManager
+	accounts     *accountUse
 	stateLock    *fslock.FileLock // held from Start until the end of Close
 
 	mutationsMu sync.Mutex
@@ -158,8 +160,20 @@ func New(cfg Config) (*Daemon, error) {
 	wdOpts = append(wdOpts, cfg.WatchdogOptions...)
 	wd := swarm.NewWatchdog(cfg.WatchdogPolicy, wdOpts...)
 
+	accounts := newAccountUse(cfg.HarnessHost)
+	switch f := cfg.SessionFactory.(type) {
+	case ACPSessionFactory:
+		f.accounts = accounts
+		cfg.SessionFactory = f
+	case *ACPSessionFactory:
+		if f != nil {
+			f.accounts = accounts
+		}
+	}
+
 	d := &Daemon{
 		cfg:        cfg,
+		accounts:   accounts,
 		store:      st,
 		quota:      qs,
 		watchdog:   wd,
@@ -268,6 +282,10 @@ func (d *Daemon) Start(_ context.Context) error {
 	}
 	d.startedAt = time.Now().UTC().Format(time.RFC3339)
 
+	if d.cfg.HarnessHost != nil {
+		d.cfg.HarnessHost.Start(d.broadcast)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", d.handleRPC)
 	mux.HandleFunc("/events", d.handleEvents)
@@ -351,6 +369,9 @@ func (d *Daemon) Runner() *Runner { return d.runner }
 func (d *Daemon) Close() error {
 	var err error
 	d.closeOnce.Do(func() {
+		if d.cfg.HarnessHost != nil {
+			d.cfg.HarnessHost.Close() // while clients can still see how their sign-ins end
+		}
 		close(d.stopCh)
 
 		d.sseMu.Lock()
@@ -700,6 +721,11 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 		resync("reconnect") // there is no replay
 	}
 
+	send := func(msg sseMessage) {
+		fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", msg.id, msg.typ, msg.data)
+		flusher.Flush()
+	}
+
 	keepalive := time.NewTicker(sseKeepaliveInterval)
 	defer keepalive.Stop()
 
@@ -708,7 +734,18 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-d.stopCh:
-			return
+			// What was sent before the stop, such as the end of a sign-in.
+			for {
+				select {
+				case msg, open := <-ch:
+					if !open {
+						return
+					}
+					send(msg)
+				default:
+					return
+				}
+			}
 		case msg, open := <-ch:
 			if !open {
 				select {
@@ -718,8 +755,7 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", msg.id, msg.typ, msg.data)
-			flusher.Flush()
+			send(msg)
 		case <-keepalive.C:
 			_, _ = io.WriteString(w, ": ping\n\n")
 			flusher.Flush()
@@ -855,6 +891,9 @@ func appErr(err error) *daemonRPCError {
 }
 
 func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.RawMessage, trustedHITL bool) (any, *daemonRPCError) {
+	if strings.HasPrefix(method, "harness.") {
+		return d.harnessRPC(method, rawParams)
+	}
 	unmarshalParams := func(dst any) *daemonRPCError {
 		trimmed := bytes.TrimSpace(rawParams)
 		if len(trimmed) == 0 || string(trimmed) == "null" {

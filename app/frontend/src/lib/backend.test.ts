@@ -78,6 +78,7 @@ import {
   normalizeSwarmHardwareSnapshot,
   normalizeSwarmHITLMessageList,
   normalizeSwarmHostInfo,
+  normalizeHostHarnessLogin,
   normalizeSwarmHostStatus,
   normalizeSwarmLock,
   normalizeSwarmReflectionList,
@@ -385,6 +386,90 @@ describe('SwarmService host and attachment contract', () => {
     offSwarm();
     offThreads();
     expect(listenerCount(EVENT_SWARM_HOSTS_CHANGED)).toBe(0);
+  });
+
+  const signIn = {
+    loginId: 'login-1', harness: 'codex', accountId: 'acc-1', state: 'waiting', seq: 7, acceptsInput: false,
+    prompt: { kind: 'device-code', url: 'https://auth.openai.com/codex/device', userCode: 'TOG8-E1N33' },
+    expiresAt: '2026-12-29T19:00:00Z',
+  } as const;
+  const codex = {
+    id: 'codex', name: 'Codex', badge: 'CDX', installed: true, binPath: '/bin/codex', version: '1', loginSupported: true,
+    accounts: [{ id: 'acc-1', label: 'Work', active: true, authStatus: 'auth-needed' }],
+  } as const;
+
+  it('dispatches host harness calls and normalizes their results', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    callByName.mockResolvedValueOnce({ hostId: 'h1', supported: true, harnesses: [codex, null, {}], logins: [signIn, null, {}] });
+    expect(await client.listHostHarnesses('h1')).toEqual({ hostId: 'h1', supported: true, harnesses: [codex], logins: [signIn] });
+    callByName.mockResolvedValueOnce({ hostId: 'h1', supported: false, harnesses: null, logins: null });
+    expect(await client.listHostHarnesses('h1')).toEqual({ hostId: 'h1', supported: false, harnesses: [], logins: [] });
+    callByName.mockResolvedValueOnce(codex.accounts[0]);
+    expect(await client.addHostHarnessAccount('h1', 'codex', 'Work')).toEqual(codex.accounts[0]);
+    callByName.mockResolvedValueOnce([signIn]);
+    expect(await client.hostHarnessLogins('h1')).toEqual([signIn]);
+    callByName.mockResolvedValue(signIn);
+    expect(await client.startHostHarnessLogin('h1', 'codex', 'acc-1')).toEqual(signIn);
+    expect(await client.submitHostHarnessLogin('h1', 'login-1', 'the-code')).toEqual(signIn);
+    expect(await client.cancelHostHarnessLogin('h1', 'login-1')).toEqual(signIn);
+    await client.openHostHarnessLogin('codex', signIn.prompt.url);
+    await client.setActiveHostHarnessAccount('h1', 'codex', 'acc-1');
+    await client.removeHostHarnessAccount('h1', 'codex', 'acc-1');
+    const service = SWARM_SERVICE_FQN + '.';
+    expect(callByName.mock.calls).toEqual([
+      [service + 'ListHostHarnesses', 'h1'],
+      [service + 'ListHostHarnesses', 'h1'],
+      [service + 'AddHostHarnessAccount', 'h1', 'codex', 'Work'],
+      [service + 'HostHarnessLogins', 'h1'],
+      [service + 'StartHostHarnessLogin', 'h1', 'codex', 'acc-1'],
+      [service + 'SubmitHostHarnessLogin', 'h1', 'login-1', 'the-code'],
+      [service + 'CancelHostHarnessLogin', 'h1', 'login-1'],
+      [service + 'OpenHostHarnessLogin', 'codex', signIn.prompt.url],
+      [service + 'SetActiveHostHarnessAccount', 'h1', 'codex', 'acc-1'],
+      [service + 'RemoveHostHarnessAccount', 'h1', 'codex', 'acc-1'],
+    ]);
+    callByName.mockResolvedValueOnce({});
+    await expect(client.startHostHarnessLogin('h1', 'codex', 'acc-1')).rejects.toThrow(/invalid sign-in/i);
+  });
+
+  it('keeps only https sign-in pages and plain user codes from a host', () => {
+    const page = (url: unknown, userCode: unknown = 'TOG8-E1N33') =>
+      normalizeHostHarnessLogin({ ...signIn, prompt: { kind: 'device-code', url, userCode } })?.prompt;
+    expect(page(signIn.prompt.url)).toEqual(signIn.prompt);
+    for (const bad of [
+      'http://auth.openai.com/', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x', '//evil.example', '',
+      ' https://a.example', 'https://a.example/ x', 'https://user:pw@a.example/', 'https://user@a.example/',
+      'https://a.example/"onclick="x', 'https://', 'HTTPS//x', null, 5, {},
+    ]) {
+      expect(page(bad), String(bad)).toMatchObject({ url: '' });
+    }
+    for (const bad of ['<b>x</b>', 'a b c d', 'x', 'x'.repeat(40), 7]) {
+      expect(page(signIn.prompt.url, bad)?.userCode, String(bad)).toBeUndefined();
+    }
+    expect(normalizeHostHarnessLogin({ ...signIn, prompt: { ...signIn.prompt, kind: 'run-command' } })?.prompt).toBeUndefined();
+    for (const bad of [null, [], 'x', {}, { ...signIn, state: 'done' }, { ...signIn, loginId: '' }, { ...signIn, accountId: 5 }]) {
+      expect(normalizeHostHarnessLogin(bad)).toBeNull();
+    }
+    expect(normalizeHostHarnessLogin({ ...signIn, output: 'secret', input: 'secret' })).toEqual(signIn);
+  });
+
+  it('delivers host harness events and drops malformed ones', () => {
+    const { adapter, emit, listenerCount } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const seen = vi.fn();
+    const off = client.onSwarmHostHarness(seen);
+    emit('swarm:host-harness', [{ hostId: 'h1', login: signIn }]);
+    emit('swarm:host-harness', { hostId: 'h1', harness: codex });
+    emit('swarm:host-harness', { hostId: 'h1', resync: true });
+    for (const bad of [null, {}, { login: signIn }, { hostId: 'h1' }, { hostId: 'h1', login: { state: 'x' } }, { hostId: 'h1', harness: {} }]) {
+      emit('swarm:host-harness', bad);
+    }
+    expect(seen.mock.calls).toEqual([
+      [{ hostId: 'h1', login: signIn }], [{ hostId: 'h1', harness: codex }], [{ hostId: 'h1', resync: true }],
+    ]);
+    off();
+    expect(listenerCount('swarm:host-harness')).toBe(0);
   });
 
   it('shares local swarms with the host API and preserves an existing root thread', async () => {

@@ -107,6 +107,8 @@ type SessionFactory interface {
 // binaries and active account profiles are resolved before falling back to acp.Lookup.
 type ACPSessionFactory struct {
 	ResolveLaunch func(harnessID, accountID string) (acp.AgentConfig, error)
+
+	accounts *accountUse // set by the daemon
 }
 
 // NewACPSessionFactory returns the default production SessionFactory.
@@ -118,10 +120,16 @@ func NewACPSessionFactory() SessionFactory {
 // session/new with the member's role-bound MCP Bearer token, and configures
 // optional model/effort overrides.
 func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
-	cfg, err := resolveLaunchConfig(f.ResolveLaunch, spec.Harness, spec.AccountID)
+	cfg, release, err := f.accounts.launch(f.ResolveLaunch, spec.Harness, spec.AccountID)
 	if err != nil {
 		return nil, err
 	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	cwd := strings.TrimSpace(spec.Cwd)
 	if cwd == "" {
 		cwd = strings.TrimSpace(spec.RepoPath)
@@ -138,6 +146,11 @@ func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb Sessio
 	if err != nil {
 		return nil, err
 	}
+	started = true
+	go func() {
+		<-client.Done()
+		release()
+	}()
 
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -197,8 +210,8 @@ func resolveLaunchConfig(resolve func(harnessID, accountID string) (acp.AgentCon
 			account = ""
 		}
 		var cfg acp.AgentConfig
-		if cfg, err = resolve(harness, account); err == nil {
-			return cfg, nil
+		if cfg, err = resolve(harness, account); err == nil || errors.Is(err, acp.ErrAccountUnavailable) {
+			return cfg, err
 		}
 	}
 	cfg, lookupErr := acp.Lookup(harness)

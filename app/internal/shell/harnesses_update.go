@@ -412,15 +412,18 @@ func (m *HarnessManager) UpdateHarness(ctx context.Context, harnessID string) (H
 		newVer = extractSemver(probeBinaryVersion(ctx, binPath))
 	}
 
-	m.mu.Lock()
-	m.installs[spec.id] = persistedHarnessInstall{
-		Installed:   true,
-		BinPath:     binPath,
-		Version:     newVer,
-		InstalledAt: m.now().UTC().Format(time.RFC3339),
+	err := m.change(func() error {
+		m.installs[spec.id] = persistedHarnessInstall{
+			Installed:   true,
+			BinPath:     binPath,
+			Version:     newVer,
+			InstalledAt: m.now().UTC().Format(time.RFC3339),
+		}
+		return nil
+	})
+	if err != nil {
+		return HarnessUpdateResult{}, err
 	}
-	_ = m.saveLocked()
-	m.mu.Unlock()
 
 	list := m.ListHarnesses()
 	m.emitChangedWith(list)
