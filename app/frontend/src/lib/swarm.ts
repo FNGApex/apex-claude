@@ -227,7 +227,7 @@ export function applyLiveSwarmLock(
   };
 }
 
-function isLocalSwarmHost(hostId: string | undefined): boolean {
+export function isLocalSwarmHost(hostId: string | undefined): boolean {
   return !hostId || hostId === 'local';
 }
 
@@ -258,6 +258,221 @@ export function mergeApexSwarmSnapshot(
     hostSessionId: next.hostSessionId ?? existing.hostSessionId,
     lock: next.lock !== undefined ? next.lock : existing.lock,
   };
+}
+
+/** Fencing tokens only grow per swarm, so a lower one comes from a reply that arrived late. */
+export function isOlderSwarmLock(
+  next: SwarmLock | null | undefined,
+  cached: SwarmLock | null | undefined,
+): boolean {
+  const incoming = heldLock(next);
+  const held = heldLock(cached);
+  return incoming !== null && held !== null && incoming.fencingToken < held.fencingToken;
+}
+
+type HostedThread = Pick<ThreadInfo, 'threadId' | 'remoteHostId' | 'remoteSwarmId'>;
+
+/**
+ * Tags a snapshot with its host and links a remote one to the local thread attached to it.
+ * Thread ids are per machine, so a remote host's own rootThreadId is never passed on.
+ */
+export function linkHostSwarm(
+  snap: ApexSwarmSnapshot,
+  hostId: string | undefined,
+  threads: Iterable<HostedThread>,
+): ApexSwarmSnapshot {
+  const host = snap.hostId || hostId || 'local';
+  if (isLocalSwarmHost(host)) return { ...snap, hostId: host };
+  let rootThreadId: string | undefined;
+  for (const thread of threads) {
+    if (thread.remoteHostId === host && thread.remoteSwarmId === snap.swarmId) {
+      rootThreadId = thread.threadId;
+      break;
+    }
+  }
+  return { ...snap, hostId: host, rootThreadId };
+}
+
+/**
+ * Passes swarm snapshots from calls and events on to subscribers, tagged, linked and complete.
+ * It remembers what each host last said so that bare responses can be merged first.
+ */
+export function createHostSwarmRelay(threads: () => Iterable<HostedThread>) {
+  const known = new Map<string, { snap: ApexSwarmSnapshot; mark: number }>();
+  const listeners = new Set<(snap: ApexSwarmSnapshot) => void>();
+  const removedHosts = new Set<string>();
+  let listedHosts: readonly string[] = [];
+  let clock = 0;
+
+  const keyOf = (hostId: string, swarmId: string) => JSON.stringify([hostId, swarmId]);
+
+  // A partial snapshot has no trustworthy `live` flag, so it is never sent.
+  function send(snap: ApexSwarmSnapshot): void {
+    if (snap.partial) return;
+    for (const listener of listeners) listener(snap);
+  }
+
+  function drop(key: string, snap: ApexSwarmSnapshot): void {
+    known.delete(key);
+    send({ ...snap, live: false, partial: undefined });
+  }
+
+  function accept(raw: ApexSwarmSnapshot, hostId: string, mark: number): ApexSwarmSnapshot {
+    const snap = linkHostSwarm(raw, hostId, threads());
+    const host = snap.hostId ?? hostId;
+    if (!snap.swarmId || removedHosts.has(host)) return snap;
+    const key = keyOf(host, snap.swarmId);
+    const cached = known.get(key);
+    if (cached && (mark < cached.mark || isOlderSwarmLock(snap.lock, cached.snap.lock))) return snap;
+    const merged = linkHostSwarm(mergeApexSwarmSnapshot(cached?.snap, snap), host, threads());
+    known.set(key, { snap: merged, mark });
+    send(merged);
+    return snap;
+  }
+
+  return {
+    subscribe(listener: (snap: ApexSwarmSnapshot) => void): () => void {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+
+    /** Take before a read and hand to `listed`, so that a late reply can be recognised. */
+    mark(): number {
+      return ++clock;
+    },
+
+    listed(hostId: string, snaps: ApexSwarmSnapshot[], mark: number): ApexSwarmSnapshot[] {
+      const host = hostId || 'local';
+      const result = snaps.map((snap) => accept(snap, host, mark));
+      if (!isLocalSwarmHost(host)) {
+        const present = new Set(result.map((snap) => snap.swarmId));
+        for (const [key, { snap, mark: seen }] of known) {
+          if (snap.hostId === host && !present.has(snap.swarmId) && seen < mark) drop(key, snap);
+        }
+      }
+      return result;
+    },
+
+    /** An event, or the response to a change. */
+    received(snap: ApexSwarmSnapshot, hostId = 'local'): ApexSwarmSnapshot {
+      return accept(snap, hostId, ++clock);
+    },
+
+    /** Records the outcome of a lock action, so that later bare responses don't undo it. */
+    setLock(hostId: string, swarmId: string, lock: SwarmLock | null): void {
+      const key = keyOf(hostId || 'local', swarmId);
+      const cached = known.get(key);
+      if (!cached || isOlderSwarmLock(lock, cached.snap.lock)) return;
+      const snap = { ...cached.snap, lock };
+      known.set(key, { snap, mark: ++clock });
+      // The local daemon announces its own lock changes.
+      if (!isLocalSwarmHost(hostId)) send(snap);
+    },
+
+    /** Call when hosted threads appear or go away. */
+    relink(): void {
+      for (const entry of known.values()) {
+        const snap = linkHostSwarm(entry.snap, entry.snap.hostId, threads());
+        if (snap.rootThreadId === entry.snap.rootThreadId) continue;
+        entry.snap = snap;
+        if (snap.live) send(snap);
+      }
+    },
+
+    setHosts(hostIds: readonly string[]): void {
+      for (const id of listedHosts) if (!hostIds.includes(id)) removedHosts.add(id);
+      for (const id of hostIds) removedHosts.delete(id);
+      listedHosts = [...hostIds];
+      for (const [key, { snap }] of known) {
+        const host = snap.hostId ?? 'local';
+        if (isLocalSwarmHost(host) || hostIds.includes(host)) continue;
+        removedHosts.add(host);
+        drop(key, snap);
+      }
+    },
+  };
+}
+
+/**
+ * What the shared map should hold for a swarm after `next`; a result that is not live is to be
+ * removed.
+ */
+export function foldApexSwarm(
+  existing: ApexSwarmSnapshot | null | undefined,
+  next: ApexSwarmSnapshot,
+): ApexSwarmSnapshot {
+  // Another host's copy ending says nothing about the one on screen.
+  if (existing?.live && !next.live && !isLocalSwarmHost(next.hostId) && next.hostId !== existing.hostId) {
+    return existing;
+  }
+  return mergeApexSwarmSnapshot(existing, next);
+}
+
+/** A reload lists only the local daemon's swarms, so the remote ones are carried over. */
+export function keepRemoteSwarms(
+  current: Record<string, ApexSwarmSnapshot>,
+  reloaded: Record<string, ApexSwarmSnapshot>,
+): Record<string, ApexSwarmSnapshot> {
+  const next = { ...reloaded };
+  for (const [id, snap] of Object.entries(current)) {
+    if (!isLocalSwarmHost(snap.hostId) && !next[id]) next[id] = snap;
+  }
+  return next;
+}
+
+/**
+ * Which hosts to ask about stale foreign locks now, with every foreign-locked thread on them,
+ * and how long until the next one is due. `attempts` holds each host's last try.
+ */
+export function planSwarmLockRereads(
+  infos: Iterable<ThreadInfo>,
+  attempts: ReadonlyMap<string, number>,
+  now = Date.now(),
+): { due: Map<string, ThreadInfo[]>; delay: number | null } {
+  const byHost = new Map<string, ThreadInfo[]>();
+  const dueHosts = new Set<string>();
+  let delay: number | null = null;
+  for (const info of infos) {
+    if (info.lockOwned || !info.remoteSwarmId) continue;
+    const stale = swarmLockRecheckDelay(info.swarmLock, { now });
+    if (stale === null) continue;
+    const host = info.remoteHostId || 'local';
+    byHost.set(host, [...(byHost.get(host) ?? []), info]);
+    const retry = (attempts.get(host) ?? -Infinity) + SWARM_LOCK_RECHECK_FLOOR_MS - now;
+    const wait = Math.max(stale, retry);
+    if (wait <= 0) dueHosts.add(host);
+    else delay = Math.min(delay ?? wait, wait);
+  }
+  const due = new Map([...byHost].filter(([host]) => dueHosts.has(host)));
+  return { due, delay: due.size > 0 ? 0 : delay };
+}
+
+/** Milliseconds until a host's listed swarms should be read again, or null without a lock. */
+export function swarmListRecheckDelay(
+  swarms: readonly ApexSwarmSnapshot[],
+  localClientId: string,
+  lastAttempt: number,
+  now = Date.now(),
+): number | null {
+  let delay: number | null = null;
+  for (const swarm of swarms) {
+    const owned = swarmLockState(swarm.lock, localClientId).status === 'owned';
+    const next = swarmLockRecheckDelay(swarm.lock, { owned, now });
+    if (next !== null) delay = Math.min(delay ?? next, next);
+  }
+  return delay === null ? null : Math.max(delay, lastAttempt + SWARM_LOCK_RECHECK_FLOOR_MS - now);
+}
+
+/** Applies a background re-read to a listed host, keeping any lock newer than the reply's. */
+export function refreshListedSwarms(
+  current: readonly ApexSwarmSnapshot[],
+  reread: readonly ApexSwarmSnapshot[],
+): ApexSwarmSnapshot[] {
+  return reread.map((next) => {
+    const cached = current.find((swarm) => swarm.swarmId === next.swarmId);
+    if (cached && isOlderSwarmLock(next.lock, cached.lock)) return cached;
+    return mergeApexSwarmSnapshot(cached, next);
+  });
 }
 
 /** True while a modal dialog is open, so global shortcuts and autofocus can stand down. */
