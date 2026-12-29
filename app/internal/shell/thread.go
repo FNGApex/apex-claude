@@ -658,7 +658,7 @@ func (t *thread) getAccountID() string {
 }
 
 func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
-	model, effort := SplitModelAndEffort(rawModel, rawEffort)
+	model, effort := splitRequested(rawModel, rawEffort)
 	t.mu.Lock()
 	t.requestedModel = model
 	t.effort = effort
@@ -1208,6 +1208,7 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 	}
 
 	reqModel, reqEffort := t.getModelAndEffort()
+	reqModel, reqEffort = launchModelAndEffort(harness, reqModel, reqEffort)
 	appliedModel, appliedEffort, updatedConfig := applyInitialSessionConfig(ctx, client, sessID, sessModels, sessConfig, reqModel, reqEffort)
 	if len(updatedConfig) > 0 {
 		sessConfig = updatedConfig

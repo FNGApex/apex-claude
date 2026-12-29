@@ -169,7 +169,10 @@ func (f ACPSessionFactory) Start(ctx context.Context, spec MemberSpec, cb Sessio
 		return nil, err
 	}
 
-	applySwarmSessionConfig(initCtx, client, &newResp, spec.Model, spec.Effort)
+	if err := applyMemberSessionConfig(initCtx, client, &newResp, spec); err != nil {
+		client.Close()
+		return nil, err
+	}
 
 	sess := &acpSession{
 		client:    client,
@@ -829,7 +832,7 @@ func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, mode
 			sel.AccountID = acc
 		}
 		if eff != "" {
-			sel.Effort = eff
+			sel.Effort = quota.AutoEffort(sel.Harness, eff)
 		}
 		return sel, nil
 	}
@@ -841,12 +844,17 @@ func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, mode
 	if acc == "" {
 		acc = quota.DefaultAccountID
 	}
+	m, err := quota.AutoModel(normH, m)
+	if err != nil {
+		return quota.TierCandidate{}, err
+	}
 	return quota.TierCandidate{
 		Harness:     normH,
 		AccountID:   acc,
 		Model:       m,
 		ModelFamily: quota.NormalizeModelFamily(normH, m),
-		Effort:      eff,
+		Effort:      quota.AutoEffort(normH, eff),
+		ServiceTier: quota.ServiceTierStandard,
 		Available:   true,
 	}, nil
 }
@@ -1912,9 +1920,10 @@ func truncateLog(s string, maxRunes int) string {
 
 // applySwarmSessionConfig resolves display names and model/effort aliases against
 // the session's advertised ACP ConfigOptions and legacy Models list.
-func applySwarmSessionConfig(ctx context.Context, client *acp.Client, resp *acp.NewSessionResponse, requestedModel, requestedEffort string) {
+// It returns the options as they are afterwards.
+func applySwarmSessionConfig(ctx context.Context, client *acp.Client, resp *acp.NewSessionResponse, requestedModel, requestedEffort string) []acp.ConfigOption {
 	if client == nil || resp == nil {
-		return
+		return nil
 	}
 	opts := resp.ConfigOptions
 	reqModel := strings.TrimSpace(requestedModel)
@@ -1946,10 +1955,34 @@ func applySwarmSessionConfig(ctx context.Context, client *acp.Client, resp *acp.
 				target = reqEffort
 			}
 			if !strings.EqualFold(opt.CurrentValue, target) {
-				_, _ = client.SetConfigOption(ctx, resp.SessionID, opt.ID, target)
+				if next, err := client.SetConfigOption(ctx, resp.SessionID, opt.ID, target); err == nil && len(next) > 0 {
+					opts = next
+				}
 			}
 		}
 	}
+	return opts
+}
+
+// applyMemberSessionConfig applies the model and effort of a member under the rules of quota.AutoModel and
+// quota.AutoEffort. A member restored from an older swarm may not follow them yet. Codex must confirm both: it
+// would otherwise run on whatever the account's config.toml says.
+func applyMemberSessionConfig(ctx context.Context, client *acp.Client, resp *acp.NewSessionResponse, spec MemberSpec) error {
+	model, err := quota.AutoModel(spec.Harness, spec.Model)
+	if err != nil {
+		return err
+	}
+	effort := quota.AutoEffort(spec.Harness, spec.Effort)
+	opts := applySwarmSessionConfig(ctx, client, resp, model, effort)
+	if quota.NormalizeHarness(spec.Harness) != quota.HarnessCodex {
+		return nil
+	}
+	for name, want := range map[string]string{"model": model, "thought_level": effort} {
+		if opt := findSwarmConfigOption(opts, name); opt != nil && !strings.EqualFold(opt.CurrentValue, want) {
+			return fmt.Errorf("codex member %q runs with %s %q, want %q", spec.Name, name, opt.CurrentValue, want)
+		}
+	}
+	return nil
 }
 
 func findSwarmConfigOption(opts []acp.ConfigOption, names ...string) *acp.ConfigOption {

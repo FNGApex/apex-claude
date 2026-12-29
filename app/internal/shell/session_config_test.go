@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,7 +128,7 @@ export function query({ prompt, options }) {
     yield {
       type: 'assistant',
       message: {
-        content: [{ type: 'text', text: JSON.stringify({ model: options.model || '', effort: options.effort || '', permissionMode: options.permissionMode || '', settings: options.settings || null }) }],
+        content: [{ type: 'text', text: JSON.stringify({ model: options.model || '', effort: options.effort || '', permissionMode: options.permissionMode || '', settings: options.settings || null, disallowedTools: options.disallowedTools || null }) }],
       },
     };
     yield { type: 'result', session_id: 'sdk-sess-1', is_error: false };
@@ -201,6 +202,44 @@ export function query({ prompt, options }) {
 	}
 	if got1.Model != "claude-opus-4-5" || got1.Effort != "high" || got1.Settings != nil {
 		t.Fatalf("prompt 1 options = %+v", got1)
+	}
+
+	// Claude's session-scoped timers are disallowed exactly when ApexCode's MCP server is attached.
+	disallowed := func(sessionID string) []string {
+		t.Helper()
+		handler.reset()
+		if _, err := client.Prompt(ctx, sessionID, []acp.ContentBlock{acp.TextBlock("hi")}); err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			DisallowedTools []string `json:"disallowedTools"`
+		}
+		if err := json.Unmarshal([]byte(handler.text()), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.DisallowedTools
+	}
+	timers := []string{"CronCreate", "CronDelete", "CronList", "ScheduleWakeup"}
+	server := func(name string) acp.McpServer {
+		return acp.McpServer{Type: "http", Name: name, URL: "http://127.0.0.1:9/mcp"}
+	}
+	if got := disallowed(sess.SessionID); got != nil {
+		t.Fatalf("no MCP servers: disallowedTools = %v", got)
+	}
+	for name, want := range map[string][]string{"apexcode": timers, "other": nil} {
+		s, err := client.NewSession(ctx, tmp, server(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := disallowed(s.SessionID); !slices.Equal(got, want) {
+			t.Fatalf("server %q: disallowedTools = %v, want %v", name, got, want)
+		}
+	}
+	if _, err := client.LoadSession(ctx, "sdk-sess-2", tmp, server("apexcode")); err != nil {
+		t.Fatal(err)
+	}
+	if got := disallowed("sdk-sess-2"); !slices.Equal(got, timers) {
+		t.Fatalf("loaded session: disallowedTools = %v", got)
 	}
 
 	// session/load returns configOptions too.

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"apex/app/internal/acp"
+	"apex/internal/quota"
 )
 
 func (t *thread) applyUsageLocked(u *acp.UsageUpdate) {
@@ -166,7 +167,10 @@ func matchConfigOptionValue(opt *acp.ConfigOption, requested string) string {
 	}
 	if reqBase != "" {
 		for _, v := range opt.Options {
-			vBase, _ := SplitModelAndEffort(v.Value, "")
+			vBase, vEff := SplitModelAndEffort(v.Value, "")
+			if vEff == quota.EffortPersistent {
+				continue
+			}
 			if strings.EqualFold(vBase, reqBase) || strings.EqualFold(v.Value, reqBase) {
 				return v.Value
 			}
@@ -196,7 +200,10 @@ func matchLegacyModelID(models *acp.SessionModelState, requestedModel, requested
 		}
 	}
 	for _, m := range models.AvailableModels {
-		mBase, _ := SplitModelAndEffort(m.ModelID, "")
+		mBase, mEff := SplitModelAndEffort(m.ModelID, "")
+		if mEff == quota.EffortPersistent {
+			continue
+		}
 		if strings.EqualFold(mBase, reqBase) {
 			return m.ModelID
 		}

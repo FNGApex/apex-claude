@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"apex/app/internal/acp"
+	"apex/internal/quota"
 )
 
 // ValidEffortLevels lists canonical normalized reasoning/thinking effort levels.
@@ -90,10 +91,54 @@ func SplitModelAndEffort(rawModel, rawEffort string) (model string, effort strin
 	return model, effort
 }
 
+// splitRequested is SplitModelAndEffort for a request to run a session. A model name never selects persistent effort:
+// only an explicit rawEffort does.
+func splitRequested(rawModel, rawEffort string) (model, effort string) {
+	model, effort = SplitModelAndEffort(rawModel, rawEffort)
+	if effort == quota.EffortPersistent && NormalizeEffort(rawEffort) != quota.EffortPersistent {
+		effort = ""
+	}
+	return model, effort
+}
+
+// defaultEffort is NormalizeEffort for a stored default, which cannot be persistent: it would select it unasked.
+func defaultEffort(raw string) string {
+	if e := NormalizeEffort(raw); e != quota.EffortPersistent {
+		return e
+	}
+	return ""
+}
+
+// launchModelAndEffort fills in what a session's request leaves open. Codex would otherwise use the model and effort
+// of the account's config.toml. What the operator picked stays.
+func launchModelAndEffort(harness, model, effort string) (string, string) {
+	if quota.NormalizeHarness(harness) != quota.HarnessCodex {
+		return model, effort
+	}
+	if model == "" || strings.EqualFold(model, "default") {
+		model = quota.CodexModel
+	}
+	if effort == "" {
+		effort = quota.CodexDefaultEffort
+	}
+	return model, effort
+}
+
+// agentModelAndEffort is the model and effort of a session that an agent starts, under the rules of quota.AutoModel
+// and quota.AutoEffort.
+func agentModelAndEffort(harness, rawModel, rawEffort string) (model, effort string, err error) {
+	model, effort = SplitModelAndEffort(rawModel, rawEffort)
+	if model, err = quota.AutoModel(harness, model); err != nil {
+		return "", "", err
+	}
+	return model, quota.AutoEffort(harness, effort), nil
+}
+
 // ApplyModelAndEffort attaches separate model and effort configuration to an ACP AgentConfig's environment
 // without mutating CLI flags that an ACP server might reject.
 func ApplyModelAndEffort(cfg acp.AgentConfig, rawModel, rawEffort string) (acp.AgentConfig, string, string) {
-	model, effort := SplitModelAndEffort(rawModel, rawEffort)
+	model, effort := splitRequested(rawModel, rawEffort)
+	model, effort = launchModelAndEffort(cfg.ID, model, effort)
 	out := cfg
 	out.Env = append([]string(nil), cfg.Env...)
 

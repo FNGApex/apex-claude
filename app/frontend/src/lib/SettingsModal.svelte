@@ -15,7 +15,7 @@
   import {
     defaultEffortForHarness,
     defaultModelForHarness,
-    effortsForModel,
+    defaultEffortOptions,
     modelsForHarness,
   } from './models';
   import type { ProjectModalMode, ProjectModalTab } from './onboarding';
@@ -2568,7 +2568,7 @@
                         {@const cfg = getAcpPref(agent.id)}
                         {@const modelOpts = mergedModelOptionsForHarness(agent.id)}
                         {@const activeModel = cfg.defaultModel || defaultModelForHarness(agent.id, prefs.acpPrefs, modelRepo)}
-                        {@const effortOpts = effortsForModel(agent.id, activeModel, modelRepo)}
+                        {@const effortOpts = defaultEffortOptions(agent.id, activeModel, modelRepo)}
                         {@const hasOverrides = Boolean(prefs.acpPrefs?.[agent.id])}
                         <div class="acp-card">
                           <div class="acp-card-head">

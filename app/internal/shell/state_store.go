@@ -172,7 +172,7 @@ func normalizeACPPrefs(raw map[string]ACPUIPrefs) map[string]ACPUIPrefs {
 		}
 		entry := ACPUIPrefs{
 			DefaultModel:    strings.TrimSpace(v.DefaultModel),
-			DefaultEffort:   NormalizeEffort(v.DefaultEffort),
+			DefaultEffort:   defaultEffort(v.DefaultEffort),
 			AutoExpandTools: v.AutoExpandTools,
 			MidRunDelivery:  normalizeMidRunDelivery(v.MidRunDelivery),
 		}

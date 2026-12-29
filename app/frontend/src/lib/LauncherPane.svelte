@@ -26,6 +26,7 @@
   } from './voiceSession.svelte';
   import {
     defaultEffortForHarness,
+    normalizeDefaultEffort,
     defaultModelForAccount,
     effortsForAccountModel,
     modelsForAccount,
@@ -419,7 +420,7 @@
       selectedModel = defs.model;
     }
     if (defs.effort && !userOverrodeEffort && (!defs.harness || selectedHarness === defs.harness)) {
-      selectedEffort = defs.effort as EffortLevel;
+      selectedEffort = normalizeDefaultEffort(defs.effort);
     }
   });
 
@@ -438,7 +439,7 @@
       (!userOverrodeModel && repoDefaultsMatchHarness && repoConfigDefaults?.model?.trim()) ||
       defaultModelForAccount(selectedHarness, selectedAccountId, acpPrefs, modelRepo);
     const defEffort =
-      ((!userOverrodeEffort && repoDefaultsMatchHarness && repoConfigDefaults?.effort?.trim()) as EffortLevel) ||
+      (!userOverrodeEffort && repoDefaultsMatchHarness && normalizeDefaultEffort(repoConfigDefaults?.effort)) ||
       defaultEffortForHarness(selectedHarness, acpPrefs, defModel, modelRepo);
     if (selectedHarness !== 'agy' && swarmEnabled) {
       swarmEnabled = false;
