@@ -87,9 +87,10 @@ type ChromiumCEFDriver struct {
 	pending       map[uint64]pendingCEFResponse
 	tabsByID      map[string]*chromiumTab
 	childSessions map[string]*chromiumTab // child/OOPIF/worker CDP sessionId -> owning tab
-	tabWindows    map[string]string       // tabID -> windowID
-	tabBounds     map[string]EmbeddedBounds
-	pendingNav    map[string]string       // tabID -> explicit NavGoto target URL in flight
+	tabWindows      map[string]string // tabID -> windowID
+	tabBounds       map[string]EmbeddedBounds
+	tabBoundsSynced map[string]bool // tabID -> true once valid slot bounds (w>0, h>0) were synced
+	pendingNav      map[string]string // tabID -> explicit NavGoto target URL in flight
 
 	nextID       atomic.Uint64
 	eventsMu     sync.RWMutex
@@ -125,6 +126,7 @@ func NewChromiumCEFDriver(cfg CEFDriverConfig) (*ChromiumCEFDriver, error) {
 		childSessions:   make(map[string]*chromiumTab),
 		tabWindows:      make(map[string]string),
 		tabBounds:       make(map[string]EmbeddedBounds),
+		tabBoundsSynced: make(map[string]bool),
 		pendingNav:      make(map[string]string),
 		events:          make(chan EngineEvent, 512),
 	}
@@ -596,6 +598,7 @@ func (d *ChromiumCEFDriver) handleTabClosed(tabID string) {
 	delete(d.tabsByID, tabID)
 	delete(d.tabWindows, tabID)
 	delete(d.tabBounds, tabID)
+	delete(d.tabBoundsSynced, tabID)
 	delete(d.pendingNav, tabID)
 	if ct != nil {
 		for sid, owner := range d.childSessions {
@@ -1146,6 +1149,7 @@ func (d *ChromiumCEFDriver) CreateTab(ctx context.Context, opts TabOptions) (Tab
 		delete(d.tabsByID, id)
 		delete(d.tabWindows, id)
 		delete(d.tabBounds, id)
+		delete(d.tabBoundsSynced, id)
 		delete(d.pendingNav, id)
 		d.failPendingForTabLocked(id)
 		d.mu.Unlock()
@@ -1199,6 +1203,7 @@ func (d *ChromiumCEFDriver) CloseTab(ctx context.Context, tab TabHandle) error {
 	delete(d.tabsByID, ct.tabID)
 	delete(d.tabWindows, ct.tabID)
 	delete(d.tabBounds, ct.tabID)
+	delete(d.tabBoundsSynced, ct.tabID)
 	delete(d.pendingNav, ct.tabID)
 	for sid, owner := range d.childSessions {
 		if owner == ct {
@@ -2113,13 +2118,19 @@ func (d *ChromiumCEFDriver) SetNativeWindowVisible(_ context.Context, tab TabHan
 	if err != nil {
 		return err
 	}
-	if visible {
-		return d.backend.FocusEmbeddedTab(ct.tabID)
-	}
 	d.mu.RLock()
 	winID := d.tabWindows[ct.tabID]
 	bounds := d.tabBounds[ct.tabID]
+	synced := d.tabBoundsSynced[ct.tabID]
 	d.mu.RUnlock()
+	if visible {
+		// Never reveal/focus an embedded overlay before the UI has synced a valid
+		// non-zero slot rectangle, otherwise CEF would show the initial full-window rect.
+		if !synced || bounds.Width <= 0 || bounds.Height <= 0 {
+			return nil
+		}
+		return d.backend.FocusEmbeddedTab(ct.tabID)
+	}
 	if winID == "" {
 		winID = d.defaultWindowID
 	}
@@ -2138,7 +2149,14 @@ func (d *ChromiumCEFDriver) SyncEmbeddedBounds(tab TabHandle, windowID string, b
 	}
 	d.mu.Lock()
 	d.tabWindows[ct.tabID] = winID
-	d.tabBounds[ct.tabID] = bounds
+	if bounds.Width > 0 && bounds.Height > 0 {
+		d.tabBounds[ct.tabID] = bounds
+		d.tabBoundsSynced[ct.tabID] = true
+	} else {
+		prev := d.tabBounds[ct.tabID]
+		prev.Visible = false
+		d.tabBounds[ct.tabID] = prev
+	}
 	d.mu.Unlock()
 	if bounds.Width > 0 && bounds.Height > 0 {
 		ct.mu.Lock()
@@ -2188,6 +2206,7 @@ func (d *ChromiumCEFDriver) Close() error {
 	d.childSessions = make(map[string]*chromiumTab)
 	d.tabWindows = make(map[string]string)
 	d.tabBounds = make(map[string]EmbeddedBounds)
+	d.tabBoundsSynced = make(map[string]bool)
 	d.pendingNav = make(map[string]string)
 	for id, p := range d.pending {
 		close(p.ch)

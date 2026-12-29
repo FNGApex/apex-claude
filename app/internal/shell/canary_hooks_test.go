@@ -300,3 +300,112 @@ func TestCanaryHooksBrowserActions(t *testing.T) {
 		t.Fatalf("expected 0 open tabs after browser_close, got %+v", got)
 	}
 }
+
+type fakeNativeInspectJSExec struct {
+	fakeJSExec
+	mu             sync.Mutex
+	inspectedTabs  []string
+	inputCalls     []string
+	windowBoundsOp string
+}
+
+func (f *fakeNativeInspectJSExec) InspectOverlay(tabID string) (map[string]any, error) {
+	f.mu.Lock()
+	f.inspectedTabs = append(f.inspectedTabs, tabID)
+	f.mu.Unlock()
+	return map[string]any{
+		"tabId":       tabID,
+		"hostingMode": "native-subview",
+		"overlay": map[string]any{
+			"valid":   true,
+			"visible": true,
+			"bounds":  map[string]any{"x": 240, "y": 122, "width": 1040, "height": 652},
+		},
+	}, nil
+}
+
+func (f *fakeNativeInspectJSExec) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (map[string]any, error) {
+	f.mu.Lock()
+	f.inputCalls = append(f.inputCalls, windowID+":"+tabID+":"+kind+":"+text)
+	f.mu.Unlock()
+	return map[string]any{
+		"kind":            kind,
+		"targetIsOverlay": false,
+		"hitViewClass":    "RenderWidgetHostViewCocoa",
+	}, nil
+}
+
+func (f *fakeNativeInspectJSExec) SetWindowBounds(windowID string, x, y, width, height int, hasPos bool) error {
+	f.mu.Lock()
+	f.windowBoundsOp = windowID
+	f.mu.Unlock()
+	return nil
+}
+
+func TestCanaryHooksOverlayInspectAndNativeInput(t *testing.T) {
+	stateDir := t.TempDir()
+	em := &fakeEmitter{}
+	driver := browser.NewMockEngineDriver()
+	bm := newTestBrowserManager(t, stateDir, nil, driver, em)
+	nativeExec := &fakeNativeInspectJSExec{}
+
+	hooks, err := StartCanaryHooks(CanaryHooksConfig{
+		StateDir: stateDir,
+		Browser:  bm,
+		JSExec:   nativeExec,
+	})
+	if err != nil {
+		t.Fatalf("StartCanaryHooks: %v", err)
+	}
+	t.Cleanup(hooks.Close)
+
+	postAction := func(action string, params map[string]any) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"action": action, "params": params})
+		req, _ := http.NewRequest(http.MethodPost, hooks.URL()+"/action", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+hooks.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK || out["ok"] != true {
+			t.Fatalf("action %s failed (status=%d): %+v", action, resp.StatusCode, out)
+		}
+		return out
+	}
+
+	inspectRes := postAction("browser_overlay_inspect", map[string]any{"tabId": "tab-42"})
+	resMap := inspectRes["result"].(map[string]any)
+	if resMap["tabId"] != "tab-42" || resMap["hostingMode"] != "native-subview" {
+		t.Fatalf("unexpected browser_overlay_inspect result: %+v", resMap)
+	}
+
+	inputRes := postAction("browser_native_input", map[string]any{
+		"windowId": "main", "tabId": "tab-42", "kind": "click", "x": 120, "y": 40,
+	})
+	if inputRes["result"].(map[string]any)["hitViewClass"] != "RenderWidgetHostViewCocoa" {
+		t.Fatalf("unexpected browser_native_input result: %+v", inputRes)
+	}
+
+	postAction("window_set_bounds", map[string]any{
+		"windowId": "main", "width": 1120, "height": 720, "hasPos": false,
+	})
+
+	nativeExec.mu.Lock()
+	defer nativeExec.mu.Unlock()
+	if len(nativeExec.inspectedTabs) != 1 || nativeExec.inspectedTabs[0] != "tab-42" {
+		t.Fatalf("inspectedTabs = %v", nativeExec.inspectedTabs)
+	}
+	if len(nativeExec.inputCalls) != 1 || nativeExec.inputCalls[0] != "main:tab-42:click:" {
+		t.Fatalf("inputCalls = %v", nativeExec.inputCalls)
+	}
+	if nativeExec.windowBoundsOp != "main" {
+		t.Fatalf("windowBoundsOp = %q", nativeExec.windowBoundsOp)
+	}
+}

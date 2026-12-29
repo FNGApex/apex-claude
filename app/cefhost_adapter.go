@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -298,6 +299,40 @@ func (h *cefShellHost) ToggleDevTools(tabID string) error {
 
 func (h *cefShellHost) SendDevToolsMessage(tabID string, rawJSON []byte) error {
 	return h.cef.SendDevToolsMessage(tabID, rawJSON)
+}
+
+func (h *cefShellHost) InspectOverlay(tabID string) (map[string]any, error) {
+	raw, err := h.cef.InspectOverlay(tabID)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode overlay inspect JSON: %w", err)
+	}
+	return out, nil
+}
+
+func (h *cefShellHost) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (map[string]any, error) {
+	if windowID == "" {
+		windowID = shell.MainID
+	}
+	raw, err := h.cef.TestNativeInput(windowID, tabID, kind, x, y, text)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode native input JSON: %w", err)
+	}
+	return out, nil
+}
+
+func (h *cefShellHost) SetWindowBounds(windowID string, x, y, width, height int, hasPos bool) error {
+	if windowID == "" {
+		windowID = shell.MainID
+	}
+	return h.cef.SetWindowBounds(windowID, cefhost.Rect{X: x, Y: y, Width: width, Height: height}, hasPos)
 }
 
 func (h *cefShellHost) onDevToolsMessage(tabID string, rawJSON []byte) {
