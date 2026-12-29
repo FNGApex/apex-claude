@@ -502,3 +502,52 @@ func TestHostACPResumeWithLoopbackMCP(t *testing.T) {
 		t.Fatalf("missing HITL tools after session/load: %+v", snap.Events)
 	}
 }
+
+func TestHostMCPReadBoardWireFormat(t *testing.T) {
+	h := newHostFixture(t)
+	h.rpc("start", nil, nil)
+	spec := hostReceive(t, h.f.starts).spec
+	var seqs []int
+	for _, text := range []string{"first", "second", "third"} {
+		result := mcpCallTool(t, spec.MCPURL, spec.MCPToken, "swarm_post", map[string]any{"text": text})
+		var post swarm.PostResult
+		if result.IsError || len(result.Content) != 1 || json.Unmarshal([]byte(result.Content[0].Text), &post) != nil || post.Post.Text != text {
+			t.Fatalf("post %q: %+v", text, result)
+		}
+		seqs = append(seqs, post.Post.Seq)
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want []int
+	}{
+		{"seqs", map[string]any{"seqs": []int{seqs[0], seqs[2]}}, []int{seqs[0], seqs[2]}},
+		{"since", map[string]any{"since": seqs[0]}, seqs[1:]},
+		{"empty", map[string]any{"since": seqs[2]}, []int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, rpcErr, status := mcpCall(t, spec.MCPURL, spec.MCPToken, "tools/call", map[string]any{"name": "swarm_read", "arguments": tc.args})
+			var result struct {
+				Content           []mcpTextContent
+				StructuredContent json.RawMessage
+				IsError           bool
+			}
+			if status != http.StatusOK || rpcErr != nil || json.Unmarshal(raw, &result) != nil || result.IsError {
+				t.Fatalf("swarm_read: HTTP %d, %v, %s", status, rpcErr, raw)
+			}
+			// RawMessage distinguishes an absent field from an explicit null.
+			if result.StructuredContent != nil || len(result.Content) != 1 || result.Content[0].Type != "text" {
+				t.Fatalf("expected text only: %s", raw)
+			}
+			var posts []swarm.BoardPost
+			if err := json.Unmarshal([]byte(result.Content[0].Text), &posts); err != nil || posts == nil || len(posts) != len(tc.want) {
+				t.Fatalf("expected JSON array of %d posts: %v, %s", len(tc.want), err, raw)
+			}
+			for i, post := range posts {
+				if post.Seq != tc.want[i] {
+					t.Fatalf("post %d: seq %d, want %d", i, post.Seq, tc.want[i])
+				}
+			}
+		})
+	}
+}
