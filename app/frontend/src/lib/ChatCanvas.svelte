@@ -64,6 +64,11 @@
   } from './stream';
   import type { ThreadRecord } from './threads';
   import {
+    elementSwallowsKeybinds,
+    isInsideCollapsibleOrStreamBlock,
+    shouldAutoFocusComposer,
+  } from './tuiNav';
+  import {
     buildAgySwarmCommand,
     isCrossAcpSwarmIntent,
     isSwarmBoardCommand,
@@ -1191,6 +1196,160 @@
     pruneMeasuredHeights(measuredHeights, displayBlocks);
   });
 
+  // ── Composer auto-focus triggers (strictly in-window DOM focus) ───────────
+  const STREAM_CLICK_IGNORE_SELECTOR =
+    'a, button, input, textarea, select, summary, label, [role="button"], [role="link"], [role="dialog"], [role="menu"], [role="listbox"], [role="combobox"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [data-swallows-keys="true"], [data-slot="collapsible-trigger"], [data-slot="collapsible-block"]';
+
+  let cancelScheduledAutoFocus: (() => void) | null = null;
+  let prevFocused = false;
+  let prevAutoFocusThreadId = '';
+
+  function focusPromptPreventScroll(): void {
+    if (!promptEl) return;
+    try {
+      promptEl.focus({ preventScroll: true });
+    } catch {
+      promptEl.focus();
+    }
+  }
+
+  function canAutoFocusComposer(overrides?: { focusedBlockId?: string | null }): boolean {
+    if (!promptEl || activeCmdPicker || searchOpen) return false;
+    const focusedBlockId =
+      overrides && 'focusedBlockId' in overrides
+        ? (overrides.focusedBlockId ?? null)
+        : session.focusedBlockId;
+    return shouldAutoFocusComposer({
+      focused,
+      hasPendingPermission: Boolean(activePermission),
+      hasPendingVaultRequest: Boolean(activeVaultRequest),
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+      promptEl,
+      focusedBlockId,
+    });
+  }
+
+  function focusComposerIfAllowed(): void {
+    if (!canAutoFocusComposer()) return;
+    if (typeof document !== 'undefined' && document.activeElement === promptEl) return;
+    focusPromptPreventScroll();
+  }
+
+  function scheduleComposerAutoFocus(): () => void {
+    cancelScheduledAutoFocus?.();
+    let cancelled = false;
+    let rafId: number | null = null;
+    const cancel = (): void => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (cancelScheduledAutoFocus === cancel) {
+        cancelScheduledAutoFocus = null;
+      }
+    };
+    cancelScheduledAutoFocus = cancel;
+    void tick().then(() => {
+      if (cancelled) return;
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          if (cancelled) return;
+          if (cancelScheduledAutoFocus === cancel) {
+            cancelScheduledAutoFocus = null;
+          }
+          untrack(() => focusComposerIfAllowed());
+        });
+      } else {
+        if (cancelScheduledAutoFocus === cancel) {
+          cancelScheduledAutoFocus = null;
+        }
+        untrack(() => focusComposerIfAllowed());
+      }
+    });
+    return cancel;
+  }
+
+  // Auto-focus when tabbing back into this pane or switching threads while focused.
+  $effect(() => {
+    const isFocused = focused;
+    const tid = threadId;
+    const justFocused = isFocused && !prevFocused;
+    const threadSwitchedWhileFocused =
+      isFocused && prevAutoFocusThreadId !== '' && tid !== prevAutoFocusThreadId;
+    prevFocused = isFocused;
+    prevAutoFocusThreadId = tid;
+    if (!justFocused && !threadSwitchedWhileFocused) {
+      return;
+    }
+    return untrack(() => scheduleComposerAutoFocus());
+  });
+
+  // Auto-focus when returning to the window or un-hiding the document while focused.
+  $effect(() => {
+    if (!focused || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    const onWindowFocus = (): void => {
+      untrack(() => scheduleComposerAutoFocus());
+    };
+    const onVisibilityChange = (): void => {
+      if (!document.hidden) {
+        untrack(() => scheduleComposerAutoFocus());
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      cancelScheduledAutoFocus?.();
+    };
+  });
+
+  // Clicking passive empty space in the chat stream restores composer focus.
+  $effect(() => {
+    const el = streamEl;
+    if (!el) return;
+    const onStreamClick = (event: MouseEvent): void => {
+      if (event.button !== 0) return;
+      untrack(() => {
+        if (!focused) return;
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.getSelection === 'function' &&
+          window.getSelection()?.toString().trim()
+        ) {
+          return;
+        }
+        const rawTarget = event.target;
+        const targetEl =
+          rawTarget instanceof Element
+            ? rawTarget
+            : rawTarget instanceof Node
+              ? rawTarget.parentElement
+              : null;
+        if (targetEl?.closest(STREAM_CLICK_IGNORE_SELECTOR)) {
+          return;
+        }
+        if (session.focusedBlockId !== null) {
+          onUpdateSession(threadId, (s) => ({ ...s, focusedBlockId: null }));
+        }
+        if (
+          canAutoFocusComposer({ focusedBlockId: null }) &&
+          (typeof document === 'undefined' || document.activeElement !== promptEl)
+        ) {
+          focusPromptPreventScroll();
+        }
+      });
+    };
+    el.addEventListener('click', onStreamClick);
+    return () => {
+      el.removeEventListener('click', onStreamClick);
+    };
+  });
+
   // Keep activeMatchIdx clamped when search results change.
   $effect(() => {
     if (!activeSearchQuery || totalMatches === 0) {
@@ -2307,6 +2466,37 @@
     }
 
     if (editable) {
+      return;
+    }
+
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const blockNavActive =
+      hasCollapsible &&
+      session.focusedBlockId !== null &&
+      isInsideCollapsibleOrStreamBlock(activeEl);
+
+    if (
+      event.key.length === 1 &&
+      !blockNavActive &&
+      !activeCmdPicker &&
+      !searchOpen &&
+      event.target !== promptEl &&
+      !(
+        event.key === ' ' &&
+        activeEl instanceof HTMLElement &&
+        activeEl.tagName === 'BUTTON'
+      ) &&
+      !elementSwallowsKeybinds(activeEl, promptEl) &&
+      shouldAutoFocusComposer({
+        focused,
+        hasPendingPermission: Boolean(activePermission),
+        hasPendingVaultRequest: Boolean(activeVaultRequest),
+        activeElement: activeEl,
+        promptEl,
+        focusedBlockId: session.focusedBlockId,
+      })
+    ) {
+      focusPromptPreventScroll();
       return;
     }
 
