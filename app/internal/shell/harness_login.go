@@ -49,8 +49,12 @@ type HarnessLogins struct {
 	ended    []swarm.HarnessLogin // no longer in latest, but how they ended can still be asked for
 	removing map[loginKey]bool
 	open     bool
-	quit     chan struct{}  // closed by Close; made by Start
-	running  sync.WaitGroup // Add only under mu while open
+
+	undeleted map[string]bool // directories that could not be deleted yet
+	sweeping  bool            // a goroutine works on them
+
+	quit    chan struct{}  // closed by Close; made by Start
+	running sync.WaitGroup // Add only under mu while open
 
 	timeout, promptTimeout, unknownPage, pollInterval, sweepInterval time.Duration // shortened by tests
 }
@@ -93,11 +97,17 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 		return
 	}
 	// Left behind if the daemon was killed during a sign-in. Each on its own: new ones get their directories beside them.
-	if staging, err := l.m.privateDir(stagingName); err == nil {
-		old, _ := os.ReadDir(staging)
+	l.undeleted = map[string]bool{}
+	staging, err := l.m.privateDir(stagingName)
+	if err == nil {
+		var old []os.DirEntry
+		old, err = os.ReadDir(staging)
 		for _, e := range old {
-			l.running.Go(func() { l.discard(filepath.Join(staging, e.Name())) })
+			l.sweepLocked(filepath.Join(staging, e.Name()))
 		}
+	}
+	if err != nil {
+		log.Print("apex-swarmd: the directory of harness sign-ins cannot be read")
 	}
 	if left, _ := filepath.Glob(filepath.Join(l.m.root, backupsName, "*", backupPrefix+"*")); len(left) > 0 {
 		log.Print("apex-swarmd: a harness sign-in ended while it replaced a login; the previous files are in harnesses/sign-in-backups until the account is signed in again or removed")
@@ -231,6 +241,8 @@ func harnessRequestError(err error) error {
 		return swarm.HarnessError("this account no longer exists on the host")
 	case errors.Is(err, ErrEmptyAccountLabel):
 		return swarm.HarnessError("enter a name for the account")
+	case errors.Is(err, ErrNoDefaultAccount):
+		return swarm.HarnessError(ErrNoDefaultAccount.Error())
 	case errors.Is(err, ErrHarnessRegistryUnreadable):
 		return swarm.HarnessError(ErrHarnessRegistryUnreadable.Error())
 	case errors.Is(err, ErrHarnessRegistryBusy):
@@ -256,14 +268,12 @@ func (l *HarnessLogins) SessionAccount(harnessID, accountID string) (string, err
 	}
 	l.m.mu.Lock()
 	defer l.m.mu.Unlock()
-	if err := l.m.reloadLocked(); err != nil {
+	err := l.m.reloadLocked()
+	if err == nil {
+		accountID, err = l.m.sessionAccountLocked(harnessID, accountID)
+	}
+	if err != nil {
 		return "", harnessRequestError(err)
-	}
-	if accountID = cmp.Or(accountID, l.m.activeAccounts[harnessID]); accountID == "" {
-		return "", nil
-	}
-	if l.m.accountIndexLocked(harnessID, accountID) < 0 {
-		return "", harnessRequestError(ErrUnknownAccount)
 	}
 	return accountID, nil
 }
@@ -557,6 +567,10 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 		return swarm.HarnessLoginFailed, loginNoDirectory
 	}
 	defer l.discard(dir)
+	created, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(created, created) { // on Windows, this is what reads the identity of the directory
+		return swarm.HarnessLoginFailed, loginNoDirectory
+	}
 	bin, args, env := l.m.loginCommand(t.harness, t.binPath, dir)
 	if bin == "" {
 		return swarm.HarnessLoginFailed, loginNotStarted
@@ -583,6 +597,11 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 			msg += " " + t.spec.hint
 		}
 		return state, msg
+	}
+
+	// The processes are gone. What they left must still be the directory that they got.
+	if now, err := os.Lstat(dir); err != nil || !now.IsDir() || !os.SameFile(created, now) {
+		return swarm.HarnessLoginFailed, loginNotSaved
 	}
 
 	l.mu.Lock()
@@ -645,7 +664,7 @@ func (l *HarnessLogins) probeLogin(harnessID, dir string, stop <-chan struct{}) 
 				return false
 			}
 		}
-		if ok, _ := l.m.probeAuth(harnessID, dir); ok {
+		if ok, detail := l.m.probeAuth(harnessID, dir); ok && (harnessID != "claude" || detail != claudeFileOnly) {
 			return !sharedLogin(HarnessAccount{Harness: harnessID, ConfigDir: dir, AuthStatus: "ready"})
 		}
 	}

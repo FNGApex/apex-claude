@@ -88,7 +88,7 @@ func mockCredential(name string) string {
 // runMockHarness plays a harness CLI. Scenarios: "ok"; "silent" never shows a page; "no-login" succeeds without saving
 // a login; "empty-login" saves a file without one; "no-prompt" succeeds without asking for anything; "evil" sends the
 // operator to another site; "callback" shows only the address that the browser is sent back to; "crash" fails before it
-// shows a page; "save-crash" fails after it saved a login; "no-read" ignores its input; "stuck-probe" has a status
+// shows a page; "save-crash" fails after it saved a login; "swap" puts a link in place of its directory; "no-read" ignores its input; "stuck-probe" has a status
 // command that prints a lot and leaves a process with its output open; "status:1:text" has one that prints text and exits
 // with code 1.
 func runMockHarness() {
@@ -165,6 +165,12 @@ func runMockHarness() {
 			return
 		}
 		mockSave(path...)
+		if scenario == "swap" {
+			other := filepath.Join(os.Getenv(mockLoginDir), "other")
+			if os.Rename(path[0], other) != nil || linkDir(other, path[0]) != nil {
+				os.Exit(91)
+			}
+		}
 		if scenario == "save-crash" {
 			os.Exit(1)
 		}

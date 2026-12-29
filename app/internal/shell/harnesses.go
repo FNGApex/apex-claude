@@ -572,6 +572,24 @@ func (m *HarnessManager) currentAccountDir(harnessID, accountID string) (string,
 	return m.accountDir(harnessID, accountID), nil
 }
 
+// sessionAccountLocked returns the account of a new session: accountID, or the default one for "". It fails if that is
+// not an account. "" means that the harness has no accounts.
+func (m *HarnessManager) sessionAccountLocked(harnessID, accountID string) (string, error) {
+	if accountID == "" {
+		accountID = strings.TrimSpace(m.activeAccounts[harnessID])
+	}
+	if accountID == "" && !slices.ContainsFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == harnessID }) {
+		return "", nil
+	}
+	if accountID == "" {
+		return "", ErrNoDefaultAccount
+	}
+	if m.accountIndexLocked(harnessID, accountID) < 0 {
+		return "", fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+	}
+	return accountID, nil
+}
+
 func (m *HarnessManager) readRegistryLocked() error {
 	if m.registryPath() == "" {
 		return nil
@@ -612,6 +630,8 @@ const registryLockTimeout = 3 * time.Second
 // Errors of account changes. After a busy error nothing has changed.
 var (
 	ErrHarnessRegistryUnreadable = errors.New("the list of harness accounts on this machine cannot be read")
+
+	ErrNoDefaultAccount = errors.New("this harness has accounts but no default one; choose one")
 
 	ErrHarnessRegistryBusy = errors.New("another ApexCode process is changing the harness accounts; try again")
 	ErrAccountFilesLeft    = errors.New("the account was removed, but some of its files, which can include its login, could not be deleted")
@@ -1070,7 +1090,7 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAcc
 		if dir == "" {
 			break
 		}
-		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		if _, err := m.privateDir("accounts", harnessID); err != nil {
 			return rec, fmt.Errorf("create account dir: %w", err)
 		}
 		err := os.Mkdir(dir, 0o700)
@@ -1156,6 +1176,12 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		return err
 	}
 	defer fl.Release()
+	accDir := m.accountDir(spec.id, accountID)
+	if accDir != "" {
+		if _, err := m.privateDir("accounts", spec.id); err != nil {
+			return fmt.Errorf("account directory: %w", err)
+		}
+	}
 	err = m.change(func() error {
 		idx := m.accountIndexLocked(spec.id, accountID)
 		if idx < 0 {
@@ -1173,11 +1199,12 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 	if err != nil {
 		return err
 	}
-	if accDir := m.accountDir(spec.id, accountID); accDir != "" {
-		if spec.id == "claude" {
+	if accDir != "" {
+		// A link in place of the directory is only deleted itself.
+		if fi, err := os.Lstat(accDir); spec.id == "claude" && err == nil && fi.IsDir() {
 			logoutClaudeAccount(m.installDir("claude"), accDir)
 		}
-		if err = errors.Join(os.RemoveAll(accDir), m.removeLoginBackups(spec.id, accountID)); err != nil {
+		if err = errors.Join(m.removePrivate("accounts", spec.id, accountID), m.removePrivate(backupsName, spec.id+"-"+accountID)); err != nil {
 			err = fmt.Errorf("%w: %v", ErrAccountFilesLeft, err)
 		}
 	}
@@ -1213,8 +1240,8 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		return err
 	}
 	defer fl.Release()
-	if err := os.MkdirAll(accDir, 0o700); err != nil {
-		return err
+	if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
+		return fmt.Errorf("account directory: %w", err)
 	}
 	envPath := filepath.Join(accDir, "env.json")
 	value = strings.TrimSpace(value)
@@ -1232,7 +1259,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(envPath, payload, 0o600); err != nil {
+		if err := store.WriteMode(accDir, filepath.Base(envPath), payload, 0o600, os.Rename); err != nil {
 			return err
 		}
 	}
@@ -1274,13 +1301,18 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	}
 	defer fl.Release()
 	if accDir != "" {
-		_ = os.MkdirAll(accDir, 0o700)
+		if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
+			return SignInResult{}, fmt.Errorf("account directory: %w", err)
+		}
 	}
 	fullCmd := buildSignInCommand(spec, m.installDir(spec.id), binPath, accDir)
 
 	terminalCmd := fullCmd
 	if m.root != "" {
-		terminalCmd = lockedTerminalCommand(m.accountLockPath(spec.id, accountID), fullCmd, terminalLockWait)
+		terminalCmd = terminalSignIn{
+			lock: m.accountLockPath(spec.id, accountID), registry: m.registryPath(), dir: accDir,
+			harness: spec.id, account: accountID, cmd: fullCmd, wait: terminalLockWait,
+		}.script()
 	}
 	if err := m.openGUI(terminalCmd); err != nil {
 		return SignInResult{
@@ -1353,8 +1385,9 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	return m.resolveLaunch(harnessID, accountID, false)
 }
 
-// ResolveAccountLaunch is ResolveLaunch for apex-swarmd. It fails if the account does not exist or that is not known.
-// Without an account, the session would use the login of the machine.
+// ResolveAccountLaunch is ResolveLaunch for apex-swarmd, with the account that sessionAccount returned. It fails if that
+// account does not exist now, or for "" if the harness has an account now: such a session would use the login of the
+// machine instead.
 func (m *HarnessManager) ResolveAccountLaunch(harnessID, accountID string) (acp.AgentConfig, error) {
 	return m.resolveLaunch(harnessID, accountID, true)
 }
@@ -1364,9 +1397,10 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 	if !ok {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %q", acp.ErrUnknownAgent, harnessID)
 	}
-	// Honor dev/test override env vars first.
-	if strings.TrimSpace(os.Getenv(acp.OverrideEnv(spec.id))) != "" ||
-		(spec.id == acp.DefaultAgent && strings.TrimSpace(os.Getenv(acp.EnvCommandOverride)) != "") {
+	// Honor dev/test override env vars first. They replace the command, but not the account that a session needs.
+	override := strings.TrimSpace(os.Getenv(acp.OverrideEnv(spec.id))) != "" ||
+		(spec.id == acp.DefaultAgent && strings.TrimSpace(os.Getenv(acp.EnvCommandOverride)) != "")
+	if override && !needAccount {
 		return acp.Lookup(spec.id)
 	}
 
@@ -1380,25 +1414,35 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 	if binPath == "" && m.root != "" {
 		binPath = resolveManagedBin(m.installDir(spec.id), spec.binRelPath)
 	}
-	if accountID == "" {
+	var err error
+	if needAccount {
+		var now string
+		if now, err = m.sessionAccountLocked(spec.id, accountID); err == nil && now != accountID {
+			err = errors.New("the harness has a default account now")
+		}
+	} else if accountID == "" {
 		accountID = m.activeAccounts[spec.id]
 	}
 	var accDir string
-	if accountID != "" {
-		for _, a := range m.accounts {
-			if a.Harness == spec.id && a.ID == accountID {
-				accDir = m.accountDir(spec.id, a.ID)
-				break
-			}
-		}
+	if m.accountIndexLocked(spec.id, accountID) >= 0 {
+		accDir = m.accountDir(spec.id, accountID)
 	}
 	m.mu.Unlock()
-	if needAccount && accountID != "" && accDir == "" {
-		return acp.AgentConfig{}, fmt.Errorf("%w: %w: %q", acp.ErrAccountUnavailable, ErrUnknownAccount, accountID)
+	if needAccount && err == nil && accDir != "" {
+		_, err = m.privateDir("accounts", spec.id, accountID)
+	}
+	if err != nil {
+		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
 	}
 
 	if accDir != "" {
 		SyncAccountGlobalSkills(spec.id, accDir)
+	}
+	if override {
+		cfg, err := acp.Lookup(spec.id)
+		cfg.Args = append(cfg.Args, accountArgs(spec.id, accDir)...)
+		cfg.Env = append(slices.Clone(cfg.Env), sessionAccountEnv(spec.id, accDir)...)
+		return cfg, err
 	}
 
 	if spec.installKind == "claude-sdk" {
@@ -1414,14 +1458,7 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		if err != nil {
 			return acp.AgentConfig{}, fmt.Errorf("node runtime not found for Claude Agent SDK: %w", err)
 		}
-		env := accountEnvPairs(spec.id, accDir)
-		accEnv := readAccountEnvFile(accDir)
-		if len(accEnv) > 0 {
-			env = append(env, "APEXCODE_EXPLICIT_API_KEY=1")
-			for k, v := range accEnv {
-				env = append(env, k+"="+v)
-			}
-		}
+		env := sessionAccountEnv(spec.id, accDir)
 		args := append([]string{bridgePath}, spec.defaultArgs...)
 		args = append(args, accountArgs(spec.id, accDir)...)
 		return acp.AgentConfig{
@@ -1441,22 +1478,7 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		return acp.AgentConfig{}, fmt.Errorf("%w: %s (%v)", ErrHarnessNotInstalled, spec.name, err)
 	}
 
-	env := accountEnvPairs(spec.id, accDir)
-	accEnv := readAccountEnvFile(accDir)
-	if len(accEnv) > 0 {
-		env = append(env, "APEXCODE_EXPLICIT_API_KEY=1")
-		for k, v := range accEnv {
-			env = append(env, k+"="+v)
-		}
-	}
-	if spec.id == "agy" {
-		if v := strings.TrimSpace(accEnv["ANTIGRAVITY_API_KEY"]); v != "" && strings.TrimSpace(accEnv["GEMINI_API_KEY"]) == "" {
-			env = append(env, "GEMINI_API_KEY="+v)
-		}
-		if agyKeepsLoginInFile(accDir) {
-			env = append(env, agyFileStorageEnv()...)
-		}
-	}
+	env := sessionAccountEnv(spec.id, accDir)
 	if spec.id == "codex" {
 		if indexJS := codexACPIndexPath(m.installDir(spec.id)); indexJS != "" {
 			if st, err := os.Stat(indexJS); err == nil && !st.IsDir() {
@@ -1491,6 +1513,27 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		Args:    args,
 		Env:     env,
 	}, nil
+}
+
+// sessionAccountEnv makes a session use the login or the saved API key of an account.
+func sessionAccountEnv(harnessID, accDir string) []string {
+	env := accountEnvPairs(harnessID, accDir)
+	accEnv := readAccountEnvFile(accDir)
+	if len(accEnv) > 0 {
+		env = append(env, "APEXCODE_EXPLICIT_API_KEY=1")
+		for k, v := range accEnv {
+			env = append(env, k+"="+v)
+		}
+	}
+	if harnessID == "agy" {
+		if v := strings.TrimSpace(accEnv["ANTIGRAVITY_API_KEY"]); v != "" && strings.TrimSpace(accEnv["GEMINI_API_KEY"]) == "" {
+			env = append(env, "GEMINI_API_KEY="+v)
+		}
+		if agyKeepsLoginInFile(accDir) {
+			env = append(env, agyFileStorageEnv()...)
+		}
+	}
+	return env
 }
 
 func accountEnvPairs(harnessID, accDir string) []string {
@@ -1934,10 +1977,13 @@ func probeClaudeAuthWithDir(installDir, accDir string) (bool, string) {
 	// Linux/Windows & fallback file-based credentials.
 	credPath := filepath.Join(accDir, ".credentials.json")
 	if fi, err := os.Stat(credPath); err == nil && !fi.IsDir() && fi.Size() > 2 {
-		return true, "credentials"
+		return true, claudeFileOnly
 	}
 	return false, ""
 }
+
+// claudeFileOnly is the detail of an account for which claude itself did not say that it is signed in.
+const claudeFileOnly = "credentials"
 
 func probeCodexAuth(accDir string) (bool, string) {
 	return probeCodexAuthWithDir("", accDir)

@@ -369,6 +369,19 @@ func TestAccountUse(t *testing.T) {
 	if _, _, err := u.launch(unavailable, "claude", ""); !errors.Is(err, acp.ErrAccountUnavailable) {
 		t.Errorf("fallback without a readable registry: %v", err)
 	}
+	// The first account is added after the session was found to have none.
+	appears := func(_, account string) (acp.AgentConfig, error) {
+		if account == "" {
+			host.active = "acc-7"
+			return acp.AgentConfig{}, acp.ErrAccountUnavailable
+		}
+		return acp.AgentConfig{ID: account}, nil
+	}
+	if cfg, end, err := u.launch(appears, "claude", ""); err != nil || cfg.ID != "acc-7" || u.sessions[accountKey{"claude", "acc-7"}] != 1 {
+		t.Errorf("new default account: %+v %v %v", cfg, err, u.sessions)
+	} else {
+		end()
+	}
 	endNamed()
 	if len(u.sessions) != 0 || len(u.removing) != 0 {
 		t.Errorf("left: %v %v", u.sessions, u.removing)

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,15 +69,18 @@ func (m *HarnessManager) loginBackups(harnessID, accountID string) []string {
 	return out
 }
 
-func (m *HarnessManager) removeLoginBackups(harnessID, accountID string) error {
-	if _, err := os.Lstat(filepath.Join(m.root, backupsName)); errors.Is(err, os.ErrNotExist) {
-		return nil
+// removePrivate deletes a directory below the root of the harness state with everything in it, but nothing behind a link.
+func (m *HarnessManager) removePrivate(parts ...string) error {
+	last := len(parts) - 1
+	if _, err := m.privateDir(parts[:last]...); err != nil {
+		return err
 	}
-	dir, err := m.backupsDir(harnessID, accountID)
+	root, err := os.OpenRoot(m.root)
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	defer root.Close()
+	return root.RemoveAll(filepath.Join(parts...))
 }
 
 // readPlainFile reads dir/name without following links below dir. It never returns nil for a file that exists.
@@ -151,6 +156,32 @@ func isLogin(harnessID string, data []byte) bool {
 	return false
 }
 
+// isBlankLogin reports whether data clearly holds no credentials, whichever kind the harness may have: it is empty, or
+// JSON without any text that is long enough for one.
+func isBlankLogin(data []byte) bool {
+	var file any
+	if len(bytes.TrimSpace(data)) > 0 && json.Unmarshal(data, &file) != nil {
+		return false
+	}
+	var blank func(v any) bool
+	blank = func(v any) bool {
+		switch v := v.(type) {
+		case string:
+			return len(strings.TrimSpace(v)) < 16
+		case []any:
+			return !slices.ContainsFunc(v, func(v any) bool { return !blank(v) })
+		case map[string]any:
+			for _, v := range v {
+				if !blank(v) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return blank(file)
+}
+
 // loginPromotion moves a new login into an account, and can undo that.
 type loginPromotion struct {
 	m       *HarnessManager
@@ -161,7 +192,8 @@ type loginPromotion struct {
 }
 
 type promotedFile struct {
-	path  string
+	dir   string // of the account
+	name  string
 	old   []byte // nil if the account did not have the file
 	login []byte // the new one
 }
@@ -184,7 +216,7 @@ func (p *loginPromotion) promote(dir string) error {
 		if login, err = change(login, old); err != nil || login == nil {
 			return err
 		}
-		files = append(files, promotedFile{filepath.Join(p.t.accDir, name), old, login})
+		files = append(files, promotedFile{p.t.accDir, name, old, login})
 		return nil
 	}
 	// Everything is checked before anything changes.
@@ -220,16 +252,16 @@ func (p *loginPromotion) promote(dir string) error {
 		if f.old == nil {
 			continue
 		}
-		if err := store.WriteMode(p.dir, filepath.Base(f.path), f.old, 0o600, os.Rename); err != nil {
+		if err := store.WriteMode(p.dir, filepath.Base(f.name), f.old, 0o600, os.Rename); err != nil {
 			return err
 		}
 	}
 	for _, f := range files {
-		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(f.dir, f.name)), 0o700); err != nil {
 			return err
 		}
 		p.changes = append(p.changes, f) // before the change: undoing nothing does no harm
-		if err := store.WriteMode(filepath.Dir(f.path), filepath.Base(f.path), f.login, 0o600, os.Rename); err != nil {
+		if err := f.write(f.login); err != nil {
 			return err
 		}
 	}
@@ -241,9 +273,12 @@ var errLoginFilesChanged = errors.New("another program changed the login files")
 // undo gives the account its old files back and checks that it has them. A file that no longer is what promote wrote
 // stays: a login that somebody made meanwhile, without the account's lock, is newer. After an error the backup must stay.
 func (p *loginPromotion) undo() error {
+	if _, err := p.m.privateDir("accounts", p.t.harness, p.account); err != nil {
+		return err
+	}
 	var errs []error
 	for i, f := range p.changes { // the credentials first: if they were changed, the other files belong to them
-		err := f.restore(func(got []byte) bool { return i > 0 || isLogin(p.t.harness, got) })
+		err := f.restore(func(got []byte) bool { return i > 0 || !isBlankLogin(got) })
 		errs = append(errs, err)
 		if i == 0 && errors.Is(err, errLoginFilesChanged) {
 			break
@@ -252,10 +287,15 @@ func (p *loginPromotion) undo() error {
 	return errors.Join(errs...)
 }
 
+func (f promotedFile) write(data []byte) error {
+	path := filepath.Join(f.dir, f.name)
+	return store.WriteMode(filepath.Dir(path), filepath.Base(path), data, 0o600, os.Rename)
+}
+
 // restore puts the old file back, unless another program changed it to something that keep accepts, or deleted it.
 func (f promotedFile) restore(keep func(got []byte) bool) error {
 	return retryFile(func() error {
-		got, err := os.ReadFile(f.path)
+		got, err := readPlainFile(f.dir, f.name)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			if f.old == nil {
@@ -269,12 +309,12 @@ func (f promotedFile) restore(keep func(got []byte) bool) error {
 		case !bytes.Equal(got, f.login) && keep(got):
 			return errLoginFilesChanged
 		case f.old == nil:
-			return os.Remove(f.path)
+			return os.Remove(filepath.Join(f.dir, f.name))
 		}
-		if err := store.WriteMode(filepath.Dir(f.path), filepath.Base(f.path), f.old, 0o600, os.Rename); err != nil {
+		if err := f.write(f.old); err != nil {
 			return err
 		}
-		if got, err := os.ReadFile(f.path); err != nil || !bytes.Equal(got, f.old) {
+		if got, err := readPlainFile(f.dir, f.name); err != nil || !bytes.Equal(got, f.old) {
 			return cmp.Or(err, errLoginFilesChanged)
 		}
 		return nil
@@ -303,19 +343,41 @@ func (l *HarnessLogins) discard(dir string) {
 	log.Print("apex-swarmd: files of a harness sign-in cannot be deleted yet; trying again later")
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.open {
+	if l.open {
+		l.sweepLocked(dir)
+	}
+}
+
+// sweepLocked deletes a directory in the background, as soon as that is possible. One goroutine does all of them.
+func (l *HarnessLogins) sweepLocked(dir string) {
+	l.undeleted[dir] = true
+	if l.sweeping {
 		return
 	}
+	l.sweeping = true
 	quit := l.quit
 	l.running.Go(func() {
 		for {
+			l.mu.Lock()
+			dirs := slices.Collect(maps.Keys(l.undeleted))
+			l.mu.Unlock()
+			for _, dir := range dirs {
+				if os.RemoveAll(dir) == nil {
+					l.mu.Lock()
+					delete(l.undeleted, dir)
+					l.mu.Unlock()
+				}
+			}
+			l.mu.Lock()
+			l.sweeping = len(l.undeleted) > 0 && !isClosed(quit)
+			more := l.sweeping
+			l.mu.Unlock()
+			if !more {
+				return
+			}
 			select {
 			case <-quit:
-				return
 			case <-time.After(l.sweepInterval):
-			}
-			if os.RemoveAll(dir) == nil {
-				return
 			}
 		}
 	})

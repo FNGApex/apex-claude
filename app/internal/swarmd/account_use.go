@@ -2,6 +2,7 @@ package swarmd
 
 import (
 	"cmp"
+	"errors"
 	"sync"
 
 	"apex/app/internal/acp"
@@ -29,22 +30,31 @@ func newAccountUse(host HarnessHost) *accountUse {
 
 // launch finds the command for a session. The account counts as used until release is called, once.
 func (u *accountUse) launch(resolve launchResolver, harness, account string) (cfg acp.AgentConfig, release func(), err error) {
-	release = func() {}
-	if u != nil && u.host != nil {
-		if account, release, err = u.take(harness, hostAccount(account)); err != nil {
-			return cfg, release, err
-		}
-	}
-	if account != "" && resolve != nil && u != nil && u.host != nil {
-		cfg, err = resolve(harness, account) // or nothing: another command would not use the account
-	} else {
+	none := func() {}
+	if u == nil || u.host == nil || resolve == nil {
 		cfg, err = resolveLaunchConfig(resolve, harness, account)
+		return cfg, none, err
 	}
-	if err != nil {
+	account = hostAccount(account)
+	for try := 1; ; try++ {
+		id, release, err := u.take(harness, account)
+		if err != nil {
+			return cfg, none, err
+		}
+		if id == "" {
+			cfg, err = resolveLaunchConfig(resolve, harness, id)
+		} else {
+			cfg, err = resolve(harness, id) // or nothing: another command would not use the account
+		}
+		if err == nil {
+			return cfg, release, nil
+		}
 		release()
-		return cfg, func() {}, err
+		if account != "" || !errors.Is(err, acp.ErrAccountUnavailable) || try == 3 {
+			return acp.AgentConfig{}, none, err
+		}
+		// The default account appeared or changed just now.
 	}
-	return cfg, release, nil
 }
 
 // take counts a session of an account, or of the default one for "", and returns which account that is. A session of an

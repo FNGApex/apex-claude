@@ -325,6 +325,10 @@ func TestHarnessLoginFailures(t *testing.T) {
 		{"empty-login", "grok", swarm.HarnessLoginFailed, loginNotSeen},
 		{"empty-login", "vibe", swarm.HarnessLoginFailed, loginNotSeen},
 		{"callback", "claude", swarm.HarnessLoginFailed, loginNoPrompt},
+		{"swap", "codex", swarm.HarnessLoginFailed, loginNotSaved},
+		// A status command that fails without an answer does not confirm the login.
+		{"status:1:{}", "claude", swarm.HarnessLoginFailed, loginNotSeen},
+		{"status:0:", "claude", swarm.HarnessLoginFailed, loginNotSeen},
 	} {
 		t.Run(tc.scenario+"/"+tc.harness, func(t *testing.T) {
 			r := newLoginRig(t, tc.scenario)
@@ -336,7 +340,7 @@ func TestHarnessLoginFailures(t *testing.T) {
 			}
 			acc := r.account(tc.harness)
 			st := r.start(tc.harness, acc)
-			if tc.scenario == "no-login" || tc.scenario == "empty-login" {
+			if tc.message == loginNotSeen || tc.scenario == "swap" {
 				if r.wait(st.LoginID, hasPrompt).AcceptsInput {
 					if _, err := r.l.SubmitLogin(st.LoginID, mockGoodCode); err != nil {
 						t.Fatal(err)
@@ -969,11 +973,22 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 
 // A login that somebody else saved during the last check is newer than the one that is put back.
 func TestHarnessLoginUndoKeepsNewerLogin(t *testing.T) {
+	for name, newer := range map[string]string{
+		"login":           `{"tokens":{"access_token":"sk-newer-login-0001"}}`,
+		"API key":         `{"OPENAI_API_KEY":"sk-newer-key-0000001"}`,
+		"unknown kind":    `{"auth_mode":"future","session":{"value":"0123456789abcdef"}}`,
+		"not JSON at all": `half a fi`,
+	} {
+		t.Run(name, func(t *testing.T) { testUndoKeeps(t, newer) })
+	}
+}
+
+func testUndoKeeps(t *testing.T, newer string) {
 	r := newLoginRig(t, "ok")
 	acc := r.account("codex")
 	dir := r.m.accountDir("codex", acc)
 	path := filepath.Join(dir, "auth.json")
-	const old, newer = `{"tokens":{"access_token":"sk-old-login"}}`, `{"tokens":{"access_token":"sk-newer-login"}}`
+	const old = `{"tokens":{"access_token":"sk-old-login"}}`
 	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1009,18 +1024,24 @@ func TestHarnessLoginUndoKeepsNewerLogin(t *testing.T) {
 
 // The terminal of a local sign-in keeps the account's lock until its command has ended.
 func TestTerminalSignInHoldsLock(t *testing.T) {
-	dir := t.TempDir()
-	lock, started, finish := filepath.Join(dir, "it's.lock"), filepath.Join(dir, "started"), filepath.Join(dir, "finish")
+	m := NewHarnessManager(filepath.Join(t.TempDir(), "it's"), nil)
+	acc, err := m.AddAccount("grok", "Wörk \"1\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, lock := t.TempDir(), m.accountLockPath("grok", acc.ID)
+	started, finish := filepath.Join(dir, "started"), filepath.Join(dir, "finish")
 	terminal := func(wait time.Duration) *exec.Cmd {
+		s := terminalSignIn{lock: lock, registry: m.registryPath(), dir: acc.ConfigDir, harness: "grok", account: acc.ID, wait: wait}
 		if runtime.GOOS == "windows" {
-			script := fmt.Sprintf("Set-Content -Path %s -Value x\nwhile (-not (Test-Path %s)) { Start-Sleep -Milliseconds 20 }", psQuote(started), psQuote(finish))
-			return exec.Command("powershell.exe", "-NoProfile", "-EncodedCommand", encodePowerShellCommand(lockedTerminalCommand(lock, script, wait)))
+			s.cmd = fmt.Sprintf("Set-Content -Path %s -Value x\nwhile (-not (Test-Path %s)) { Start-Sleep -Milliseconds 20 }", psQuote(started), psQuote(finish))
+			return exec.Command("powershell.exe", "-NoProfile", "-EncodedCommand", encodePowerShellCommand(s.script()))
 		}
-		if _, err := exec.LookPath("perl"); err != nil {
-			t.Skip(err)
+		if exec.Command("perl", "-MJSON::PP", "-e", "1").Run() != nil {
+			t.Skip("no Perl")
 		}
-		script := "V=x; echo $V > " + shellQuote(started) + "; while [ ! -e " + shellQuote(finish) + " ]; do sleep 0.02; done"
-		return exec.Command("/bin/sh", "-c", lockedTerminalCommand(lock, script, wait))
+		s.cmd = "V=x; echo $V > " + shellQuote(started) + "; while [ ! -e " + shellQuote(finish) + " ]; do sleep 0.02; done"
+		return exec.Command("/bin/sh", "-c", s.script())
 	}
 
 	held, err := store.Lock(lock, 0)
@@ -1063,6 +1084,38 @@ func TestTerminalSignInHoldsLock(t *testing.T) {
 		t.Fatalf("the lock after the command: %v", err)
 	}
 	fl.Release()
+
+	// The account can change until the terminal has the lock.
+	refused := func(what string) {
+		t.Helper()
+		if err := os.RemoveAll(started); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := terminal(0).CombinedOutput()
+		if _, err := os.Stat(started); err == nil || !strings.Contains(string(out), terminalAccountGone) {
+			t.Errorf("%s: the command ran: %v, output %s", what, err == nil, out)
+		}
+	}
+	aside := acc.ConfigDir + "-aside"
+	if err := errors.Join(os.Rename(acc.ConfigDir, aside), linkDir(aside, acc.ConfigDir)); err != nil {
+		t.Fatal(err)
+	}
+	refused("linked directory")
+	if err := errors.Join(os.Remove(acc.ConfigDir), os.Rename(aside, acc.ConfigDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RemoveAccount("grok", acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	refused("removed")
+	if err := os.MkdirAll(acc.ConfigDir, 0o700); err != nil { // files that could not be deleted
+		t.Fatal(err)
+	}
+	refused("removed, with files left")
+	if err := os.WriteFile(m.registryPath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("damaged registry")
 }
 
 // An account that another process removed is not used again because the registry cannot be read any more.
@@ -1117,6 +1170,112 @@ func TestHarnessStaleAccountIsNotUsed(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused("removed", ErrUnknownAccount)
+}
+
+// With accounts but no default, a session does not get the login of the machine.
+func TestSessionAccountNeedsDefault(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	acc := r.account("grok")
+	data, err := os.ReadFile(r.m.registryPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	without := strings.Replace(string(data), `"grok": "`+acc+`"`, "", 1)
+	if without == string(data) || os.WriteFile(r.m.registryPath(), []byte(without), 0o600) != nil {
+		t.Fatalf("registry: %s", data)
+	}
+	if id, err := r.l.SessionAccount("grok", ""); err == nil || err.Error() != ErrNoDefaultAccount.Error() {
+		t.Errorf("default: %q %v", id, err)
+	}
+	if id, err := r.l.SessionAccount("grok", acc); err != nil || id != acc {
+		t.Errorf("named: %q %v", id, err)
+	}
+	if id, err := r.l.SessionAccount("codex", ""); err != nil || id != "" {
+		t.Errorf("harness without accounts: %q %v", id, err)
+	}
+	if err := r.l.SetActiveAccount("grok", acc); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := r.l.SessionAccount("grok", ""); err != nil || id != acc {
+		t.Errorf("after choosing one: %q %v", id, err)
+	}
+}
+
+// Removing an account deletes nothing behind a link.
+func TestRemoveAccountDoesNotFollowLinks(t *testing.T) {
+	for _, what := range []string{"account", "harness", "accounts"} {
+		t.Run(what, func(t *testing.T) {
+			m := NewHarnessManager(t.TempDir(), nil)
+			acc, err := m.AddAccount("grok", "Work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := map[string]string{
+				"account": acc.ConfigDir, "harness": filepath.Dir(acc.ConfigDir), "accounts": filepath.Dir(filepath.Dir(acc.ConfigDir)),
+			}[what]
+			elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+			if err := errors.Join(os.Rename(link, elsewhere), linkDir(elsewhere, link)); err != nil {
+				t.Fatal(err)
+			}
+			login := filepath.Join(acc.ConfigDir, "auth.json")
+			if err := os.WriteFile(login, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rel, err := filepath.Rel(link, login)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.SetAccountAPIKey("grok", acc.ID, "xai-key"); err == nil {
+				t.Error("an API key was saved behind the link")
+			}
+			if _, err := m.ResolveAccountLaunch("grok", acc.ID); !errors.Is(err, acp.ErrAccountUnavailable) {
+				t.Errorf("launch: %v", err)
+			}
+			err = m.RemoveAccount("grok", acc.ID)
+			if known := len(m.ListAccountsMeta()) == 1; known != (what != "account") || (err != nil) != known {
+				t.Errorf("remove: %v, account still known: %v", err, known)
+			}
+			if _, err := os.Stat(filepath.Join(elsewhere, rel)); err != nil {
+				t.Errorf("behind the link: %v", err)
+			}
+		})
+	}
+}
+
+// A command from the environment does not make a session of apex-swarmd lose its account.
+func TestAccountLaunchWithCommandOverride(t *testing.T) {
+	m := NewHarnessManager(t.TempDir(), nil)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSH_CONNECTION", "")
+	for harness, want := range map[string]string{"grok": "GROK_HOME=", "codex": "CODEX_HOME=", "claude": "CLAUDE_CONFIG_DIR=", "agy": ""} {
+		t.Setenv(acp.OverrideEnv(harness), self+" --mock")
+		acc, err := m.AddAccount(harness, "Work")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := m.ResolveAccountLaunch(harness, acc.ID)
+		if err != nil || cfg.Command != self || cfg.Args[0] != "--mock" {
+			t.Fatalf("%s: %+v %v", harness, cfg, err)
+		}
+		if harness == "agy" && !slices.Contains(cfg.Args, acc.ConfigDir) || harness != "agy" && !slices.Contains(cfg.Env, want+acc.ConfigDir) {
+			t.Errorf("%s without its account: %+v", harness, cfg)
+		}
+		if _, err := m.ResolveAccountLaunch(harness, ""); !errors.Is(err, acp.ErrAccountUnavailable) {
+			t.Errorf("%s: a session without an account although there is one: %v", harness, err)
+		}
+		if err := m.RemoveAccount(harness, acc.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.ResolveAccountLaunch(harness, acc.ID); !errors.Is(err, acp.ErrAccountUnavailable) {
+			t.Errorf("%s: removed account: %v", harness, err)
+		}
+		if cfg, err := m.ResolveAccountLaunch(harness, ""); err != nil || cfg.Command != self {
+			t.Errorf("%s: a harness without accounts: %+v %v", harness, cfg, err)
+		}
+	}
 }
 
 // A sign-in command cannot put a link to another file, or a file that is not a login, into the account.
@@ -1264,7 +1423,7 @@ func TestHarnessLoginRefusesLinkedDirectories(t *testing.T) {
 					t.Errorf("final: %+v", st)
 				}
 			}
-			if strings.HasSuffix(name, "backups") {
+			if name == "backups" { // of all accounts; in place of the account's own ones, only the link is deleted
 				if err := r.l.RemoveAccount("claude", acc); err == nil {
 					t.Error("the account was removed without a word about the linked backups")
 				}
