@@ -257,6 +257,13 @@ const (
 	hostEventsFile = "host_session_events.jsonl"
 )
 
+// Keep undelivered reports across restarts without exposing them a second
+// time in the client snapshot. The event log contains the original text.
+type hostCheckpoint struct {
+	swarm.HostSessionSnapshot
+	Reports []string `json:"pendingReports,omitempty"`
+}
+
 func (s *hostSessionState) restore() error {
 	raw, err := os.ReadFile(filepath.Join(s.dir, hostMetaFile))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -264,9 +271,11 @@ func (s *hostSessionState) restore() error {
 	}
 	if err == nil {
 		id := s.snap.SwarmID
-		if err = json.Unmarshal(raw, &s.snap); err != nil {
+		var checkpoint hostCheckpoint
+		if err = json.Unmarshal(raw, &checkpoint); err != nil {
 			return err
 		}
+		s.snap, s.reports = checkpoint.HostSessionSnapshot, checkpoint.Reports
 		if s.snap.SwarmID != id {
 			return errors.New("host session swarm id mismatch")
 		}
@@ -310,7 +319,7 @@ func (s *hostSessionState) save() error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(s.snap)
+	err = json.NewEncoder(f).Encode(hostCheckpoint{s.snap, s.reports})
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
@@ -365,6 +374,7 @@ func (s *hostSessionState) snapshot(since int64) (swarm.HostSessionSnapshot, err
 }
 
 type hostParams struct {
+	fromPrompt                                   bool
 	SwarmID, LockID                              string
 	Harness, AccountID, Model, Mode, Effort, Cwd string
 	ConfigID, Value                              string
@@ -377,6 +387,7 @@ type hostParams struct {
 // A run also identifies the source of callbacks. Events from detached
 // processes can never affect a later generation of the same session.
 type hostRun struct {
+	awaitingPrompt          bool
 	s                       *hostSessionState
 	ctx                     context.Context
 	cancel                  context.CancelFunc
@@ -424,7 +435,7 @@ func (s *hostSessionState) begin(p hostParams) (*hostRun, error) {
 		return nil, err
 	}
 	token, revoke := d.runner.IssueHITLToken(snap.SwarmID)
-	r := &hostRun{s: s, ready: make(chan struct{}), revoke: revoke}
+	r := &hostRun{s: s, awaitingPrompt: p.fromPrompt, ready: make(chan struct{}), revoke: revoke}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	s.run = r
 	spec := HostSessionSpec{HostSessionSnapshot: *snap, MCPURL: d.MCPURL(), MCPToken: token, OnExit: r.exited}
@@ -508,6 +519,14 @@ func (s *hostSessionState) ensure(ctx context.Context, p hostParams) (*hostRun, 
 	}
 	select {
 	case <-ctx.Done():
+		if p.fromPrompt && wake {
+			s.post(func() {
+				if s.run == r {
+					r.awaitingPrompt = false
+					s.deliverReports()
+				}
+			})
+		}
 		return nil, wake, ctx.Err()
 	case <-r.ready:
 		return r, wake, r.startErr
@@ -554,7 +573,9 @@ func (s *hostSessionState) stop(state, reason string, closing bool) error {
 			s.detach()
 		}
 		s.snap.State = state
-		s.reports = nil
+		if state == swarm.HostSessionStopped {
+			s.reports = nil
+		}
 		return s.record(swarm.HostSessionEvent{Kind: "state", Text: cmp.Or(reason, state)})
 	})
 	if r != nil {
@@ -631,10 +652,21 @@ func (m *HostSessionManager) Notify(id, text string) {
 		if s.closed || s.snap.SessionID == "" {
 			return
 		}
+		meta, err := m.d.store.LoadSwarm(id)
+		if err != nil || !meta.Live || meta.SwarmID != id {
+			return
+		}
+		stopped := s.snap.State == swarm.HostSessionStopped
+		if !stopped {
+			s.reports = append(s.reports, text)
+		}
 		if s.record(swarm.HostSessionEvent{Kind: "system", Text: text}) != nil {
 			return
 		}
-		s.reports = append(s.reports, text)
+		// A late report cannot override an explicit power or stop decision.
+		if stopped || meta.PowerState != swarm.PowerStateAwake || s.snap.State == swarm.HostSessionSleeping {
+			return
+		}
 		if s.run == nil {
 			_, _ = s.begin(hostParams{})
 		} else {
@@ -644,12 +676,17 @@ func (m *HostSessionManager) Notify(id, text string) {
 }
 
 func (s *hostSessionState) deliverReports() {
-	if len(s.reports) == 0 || s.run == nil || s.run.session == nil || s.run.turn != nil || s.run.cancelling || s.run.configuring || len(s.pending) > 0 {
+	if len(s.reports) == 0 || s.run == nil || s.run.awaitingPrompt || s.run.session == nil || s.run.turn != nil || s.run.cancelling || s.run.configuring || len(s.pending) > 0 {
 		return
 	}
-	text := "Swarm report:\n" + strings.Join(s.reports, "\n")
-	if s.prompt(s.run, text, false) == nil {
-		s.reports = nil
+	meta, err := s.m.d.store.LoadSwarm(s.snap.SwarmID)
+	if err != nil || !meta.Live || meta.PowerState != swarm.PowerStateAwake {
+		return
+	}
+	reports := s.reports
+	s.reports = nil
+	if s.prompt(s.run, "Swarm report:\n"+strings.Join(reports, "\n"), false) != nil {
+		s.reports = reports
 	}
 }
 
@@ -953,10 +990,17 @@ func (m *HostSessionManager) RPC(ctx context.Context, method string, raw json.Ra
 		if strings.TrimSpace(p.Text) == "" {
 			return nil, errors.New("missing host prompt text")
 		}
-		r, wake, e := s.ensure(ctx, hostParams{})
+		r, wake, e := s.ensure(ctx, hostParams{fromPrompt: true})
 		if e != nil {
 			return nil, e
 		}
+		// Give a user-triggered wake its first turn before draining reports.
+		defer s.post(func() {
+			if s.run == r {
+				r.awaitingPrompt = false
+				s.deliverReports()
+			}
+		})
 		if p.Mode != "" {
 			if err = s.configure(ctx, r, hostParams{Mode: p.Mode}); err != nil {
 				return nil, err
