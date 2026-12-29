@@ -272,6 +272,7 @@ func (s *Store) CreateSwarm(opts CreateSwarmOpts) (SwarmMeta, error) {
 	}
 
 	repos := normalizeRepoSlice(opts.RepoPaths)
+	createdAt := s.stamp()
 	meta := SwarmMeta{
 		Version:      swarmSchemaVersion,
 		SwarmID:      id,
@@ -279,9 +280,12 @@ func (s *Store) CreateSwarm(opts CreateSwarmOpts) (SwarmMeta, error) {
 		Backend:      BackendApexSwarmd,
 		RootThreadID: rootThreadID,
 		RepoPaths:    repos,
-		CreatedAt:    s.stamp(),
+		CreatedAt:    createdAt,
 		Live:         true,
 		Elastic:      true,
+
+		PowerState:     PowerStateAwake,
+		LastActivityAt: createdAt,
 	}
 
 	if err := writeJSONAtomic(dir, fileSwarmJSON, meta); err != nil {
@@ -378,6 +382,18 @@ func (s *Store) loadSwarmFromDirLocked(dir string) (SwarmSnapshot, error) {
 		Features:       nonNilFeatures(features),
 		MergeQueue:     nonNilMergeRequests(mergeQueue),
 		Watchdog:       wdState.Latest,
+
+		PowerState:        meta.PowerState,
+		SleepingAt:        meta.SleepingAt,
+		SleepReason:       meta.SleepReason,
+		LastActivityAt:    meta.LastActivityAt,
+		AutoSleepAfterSec: meta.AutoSleepAfterSec,
+		HostSessionID:     meta.HostSessionID,
+	}
+	if meta.Live {
+		if snap.Lock, err = s.activeLock(dir); err != nil {
+			return SwarmSnapshot{}, err
+		}
 	}
 	if snap.Backend == "" {
 		snap.Backend = BackendApexSwarmd
@@ -516,25 +532,168 @@ func (s *Store) SetTitle(swarmID, title string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	dir, err := s.requireSwarmDir(swarmID)
-	if err != nil {
-		return err
-	}
 	title = strings.TrimSpace(title)
-	meta, err := readSwarmMeta(dir)
-	if err != nil {
-		return err
-	}
-	meta.Title = title
-	if err := writeJSONAtomic(dir, fileSwarmJSON, meta); err != nil {
-		return err
-	}
+	return s.withSwarmFileLock(swarmID, func(dir string) error {
+		meta, err := readSwarmMeta(dir)
+		if err != nil {
+			return err
+		}
+		meta.Title = title
+		if err := writeSwarmMetaHeld(dir, meta); err != nil {
+			return err
+		}
+		mf, err := readMembersFile(dir)
+		if err != nil {
+			return err
+		}
+		mf.Title = title
+		return writeJSONAtomic(dir, fileMembersJSON, mf)
+	})
+}
+
+// mutateLiveMeta applies fn to a live swarm's metadata and persists it as one read-modify-write under the swarm file
+// lock, so concurrent Store instances never overwrite each other's change. Callers hold s.mu.
+func (s *Store) mutateLiveMeta(swarmID string, fn func(dir string, meta *SwarmMeta) error) (SwarmMeta, error) {
+	var out SwarmMeta
+	err := s.withSwarmFileLock(swarmID, func(dir string) error {
+		meta, err := readSwarmMeta(dir)
+		if err != nil {
+			return err
+		}
+		if !meta.Live {
+			return fmt.Errorf("%w: swarm %q is not live", exit.Transition, swarmID)
+		}
+		if err := fn(dir, &meta); err != nil {
+			return err
+		}
+		if err := writeSwarmMetaHeld(dir, meta); err != nil {
+			return err
+		}
+		out = meta
+		return nil
+	})
+	return out, err
+}
+
+// trackRepoPath adds repoPath to swarm.json when it is new. Best effort: the member or feature is already saved.
+func (s *Store) trackRepoPath(swarmID, repoPath string) {
+	_ = s.withSwarmFileLock(swarmID, func(dir string) error {
+		meta, err := readSwarmMeta(dir)
+		if err != nil || slices.Contains(meta.RepoPaths, repoPath) {
+			return err
+		}
+		meta.RepoPaths = append(meta.RepoPaths, repoPath)
+		return writeSwarmMetaHeld(dir, meta)
+	})
+}
+
+// moveMemberStates sets every non-killed member accepted by match to state, leaving all other member fields alone.
+func moveMemberStates(dir, state string, match func(current string) bool) error {
 	mf, err := readMembersFile(dir)
 	if err != nil {
 		return err
 	}
-	mf.Title = title
+	changed := false
+	for name, m := range mf.Members {
+		if m.Killed || m.State == MemberStateKilled || m.State == state || !match(m.State) {
+			continue
+		}
+		m.State = state
+		mf.Members[name] = m
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
 	return writeJSONAtomic(dir, fileMembersJSON, mf)
+}
+
+// SleepSwarm puts a live swarm to sleep: non-killed members become stopped, and all other state is kept so WakeSwarm
+// can resume it. Sleeping an already sleeping swarm keeps the original SleepingAt and SleepReason.
+func (s *Store) SleepSwarm(swarmID, reason string) (SwarmMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.mutateLiveMeta(swarmID, func(dir string, meta *SwarmMeta) error {
+		// Members go first: if this is interrupted, a retry still sees the swarm awake and finishes the job.
+		if err := moveMemberStates(dir, MemberStateStopped, func(string) bool { return true }); err != nil {
+			return err
+		}
+		if meta.PowerState != PowerStateSleeping {
+			meta.PowerState = PowerStateSleeping
+			meta.SleepingAt = s.stamp()
+			meta.SleepReason = strings.TrimSpace(reason)
+		}
+		return nil
+	})
+}
+
+// MarkSwarmWaking moves a sleeping swarm to waking while its host session restarts. An awake swarm stays awake.
+func (s *Store) MarkSwarmWaking(swarmID string) (SwarmMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.mutateLiveMeta(swarmID, func(_ string, meta *SwarmMeta) error {
+		if meta.PowerState == PowerStateSleeping {
+			meta.PowerState = PowerStateWaking
+		}
+		return nil
+	})
+}
+
+// WakeSwarm marks a live swarm awake and returns its stopped members to waiting.
+func (s *Store) WakeSwarm(swarmID string) (SwarmMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.mutateLiveMeta(swarmID, func(dir string, meta *SwarmMeta) error {
+		isStopped := func(state string) bool { return state == MemberStateStopped }
+		if err := moveMemberStates(dir, MemberStateWaiting, isStopped); err != nil {
+			return err
+		}
+		meta.PowerState = PowerStateAwake
+		meta.SleepingAt = ""
+		meta.SleepReason = ""
+		meta.LastActivityAt = s.stamp()
+		return nil
+	})
+}
+
+// TouchSwarmActivity records activity on a live swarm, which postpones auto-sleep.
+func (s *Store) TouchSwarmActivity(swarmID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.mutateLiveMeta(swarmID, func(_ string, meta *SwarmMeta) error {
+		meta.LastActivityAt = s.stamp()
+		return nil
+	})
+	return err
+}
+
+// SetAutoSleep sets the idle time in seconds after which the host may put the swarm to sleep. Zero disables it.
+func (s *Store) SetAutoSleep(swarmID string, afterSec int) (SwarmMeta, error) {
+	if afterSec < 0 {
+		return SwarmMeta{}, fmt.Errorf("%w: auto-sleep seconds must not be negative, got %d", exit.Usage, afterSec)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.mutateLiveMeta(swarmID, func(_ string, meta *SwarmMeta) error {
+		meta.AutoSleepAfterSec = afterSec
+		return nil
+	})
+}
+
+// SetHostSessionID records the host-owned ACP session attached to the swarm. An empty id clears it.
+func (s *Store) SetHostSessionID(swarmID, hostSessionID string) (SwarmMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.mutateLiveMeta(swarmID, func(_ string, meta *SwarmMeta) error {
+		meta.HostSessionID = strings.TrimSpace(hostSessionID)
+		return nil
+	})
 }
 
 // SetPlan writes plan.json (or removes it when plan is nil).
@@ -611,12 +770,7 @@ func (s *Store) AddMember(swarmID string, m Member) (Member, error) {
 
 	// Track any new repo path in swarm.json.
 	if m.RepoPath != "" {
-		if meta, err := readSwarmMeta(dir); err == nil {
-			if !slices.Contains(meta.RepoPaths, m.RepoPath) {
-				meta.RepoPaths = append(meta.RepoPaths, m.RepoPath)
-				_ = writeJSONAtomic(dir, fileSwarmJSON, meta)
-			}
-		}
+		s.trackRepoPath(swarmID, m.RepoPath)
 	}
 	return m, nil
 }
@@ -887,10 +1041,7 @@ func (s *Store) CreateFeature(swarmID string, opts CreateFeatureOpts) (FeatureTa
 		return FeatureTask{}, err
 	}
 	if ft.RepoPath != "" {
-		if meta, err := readSwarmMeta(dir); err == nil && !slices.Contains(meta.RepoPaths, ft.RepoPath) {
-			meta.RepoPaths = append(meta.RepoPaths, ft.RepoPath)
-			_ = writeJSONAtomic(dir, fileSwarmJSON, meta)
-		}
+		s.trackRepoPath(swarmID, ft.RepoPath)
 	}
 	return ft, nil
 }
@@ -1389,6 +1540,44 @@ func (s *Store) SaveWatchdogState(swarmID string, st WatchdogState) error {
 // --- file I/O helpers ---
 
 func writeJSONAtomic(dir, name string, v any) error {
+	if meta, ok := v.(SwarmMeta); ok && name == fileSwarmJSON {
+		return writeSwarmMeta(dir, meta)
+	}
+	return writeJSONFile(dir, name, v)
+}
+
+// writeSwarmMeta persists metadata that was read without the swarm file lock. Another Store may have changed the
+// lifecycle and fencing fields since that read, so their on-disk values win; only mutateLiveMeta and AcquireLock
+// change them.
+func writeSwarmMeta(dir string, meta SwarmMeta) error {
+	fl, err := lockSwarmFiles(dir)
+	if err != nil {
+		return err
+	}
+	defer fl.Release()
+
+	disk, err := readSwarmMeta(dir)
+	switch {
+	case err == nil:
+		meta.PowerState = disk.PowerState
+		meta.SleepingAt = disk.SleepingAt
+		meta.SleepReason = disk.SleepReason
+		meta.LastActivityAt = disk.LastActivityAt
+		meta.AutoSleepAfterSec = disk.AutoSleepAfterSec
+		meta.HostSessionID = disk.HostSessionID
+		meta.LastFencingToken = max(meta.LastFencingToken, disk.LastFencingToken)
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	return writeSwarmMetaHeld(dir, meta)
+}
+
+// writeSwarmMetaHeld persists metadata read under the swarm file lock the caller still holds.
+func writeSwarmMetaHeld(dir string, meta SwarmMeta) error {
+	return writeJSONFile(dir, fileSwarmJSON, meta)
+}
+
+func writeJSONFile(dir, name string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
@@ -1438,7 +1627,7 @@ func ensureFile(path string) error {
 }
 
 func readSwarmMeta(dir string) (SwarmMeta, error) {
-	data, err := os.ReadFile(filepath.Join(dir, fileSwarmJSON))
+	data, err := readFileRetry(filepath.Join(dir, fileSwarmJSON))
 	if err != nil {
 		return SwarmMeta{}, err
 	}
@@ -1449,6 +1638,9 @@ func readSwarmMeta(dir string) (SwarmMeta, error) {
 	meta.Elastic = true
 	if meta.Backend == "" {
 		meta.Backend = BackendApexSwarmd
+	}
+	if meta.Live && meta.PowerState == "" {
+		meta.PowerState = PowerStateAwake
 	}
 	return meta, nil
 }

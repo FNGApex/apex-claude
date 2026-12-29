@@ -655,7 +655,7 @@ func TestClientDaemonInfoRPCAndSSE(t *testing.T) {
 	}
 
 	readInfo, err := ReadDaemonInfo(stateDir)
-	if err != nil || readInfo != info {
+	if err != nil || !reflect.DeepEqual(readInfo, info) {
 		t.Fatalf("ReadDaemonInfo: %+v err=%v", readInfo, err)
 	}
 
@@ -663,7 +663,7 @@ func TestClientDaemonInfoRPCAndSSE(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client, gotInfo, err := EnsureDaemon(ctx, stateDir, "/nonexistent/binary")
-	if err != nil || gotInfo != info {
+	if err != nil || !reflect.DeepEqual(gotInfo, info) {
 		t.Fatalf("EnsureDaemon reuse failed: info=%+v err=%v", gotInfo, err)
 	}
 	if err := client.Ping(ctx); err != nil {
@@ -924,5 +924,188 @@ func TestArchiveCompletedWorkPreventsContextLeakAndKeepsMonotonicIDs(t *testing.
 	}
 	if _, err := os.Stat(filepath.Join(concluded.ArchivePath, "transcript.md")); err != nil {
 		t.Fatalf("expected final transcript.md under archive: %v", err)
+	}
+}
+
+func memberStates(t *testing.T, st *Store, swarmID string) map[string]string {
+	t.Helper()
+	snap, err := st.LoadSwarm(swarmID)
+	if err != nil {
+		t.Fatalf("LoadSwarm: %v", err)
+	}
+	out := make(map[string]string, len(snap.Members))
+	for _, m := range snap.Members {
+		out[m.Name] = m.State
+	}
+	return out
+}
+
+func TestSleepWakePreservesSwarmState(t *testing.T) {
+	st := NewStore(t.TempDir())
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	meta, err := st.CreateSwarm(CreateSwarmOpts{SwarmID: "nap", Title: "Nap", RepoPaths: []string{"/repo/a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.PowerState != PowerStateAwake || meta.LastActivityAt != meta.CreatedAt {
+		t.Fatalf("new swarm power state = %q, lastActivityAt = %q, createdAt = %q", meta.PowerState, meta.LastActivityAt, meta.CreatedAt)
+	}
+	for _, m := range []Member{
+		{Name: "so", Role: RoleSwarmOrchestrator, State: MemberStateWorking},
+		{Name: "fo", Role: RoleFeatureOrchestrator, State: MemberStateWaiting, WaitSince: 7, MentionsOnly: true, WorktreePath: "/wt/fo", Branch: "swarm/feat-001"},
+		{Name: "idle", Role: RoleSwarmWorker, State: MemberStateStopped},
+		{Name: "gone", Role: RoleSwarmWorker, State: MemberStateKilled},
+	} {
+		if _, err := st.AddMember("nap", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.CreateFeature("nap", CreateFeatureOpts{Title: "F", RepoPath: "/repo/b"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PostMessage("nap", "so", "hello", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueHITL("nap", HITLMessage{From: "so", Summary: "look"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetAutoSleep("nap", -1); !errors.Is(err, exit.Usage) {
+		t.Fatalf("SetAutoSleep(-1) error = %v, want Usage", err)
+	}
+	if m, err := st.SetAutoSleep("nap", 900); err != nil || m.AutoSleepAfterSec != 900 {
+		t.Fatalf("SetAutoSleep = %+v, %v", m, err)
+	}
+	if m, err := st.SetHostSessionID("nap", " hs-1 "); err != nil || m.HostSessionID != "hs-1" {
+		t.Fatalf("SetHostSessionID = %+v, %v", m, err)
+	}
+	if m, err := st.MarkSwarmWaking("nap"); err != nil || m.PowerState != PowerStateAwake {
+		t.Fatalf("MarkSwarmWaking on awake swarm = %q, %v", m.PowerState, err)
+	}
+	before, err := st.LoadSwarm("nap")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Minute)
+	slept, err := st.SleepSwarm("nap", " idle ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slept.Live || slept.PowerState != PowerStateSleeping || slept.SleepingAt != st.stamp() || slept.SleepReason != "idle" {
+		t.Fatalf("SleepSwarm = %+v", slept)
+	}
+	want := map[string]string{"so": MemberStateStopped, "fo": MemberStateStopped, "idle": MemberStateStopped, "gone": MemberStateKilled}
+	if got := memberStates(t, st, "nap"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sleeping members = %v, want %v", got, want)
+	}
+
+	now = now.Add(time.Minute)
+	again, err := st.SleepSwarm("nap", "other")
+	if err != nil || !reflect.DeepEqual(again, slept) {
+		t.Fatalf("second SleepSwarm = %+v, %v; want %+v", again, err, slept)
+	}
+
+	// Another Store, as after a host restart, sees the same sleeping swarm.
+	asleep, err := NewStore(st.StateDir()).LoadSwarm("nap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asleep.PowerState != PowerStateSleeping || asleep.SleepingAt != slept.SleepingAt || asleep.SleepReason != "idle" ||
+		asleep.AutoSleepAfterSec != 900 || asleep.HostSessionID != "hs-1" || asleep.LastActivityAt != meta.CreatedAt {
+		t.Fatalf("sleeping snapshot lost lifecycle fields: %+v", asleep)
+	}
+	if !reflect.DeepEqual(asleep.Posts, before.Posts) || !reflect.DeepEqual(asleep.Features, before.Features) ||
+		!reflect.DeepEqual(asleep.RepoPaths, before.RepoPaths) || asleep.PendingHITLCount != 1 {
+		t.Fatalf("sleep changed swarm content:\nbefore %+v\nafter  %+v", before, asleep)
+	}
+
+	if m, err := st.MarkSwarmWaking("nap"); err != nil || m.PowerState != PowerStateWaking {
+		t.Fatalf("MarkSwarmWaking = %q, %v", m.PowerState, err)
+	}
+	now = now.Add(time.Minute)
+	woke, err := st.WakeSwarm("nap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if woke.PowerState != PowerStateAwake || woke.SleepingAt != "" || woke.SleepReason != "" || woke.LastActivityAt != st.stamp() {
+		t.Fatalf("WakeSwarm = %+v", woke)
+	}
+	snap, err := st.LoadSwarm("nap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range snap.Members {
+		wantState := MemberStateWaiting
+		if m.Name == "gone" {
+			wantState = MemberStateKilled
+		}
+		if m.State != wantState {
+			t.Errorf("woken member %s = %q, want %q", m.Name, m.State, wantState)
+		}
+		if m.Name == "fo" && (m.WaitSince != 7 || !m.MentionsOnly || m.WorktreePath != "/wt/fo" || m.Branch != "swarm/feat-001") {
+			t.Errorf("sleep/wake changed fo: %+v", m)
+		}
+	}
+
+	now = now.Add(time.Minute)
+	if err := st.TouchSwarmActivity("nap"); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := st.LoadSwarm("nap"); err != nil || snap.LastActivityAt != st.stamp() {
+		t.Fatalf("LastActivityAt = %q, %v; want %q", snap.LastActivityAt, err, st.stamp())
+	}
+}
+
+func TestLegacySwarmDefaultsAndNonLiveLifecycle(t *testing.T) {
+	st := NewStore(t.TempDir())
+	writeLegacy := func(id string, live bool) {
+		t.Helper()
+		if err := os.MkdirAll(st.SwarmDir(id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		data := fmt.Sprintf(`{"version":1,"swarmId":%q,"title":"Old","repoPaths":[],"createdAt":"2025-01-01T00:00:00Z","live":%v}`, id, live)
+		if err := os.WriteFile(filepath.Join(st.SwarmDir(id), fileSwarmJSON), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLegacy("old-live", true)
+	writeLegacy("old-done", false)
+
+	if snap, err := st.LoadSwarm("old-live"); err != nil || snap.PowerState != PowerStateAwake || snap.Lock != nil {
+		t.Fatalf("legacy live swarm = %+v, %v", snap, err)
+	}
+	if snap, err := st.LoadSwarm("old-done"); err != nil || snap.PowerState != "" {
+		t.Fatalf("legacy concluded swarm power state = %q, %v", snap.PowerState, err)
+	}
+	if m, err := st.SleepSwarm("old-live", ""); err != nil || m.PowerState != PowerStateSleeping {
+		t.Fatalf("sleep legacy swarm = %+v, %v", m, err)
+	}
+
+	for name, op := range map[string]func(id string) error{
+		"SleepSwarm":         func(id string) error { _, err := st.SleepSwarm(id, ""); return err },
+		"MarkSwarmWaking":    func(id string) error { _, err := st.MarkSwarmWaking(id); return err },
+		"WakeSwarm":          func(id string) error { _, err := st.WakeSwarm(id); return err },
+		"TouchSwarmActivity": st.TouchSwarmActivity,
+		"SetAutoSleep":       func(id string) error { _, err := st.SetAutoSleep(id, 1); return err },
+		"SetHostSessionID":   func(id string) error { _, err := st.SetHostSessionID(id, "h"); return err },
+		"AcquireLock":        func(id string) error { _, err := st.AcquireLock(id, "c", "", "", 0, false); return err },
+	} {
+		if err := op("old-done"); !errors.Is(err, exit.Transition) {
+			t.Errorf("%s on concluded swarm: %v, want Transition", name, err)
+		}
+		if err := op("missing"); !errors.Is(err, exit.NotFound) {
+			t.Errorf("%s on missing swarm: %v, want NotFound", name, err)
+		}
+	}
+
+	for _, state := range []string{PowerStateAwake, PowerStateSleeping, PowerStateWaking} {
+		if !ValidPowerState(state) {
+			t.Errorf("ValidPowerState(%q) = false", state)
+		}
+	}
+	if ValidPowerState("") || ValidPowerState("off") {
+		t.Error("ValidPowerState accepted an unknown state")
 	}
 }

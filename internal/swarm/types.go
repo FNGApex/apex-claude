@@ -67,6 +67,33 @@ const (
 	HITLKindApprovalNeeded = "approval_needed"
 )
 
+// Swarm power states. A sleeping swarm stays live: its members, worktrees, board, and HITL inbox are kept.
+const (
+	PowerStateAwake    = "awake"
+	PowerStateSleeping = "sleeping"
+	PowerStateWaking   = "waking"
+)
+
+// Exclusive attachment lock lease bounds, in seconds.
+const (
+	DefaultLockTTLSeconds = 60
+	MinLockTTLSeconds     = 10
+	MaxLockTTLSeconds     = 600
+)
+
+// HostSessionState is the lifecycle state of a host-owned ACP session.
+type HostSessionState = string
+
+// Host-owned ACP session states.
+const (
+	HostSessionStopped  HostSessionState = "stopped"
+	HostSessionStarting HostSessionState = "starting"
+	HostSessionIdle     HostSessionState = "idle"
+	HostSessionBusy     HostSessionState = "busy"
+	HostSessionSleeping HostSessionState = "sleeping"
+	HostSessionError    HostSessionState = "error"
+)
+
 // Capabilities defines the strict permission matrix derived from a member's role.
 type Capabilities struct {
 	CanSpawnSubagents      bool `json:"canSpawnSubagents"`
@@ -161,6 +188,16 @@ func ValidHITLKind(kind string) bool {
 	}
 }
 
+// ValidPowerState reports whether state is a valid swarm power state.
+func ValidPowerState(state string) bool {
+	switch state {
+	case PowerStateAwake, PowerStateSleeping, PowerStateWaking:
+		return true
+	default:
+		return false
+	}
+}
+
 // SwarmMeta is the persisted metadata stored in swarm.json.
 type SwarmMeta struct {
 	Version         int      `json:"version"`
@@ -182,6 +219,29 @@ type SwarmMeta struct {
 	Live            bool     `json:"live"`
 	Elastic         bool     `json:"elastic"`
 	ReflectionID    string   `json:"reflectionId,omitempty"`
+
+	PowerState        string `json:"powerState,omitempty"`
+	SleepingAt        string `json:"sleepingAt,omitempty"`
+	SleepReason       string `json:"sleepReason,omitempty"`
+	LastActivityAt    string `json:"lastActivityAt,omitempty"`
+	AutoSleepAfterSec int    `json:"autoSleepAfterSec,omitempty"`
+	HostSessionID     string `json:"hostSessionId,omitempty"`
+	// LastFencingToken is the highest fencing token ever issued for this swarm. It never decreases.
+	LastFencingToken int64 `json:"lastFencingToken,omitempty"`
+}
+
+// SwarmLock is the exclusive attachment lease a client holds on a swarm, persisted in lock.json.
+type SwarmLock struct {
+	LockID       string `json:"lockId"`
+	SwarmID      string `json:"swarmId"`
+	ClientID     string `json:"clientId"`
+	ClientLabel  string `json:"clientLabel,omitempty"`
+	SessionID    string `json:"sessionId,omitempty"`
+	AcquiredAt   string `json:"acquiredAt"`
+	HeartbeatAt  string `json:"heartbeatAt"`
+	ExpiresAt    string `json:"expiresAt"`
+	TTLSeconds   int    `json:"ttlSeconds"`
+	FencingToken int64  `json:"fencingToken"`
 }
 
 // SwarmSnapshot is the unified swarm snapshot mirroring AgySwarmSnapshot fields
@@ -214,6 +274,16 @@ type SwarmSnapshot struct {
 	Watchdog         *HardwareSnapshot `json:"watchdog,omitempty"`
 	PendingHITLCount int               `json:"pendingHitlCount"`
 	ReflectionCount  int               `json:"reflectionCount"`
+
+	PowerState        string     `json:"powerState,omitempty"`
+	SleepingAt        string     `json:"sleepingAt,omitempty"`
+	SleepReason       string     `json:"sleepReason,omitempty"`
+	LastActivityAt    string     `json:"lastActivityAt,omitempty"`
+	AutoSleepAfterSec int        `json:"autoSleepAfterSec,omitempty"`
+	HostSessionID     string     `json:"hostSessionId,omitempty"`
+	HostID            string     `json:"hostId,omitempty"`
+	HostName          string     `json:"hostName,omitempty"`
+	Lock              *SwarmLock `json:"lock,omitempty"`
 }
 
 // ArchiveCheckpointOpts controls periodic/on-demand context-leak checkpoint archiving on a live swarm.
@@ -433,6 +503,92 @@ type DaemonInfo struct {
 	Token     string `json:"token"`
 	Version   string `json:"version"`
 	StartedAt string `json:"startedAt"`
+
+	HostName     string   `json:"hostName,omitempty"`
+	ListenAddr   string   `json:"listenAddr,omitempty"`
+	AdvertiseURL string   `json:"advertiseUrl,omitempty"`
+	NetworkMode  string   `json:"networkMode,omitempty"` // "local" | "lan" | "tunnel"
+	Capabilities []string `json:"capabilities,omitempty"`
+}
+
+// HostInfo describes a swarm host. It is the result of the host.info RPC and never carries the bearer token.
+type HostInfo struct {
+	Version         string            `json:"version"`
+	PID             int               `json:"pid"`
+	HostName        string            `json:"hostName,omitempty"`
+	OS              string            `json:"os,omitempty"`
+	Arch            string            `json:"arch,omitempty"`
+	URL             string            `json:"url,omitempty"`
+	AdvertiseURL    string            `json:"advertiseUrl,omitempty"`
+	ListenAddr      string            `json:"listenAddr,omitempty"`
+	NetworkMode     string            `json:"networkMode,omitempty"` // "local" | "lan" | "tunnel"
+	StartedAt       string            `json:"startedAt,omitempty"`
+	Capabilities    []string          `json:"capabilities,omitempty"`
+	DefaultRepoPath string            `json:"defaultRepoPath,omitempty"`
+	SwarmCount      int               `json:"swarmCount"`
+	Watchdog        *HardwareSnapshot `json:"watchdog,omitempty"`
+}
+
+// HostPermissionOption is one choice offered by a pending ACP permission request.
+type HostPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+// HostPendingPermission is an ACP permission request awaiting a decision from the attached client.
+type HostPendingPermission struct {
+	RequestID  string                 `json:"requestId"`
+	ToolCallID string                 `json:"toolCallId,omitempty"`
+	Title      string                 `json:"title,omitempty"`
+	Kind       string                 `json:"kind,omitempty"`
+	RawInput   json.RawMessage        `json:"rawInput,omitempty"`
+	Options    []HostPermissionOption `json:"options"`
+}
+
+// HostSessionEvent is one transcript entry of a host-owned ACP session. Kind is one of state, user_message,
+// agent_chunk, thought_chunk, tool_call, permission, permission_resolved, usage, system, error, or turn_done.
+type HostSessionEvent struct {
+	Seq          int64                  `json:"seq"`
+	Time         string                 `json:"time"`
+	Kind         string                 `json:"kind"`
+	Text         string                 `json:"text,omitempty"`
+	ToolCallID   string                 `json:"toolCallId,omitempty"`
+	ToolTitle    string                 `json:"toolTitle,omitempty"`
+	ToolKind     string                 `json:"toolKind,omitempty"`
+	ToolStatus   string                 `json:"toolStatus,omitempty"`
+	RawInput     json.RawMessage        `json:"rawInput,omitempty"`
+	RawOutput    json.RawMessage        `json:"rawOutput,omitempty"`
+	Permission   *HostPendingPermission `json:"permission,omitempty"`
+	ContextUsed  int64                  `json:"contextUsed,omitempty"`
+	ContextSize  int64                  `json:"contextSize,omitempty"`
+	CostAmount   float64                `json:"costAmount,omitempty"`
+	CostCurrency string                 `json:"costCurrency,omitempty"`
+	Error        string                 `json:"error,omitempty"`
+}
+
+// HostSessionSnapshot is the full state of a host-owned ACP session, sent to clients when they attach.
+type HostSessionSnapshot struct {
+	SwarmID                string                  `json:"swarmId"`
+	SessionID              string                  `json:"sessionId"`
+	ACPSessionID           string                  `json:"acpSessionId,omitempty"`
+	State                  HostSessionState        `json:"state"`
+	Harness                string                  `json:"harness,omitempty"`
+	AccountID              string                  `json:"accountId,omitempty"`
+	Model                  string                  `json:"model,omitempty"`
+	Mode                   string                  `json:"mode,omitempty"`
+	Effort                 string                  `json:"effort,omitempty"`
+	Cwd                    string                  `json:"cwd,omitempty"`
+	AutoApprovePermissions bool                    `json:"autoApprovePermissions"`
+	ContextUsed            int64                   `json:"contextUsed,omitempty"`
+	ContextSize            int64                   `json:"contextSize,omitempty"`
+	CostAmount             float64                 `json:"costAmount,omitempty"`
+	CostCurrency           string                  `json:"costCurrency,omitempty"`
+	Error                  string                  `json:"error,omitempty"`
+	Lock                   *SwarmLock              `json:"lock,omitempty"`
+	PendingPermissions     []HostPendingPermission `json:"pendingPermissions"`
+	Events                 []HostSessionEvent      `json:"events"`
+	LastSeq                int64                   `json:"lastSeq"`
 }
 
 // DaemonEvent is one Server-Sent Event emitted by GET <url>/events.
