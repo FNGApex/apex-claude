@@ -508,7 +508,7 @@ export type A2ADirection = 'incoming' | 'outgoing';
 
 export type TitleSource = 'default' | 'auto' | 'user';
 
-export interface ThreadInfo {
+export interface ThreadInfo extends SwarmSessionFields {
   threadId: string;
   title: string;
   titleSource?: TitleSource;
@@ -757,7 +757,7 @@ export interface SessionEvent {
   a2aBody?: string;
 }
 
-export interface SessionSnapshot {
+export interface SessionSnapshot extends SwarmSessionFields {
   threadId: string;
   workspaceId: string;
   scratch?: boolean;
@@ -2229,7 +2229,106 @@ export type SwarmToolRequestStatus = 'pending' | 'approved' | 'rejected' | strin
 
 export type SwarmHITLKind = 'update' | 'completed' | 'escalation' | 'approval_needed' | string;
 
+interface SwarmSessionFields {
+  remoteHostId?: string;
+  remoteHostName?: string;
+  remoteSwarmId?: string;
+  remoteNetworkMode?: SwarmNetworkMode;
+  swarmPowerState?: SwarmPowerState;
+  swarmLock?: SwarmLock | null;
+  lockOwned?: boolean;
+  lockHolderLabel?: string;
+}
+
+export type SwarmPowerState = 'awake' | 'sleeping' | 'waking';
+
+export type SwarmNetworkMode = 'local' | 'lan' | 'tunnel';
+
+export interface SwarmLock {
+  lockId: string;
+  swarmId: string;
+  clientId: string;
+  clientLabel?: string;
+  sessionId?: string;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  fencingToken: number;
+}
+
+export interface SwarmHostProfile {
+  id: string;
+  name: string;
+  url: string;
+  mode: SwarmNetworkMode;
+  defaultRepoPath?: string;
+  createdAt?: string;
+  lastSeenAt?: string;
+  hasToken?: boolean;
+}
+
+export interface SwarmHostInfo {
+  version: string;
+  pid: number;
+  hostName?: string;
+  os?: string;
+  arch?: string;
+  url?: string;
+  advertiseUrl?: string;
+  listenAddr?: string;
+  networkMode?: SwarmNetworkMode;
+  startedAt?: string;
+  capabilities?: string[];
+  defaultRepoPath?: string;
+  swarmCount: number;
+  watchdog?: SwarmHardwareSnapshot | null;
+}
+
+export interface SwarmHostStatus {
+  profile: SwarmHostProfile;
+  connected: boolean;
+  hostInfo?: SwarmHostInfo | null;
+  swarmCount: number;
+  error?: string;
+}
+
+export interface AddSwarmHostRequest {
+  name: string;
+  url: string;
+  token: string;
+  mode?: SwarmNetworkMode;
+  defaultRepoPath?: string;
+}
+
+export interface LocalPairingInfo {
+  running: boolean;
+  networkMode: SwarmNetworkMode;
+  url: string;
+  advertiseUrl?: string;
+  listenAddr?: string;
+  token: string;
+  hostName?: string;
+  commandHint?: string;
+}
+
+export interface AttachHostSessionRequest {
+  hostId: string;
+  swarmId: string;
+  forceTakeover?: boolean;
+  harness?: string;
+  model?: string;
+  effort?: string;
+  cwd?: string;
+  title?: string;
+  autoApprove?: boolean;
+}
+
 export interface SwarmDaemonStatus {
+  clientId?: string;
+  networkMode?: SwarmNetworkMode;
+  hostName?: string;
+  advertiseUrl?: string;
   running: boolean;
   url: string;
   pid: number;
@@ -2420,6 +2519,15 @@ export interface SwarmHardwareSnapshot {
 }
 
 export interface ApexSwarmSnapshot {
+  hostId?: string;
+  hostName?: string;
+  powerState?: SwarmPowerState;
+  sleepingAt?: string;
+  sleepReason?: string;
+  lastActivityAt?: string;
+  autoSleepAfterSec?: number;
+  hostSessionId?: string;
+  lock?: SwarmLock | null;
   swarmId: string;
   title: string;
   backend: string;
@@ -2603,6 +2711,9 @@ export interface ClearCooldownRequest {
 }
 
 export interface SwarmQuotaHostContext {
+  readonly swarmHosts?: SwarmHostStatus[];
+  readonly onOpenSwarmHosts?: () => void;
+  readonly onRefreshSwarmHosts?: () => Promise<void>;
   readonly apexSwarms: Record<string, ApexSwarmSnapshot>;
   readonly daemonStatus: SwarmDaemonStatus | null;
   readonly watchdog: SwarmHardwareSnapshot | null;
