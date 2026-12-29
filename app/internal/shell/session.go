@@ -90,6 +90,7 @@ type SessionManager struct {
 	usage             *UsageService    // guarded by regMu; nil when usage tracking unavailable
 	swarmSvc          *SwarmService    // guarded by regMu; nil when persistent swarm bridge unavailable
 	remotes           remoteThreads    // hosted threads; see remoteThread
+	bg                bgCommands       // has its own lock
 	store             *StateStore      // guarded by regMu; nil for memory-only
 	archiveEnabled    atomic.Bool      // true when a disk-backed StateStore is attached (lock-free read in newThread)
 	mcpStore          *MCPStore       // guarded by regMu; global MCP servers injected into all ACP sessions
@@ -753,8 +754,12 @@ func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITL
 		SwarmSummary:   summary,
 		SwarmBody:      msg.Body,
 	}
-	qt := queuedTurn{prompt: formatSwarmHITLPrompt(msg), autoReport: false}
+	return m.deliverOrResume(t, ev, queuedTurn{prompt: formatSwarmHITLPrompt(msg), autoReport: false})
+}
 
+// deliverOrResume delivers ev and qt to t, resuming a stopped session that can be resumed. When neither is possible it
+// only records ev. It reports whether ev reached the thread.
+func (m *SessionManager) deliverOrResume(t *thread, ev SessionEvent, qt queuedTurn) bool {
 	_, _, dErr := t.deliverIncoming(ev, qt)
 	if dErr == nil {
 		return true
@@ -1054,7 +1059,8 @@ func (m *SessionManager) ActiveThreadsForWorkspace(workspaceID string) []ThreadI
 	return active
 }
 
-// StopWorkspaceThreads stops all non-archived active threads belonging to workspaceID in parallel.
+// StopWorkspaceThreads stops all non-archived active threads belonging to workspaceID in parallel. Background commands
+// end on every local thread of the workspace: an idle-reaped thread is stopped but its commands still run.
 func (m *SessionManager) StopWorkspaceThreads(workspaceID string) int {
 	wsID := strings.TrimSpace(workspaceID)
 	if wsID == "" {
@@ -1063,6 +1069,13 @@ func (m *SessionManager) StopWorkspaceThreads(workspaceID string) int {
 	m.regMu.RLock()
 	candidates := slices.Clone(m.order)
 	m.regMu.RUnlock()
+	var ids []string
+	for _, t := range candidates {
+		if t.remote == nil && t.workspaceID == wsID {
+			ids = append(ids, t.id)
+		}
+	}
+	defer m.bg.endThreads(false, ids...)() // before reading states: a wake may be resuming a stopped thread
 	var toStop []*thread
 	for _, t := range candidates {
 		if t.remote != nil || t.workspaceID != wsID || t.isArchived() {
@@ -1338,6 +1351,7 @@ func (m *SessionManager) StopThread(id string) error {
 		m.stopRemote(t)
 		return nil
 	}
+	defer m.bg.endThreads(false, id)()
 	t.Stop()
 	return nil
 }
@@ -1354,8 +1368,10 @@ func (m *SessionManager) ArchiveThread(id string) error {
 		m.detachRemote(t)
 		return nil
 	}
+	release := m.bg.endThreads(false, id)
 	changed := t.setArchived(true, m.now().UTC().Format(time.RFC3339))
 	t.Stop()
+	release()
 	m.regMu.RLock()
 	obs := m.observer
 	st := m.store
@@ -1427,6 +1443,7 @@ func (m *SessionManager) CloseThread(id string) error {
 	if obs != nil {
 		obs.ThreadClosed(id)
 	}
+	m.bg.endThreads(true, id)
 	t.close()
 	m.notifyThreadClosed(id)
 	m.emitRoster()
@@ -1763,6 +1780,10 @@ func (m *SessionManager) BeginWorkspaceRelocation(workspaceID string) (func(), e
 			release()
 			return nil, fmt.Errorf("%w: thread %s is %s; stop active threads before relocating", ErrWorkspaceInUse, info.ThreadID, info.State)
 		}
+		if m.bg.active(t.id) { // an idle-reaped thread's commands still use the directory
+			release()
+			return nil, fmt.Errorf("%w: thread %s has a running background command; stop or archive the thread before relocating", ErrWorkspaceInUse, t.id)
+		}
 	}
 	return release, nil
 }
@@ -1784,6 +1805,9 @@ func (m *SessionManager) CheckWorkspaceRelocatable(workspaceID string) error {
 		switch info.State {
 		case StateStarting, StateIdle, StateRunning, StateWaitingPermission:
 			return fmt.Errorf("%w: thread %s is %s; stop active threads before relocating", ErrWorkspaceInUse, info.ThreadID, info.State)
+		}
+		if m.bg.active(t.id) {
+			return fmt.Errorf("%w: thread %s has a running background command; stop or archive the thread before relocating", ErrWorkspaceInUse, t.id)
 		}
 	}
 	return nil
@@ -1945,6 +1969,7 @@ func (m *SessionManager) PruneExpiredArchivedThreads() int {
 		return 0
 	}
 	for _, t := range expired {
+		m.bg.endThreads(true, t.id)
 		t.close()
 		if st != nil {
 			st.MarkThreadClosed(t.id)
@@ -1984,8 +2009,8 @@ func (m *SessionManager) ReapIdle(idleTimeout time.Duration) int {
 }
 
 // Shutdown refuses new starts, revokes all MCP tokens and closes the localhost MCP broker (unblocking any in-flight
-// tools/call immediately), stops every thread in parallel and waits for start goroutines, so no agent process or
-// listener outlives it. Safe to call multiple times.
+// tools/call immediately), kills background commands, stops every thread in parallel and waits for start goroutines, so
+// no agent process, command or listener outlives it. Safe to call multiple times.
 func (m *SessionManager) Shutdown() {
 	m.regMu.Lock()
 	alreadyClosed := m.closed
@@ -2002,6 +2027,7 @@ func (m *SessionManager) Shutdown() {
 	threads := slices.Clone(m.order)
 	m.regMu.Unlock()
 
+	m.bg.shutdown()
 	if reaperCancel != nil {
 		reaperCancel()
 	}
@@ -2306,6 +2332,7 @@ func (m *SessionManager) drop(t *thread) {
 	if obs != nil {
 		obs.ThreadClosed(t.id)
 	}
+	m.bg.endThreads(true, t.id)
 	t.close()
 	m.removeEmptyProjectlessDirForThread(t)
 	m.notifyThreadClosed(t.id)
