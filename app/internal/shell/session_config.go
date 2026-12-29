@@ -3,9 +3,11 @@ package shell
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"apex/app/internal/acp"
+	"apex/internal/quota"
 )
 
 func (t *thread) applyUsageLocked(u *acp.UsageUpdate) {
@@ -166,7 +168,10 @@ func matchConfigOptionValue(opt *acp.ConfigOption, requested string) string {
 	}
 	if reqBase != "" {
 		for _, v := range opt.Options {
-			vBase, _ := SplitModelAndEffort(v.Value, "")
+			vBase, vEff := SplitModelAndEffort(v.Value, "")
+			if vEff == quota.EffortPersistent {
+				continue
+			}
 			if strings.EqualFold(vBase, reqBase) || strings.EqualFold(v.Value, reqBase) {
 				return v.Value
 			}
@@ -196,7 +201,10 @@ func matchLegacyModelID(models *acp.SessionModelState, requestedModel, requested
 		}
 	}
 	for _, m := range models.AvailableModels {
-		mBase, _ := SplitModelAndEffort(m.ModelID, "")
+		mBase, mEff := SplitModelAndEffort(m.ModelID, "")
+		if mEff == quota.EffortPersistent {
+			continue
+		}
 		if strings.EqualFold(mBase, reqBase) {
 			return m.ModelID
 		}
@@ -205,8 +213,8 @@ func matchLegacyModelID(models *acp.SessionModelState, requestedModel, requested
 }
 
 // applyInitialSessionConfig applies requestedModel and requestedEffort via ACP RPCs right after session/new or
-// session/load so adapters that ignore spawn env vars (e.g. agy) still honor Launcher selections. Errors are
-// non-fatal: if an adapter rejects a config option, the session continues with its default.
+// session/load so adapters that ignore spawn env vars (e.g. agy) still honor Launcher selections. If an adapter rejects
+// a value, the session keeps its own and err says why; the caller decides whether it may run.
 func applyInitialSessionConfig(
 	ctx context.Context,
 	client *acp.Client,
@@ -215,7 +223,7 @@ func applyInitialSessionConfig(
 	sessConfig []acp.ConfigOption,
 	requestedModel string,
 	requestedEffort string,
-) (appliedModel, appliedEffort string, updatedConfig []acp.ConfigOption) {
+) (appliedModel, appliedEffort string, updatedConfig []acp.ConfigOption, err error) {
 	updatedConfig = sessConfig
 	reqModel := strings.TrimSpace(requestedModel)
 	reqEffort := NormalizeEffort(requestedEffort)
@@ -228,11 +236,13 @@ func applyInitialSessionConfig(
 				target = reqModel
 			}
 			if !strings.EqualFold(opt.CurrentValue, target) {
-				if next, err := client.SetConfigOption(ctx, sessionID, opt.ID, target); err == nil {
+				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
 						updatedConfig = next
 					}
 					appliedModel = target
+				} else {
+					err = errors.Join(err, setErr)
 				}
 			} else {
 				appliedModel = opt.CurrentValue
@@ -240,8 +250,10 @@ func applyInitialSessionConfig(
 		} else {
 			target := matchLegacyModelID(sessModels, reqModel, reqEffort)
 			if target != "" && (sessModels == nil || !strings.EqualFold(sessModels.CurrentModelID, target)) {
-				if err := client.SetModel(ctx, sessionID, target); err == nil {
+				if setErr := client.SetModel(ctx, sessionID, target); setErr == nil {
 					appliedModel = target
+				} else {
+					err = errors.Join(err, setErr)
 				}
 			}
 		}
@@ -255,18 +267,36 @@ func applyInitialSessionConfig(
 				target = reqEffort
 			}
 			if !strings.EqualFold(opt.CurrentValue, target) {
-				if next, err := client.SetConfigOption(ctx, sessionID, opt.ID, target); err == nil {
+				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
 						updatedConfig = next
 					}
 					appliedEffort = target
+				} else {
+					err = errors.Join(err, setErr)
 				}
 			} else {
 				appliedEffort = opt.CurrentValue
 			}
 		}
 	}
-	return appliedModel, appliedEffort, updatedConfig
+	return appliedModel, appliedEffort, updatedConfig, err
+}
+
+// checkCodexSession returns an error naming the model and effort in use unless a Codex session confirms the requested
+// ones. setErr is what applying them returned.
+func checkCodexSession(harness string, opts []acp.ConfigOption, model, effort string, setErr error) error {
+	if quota.NormalizeHarness(harness) != quota.HarnessCodex {
+		return nil
+	}
+	if v := matchConfigOptionValue(findConfigOption(opts, "model"), model); v != "" {
+		model = v // the request may use the display name
+	}
+	err := acp.CheckModelAndEffort(opts, model, effort)
+	if err != nil && setErr != nil {
+		return fmt.Errorf("%w (%w)", err, setErr)
+	}
+	return err
 }
 
 // SetConfigOption updates one ACP config option on an active session and broadcasts the resulting state.

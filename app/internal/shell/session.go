@@ -343,6 +343,7 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 			t.sessionID = ""
 			t.lastSessionID = lt.Meta.SessionID
 			t.parentThreadID = lt.Meta.ParentThreadID
+			t.agentStarted = lt.Meta.AgentStarted || t.parentThreadID != "" // older files lack the flag
 			t.workerID = lt.Meta.WorkerID
 			t.workerRepoPath = lt.Meta.WorkerRepoPath
 			t.workerSlug = lt.Meta.WorkerSlug
@@ -1175,7 +1176,7 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 				req.Model = strings.TrimSpace(repoCfg.Defaults.Model)
 			}
 			if strings.TrimSpace(req.Effort) == "" && strings.TrimSpace(repoCfg.Defaults.Effort) != "" {
-				req.Effort = strings.TrimSpace(repoCfg.Defaults.Effort)
+				req.Effort = defaultEffort(repoCfg.Defaults.Effort)
 			}
 		}
 	} else {

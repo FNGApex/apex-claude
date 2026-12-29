@@ -196,7 +196,7 @@ func (m *SessionManager) ConfigureSettings(_ context.Context, callerThreadID str
 				entry.DefaultModel = strings.TrimSpace(*patch.DefaultModel)
 			}
 			if patch.DefaultEffort != nil {
-				entry.DefaultEffort = NormalizeEffort(*patch.DefaultEffort)
+				entry.DefaultEffort = defaultEffort(*patch.DefaultEffort)
 			}
 			if patch.ShowThoughts != nil {
 				b := *patch.ShowThoughts

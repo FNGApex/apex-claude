@@ -172,7 +172,7 @@ func normalizeACPPrefs(raw map[string]ACPUIPrefs) map[string]ACPUIPrefs {
 		}
 		entry := ACPUIPrefs{
 			DefaultModel:    strings.TrimSpace(v.DefaultModel),
-			DefaultEffort:   NormalizeEffort(v.DefaultEffort),
+			DefaultEffort:   defaultEffort(v.DefaultEffort),
 			AutoExpandTools: v.AutoExpandTools,
 			MidRunDelivery:  normalizeMidRunDelivery(v.MidRunDelivery),
 		}
@@ -408,6 +408,7 @@ type persistedThread struct {
 	Effort         string      `json:"effort,omitempty"`
 	Archived       bool        `json:"archived,omitempty"`
 	ArchivedAt     string      `json:"archivedAt,omitempty"`
+	AgentStarted   bool        `json:"agentStarted,omitempty"`
 	ParentThreadID string      `json:"parentThreadId,omitempty"`
 	WorkerID       string      `json:"workerId,omitempty"`
 	WorkerRepoPath string      `json:"workerRepoPath,omitempty"`

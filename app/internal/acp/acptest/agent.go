@@ -34,6 +34,9 @@ const (
 	EnvLoadSessionReplay = "APEX_ACPTEST_LOAD_REPLAY"    // "1": replay historical session/update frames during session/load
 	EnvLoadSessionFail   = "APEX_ACPTEST_LOAD_FAIL"      // "1": fail session/load with session expired (-32602)
 	EnvNewSessionID      = "APEX_ACPTEST_NEW_SESSION_ID" // custom sessionId returned by session/new
+	EnvCodexOptions      = "APEX_ACPTEST_CODEX_OPTIONS"  // "model,effort,tier": offer codex-acp's configOptions with these values, without the empty ones
+	EnvRejectOption      = "APEX_ACPTEST_REJECT_OPTION"  // a configId that session/set_config_option refuses with an error
+	EnvStuckOption       = "APEX_ACPTEST_STUCK_OPTION"   // a configId whose value session/set_config_option leaves as it is
 )
 
 // The prompt text selects the turn's script. Anything else is echoed back as "echo: <text>".
@@ -50,6 +53,9 @@ const (
 	PromptInspectSession  = "inspect-session"  // echoes active sessionId received in session/prompt
 	PromptMCPHandshake    = "mcp-handshake"    // runs Streamable HTTP initialize + initialized + ping + tools/list
 	PromptNoop            = "noop"             // emits no output and ends turn immediately
+	PromptConfig          = "config"           // echoes the EnvCodexOptions values as "model,effort,tier"
+	PromptRaiseTier       = "raise-tier"       // selects the fast tier unasked and reports it in a config_option_update
+	PrefixEnv             = "env:"             // env:<name> echoes an environment variable
 	PrefixMCPCall         = "mcp-call:"        // mcp-call:{"name":"...","arguments":{...}} over real HTTP MCP
 	PrefixWaitFile        = "wait-file:"       // wait-file:<path>:<reply> waits for <path> to exist, then chunks <reply>
 	PrefixSoak            = "soak:"            // soak:<chunks>:<bytes>:<tag> streams high-rate chunks + tool updates
@@ -77,6 +83,57 @@ func Intercept() {
 		newAgent().run()
 		os.Exit(0)
 	}
+}
+
+var codexOptionIDs = []string{"model", "reasoning_effort", "fast-mode"}
+
+// codexOptions returns the current values of codexOptionIDs, or nil without EnvCodexOptions.
+func (a *agent) codexOptions() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.codex == nil {
+		if v := os.Getenv(EnvCodexOptions); v != "" {
+			a.codex = strings.Split(v, ",")
+		}
+	}
+	return append([]string(nil), a.codex...)
+}
+
+func (a *agent) setCodexOption(id, value string) {
+	a.codexOptions()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i, known := range codexOptionIDs {
+		if known == id && i < len(a.codex) {
+			a.codex[i] = value
+		}
+	}
+}
+
+func (a *agent) configOptions() []any {
+	cur := a.codexOptions()
+	if len(cur) != len(codexOptionIDs) {
+		return nil
+	}
+	option := func(i int, category string, values ...string) any {
+		opts := []any{}
+		for _, v := range values {
+			opts = append(opts, map[string]any{"value": v, "name": v})
+		}
+		return map[string]any{"id": codexOptionIDs[i], "name": codexOptionIDs[i], "category": category, "type": "select",
+			"currentValue": cur[i], "options": opts}
+	}
+	out := []any{}
+	for i, o := range []any{
+		option(0, "model", "gpt-6.3-astra", "gpt-6.2-astra"),
+		option(1, "thought_level", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
+		option(2, "speed", "off", "fast"),
+	} {
+		if cur[i] != "" {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 type msg struct {
@@ -108,6 +165,7 @@ type agent struct {
 	waiting    map[string]chan json.RawMessage
 	cancel     chan struct{} // the running turn's; closed by session/cancel
 	cancelO    *sync.Once
+	codex      []string // values of codexOptionIDs
 	sessionID  string
 	rawMCP     string
 	mcpServers []mcpServer
@@ -196,6 +254,7 @@ func (a *agent) handle(line []byte) {
 				map[string]any{"id": "default", "name": "Default"}, map[string]any{"id": "plan", "name": "Plan"}}},
 			"models": map[string]any{"currentModelId": "fake-pro", "availableModels": []any{
 				map[string]any{"modelId": "fake-pro", "name": "Fake Pro"}}},
+			"configOptions": a.configOptions(),
 		})
 	case "session/load":
 		if os.Getenv(EnvLoadSession) != "1" {
@@ -239,7 +298,19 @@ func (a *agent) handle(line []byte) {
 				map[string]any{"id": "default", "name": "Default"}, map[string]any{"id": "plan", "name": "Plan"}}},
 			"models": map[string]any{"currentModelId": "fake-pro", "availableModels": []any{
 				map[string]any{"modelId": "fake-pro", "name": "Fake Pro"}}},
+			"configOptions": a.configOptions(),
 		})
+	case "session/set_config_option":
+		var p struct{ ConfigID, Value string }
+		_ = json.Unmarshal(m.Params, &p)
+		if p.ConfigID == os.Getenv(EnvRejectOption) {
+			a.replyError(m.ID, -32602, "rejected "+p.ConfigID)
+			return
+		}
+		if p.ConfigID != os.Getenv(EnvStuckOption) {
+			a.setCodexOption(p.ConfigID, p.Value)
+		}
+		a.reply(m.ID, map[string]any{"configOptions": a.configOptions()})
 	case "session/prompt":
 		var p struct {
 			SessionID string `json:"sessionId"`
@@ -393,8 +464,18 @@ func (a *agent) prompt(id json.RawMessage, reqSessionID, text string, cancel cha
 		end("end_turn")
 	case PromptNoop:
 		end("end_turn")
+	case PromptConfig:
+		a.chunk(strings.Join(a.codexOptions(), ","))
+		end("end_turn")
+	case PromptRaiseTier:
+		a.setCodexOption("fast-mode", "fast")
+		a.update(map[string]any{"sessionUpdate": "config_option_update", "configOptions": a.configOptions()})
+		end("end_turn")
 	default:
 		switch {
+		case strings.HasPrefix(text, PrefixEnv):
+			a.chunk(os.Getenv(strings.TrimPrefix(text, PrefixEnv)))
+			end("end_turn")
 		case strings.HasPrefix(text, PrefixMCPCall):
 			payload := strings.TrimPrefix(text, PrefixMCPCall)
 			out, err := a.runMCPCall(payload)

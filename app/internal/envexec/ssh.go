@@ -465,6 +465,7 @@ func (m *Manager) sshPrepareACPLaunch(ctx context.Context, spec WorkspaceSpec, a
 		ps.cleanup()
 		return LaunchSpec{}, err
 	}
+	guestEnv = acp.LockServiceTierEnv(agent.ID, guestEnv)
 	body, helperUsed, sbMode, sbBackend, err := m.maybeWrapGuestAgentWithHelper(ctx, spec, agent, guestWorkDir, guestEnv)
 	if err != nil {
 		ps.cleanup()
