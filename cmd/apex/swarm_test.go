@@ -358,7 +358,7 @@ func TestSwarmOfflinePowerWithLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, verb := range []string{"sleep", "wake"} {
-		if rc, _, errOut := apex(t, dir, "swarm", verb, id, "--lock", "stale"); rc != 2 {
+		if rc, _, errOut := apex(t, dir, "swarm", verb, id, "--lock", "stale"); rc != 3 {
 			t.Fatalf("%s with stale lock: rc=%d %q", verb, rc, errOut)
 		}
 		if rc, _, errOut := apex(t, dir, "swarm", verb, id, "--lock", lock.LockID); rc != 0 {
@@ -377,8 +377,8 @@ func TestSwarmOfflineVerbs(t *testing.T) {
 		{[]string{"status"}, 0, "awake"},
 		{[]string{"lock", id}, 0, "unlocked"},
 		{[]string{"lock", id, "--acquire", "--client", "a", "--label", "alice"}, 0, "locked by alice"},
-		{[]string{"lock", id, "--acquire", "--client", "b"}, 2, ""},
-		{[]string{"sleep", id}, 2, ""},
+		{[]string{"lock", id, "--acquire", "--client", "b"}, 3, ""},
+		{[]string{"sleep", id}, 3, ""},
 		{[]string{"list"}, 0, "locked by alice"},
 		{[]string{"lock", id, "--release", "--force"}, 0, "released"},
 		{[]string{"sleep", id, "--reason", "night"}, 0, "sleeping"},
