@@ -56,50 +56,44 @@ flowchart TB
 
 ## Host-Owned Swarms and Host ACP Sessions
 
-A swarm belongs to the host that stores it. That host's `apex-swarmd` owns the swarm state, worktrees and ACP agent
-processes; a TUI or CLI on the same or another machine is an attached client, and detaching it stops nothing. Host ACP
-sessions follow the same rule: the host runs the session and streams its events and pending permissions to clients,
-which share the wire types in `internal/swarm/types.go`.
+The host's `apex-swarmd` owns the swarm state, worktrees and ACP agent processes. Agents keep running when a TUI
+or CLI disconnects. Host ACP sessions run on the host and stream events and pending permission requests to clients.
 
-Wave 1 delivers the shared types, store, client and CLI. The daemon side below (listening beyond loopback, peer
-filtering, serving the new RPC methods and running host ACP sessions) is the contract for the following waves, not
-something `apex-swarmd` does yet.
+Wave 1 provides the shared types in `internal/swarm/types.go`, the store, the client and the CLI. Later waves add
+daemon support for remote listeners, peer filtering, the new RPC methods and host ACP sessions.
 
 ### Networking and Security Boundary
 
-Network mode is `local` (loopback, the default), `lan` (private network) or `tunnel` (reached through an operator-run
-tunnel).
+The default `local` mode binds to loopback. Use `lan` on a private network or `tunnel` through an operator-run tunnel.
 
-- `/mcp` is loopback-only: agents are always on the host.
-- `/rpc` and `/events` require the bearer token and accept only loopback or private-range peers: RFC 1918, CGNAT /
-  Tailscale `100.64.0.0/10`, IPv6 ULA and link-local. A private address alone grants nothing.
-- The transport may be plain HTTP. Use it beyond loopback only on a trusted network, or through a tunnel or proxy that
-  encrypts it.
+- `/mcp` accepts only loopback connections from agents on the host.
+- `/rpc` and `/events` require a bearer token and accept only loopback, RFC 1918, CGNAT/Tailscale
+  (`100.64.0.0/10`), IPv6 ULA and link-local addresses.
+- Plain HTTP exposes the token in transit. Use HTTPS or an encrypted tunnel on untrusted networks.
 
-`apex swarm` takes `--host <url>` and `--token <token>` before or after the verb, falling back to `APEX_SWARM_URL` and
-`APEX_SWARM_TOKEN`. Prefer the environment variable for the token, which keeps it out of process listings and shell
-history. With a host set, the CLI never reads local daemon metadata or swarm state and never falls back to them, even
-when the remote call fails. The token is never printed.
+`apex swarm` accepts `--host <url>` and `--token <token>` before or after the verb. The flags override
+`APEX_SWARM_URL` and `APEX_SWARM_TOKEN`. A remote host requires a token. Prefer the environment variable to keep
+the token out of command arguments. Remote commands skip local daemon discovery and local storage, even on failure.
 
-Without a host, a local daemon's errors (a held lock included) are final. The CLI reads or writes the store directly
-when no daemon is listening, or when the daemon predates a legacy verb's RPC method. `sleep`, `wake` and `lock` never
-write beneath a running daemon.
+Local commands use the store directly when no daemon is listening. Legacy commands can also use the store when
+an older daemon lacks the requested method. A listening daemon retains control of all `sleep`, `wake` and `lock` writes.
 
 ### Exclusive Attachment Locks
 
-One client at a time holds a swarm's attachment lock (`lock.json`). It expires after its TTL (10 to 600 seconds,
-default 60) unless its holder heartbeats it. `--force` takes over a held lock and increments the fencing token, so the
-previous holder can be told apart from the new one.
+One client at a time holds the attachment lock in `lock.json`. The lease expires after 60 seconds by default
+(`--ttl` accepts 10 to 600 seconds). Clients can renew it with heartbeats. The CLI sends no automatic heartbeats.
 
-`apex swarm lock <swarmId>` shows the lock; `--acquire`, `--release --lock <lockId>` and `--force` change it. The CLI
-does not heartbeat, so a lock it acquires lapses after its TTL.
+`apex swarm lock <swarmId>` shows the current lock. Add `--acquire` to claim it or `--release --lock <lockId>`
+to release it. A forced takeover with `--force` increments the fencing token.
 
 ### Sleep and Wake
 
-A swarm is `awake`, `sleeping` or `waking`. `apex swarm sleep` marks members that were not killed as `stopped` and keeps
-all state, worktrees, board posts and HITL messages; `apex swarm wake` returns those members to `waiting`. Sleeping is
-not concluding. `apex swarm status` and `list` show the power state and the lock holder, and `apex swarm host-info`
-describes the host serving the request.
+A live swarm can be `awake`, `sleeping` or `waking`. `apex swarm sleep <swarmId>` marks surviving members as
+`stopped` and preserves worktrees, board posts and HITL messages. `apex swarm wake <swarmId>` returns stopped
+members to `waiting`. Killed members stay killed. Both commands require `--lock <lockId>` while a lease is active.
+
+`apex swarm status` and `apex swarm list` show the power state and lock holder. `apex swarm host-info` describes
+the host serving the request.
 
 ## Per-ACP Usage-Limit Tracking (5h & Weekly)
 

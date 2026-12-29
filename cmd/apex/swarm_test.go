@@ -191,6 +191,10 @@ func TestSwarmRemoteNeverTouchesLocalState(t *testing.T) {
 func TestSwarmRemoteFlagsAndEnv(t *testing.T) {
 	dir, _, _ := swarmFixture(t)
 	d := newFakeDaemon(t, okReply)
+	rc, _, errOut := apex(t, dir, "swarm", "list", "--host", d.URL)
+	if rc != 64 || !strings.Contains(strings.ToLower(errOut), "token") || strings.Contains(errOut, "invalid --host") || len(d.methods()) != 0 {
+		t.Fatalf("missing token: rc=%d %q calls=%v", rc, errOut, d.methods())
+	}
 	for name, args := range map[string][]string{
 		"before verb":      {"swarm", "--host", d.URL, "--token", testToken, "board", "sw"},
 		"after positional": {"swarm", "board", "sw", "--host=" + d.URL, "--token=" + testToken},
@@ -245,6 +249,7 @@ func TestSwarmNewVerbsRPC(t *testing.T) {
 	dir, _, _ := swarmFixture(t)
 	d := newFakeDaemon(t, okReply)
 	t.Setenv("APEX_SWARM_URL", d.URL)
+	t.Setenv("APEX_SWARM_TOKEN", testToken)
 	for _, tc := range []struct {
 		args   []string
 		method string
@@ -263,6 +268,9 @@ func TestSwarmNewVerbsRPC(t *testing.T) {
 			t.Fatalf("%v: rc=%d %q %q", tc.args, rc, out, errOut)
 		}
 		c := d.last()
+		if c.auth != "Bearer "+testToken {
+			t.Errorf("%v: expected bearer authentication", tc.args)
+		}
 		if c.method != tc.method {
 			t.Fatalf("%v: method %s", tc.args, c.method)
 		}
@@ -340,6 +348,22 @@ func TestSwarmUnansweredPing(t *testing.T) {
 	}
 	if rc, _, errOut := apex(t, dir, "swarm", "list"); rc != 0 {
 		t.Fatalf("list should still read: rc=%d %s", rc, errOut)
+	}
+}
+
+func TestSwarmOfflinePowerWithLock(t *testing.T) {
+	dir, stateDir, id := swarmFixture(t)
+	lock, err := swarm.NewStore(stateDir).AcquireLock(id, "a", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, verb := range []string{"sleep", "wake"} {
+		if rc, _, errOut := apex(t, dir, "swarm", verb, id, "--lock", "stale"); rc != 2 {
+			t.Fatalf("%s with stale lock: rc=%d %q", verb, rc, errOut)
+		}
+		if rc, _, errOut := apex(t, dir, "swarm", verb, id, "--lock", lock.LockID); rc != 0 {
+			t.Fatalf("%s with current lock: rc=%d %q", verb, rc, errOut)
+		}
 	}
 }
 

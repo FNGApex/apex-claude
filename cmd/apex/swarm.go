@@ -579,12 +579,10 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 			} else {
 				meta, err = client.WakeSwarm(ctx, swarmID, lock)
 			}
-		} else if err = st.ValidateLock(swarmID, lock); err == nil {
-			if sub == "sleep" {
-				meta, err = st.SleepSwarm(swarmID, strings.TrimSpace(*reason))
-			} else {
-				meta, err = st.WakeSwarm(swarmID)
-			}
+		} else if sub == "sleep" {
+			meta, err = st.SleepSwarmWithLock(swarmID, strings.TrimSpace(*reason), lock)
+		} else {
+			meta, err = st.WakeSwarmWithLock(swarmID, lock)
 		}
 		if err != nil {
 			return 0, err
@@ -694,13 +692,9 @@ func isMethodNotFound(err error) bool {
 }
 
 func remoteSwarmClient(host, token string) (*swarm.Client, error) {
-	const bad = "invalid --host / APEX_SWARM_URL: want http(s)://host[:port] without credentials (use --token)"
-	if u, err := url.Parse(host); err != nil || u.User != nil {
-		return nil, usageErr(bad)
-	}
 	info, err := swarm.ResolveRemoteInfo(host, token)
 	if err != nil {
-		return nil, usageErr(bad)
+		return nil, usageErr("%v", err)
 	}
 	return swarm.NewClient(info), nil
 }
