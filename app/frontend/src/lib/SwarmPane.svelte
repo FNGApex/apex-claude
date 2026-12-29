@@ -3,7 +3,7 @@
   import antigravityIcon from '../assets/icons/antigravity.svg';
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect, { type ApexSelectOption } from './ApexSelect.svelte';
-  import { formatError, type BackendClient } from './backend';
+  import { formatError, formatSafeError, type BackendClient } from './backend';
   import ChatMarkdown from './ChatMarkdown.svelte';
   import {
     SWARM_ZOOM_DEFAULT,
@@ -11,15 +11,20 @@
     SWARM_ZOOM_MIN,
     SWARM_ZOOM_STEP,
     clampSwarmZoom,
+    fetchLiveSwarm,
     filterSwarmPosts,
     formatAutoSleepLabel,
     hostModeLabel,
+    isOlderSwarmLock,
     loadSwarmZoom,
+    mergeApexSwarmSnapshot,
     normalizeApexSwarm,
     normalizeUnifiedSwarm,
     saveSwarmZoom,
     stepSwarmZoom,
     swarmHarnessBadge,
+    swarmLockKey,
+    swarmLockRecheckDelay,
     swarmLockState,
     swarmPowerLabel,
     swarmRoleGroupTitle,
@@ -249,9 +254,9 @@
     activeSwarm?.watchdog ?? (isRemote ? null : localWatchdog ?? effectiveGlobalWatchdog ?? null),
   );
 
-  const hostsCtx = getContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onRefreshSwarmHosts'> & {
-    onOpenSwarmHosts?: (openThread?: (threadId: string) => void) => void;
-  }>('apexcode:swarm-hosts');
+  const hostsCtx = getContext<
+    Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onOpenSwarmHosts' | 'onRefreshSwarmHosts'>
+  >('apexcode:swarm-hosts');
   const sleepIntervals = [0, 900, 1800, 3600];
   let hostBusy = $state(false);
   let fallbackClientId = $state('');
@@ -271,7 +276,10 @@
     if (boardReadOnly) confirmConclude = false;
   });
 
-  let lockKey = $derived(lock?.lockId ? JSON.stringify([activeHostId, activeSwarm?.key, lock.lockId]) : '');
+  // lockId is redacted, so a lease is identified by its holder and fencing token.
+  let lockKey = $derived(
+    swarmLockKey(lock) ? JSON.stringify([activeHostId, activeSwarm?.key, swarmLockKey(lock)]) : '',
+  );
 
   $effect(() => {
     if (!isApex || localClientId) return;
@@ -286,14 +294,42 @@
     if (takeoverFor && takeoverFor !== lockKey) takeoverFor = '';
   });
 
-  // Expiry can occur without a new snapshot.
+  let lockEpoch = 0; // Lock actions from this pane, so a re-read can tell one ran.
+  let lockChecks = $state(0);
+  const lockAttempts = new Map<string, number>();
+
+  // Asks the host for the current lock; the cached one stays until it answers.
+  async function rereadLock(hostId: string, id: string): Promise<void> {
+    lockAttempts.set(JSON.stringify([hostId, id]), Date.now());
+    const epoch = lockEpoch;
+    const before = effectiveApexSwarms[id]?.lock;
+    try {
+      const live = await fetchLiveSwarm(client, hostId, id);
+      const latest = effectiveApexSwarms[id];
+      if (!live || !latest || (latest.hostId || 'local') !== hostId) return;
+      if (hostBusy || epoch !== lockEpoch || latest.lock !== before) return;
+      if (isOlderSwarmLock(live.lock, latest.lock)) return;
+      notifyApexSnapshot(mergeApexSwarmSnapshot(latest, live));
+    } catch {
+      // Keep the last known lock and try again later.
+    } finally {
+      lockChecks++;
+    }
+  }
+
+  // No event is sent when a lease held elsewhere expires, so ask once it looks stale.
   $effect(() => {
-    const expiresAt = Date.parse(lock?.expiresAt ?? '');
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return;
-    const timer = window.setTimeout(() => {
-      lockState = swarmLockState(lock, localClientId);
-      takeoverFor = '';
-    }, expiresAt - Date.now() + 1);
+    void lockChecks;
+    const sw = activeSwarm;
+    if (!sw || sw.kind !== 'apex' || hostBusy) return;
+    const delay = swarmLockRecheckDelay(lock, { owned: lockState.status === 'owned' });
+    if (delay === null) return;
+    const hostId = activeHostId;
+    const retry = (lockAttempts.get(JSON.stringify([hostId, sw.swarmId])) ?? -Infinity) + 15_000;
+    const timer = window.setTimeout(
+      () => void rereadLock(hostId, sw.swarmId),
+      Math.max(delay, retry - Date.now()),
+    );
     return () => window.clearTimeout(timer);
   });
 
@@ -303,6 +339,7 @@
     const hostId = activeHostId;
     const id = sw.swarmId;
     const force = action === 'takeover';
+    const lockChange = action !== 'power' && action !== 'auto';
     const status = swarmLockState(sw.lock, localClientId).status;
     if (force && (!takeoverFor || takeoverFor !== lockKey || status !== 'other')) return;
     if (!force && status === 'other') return;
@@ -310,30 +347,44 @@
     hostBusy = true;
     takeoverFor = '';
     paneError = null;
+    if (lockChange) lockEpoch++;
+    let lockFailed = false;
+    // The latest board snapshot, so that posts received during the RPC survive.
+    const latestEntry = () => {
+      const latest = effectiveApexSwarms[id];
+      return latest && (latest.hostId || 'local') === hostId ? latest : undefined;
+    };
     try {
-      if (action === 'power' || action === 'auto') {
+      if (!lockChange) {
         const updated = action === 'auto'
           ? await client.setAutoSleep(hostId, id, seconds ?? 0)
           : sw.powerState === 'sleeping'
             ? await client.wakeSwarm(hostId, id)
             : await client.sleepSwarm(hostId, id);
-        notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
+        const latest = latestEntry();
+        // A bare response with nothing to merge into has no reliable `live` flag.
+        if (latest || !updated.partial) {
+          notifyApexSnapshot(mergeApexSwarmSnapshot(latest, {
+            ...updated, hostId, hostName: updated.hostName || sw.hostName,
+          }));
+        }
       } else {
         const nextLock = action === 'release'
           ? await client.releaseSwarmLock(hostId, id).then(() => null)
-          : await client.acquireSwarmLock(hostId, id, force);
+          : { ...await client.acquireSwarmLock(hostId, id, force), lockId: '' };
         if (nextLock && !localClientId) fallbackClientId = nextLock.clientId;
-        // Merge into the latest board snapshot so posts received during the RPC survive.
-        const latest = effectiveApexSwarms[id];
-        if (latest && (latest.hostId || 'local') === hostId) {
-          notifyApexSnapshot({ ...latest, lock: nextLock });
-        }
+        const latest = latestEntry();
+        if (latest) notifyApexSnapshot({ ...latest, lock: nextLock });
       }
-    } catch {
-      paneError = 'Could not update the swarm. Refresh and check the host connection and lock.';
+    } catch (err) {
+      paneError = `Could not update the swarm. Refresh and check the host connection and lock. ${formatSafeError(err)}`;
+      lockFailed = lockChange;
     } finally {
+      if (lockChange) lockEpoch++;
       hostBusy = false;
     }
+    // Show who holds the lock now, so that Take Over can be offered.
+    if (lockFailed) await rereadLock(hostId, id);
   }
 
   function resolveApexOrchName(members: readonly NormalizedSwarmMember[]): string {
@@ -419,6 +470,10 @@
     if (!sw || refreshing) return;
     refreshing = true;
     paneError = null;
+    const epoch = lockEpoch;
+    // A reply that crossed a lock action, or carries an older lock, is out of date.
+    const late = (next: ApexSwarmSnapshot) =>
+      epoch !== lockEpoch || isOlderSwarmLock(next.lock, effectiveApexSwarms[next.swarmId]?.lock);
     try {
       if (isRemote) {
         const hostId = activeHostId;
@@ -428,7 +483,9 @@
           paneError = 'This swarm is no longer available on the selected host.';
           return;
         }
-        notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
+        if (!late(updated)) {
+          notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
+        }
       } else if (sw.kind === 'apex') {
         const repo = sw.repoPaths[0] ?? '';
         const [snap, hitl, stats, wd, reqs] = await Promise.all([
@@ -438,7 +495,7 @@
           client.getWatchdogStatus(repo).catch(() => null),
           client.listSwarmToolRequests(sw.swarmId).catch(() => [] as SwarmHardwareToolRequest[]),
         ]);
-        notifyApexSnapshot(snap);
+        if (!late(snap)) notifyApexSnapshot(snap);
         hitlMessages = hitl;
         if (stats) reflectionStats = stats;
         if (wd) localWatchdog = wd;
