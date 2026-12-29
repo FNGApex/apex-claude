@@ -266,11 +266,9 @@
       selectedGraphNode = '';
       hoveredGraphNode = '';
       graphZoom = 1;
+      graphPanX = 0;
+      graphPanY = 0;
       showFinishedGraph = false;
-      if (graphCanvasEl) {
-        graphCanvasEl.scrollLeft = 0;
-        graphCanvasEl.scrollTop = 0;
-      }
       steerTarget = snap.kind === 'apex' ? resolveApexOrchName(snap.members) : 'coordinator';
       replaySeq = snap.posts.reduce((m, p) => (p.seq > m ? p.seq : m), 0);
     }
@@ -979,17 +977,18 @@
     hiddenFinishedFeatureCount: 0,
   };
 
-  const GRAPH_ZOOM_MIN = 0.55;
-  const GRAPH_ZOOM_MAX = 2.2;
+  const GRAPH_ZOOM_MIN = 0.5;
+  const GRAPH_ZOOM_MAX = 2.5;
 
   let graphLive = $state(true);
   let replaySeq = $state(0);
   let showFinishedGraph = $state(false);
   let graphZoom = $state(1);
+  let graphPanX = $state(0);
+  let graphPanY = $state(0);
   let hoveredGraphNode = $state('');
   let selectedGraphNode = $state('');
   let graphCanvasEl = $state<HTMLDivElement | null>(null);
-  let canPanGraph = $state(false);
   let draggingGraph = $state(false);
   let pointerDownGraph = false;
   let activeGraphPointerId: number | null = null;
@@ -997,8 +996,8 @@
   let dragResetTimer: ReturnType<typeof setTimeout> | null = null;
   let dragStartX = 0;
   let dragStartY = 0;
-  let dragStartScrollLeft = 0;
-  let dragStartScrollTop = 0;
+  let dragStartPanX = 0;
+  let dragStartPanY = 0;
 
   let graphMarkerPrefix = $derived(
     `swarm-arrow-${paneId.replace(/[^a-zA-Z0-9_-]/g, '') || 'default'}`,
@@ -1087,97 +1086,72 @@
     return set;
   });
 
-  let svgStyle = $derived.by(() => {
-    const w = Math.round(layout.viewBox.width * graphZoom);
-    const h = Math.round(layout.viewBox.height * graphZoom);
-    if (graphZoom <= 1) {
-      const pct = Math.round(100 * graphZoom);
-      return `width: ${w}px; height: auto; max-width: ${pct}%; max-height: ${pct}%; aspect-ratio: ${layout.viewBox.width} / ${layout.viewBox.height};`;
-    }
-    return `width: ${w}px; height: ${h}px; max-width: none; max-height: none; aspect-ratio: ${layout.viewBox.width} / ${layout.viewBox.height};`;
-  });
-
-  function updateGraphCanPan(): void {
-    const el = graphCanvasEl;
-    if (!el) {
-      canPanGraph = false;
-      return;
-    }
-    canPanGraph = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+  function getGraphViewportMetrics(svg: SVGSVGElement) {
+    const vb = layout.viewBox;
+    const rect = svg.getBoundingClientRect();
+    const scale = Math.min(rect.width / vb.width, rect.height / vb.height) || 1;
+    const contentW = vb.width * scale;
+    const contentH = vb.height * scale;
+    const offsetX = rect.left + (rect.width - contentW) / 2;
+    const offsetY = rect.top + (rect.height - contentH) / 2;
+    return { scale, offsetX, offsetY, vb };
   }
 
-  $effect(() => {
-    const el = graphCanvasEl;
-    void graphZoom;
-    void paneZoom;
-    void layout.viewBox.width;
-    void layout.viewBox.height;
-    void layout.nodes.length;
-    if (!el) {
-      canPanGraph = false;
-      return;
-    }
-    void tick().then(updateGraphCanPan);
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(updateGraphCanPan);
-    ro.observe(el);
-    return () => ro.disconnect();
-  });
-
   function adjustGraphZoom(delta: number): void {
-    const next = Math.min(
+    const oldZoom = graphZoom;
+    const nextZoom = Math.min(
       GRAPH_ZOOM_MAX,
-      Math.max(GRAPH_ZOOM_MIN, Number((graphZoom + delta).toFixed(2))),
+      Math.max(GRAPH_ZOOM_MIN, Number((oldZoom + delta).toFixed(2))),
     );
-    graphZoom = next;
+    if (nextZoom === oldZoom) return;
+    const ratio = nextZoom / oldZoom;
+    graphPanX = Number((graphPanX * ratio).toFixed(2));
+    graphPanY = Number((graphPanY * ratio).toFixed(2));
+    graphZoom = nextZoom;
   }
 
   function fitGraphView(): void {
     graphZoom = 1;
-    if (graphCanvasEl) {
-      graphCanvasEl.scrollLeft = 0;
-      graphCanvasEl.scrollTop = 0;
-    }
-    void tick().then(() => {
-      if (graphCanvasEl) {
-        graphCanvasEl.scrollLeft = 0;
-        graphCanvasEl.scrollTop = 0;
-      }
-      updateGraphCanPan();
-    });
+    graphPanX = 0;
+    graphPanY = 0;
   }
 
   function graphWheelZoom(node: HTMLElement) {
     function onWheel(e: WheelEvent): void {
-      if (!e.ctrlKey && !e.metaKey) return;
+      const svg = node.querySelector('svg.swarm-graph-svg') as SVGSVGElement | null;
+      if (!svg) return;
       e.preventDefault();
 
+      const m = getGraphViewportMetrics(svg);
+      const isPinchOrCtrl = e.ctrlKey || e.metaKey;
+
+      // Two-finger trackpad horizontal/diagonal swipe pans smoothly.
+      if (!isPinchOrCtrl && Math.abs(e.deltaX) > 0) {
+        graphPanX -= e.deltaX / m.scale;
+        graphPanY -= e.deltaY / m.scale;
+        return;
+      }
+
       const oldZoom = graphZoom;
-      const clampedDelta = Math.max(-60, Math.min(60, e.deltaY));
-      const factor = Math.exp(-clampedDelta * 0.008);
+      const sensitivity = isPinchOrCtrl ? 0.008 : e.deltaMode === 0 ? 0.0035 : 0.08;
+      const maxDelta = e.deltaMode === 0 ? 60 : 3;
+      const clampedDelta = Math.max(-maxDelta, Math.min(maxDelta, e.deltaY));
+      const factor = Math.exp(-clampedDelta * sensitivity);
       const nextZoom = Math.min(
         GRAPH_ZOOM_MAX,
         Math.max(GRAPH_ZOOM_MIN, Math.round(oldZoom * factor * 100) / 100),
       );
       if (nextZoom === oldZoom) return;
 
-      const svg = node.querySelector('svg.swarm-graph-svg') as SVGElement | null;
-      const anchorEl = svg ?? node;
-      const anchorRect = anchorEl.getBoundingClientRect();
-      const fracX = anchorRect.width > 0 ? (e.clientX - anchorRect.left) / anchorRect.width : 0.5;
-      const fracY = anchorRect.height > 0 ? (e.clientY - anchorRect.top) / anchorRect.height : 0.5;
+      // Keep the SVG world point under the cursor anchored while zooming.
+      const cursorSvgX = m.vb.x + (e.clientX - m.offsetX) / m.scale;
+      const cursorSvgY = m.vb.y + (e.clientY - m.offsetY) / m.scale;
+      const worldX = (cursorSvgX - graphPanX) / oldZoom;
+      const worldY = (cursorSvgY - graphPanY) / oldZoom;
 
       graphZoom = nextZoom;
-      void tick().then(() => {
-        if (!graphCanvasEl) return;
-        const newRect = anchorEl.getBoundingClientRect();
-        const scale = paneZoom || 1;
-        const dx = (newRect.left + fracX * newRect.width - e.clientX) / scale;
-        const dy = (newRect.top + fracY * newRect.height - e.clientY) / scale;
-        graphCanvasEl.scrollLeft = Math.max(0, graphCanvasEl.scrollLeft + dx);
-        graphCanvasEl.scrollTop = Math.max(0, graphCanvasEl.scrollTop + dy);
-        updateGraphCanPan();
-      });
+      graphPanX = cursorSvgX - worldX * nextZoom;
+      graphPanY = cursorSvgY - worldY * nextZoom;
     }
 
     node.addEventListener('wheel', onWheel, { passive: false });
@@ -1200,9 +1174,6 @@
     if (!el || e.button !== 0) return;
     const target = e.target as Element | null;
     if (target?.closest('button, input, a, select, [role="listbox"]')) return;
-    const scrollable =
-      el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
-    if (!scrollable) return;
 
     clearDragResetTimer();
     pointerDownGraph = true;
@@ -1211,8 +1182,8 @@
     didDragGraph = false;
     dragStartX = e.clientX;
     dragStartY = e.clientY;
-    dragStartScrollLeft = el.scrollLeft;
-    dragStartScrollTop = el.scrollTop;
+    dragStartPanX = graphPanX;
+    dragStartPanY = graphPanY;
   }
 
   function handleGraphPointerMove(e: PointerEvent): void {
@@ -1236,9 +1207,10 @@
         // Ignore if pointer capture is unavailable.
       }
     }
-    const scale = paneZoom || 1;
-    el.scrollLeft = dragStartScrollLeft - dx / scale;
-    el.scrollTop = dragStartScrollTop - dy / scale;
+    const svg = el.querySelector('svg.swarm-graph-svg') as SVGSVGElement | null;
+    const scale = svg ? getGraphViewportMetrics(svg).scale : paneZoom || 1;
+    graphPanX = dragStartPanX + dx / scale;
+    graphPanY = dragStartPanY + dy / scale;
   }
 
   function handleGraphPointerUp(e: PointerEvent): void {
@@ -2679,8 +2651,8 @@
           <button
             type="button"
             class="ctrl-btn zoom-fit-btn"
-            class:selected={graphZoom === 1}
-            title={`Reset zoom to Fit (${Math.round(graphZoom * 100)}%)`}
+            class:selected={graphZoom === 1 && graphPanX === 0 && graphPanY === 0}
+            title={`Reset zoom and pan to Fit (${Math.round(graphZoom * 100)}%)`}
             onclick={fitGraphView}
           >
             Fit
@@ -2702,8 +2674,7 @@
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="graph-canvas-wrap"
-        class:can-pan={canPanGraph || graphZoom > 1}
+        class="graph-canvas-wrap can-pan"
         class:dragging={draggingGraph}
         bind:this={graphCanvasEl}
         use:graphWheelZoom
@@ -2724,8 +2695,8 @@
         {:else}
           <svg
             class="swarm-graph-svg"
-            style={svgStyle}
             viewBox={`${layout.viewBox.x} ${layout.viewBox.y} ${layout.viewBox.width} ${layout.viewBox.height}`}
+            preserveAspectRatio="xMidYMid meet"
             role="img"
             aria-label="Expanding radial interaction-tree swarm graph"
           >
@@ -2798,7 +2769,11 @@
               </marker>
             </defs>
 
-            <!-- Concentric Ring Guides -->
+            <!-- Concentric Ring Guides & Camera Transform -->
+            <g
+              class="graph-camera"
+              transform={`translate(${graphPanX.toFixed(2)}, ${graphPanY.toFixed(2)}) scale(${graphZoom.toFixed(3)})`}
+            >
             <g class="graph-rings" aria-hidden="true">
               {#each layout.rings as ring (ring.depth)}
                 {#if ring.depth === 0}
@@ -3093,6 +3068,7 @@
                   {/if}
                 </g>
               {/each}
+            </g>
             </g>
           </svg>
         {/if}
@@ -4829,9 +4805,9 @@
     min-height: 0;
     min-width: 0;
     display: flex;
-    padding: 16px;
-    overflow: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
+    touch-action: none;
     background-image: radial-gradient(
       color-mix(in srgb, var(--fg-dim) 22%, transparent) 1px,
       transparent 1px
@@ -4858,9 +4834,9 @@
 
   .swarm-graph-svg {
     display: block;
-    flex-shrink: 0;
-    margin: auto;
-    overflow: visible;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
   }
 
   .graph-edge {
