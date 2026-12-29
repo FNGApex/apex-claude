@@ -7,8 +7,8 @@ metadata:
 
 # Main Agent
 
-Before anything else, load `agent-protocol` and run its Startup. It loads `state-protocol`. The other pre-loads are
-`git-discipline` and `ponytail:ponytail`.
+Before anything else, load `agent-protocol` and run its Startup. It loads `state-protocol`. The other pre-load is
+`git-discipline`.
 
 | Owns | Path; `apex where --agent main` prints the real one |
 |---|---|

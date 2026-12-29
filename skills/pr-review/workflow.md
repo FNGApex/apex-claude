@@ -47,7 +47,7 @@ inherit.
 | `dir` | absolute path of the checkout holding the pull request |
 | `diffPath` | absolute path of `diff.patch` |
 | `promptDir` | absolute path of this skill's `prompts/` directory |
-| `lenses` | the mode's lenses in order, for example `["security", "lean", "general"]`; `ponytail` is read as `lean` |
+| `lenses` | the mode's lenses in order, for example `["security", "lean", "general"]` |
 | `slices` | `[{name, files, focus}]`, at most 10 |
 | `existing` | the contents of `existing.json` |
 | `models` | optional `{standard, deep, audit, security}`: the model of each tier that `tiers.md` maps |
@@ -109,8 +109,7 @@ const RULINGS = {
 }
 
 const { pr, dir, diffPath, promptDir, slices, existing, models } = args
-// `ponytail` is the old name of the `lean` lens.
-const lenses = [...new Set(args.lenses.map(l => (l === 'ponytail' ? 'lean' : l)))]
+const lenses = [...new Set(args.lenses)]
 if (slices.length > CAP) throw new Error(`${slices.length} slices; merge them down to ${CAP}`)
 const inputs = `Pull request: ${pr}\nCheckout (read-only): ${dir}\nDiff: ${diffPath}`
 // A tier without a mapped model passes no model: the agent inherits the session's.

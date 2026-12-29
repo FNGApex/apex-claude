@@ -340,7 +340,6 @@ func (l *Ledger) List() ([]Item, error) {
 }
 
 // Start moves an open item to in-progress; the Agent may have only one unless its ledger is concurrent.
-// ponytail: two sessions of one Agent can race past this check; add a lock file if that happens.
 func (l *Ledger) Start(id int) error {
 	items, err := l.List()
 	if err != nil {
