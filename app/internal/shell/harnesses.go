@@ -1059,6 +1059,43 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	}, nil
 }
 
+// ActiveAccountID returns the active managed account ID for harnessID without
+// running any auth probe subprocesses.
+func (m *HarnessManager) ActiveAccountID(harnessID string) string {
+	if m == nil {
+		return ""
+	}
+	spec, ok := specByID(harnessID)
+	if !ok {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.TrimSpace(m.activeAccounts[spec.id])
+}
+
+// ListAccountsMeta returns lightweight metadata for all managed accounts
+// without running auth probe subprocesses.
+func (m *HarnessManager) ListAccountsMeta() []HarnessAccount {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]HarnessAccount, 0, len(m.accounts))
+	for _, a := range m.accounts {
+		out = append(out, HarnessAccount{
+			ID:        a.ID,
+			Harness:   a.Harness,
+			Label:     a.Label,
+			ConfigDir: m.accountDir(a.Harness, a.ID),
+			Active:    a.ID == m.activeAccounts[a.Harness],
+			CreatedAt: a.CreatedAt,
+		})
+	}
+	return out
+}
+
 // ResolveLaunch resolves the managed binary and account-isolated environment for spawning an ACP session.
 func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentConfig, error) {
 	spec, ok := specByID(harnessID)

@@ -13,15 +13,6 @@ import (
 // canonicalTierOrder fixes the display and API order of per-provider capability tiers.
 var canonicalTierOrder = []string{"fast", "standard", "deep", "audit", "security"}
 
-// SetSoftLimitRequest configures optional soft token and USD cost budgets for a usage bucket.
-type SetSoftLimitRequest struct {
-	Harness     string  `json:"harness"`
-	AccountID   string  `json:"accountId"`
-	ModelFamily string  `json:"modelFamily"`
-	MaxTokens   int64   `json:"maxTokens"`
-	MaxCostUSD  float64 `json:"maxCostUsd"`
-}
-
 // ClearCooldownRequest clears an active cooldown for a usage bucket.
 type ClearCooldownRequest struct {
 	Harness     string `json:"harness"`
@@ -29,10 +20,10 @@ type ClearCooldownRequest struct {
 	ModelFamily string `json:"modelFamily"`
 }
 
-// UsageService exposes per-ACP usage limits (5h & weekly), rate-limit cooldowns,
-// soft budgets, and same-provider capability tier selection over ApexCode's
-// authenticated loopback RPC API. Providers remain strictly isolated (no
-// automatic cross-provider pooling or failover).
+// UsageService exposes per-account usage limits (5h & weekly), rate-limit
+// cooldowns, and same-account capability tier selection over ApexCode's
+// authenticated loopback RPC API. Providers and accounts remain strictly
+// isolated (no automatic cross-provider or cross-account failover).
 type UsageService struct {
 	mu            sync.Mutex
 	stateDir      string
@@ -69,10 +60,7 @@ func NewUsageService(stateDir string, harnesses *HarnessManager, emitter Emitter
 	close(svc.done)
 	svc.store.OnChange(func(snap quota.UsageSnapshot) {
 		if svc.emitter != nil {
-			if snap.Accounts == nil {
-				snap.Accounts = []quota.AccountUsage{}
-			}
-			svc.emitter.Emit(EventUsageChanged, snap)
+			svc.emitter.Emit(EventUsageChanged, svc.accountSnapshot(snap))
 		}
 	})
 	return svc
@@ -118,13 +106,164 @@ func (s *UsageService) Store() *quota.Store {
 	return s.store
 }
 
-// GetUsageSnapshot returns a freshly computed snapshot of all tracked usage buckets.
+// GetUsageSnapshot returns a freshly computed per-account snapshot containing
+// only real 5-hour and weekly provider windows and active cooldowns.
 func (s *UsageService) GetUsageSnapshot() quota.UsageSnapshot {
-	snap := s.store.Snapshot()
-	if snap.Accounts == nil {
-		snap.Accounts = []quota.AccountUsage{}
+	return s.accountSnapshot(s.store.Snapshot())
+}
+
+func isRealQuotaWindow(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "5h", "5-hour", "5hour", "7d", "weekly", "week":
+		return true
+	default:
+		return false
 	}
-	return snap
+}
+
+func filterRealQuotaWindows(wins []quota.UsageWindow) []quota.UsageWindow {
+	if len(wins) == 0 {
+		return nil
+	}
+	var out []quota.UsageWindow
+	for _, w := range wins {
+		if isRealQuotaWindow(w.Name) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func recomputeAccountHeadroom(u *quota.AccountUsage, now time.Time) {
+	if !u.CooldownUntil.IsZero() && u.CooldownUntil.After(now) {
+		u.Headroom = 0.0
+		u.Status = quota.StatusCooldown
+		return
+	}
+	if !u.CooldownUntil.IsZero() && !u.CooldownUntil.After(now) {
+		u.CooldownUntil = time.Time{}
+		u.CooldownReason = ""
+	}
+	headroom := 1.0
+	for _, w := range u.Windows {
+		if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
+			continue
+		}
+		wh := 1.0 - w.Utilization
+		if wh < 0 {
+			wh = 0
+		} else if wh > 1 {
+			wh = 1
+		}
+		if wh < headroom {
+			headroom = wh
+		}
+	}
+	u.Headroom = headroom
+	switch {
+	case u.Headroom <= quota.ExhaustedHeadroom:
+		u.Status = quota.StatusThrottled
+	case u.Headroom < quota.ConstrainedHeadroom:
+		u.Status = quota.StatusConstrained
+	default:
+		u.Status = quota.StatusHealthy
+	}
+}
+
+func (s *UsageService) accountSnapshot(raw quota.UsageSnapshot) quota.UsageSnapshot {
+	type accKey struct{ harness, accountID string }
+	now := time.Now().UTC()
+
+	// Collapse store buckets by (harness, accountID) into a single account-wide ("*") row.
+	collapsed := make(map[accKey]quota.AccountUsage)
+	var rawOrder []accKey
+	for _, u := range raw.Accounts {
+		k := accKey{u.Harness, u.AccountID}
+		acc, exists := collapsed[k]
+		if !exists {
+			rawOrder = append(rawOrder, k)
+			acc = quota.AccountUsage{
+				Harness:     u.Harness,
+				AccountID:   u.AccountID,
+				Label:       u.Label,
+				ModelFamily: quota.WildcardFamily,
+				Headroom:    1.0,
+				Status:      quota.StatusHealthy,
+			}
+		}
+		acc.InputTokens += u.InputTokens
+		acc.OutputTokens += u.OutputTokens
+		acc.TotalTokens += u.TotalTokens
+		acc.CostUSD += u.CostUSD
+		acc.TurnCount += u.TurnCount
+		if u.LastUpdated.After(acc.LastUpdated) {
+			acc.LastUpdated = u.LastUpdated
+		}
+		if !u.CooldownUntil.IsZero() && u.CooldownUntil.After(acc.CooldownUntil) {
+			acc.CooldownUntil = u.CooldownUntil
+			acc.CooldownReason = u.CooldownReason
+		}
+		if u.ModelFamily == quota.WildcardFamily {
+			if wins := filterRealQuotaWindows(u.Windows); len(wins) > 0 {
+				acc.Windows = wins
+			}
+		}
+		collapsed[k] = acc
+	}
+	for k, acc := range collapsed {
+		recomputeAccountHeadroom(&acc, now)
+		collapsed[k] = acc
+	}
+
+	var managedMeta []HarnessAccount
+	if s.harnesses != nil {
+		managedMeta = s.harnesses.ListAccountsMeta()
+	}
+	managedHarnesses := make(map[string]bool)
+	for _, a := range managedMeta {
+		managedHarnesses[quota.NormalizeHarness(a.Harness)] = true
+	}
+
+	accounts := make([]quota.AccountUsage, 0, len(managedMeta)+len(collapsed))
+	emitted := make(map[accKey]bool)
+
+	// 1. Emit one row per managed account (dropping stale "default" rows for managed harnesses).
+	for _, a := range managedMeta {
+		nh := quota.NormalizeHarness(a.Harness)
+		na := quota.NormalizeAccountID(a.ID)
+		k := accKey{nh, na}
+		if emitted[k] {
+			continue
+		}
+		emitted[k] = true
+		row, ok := collapsed[k]
+		if !ok {
+			row = quota.AccountUsage{
+				Harness:     nh,
+				AccountID:   na,
+				ModelFamily: quota.WildcardFamily,
+				Headroom:    1.0,
+				Status:      quota.StatusHealthy,
+			}
+		}
+		row.Label = a.Label
+		row.Active = a.Active
+		accounts = append(accounts, row)
+	}
+
+	// 2. For harnesses without managed accounts, include collapsed store accounts.
+	for _, k := range rawOrder {
+		if managedHarnesses[k.harness] || emitted[k] {
+			continue
+		}
+		emitted[k] = true
+		accounts = append(accounts, collapsed[k])
+	}
+
+	return quota.UsageSnapshot{
+		UpdatedAt: raw.UpdatedAt,
+		Accounts:  accounts,
+	}
 }
 
 // GetProviderTiers returns built-in per-provider capability tier mappings in canonical order.
@@ -139,29 +278,44 @@ func (s *UsageService) GetProviderTiers() []quota.ProviderTier {
 	return out
 }
 
-// SelectForTier chooses the best available account/model for req.Tier strictly
-// within one ACP provider using live quota headroom. When req.Candidates is
-// empty, it populates live enabled candidates from HarnessManager accounts and
-// models for that provider, falling back to quota.DefaultCandidatesForHarnessTier.
+// SelectForTier chooses the best available model for req.Tier strictly within
+// one ACP provider and one account using live quota headroom. It never
+// automatically cycles or fails over to another account.
 func (s *UsageService) SelectForTier(req quota.RouteRequest) (quota.RouteDecision, error) {
+	target := quota.NormalizeHarness(req.Harness)
+	if target == "" {
+		target = quota.NormalizeHarness(req.PreferredHarness)
+	}
+	accountID := strings.TrimSpace(req.AccountID)
+	if accountID == "" && s.harnesses != nil && target != "" {
+		accountID = s.harnesses.ActiveAccountID(target)
+	}
+	if accountID != "" {
+		req.AccountID = accountID
+	}
 	if len(req.Candidates) == 0 {
-		target := quota.NormalizeHarness(req.Harness)
-		if target == "" {
-			target = quota.NormalizeHarness(req.PreferredHarness)
-		}
-		req.Candidates = s.liveCandidatesForTier(target, req.Tier, req.CustomTiers)
+		req.Candidates = s.liveCandidatesForTier(target, accountID, req.Tier, req.CustomTiers)
 	}
 	return s.store.SelectForTier(req)
 }
 
-func (s *UsageService) liveCandidatesForTier(harness, tier string, customTiers map[string][]quota.FamilyRef) []quota.TierCandidate {
+func (s *UsageService) liveCandidatesForTier(harness, accountID, tier string, customTiers map[string][]quota.FamilyRef) []quota.TierCandidate {
 	normTier := strings.ToLower(strings.TrimSpace(tier))
 	normHarness := quota.NormalizeHarness(harness)
+	normAccount := ""
+	if strings.TrimSpace(accountID) != "" {
+		normAccount = quota.NormalizeAccountID(accountID)
+	}
 	var defaults []quota.TierCandidate
 	if normHarness != "" {
 		defaults = quota.DefaultCandidatesForHarnessTier(normHarness, normTier)
 	} else {
 		defaults = quota.DefaultCandidatesForTier(normTier)
+	}
+	if normAccount != "" {
+		for i := range defaults {
+			defaults[i].AccountID = normAccount
+		}
 	}
 	if s.harnesses == nil || normTier == "" {
 		return defaults
@@ -213,6 +367,15 @@ func (s *UsageService) liveCandidatesForTier(harness, tier string, customTiers m
 			continue
 		}
 		na := quota.NormalizeAccountID(cat.AccountID)
+		targetAcc := normAccount
+		if targetAcc == "" {
+			if active := s.harnesses.ActiveAccountID(nh); active != "" {
+				targetAcc = quota.NormalizeAccountID(active)
+			}
+		}
+		if targetAcc != "" && na != targetAcc {
+			continue
+		}
 		for _, m := range cat.Models {
 			if !m.Enabled {
 				continue
@@ -253,15 +416,7 @@ func (s *UsageService) liveCandidatesForTier(harness, tier string, customTiers m
 	return out
 }
 
-// SetSoftLimit updates soft token and USD cost limits for the specified usage bucket.
-func (s *UsageService) SetSoftLimit(req SetSoftLimitRequest) (quota.UsageSnapshot, error) {
-	if err := s.store.SetSoftLimit(req.Harness, req.AccountID, req.ModelFamily, req.MaxTokens, req.MaxCostUSD); err != nil {
-		return s.GetUsageSnapshot(), err
-	}
-	return s.GetUsageSnapshot(), nil
-}
-
-// ClearCooldown clears any active rate-limit cooldown for the specified usage bucket.
+// ClearCooldown clears any active rate-limit cooldown for the specified account.
 func (s *UsageService) ClearCooldown(req ClearCooldownRequest) (quota.UsageSnapshot, error) {
 	if err := s.store.ClearCooldown(req.Harness, req.AccountID, req.ModelFamily); err != nil {
 		return s.GetUsageSnapshot(), err

@@ -16,7 +16,7 @@ import (
 
 func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) {
 	if len(args) == 0 {
-		return 64, usageErr("quota needs a verb: status, select, set-limit or clear-cooldown")
+		return 64, usageErr("quota needs a verb: status, select or clear-cooldown")
 	}
 	sub, args := args[0], args[1:]
 	if sub == "-h" || sub == "--help" {
@@ -28,8 +28,6 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 
 	var asJSON, requireHealthy *bool
 	var tier, prefer, exclude, harness, account, family *string
-	var maxTokens *int64
-	var maxCost *float64
 
 	switch sub {
 	case "status":
@@ -37,16 +35,11 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 	case "select":
 		tier = fs.String("tier", "", "")
 		harness = fs.String("harness", "", "")
+		account = fs.String("account", quota.DefaultAccountID, "")
 		prefer = fs.String("prefer", "", "")
 		exclude = fs.String("exclude", "", "")
 		requireHealthy = fs.Bool("require-healthy", false, "")
 		asJSON = fs.Bool("json", false, "")
-	case "set-limit":
-		harness = fs.String("harness", "", "")
-		account = fs.String("account", quota.DefaultAccountID, "")
-		family = fs.String("family", quota.WildcardFamily, "")
-		maxTokens = fs.Int64("max-tokens", 0, "")
-		maxCost = fs.Float64("max-cost", 0, "")
 	case "clear-cooldown":
 		harness = fs.String("harness", "", "")
 		account = fs.String("account", quota.DefaultAccountID, "")
@@ -99,10 +92,12 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if targetHarness == "" {
 			targetHarness = strings.TrimSpace(*prefer)
 		}
-		cands := candidatesForCLI(store, targetHarness, *tier)
+		targetAccount := quota.NormalizeAccountID(*account)
+		cands := candidatesForCLI(targetHarness, targetAccount, *tier)
 		decision, err := store.SelectForTier(quota.RouteRequest{
 			Tier:             *tier,
 			Harness:          targetHarness,
+			AccountID:        targetAccount,
 			PreferredHarness: targetHarness,
 			ExcludeHarnesses: excl,
 			RequireHealthy:   *requireHealthy,
@@ -132,34 +127,6 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		}
 		return 0, nil
 
-	case "set-limit":
-		if strings.TrimSpace(*harness) == "" {
-			return 64, usageErr("quota set-limit requires --harness <claude|agy|codex>")
-		}
-		var sawTok, sawCost bool
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "max-tokens" {
-				sawTok = true
-			}
-			if f.Name == "max-cost" {
-				sawCost = true
-			}
-		})
-		if !sawTok && !sawCost {
-			return 64, usageErr("quota set-limit requires --max-tokens and/or --max-cost")
-		}
-		if err := store.SetSoftLimit(*harness, *account, *family, *maxTokens, *maxCost); err != nil {
-			return 64, err
-		}
-		fmt.Fprintf(stdout, "updated soft limit for %s/%s/%s (maxTokens=%d maxCost=%.2f)\n",
-			quota.NormalizeHarness(*harness),
-			quota.NormalizeAccountID(*account),
-			*family,
-			*maxTokens,
-			*maxCost,
-		)
-		return 0, nil
-
 	case "clear-cooldown":
 		if strings.TrimSpace(*harness) == "" {
 			return 64, usageErr("quota clear-cooldown requires --harness <claude|agy|codex>")
@@ -177,7 +144,7 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 	return 0, nil
 }
 
-func candidatesForCLI(store *quota.Store, harness, tier string) []quota.TierCandidate {
+func candidatesForCLI(harness, account, tier string) []quota.TierCandidate {
 	var defaults []quota.TierCandidate
 	if strings.TrimSpace(harness) != "" {
 		defaults = quota.DefaultCandidatesForHarnessTier(harness, tier)
@@ -187,28 +154,11 @@ func candidatesForCLI(store *quota.Store, harness, tier string) []quota.TierCand
 	if len(defaults) == 0 {
 		return nil
 	}
-	type key struct{ h, a, f string }
-	seen := make(map[key]bool, len(defaults))
-	templateByHF := make(map[string]quota.TierCandidate, len(defaults))
-	for _, c := range defaults {
-		seen[key{c.Harness, c.AccountID, c.ModelFamily}] = true
-		templateByHF[c.Harness+"/"+c.ModelFamily] = c
-	}
+	acc := quota.NormalizeAccountID(account)
 	out := make([]quota.TierCandidate, len(defaults))
-	copy(out, defaults)
-	for _, u := range store.Snapshot().Accounts {
-		tmpl, ok := templateByHF[u.Harness+"/"+u.ModelFamily]
-		if !ok {
-			continue
-		}
-		k := key{u.Harness, u.AccountID, u.ModelFamily}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		c := tmpl
-		c.AccountID = u.AccountID
-		out = append(out, c)
+	for i, c := range defaults {
+		c.AccountID = acc
+		out[i] = c
 	}
 	return out
 }
@@ -235,12 +185,6 @@ func printQuotaStatus(w io.Writer, snap quota.UsageSnapshot) {
 		}
 		for _, win := range u.Windows {
 			notes = append(notes, fmt.Sprintf("%s=%.0f%%", win.Name, win.Utilization*100))
-		}
-		if u.SoftTokenLimit > 0 {
-			notes = append(notes, fmt.Sprintf("tokLimit=%d", u.SoftTokenLimit))
-		}
-		if u.SoftCostLimitUSD > 0 {
-			notes = append(notes, fmt.Sprintf("costLimit=$%.2f", u.SoftCostLimitUSD))
 		}
 		detail := "-"
 		if len(notes) > 0 {

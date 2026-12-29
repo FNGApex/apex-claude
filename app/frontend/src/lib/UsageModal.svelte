@@ -1,12 +1,4 @@
 <script module lang="ts">
-  export interface UsageBudgetConfig {
-    harnessId: string;
-    limitTokens: number;
-    limitCostUsd?: number;
-    period: 'daily' | 'weekly' | 'monthly' | string;
-    updatedAt?: string;
-  }
-
   export interface ProviderUsageBucket {
     harnessId: string;
     displayName: string;
@@ -18,13 +10,6 @@
     sessionCount: number;
     estimatedCostUsd: number;
     reportedCostUsd?: number;
-    limitTokens: number;
-    limitPeriod: string;
-    usedPercent: number;
-    remainingTokens: number;
-    remainingPercent: number;
-    nativeContextSize?: number;
-    customLimit?: boolean;
   }
 
   export interface ModelUsageBucket {
@@ -65,7 +50,6 @@
     providers: ProviderUsageBucket[];
     models: ModelUsageBucket[];
     series: UsageTimePoint[];
-    budgets: Record<string, UsageBudgetConfig>;
   }
 </script>
 
@@ -77,7 +61,6 @@
     windowDays: number;
     onClose: () => void;
     onChangeWindow: (days: number) => void;
-    onSaveBudget: (harnessId: string, limitTokens: number, period: string) => void | Promise<void>;
     onRefresh: () => void;
   }
 
@@ -88,7 +71,6 @@
     windowDays,
     onClose,
     onChangeWindow,
-    onSaveBudget,
     onRefresh,
   }: Props = $props();
 
@@ -96,12 +78,6 @@
     { days: 1, label: '24h' },
     { days: 7, label: '7d' },
     { days: 30, label: '30d' },
-  ] as const;
-
-  const PERIODS = [
-    { value: 'daily', label: 'Daily' },
-    { value: 'weekly', label: 'Weekly' },
-    { value: 'monthly', label: 'Monthly' },
   ] as const;
 
   // Chart geometry
@@ -115,14 +91,8 @@
   const PLOT_H = CHART_H - PAD_T - PAD_B;
 
   let hoveredIdx = $state<number | null>(null);
-  let editingHarness = $state<string | null>(null);
-  let editLimitInput = $state('');
-  let editPeriod = $state('weekly');
-  let savingHarness = $state<string | null>(null);
-  let editError = $state<string | null>(null);
 
   const series = $derived(snapshot?.series ?? []);
-  const providers = $derived(snapshot?.providers ?? []);
   const models = $derived(snapshot?.models ?? []);
 
   const maxSeriesTokens = $derived.by(() => {
@@ -229,79 +199,18 @@
     });
   }
 
-  function usageTone(usedPercent: number): 'ok' | 'warn' | 'err' {
-    if (usedPercent >= 90) return 'err';
-    if (usedPercent >= 75) return 'warn';
-    return 'ok';
-  }
-
-  function parseTokenInput(raw: string): number | null {
-    const trimmed = raw.trim().toLowerCase().replace(/,/g, '').replace(/_/g, '');
-    if (!trimmed) return null;
-    const match = /^(\d+(?:\.\d+)?)\s*([kmb])?$/.exec(trimmed);
-    if (!match) return null;
-    const base = Number(match[1]);
-    if (!Number.isFinite(base) || base <= 0) return null;
-    const suffix = match[2];
-    const mult = suffix === 'b' ? 1e9 : suffix === 'm' ? 1e6 : suffix === 'k' ? 1e3 : 1;
-    const val = Math.round(base * mult);
-    return val > 0 ? val : null;
-  }
-
-  function startEditBudget(p: ProviderUsageBucket): void {
-    editingHarness = p.harnessId;
-    editLimitInput = formatEditableLimit(p.limitTokens);
-    editPeriod = p.limitPeriod || 'weekly';
-    editError = null;
-  }
-
-  function formatEditableLimit(limit: number): string {
-    if (limit >= 1_000_000 && limit % 1_000_000 === 0) return `${limit / 1_000_000}M`;
-    if (limit >= 1_000 && limit % 1_000 === 0) return `${limit / 1_000}K`;
-    return String(limit);
-  }
-
-  function cancelEditBudget(): void {
-    editingHarness = null;
-    editError = null;
-  }
-
-  async function submitBudget(harnessId: string): Promise<void> {
-    const parsed = parseTokenInput(editLimitInput);
-    if (parsed === null) {
-      editError = 'Enter a positive number (e.g. 5M, 500K, or 1000000)';
-      return;
-    }
-    savingHarness = harnessId;
-    editError = null;
-    try {
-      await onSaveBudget(harnessId, parsed, editPeriod);
-      editingHarness = null;
-    } catch (err) {
-      editError = err instanceof Error ? err.message : String(err);
-    } finally {
-      savingHarness = null;
-    }
-  }
-
   function handleKeydown(event: KeyboardEvent): void {
     if (!open) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      if (editingHarness !== null) {
-        cancelEditBudget();
-      } else {
-        onClose();
-      }
+      onClose();
     }
   }
 
   $effect(() => {
     if (!open) {
       hoveredIdx = null;
-      editingHarness = null;
-      editError = null;
     }
   });
 </script>
@@ -336,8 +245,8 @@
             </svg>
           </span>
           <div>
-            <h2 id="usage-modal-title" class="modal-heading">Usage &amp; Limits</h2>
-            <span class="head-sub">Token consumption, estimated cost, and per-provider quota</span>
+            <h2 id="usage-modal-title" class="modal-heading">Usage &amp; Activity</h2>
+            <span class="head-sub">Token consumption, estimated cost, and model breakdown</span>
           </div>
         </div>
 
@@ -573,120 +482,6 @@
                   </div>
                 {/if}
               {/if}
-            </div>
-          </section>
-
-          <!-- PER-PROVIDER REMAINING USAGE CARDS -->
-          <section class="section" aria-labelledby="usage-providers-heading">
-            <div class="section-head">
-              <div>
-                <h3 id="usage-providers-heading" class="section-title">Provider Quota &amp; Remaining Usage</h3>
-                <span class="section-sub">Edit any provider's token budget to match your actual plan limit</span>
-              </div>
-            </div>
-
-            <div class="provider-grid">
-              {#each providers as p (p.harnessId)}
-                {@const tone = usageTone(p.usedPercent)}
-                {@const barPct = Math.min(100, Math.max(0, p.usedPercent))}
-                <article class="provider-card">
-                  <div class="provider-head">
-                    <div class="provider-title-row">
-                      <span class="provider-name">{p.displayName}</span>
-                      <span class="period-pill">{p.limitPeriod}</span>
-                    </div>
-                    <span class="rem-badge tone-{tone} mono">
-                      {p.remainingPercent.toFixed(1)}% left
-                    </span>
-                  </div>
-
-                  <div
-                    class="progress-track"
-                    role="progressbar"
-                    aria-valuenow={Math.round(barPct)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label="{p.displayName} quota usage"
-                  >
-                    <div class="progress-fill tone-{tone}" style="width: {barPct}%;"></div>
-                  </div>
-
-                  <div class="quota-numbers mono">
-                    <span>
-                      <strong>{formatTokens(p.totalTokens)}</strong>
-                      <span class="muted"> / {formatTokens(p.limitTokens)}</span>
-                    </span>
-                    <span class="muted">{formatTokens(p.remainingTokens)} left</span>
-                  </div>
-
-                  <div class="provider-meta">
-                    <span>{p.turnCount} turns · {p.sessionCount} sessions</span>
-                    <span class="mono">{formatCost(p.estimatedCostUsd)}</span>
-                  </div>
-                  {#if p.nativeContextSize && p.nativeContextSize > 0}
-                    <div class="provider-native mono">
-                      ACP context window: {formatTokens(p.nativeContextSize)}
-                    </div>
-                  {/if}
-
-                  {#if editingHarness === p.harnessId}
-                    <form
-                      class="budget-form"
-                      onsubmit={(e) => {
-                        e.preventDefault();
-                        void submitBudget(p.harnessId);
-                      }}
-                    >
-                      <div class="budget-inputs">
-                        <input
-                          type="text"
-                          class="budget-input mono"
-                          bind:value={editLimitInput}
-                          placeholder="e.g. 5M"
-                          aria-label="Token limit for {p.displayName}"
-                        />
-                        <select
-                          class="budget-select"
-                          bind:value={editPeriod}
-                          aria-label="Quota period for {p.displayName}"
-                        >
-                          {#each PERIODS as per (per.value)}
-                            <option value={per.value}>{per.label}</option>
-                          {/each}
-                        </select>
-                      </div>
-                      {#if editError}
-                        <div class="budget-error">{editError}</div>
-                      {/if}
-                      <div class="budget-actions">
-                        <button
-                          type="submit"
-                          class="btn-primary"
-                          disabled={savingHarness === p.harnessId}
-                        >
-                          {savingHarness === p.harnessId ? 'Saving…' : 'Save'}
-                        </button>
-                        <button type="button" class="btn-ghost" onclick={cancelEditBudget}>
-                          Cancel
-                        </button>
-                      </div>
-                    </form>
-                  {:else}
-                    <div class="provider-foot">
-                      <button
-                        type="button"
-                        class="btn-link"
-                        onclick={() => startEditBudget(p)}
-                      >
-                        Edit limit
-                      </button>
-                      {#if p.customLimit}
-                        <span class="custom-tag">Custom</span>
-                      {/if}
-                    </div>
-                  {/if}
-                </article>
-              {/each}
             </div>
           </section>
 
@@ -1104,222 +899,6 @@
     display: flex;
     justify-content: space-between;
     gap: 10px;
-  }
-
-  .provider-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(228px, 1fr));
-    gap: 10px;
-  }
-
-  .provider-card {
-    background: var(--bg, #0b0c0f);
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.095));
-    border-radius: var(--radius-md, 8px);
-    padding: 12px 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .provider-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .provider-title-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .provider-name {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--fg, #eceef2);
-  }
-
-  .period-pill {
-    font-size: 10px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--fg-muted, #939aa8);
-    background: var(--bg-elevated, #13151b);
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.095));
-    border-radius: 999px;
-    padding: 1px 6px;
-  }
-
-  .rem-badge {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 7px;
-    border-radius: 999px;
-  }
-
-  .rem-badge.tone-ok {
-    color: var(--ok, #3fb950);
-    background: var(--ok-soft, rgba(63, 185, 80, 0.14));
-  }
-
-  .rem-badge.tone-warn {
-    color: var(--warn, #d29922);
-    background: var(--warn-soft, rgba(210, 153, 34, 0.15));
-  }
-
-  .rem-badge.tone-err {
-    color: var(--err, #f85149);
-    background: var(--err-soft, rgba(248, 81, 73, 0.14));
-  }
-
-  .progress-track {
-    width: 100%;
-    height: 7px;
-    border-radius: 999px;
-    background: var(--bg-elevated, #13151b);
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.06));
-    overflow: hidden;
-  }
-
-  .progress-fill {
-    height: 100%;
-    border-radius: 999px;
-    transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .progress-fill.tone-ok {
-    background: var(--ok, #3fb950);
-  }
-
-  .progress-fill.tone-warn {
-    background: var(--warn, #d29922);
-  }
-
-  .progress-fill.tone-err {
-    background: var(--err, #f85149);
-  }
-
-  .quota-numbers {
-    display: flex;
-    justify-content: space-between;
-    font-size: 11px;
-    gap: 6px;
-  }
-
-  .provider-meta {
-    display: flex;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--fg-muted, #939aa8);
-  }
-
-  .provider-native {
-    font-size: 10px;
-    color: var(--fg-muted, #939aa8);
-  }
-
-  .provider-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-top: 4px;
-    border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
-  }
-
-  .btn-link {
-    border: none;
-    background: transparent;
-    color: var(--accent, #5e9eff);
-    font-size: 11px;
-    font-weight: 500;
-    padding: 2px 0;
-    cursor: pointer;
-  }
-
-  .btn-link:hover {
-    text-decoration: underline;
-  }
-
-  .custom-tag {
-    font-size: 10px;
-    color: var(--fg-muted, #939aa8);
-  }
-
-  .budget-form {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
-  }
-
-  .budget-inputs {
-    display: flex;
-    gap: 6px;
-  }
-
-  .budget-input,
-  .budget-select {
-    background: var(--bg-elevated, #13151b);
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-    border-radius: var(--radius-xs, 4px);
-    color: var(--fg, #eceef2);
-    font-size: 11px;
-    padding: 4px 7px;
-  }
-
-  .budget-input {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .budget-input:focus,
-  .budget-select:focus {
-    outline: none;
-    border-color: var(--accent, #5e9eff);
-  }
-
-  .budget-error {
-    font-size: 11px;
-    color: var(--err, #f85149);
-  }
-
-  .budget-actions {
-    display: flex;
-    gap: 6px;
-  }
-
-  .btn-primary {
-    border: none;
-    border-radius: var(--radius-xs, 4px);
-    background: var(--accent, #5e9eff);
-    color: var(--accent-fg, #ffffff);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 4px 10px;
-    cursor: pointer;
-  }
-
-  .btn-primary:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-
-  .btn-ghost {
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.095));
-    border-radius: var(--radius-xs, 4px);
-    background: transparent;
-    color: var(--fg-muted, #939aa8);
-    font-size: 11px;
-    padding: 4px 9px;
-    cursor: pointer;
-  }
-
-  .btn-ghost:hover {
-    color: var(--fg, #eceef2);
-    background: var(--bg-hover, rgba(255, 255, 255, 0.06));
   }
 
   .table-wrap {

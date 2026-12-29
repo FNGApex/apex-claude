@@ -63,7 +63,7 @@ func (e *captureEmitter) waitFor(t *testing.T, name string, timeout time.Duratio
 	}
 }
 
-func TestUsageServiceSoftLimitsAndCooldowns(t *testing.T) {
+func TestUsageServiceWindowsAndCooldowns(t *testing.T) {
 	stateDir := t.TempDir()
 	em := newCaptureEmitter()
 	svc := NewUsageService(stateDir, nil, em)
@@ -74,20 +74,11 @@ func TestUsageServiceSoftLimitsAndCooldowns(t *testing.T) {
 		t.Fatalf("expected empty non-nil Accounts, got %#v", snap.Accounts)
 	}
 
-	snap, err := svc.SetSoftLimit(SetSoftLimitRequest{
-		Harness:     "claude",
-		AccountID:   "acc-1",
-		ModelFamily: "sonnet",
-		MaxTokens:   1000,
-		MaxCostUSD:  2.0,
+	svc.Store().UpdateWindows("claude", "acc-1", quota.WildcardFamily, []quota.UsageWindow{
+		{Name: "5h", Utilization: 0.96, Source: "oauth"},
+		{Name: "7d", Utilization: 0.25, Source: "oauth"},
+		{Name: "extra", Utilization: 0.99, Source: "oauth"},
 	})
-	if err != nil {
-		t.Fatalf("SetSoftLimit: %v", err)
-	}
-	if len(snap.Accounts) != 1 || snap.Accounts[0].SoftTokenLimit != 1000 || snap.Accounts[0].SoftCostLimitUSD != 2.0 {
-		t.Fatalf("unexpected soft limit snapshot: %+v", snap.Accounts)
-	}
-
 	svc.RecordUsage("claude", "acc-1", "claude-sonnet-4-6", 800, 180, 1.5)
 	ev := em.waitFor(t, EventUsageChanged, 2*time.Second)
 	if _, ok := ev.data.(quota.UsageSnapshot); !ok {
@@ -95,8 +86,14 @@ func TestUsageServiceSoftLimitsAndCooldowns(t *testing.T) {
 	}
 
 	snap = svc.GetUsageSnapshot()
+	if len(snap.Accounts) != 1 || snap.Accounts[0].ModelFamily != quota.WildcardFamily {
+		t.Fatalf("expected single collapsed account row, got %+v", snap.Accounts)
+	}
+	if len(snap.Accounts[0].Windows) != 2 {
+		t.Fatalf("expected only real 5h & 7d windows (no extra), got %+v", snap.Accounts[0].Windows)
+	}
 	if snap.Accounts[0].Status != quota.StatusThrottled {
-		t.Fatalf("expected throttled status at 980/1000 tokens, got %q (headroom=%.2f)",
+		t.Fatalf("expected throttled status at 96%% 5h utilization, got %q (headroom=%.2f)",
 			snap.Accounts[0].Status, snap.Accounts[0].Headroom)
 	}
 
@@ -106,10 +103,10 @@ func TestUsageServiceSoftLimitsAndCooldowns(t *testing.T) {
 		t.Fatalf("expected cooldown status, got %q", snap.Accounts[0].Status)
 	}
 
-	snap, err = svc.ClearCooldown(ClearCooldownRequest{
+	snap, err := svc.ClearCooldown(ClearCooldownRequest{
 		Harness:     "claude",
 		AccountID:   "acc-1",
-		ModelFamily: "sonnet",
+		ModelFamily: quota.WildcardFamily,
 	})
 	if err != nil {
 		t.Fatalf("ClearCooldown: %v", err)
@@ -127,7 +124,7 @@ func TestUsageServiceSoftLimitsAndCooldowns(t *testing.T) {
 	}
 }
 
-func TestUsageServiceProviderTiersAndSameProviderFailover(t *testing.T) {
+func TestUsageServiceProviderTiersAndNoAccountCycling(t *testing.T) {
 	stateDir := t.TempDir()
 	svc := NewUsageService(stateDir, nil, newCaptureEmitter())
 	defer svc.ServiceShutdown()
@@ -155,11 +152,12 @@ func TestUsageServiceProviderTiersAndSameProviderFailover(t *testing.T) {
 		t.Fatalf("expected claude security -> fable, got %+v", secDec)
 	}
 
-	// Rate-limit Claude acc-1 -> stays strictly within claude and fails over to claude acc-2 (never crosses to agy).
+	// TOS compliance: rate-limiting Claude acc-1 MUST NOT automatically cycle to acc-2 or cross to agy.
 	svc.RecordRateLimit("claude", "acc-1", "sonnet", 5*time.Minute, "HTTP 429")
 	dec, err := svc.SelectForTier(quota.RouteRequest{
-		Tier:             "standard",
-		PreferredHarness: "claude",
+		Tier:      "standard",
+		Harness:   "claude",
+		AccountID: "acc-1",
 		Candidates: []quota.TierCandidate{
 			{Harness: "claude", AccountID: "acc-1", Model: "sonnet", ModelFamily: "sonnet", Available: true},
 			{Harness: "claude", AccountID: "acc-2", Model: "sonnet", ModelFamily: "sonnet", Available: true},
@@ -169,20 +167,14 @@ func TestUsageServiceProviderTiersAndSameProviderFailover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SelectForTier(standard): %v", err)
 	}
-	if dec.Selected.Harness != "claude" || dec.Selected.AccountID != "acc-2" || !dec.FallbackUsed {
-		t.Fatalf("expected same-provider failover to claude/acc-2, got %+v", dec)
+	if dec.Selected.Harness != "claude" || dec.Selected.AccountID != "acc-1" || dec.Status != quota.StatusCooldown || dec.FallbackUsed {
+		t.Fatalf("must stay pinned to claude/acc-1 (never cycle to acc-2), got %+v", dec)
 	}
 
-	// When only one claude account exists and it is exhausted, stay within claude (no TOS-risk cross-provider swap).
-	if _, err := svc.SetSoftLimit(SetSoftLimitRequest{
-		Harness:     "claude",
-		AccountID:   quota.DefaultAccountID,
-		ModelFamily: "opus",
-		MaxTokens:   100,
-	}); err != nil {
-		t.Fatalf("SetSoftLimit(opus): %v", err)
-	}
-	svc.RecordUsage("claude", quota.DefaultAccountID, "claude-opus-4-6", 100, 0, 0)
+	// Exhausted 5h window on default claude account stays throttled without swapping providers/accounts.
+	svc.Store().UpdateWindows("claude", quota.DefaultAccountID, quota.WildcardFamily, []quota.UsageWindow{
+		{Name: "5h", Utilization: 0.99, Source: "oauth"},
+	})
 	deepDec, err := svc.SelectForTier(quota.RouteRequest{
 		Tier:             "deep",
 		PreferredHarness: "claude",
@@ -191,7 +183,81 @@ func TestUsageServiceProviderTiersAndSameProviderFailover(t *testing.T) {
 		t.Fatalf("SelectForTier(deep): %v", err)
 	}
 	if deepDec.Selected.Harness != "claude" || deepDec.Status != quota.StatusThrottled {
-		t.Fatalf("expected strictly claude throttled (no cross-provider swap), got %+v", deepDec)
+		t.Fatalf("expected strictly claude throttled (no cross-provider/account swap), got %+v", deepDec)
+	}
+}
+
+func TestUsageServiceManagedAccountsAndActivePinning(t *testing.T) {
+	stateDir := t.TempDir()
+	hm := NewHarnessManager(stateDir, nil)
+	acc1, err := hm.AddAccount("claude", "Personal")
+	if err != nil {
+		t.Fatalf("AddAccount(1): %v", err)
+	}
+	acc2, err := hm.AddAccount("claude", "Work")
+	if err != nil {
+		t.Fatalf("AddAccount(2): %v", err)
+	}
+	if err := hm.SetActiveAccount("claude", acc2.ID); err != nil {
+		t.Fatalf("SetActiveAccount: %v", err)
+	}
+	if got := hm.ActiveAccountID("claude"); got != acc2.ID {
+		t.Fatalf("ActiveAccountID(claude) = %q, want %q", got, acc2.ID)
+	}
+
+	svc := NewUsageService(stateDir, hm, nil)
+	defer svc.ServiceShutdown()
+
+	// Seed a stale "default" bucket and real 5h/7d windows on acc2.
+	svc.RecordUsage("claude", quota.DefaultAccountID, "claude-sonnet-4-6", 5000, 1000, 0.5)
+	svc.Store().UpdateWindows("claude", acc2.ID, quota.WildcardFamily, []quota.UsageWindow{
+		{Name: "5h", Utilization: 0.55, Source: "oauth"},
+		{Name: "7d", Utilization: 0.15, Source: "oauth"},
+	})
+
+	snap := svc.GetUsageSnapshot()
+	var claudeRows []quota.AccountUsage
+	for _, a := range snap.Accounts {
+		if a.Harness == "claude" {
+			claudeRows = append(claudeRows, a)
+		}
+	}
+	if len(claudeRows) != 2 {
+		t.Fatalf("expected exactly 2 managed claude rows (dropping stale default), got %+v", claudeRows)
+	}
+	var sawAcc1, sawAcc2 bool
+	for _, r := range claudeRows {
+		if r.AccountID == quota.DefaultAccountID {
+			t.Fatalf("stale default row should be dropped when managed accounts exist: %+v", r)
+		}
+		if r.AccountID == acc1.ID {
+			sawAcc1 = true
+			if r.Active || r.Label != "Personal" {
+				t.Fatalf("unexpected acc1 row: %+v", r)
+			}
+		}
+		if r.AccountID == acc2.ID {
+			sawAcc2 = true
+			if !r.Active || r.Label != "Work" || len(r.Windows) != 2 {
+				t.Fatalf("unexpected acc2 row: %+v", r)
+			}
+		}
+	}
+	if !sawAcc1 || !sawAcc2 {
+		t.Fatalf("missing expected managed accounts: %+v", claudeRows)
+	}
+
+	// Put active acc2 into cooldown: SelectForTier without explicit AccountID must stay pinned to acc2, never cycling to acc1.
+	svc.RecordRateLimit("claude", acc2.ID, "sonnet", 5*time.Minute, "429")
+	dec, err := svc.SelectForTier(quota.RouteRequest{
+		Tier:    "standard",
+		Harness: "claude",
+	})
+	if err != nil {
+		t.Fatalf("SelectForTier: %v", err)
+	}
+	if dec.Selected.AccountID != acc2.ID || dec.Status != quota.StatusCooldown {
+		t.Fatalf("must stay pinned to active %s (never cycle to %s), got %+v", acc2.ID, acc1.ID, dec)
 	}
 }
 

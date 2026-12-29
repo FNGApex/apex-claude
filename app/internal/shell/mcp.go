@@ -1437,16 +1437,29 @@ func (m *SessionManager) QuotaStatus(_ context.Context, callerThreadID string) (
 
 // QuotaSelect implements mcpbroker.SwarmQuotaBackend.
 func (m *SessionManager) QuotaSelect(_ context.Context, callerThreadID string, args mcpbroker.QuotaSelectArgs) (any, error) {
-	if _, err := m.get(callerThreadID); err != nil {
+	caller, err := m.get(callerThreadID)
+	if err != nil {
 		return nil, err
 	}
 	u := m.usageService()
 	if u == nil {
 		return nil, errors.New("usage service unavailable")
 	}
+	accountID := strings.TrimSpace(args.AccountID)
+	if accountID == "" {
+		caller.mu.Lock()
+		callerHarness := quota.NormalizeHarness(caller.harness)
+		callerAcc := strings.TrimSpace(caller.accountID)
+		caller.mu.Unlock()
+		targetHarness := quota.NormalizeHarness(args.PreferredHarness)
+		if callerAcc != "" && (targetHarness == "" || targetHarness == callerHarness) {
+			accountID = callerAcc
+		}
+	}
 	return u.SelectForTier(quota.RouteRequest{
 		Tier:             args.Tier,
 		Effort:           args.Effort,
+		AccountID:        accountID,
 		PreferredHarness: args.PreferredHarness,
 		ExcludeHarnesses: args.ExcludeHarnesses,
 		RequireHealthy:   args.RequireHealthy,

@@ -1,12 +1,11 @@
-// Package quota tracks cross-provider usage limits, rate-limit cooldowns, and
-// soft budgets per (harness, accountId, modelFamily), and routes capability
-// tiers across equivalent providers (Claude, Antigravity, Codex).
+// Package quota tracks cross-provider usage limits and rate-limit cooldowns
+// per (harness, accountId, modelFamily), and routes capability tiers within
+// a single provider account (Claude, Antigravity, Codex).
 package quota
 
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -66,26 +65,25 @@ type UsageWindow struct {
 	Source          string    `json:"source"`
 }
 
-// AccountUsage tracks cumulative usage, windows, soft limits, and cooldowns
+// AccountUsage tracks cumulative usage, provider windows, and cooldowns
 // for a single (harness, accountId, modelFamily) key.
 type AccountUsage struct {
-	Harness          string        `json:"harness"`
-	AccountID        string        `json:"accountId"`
-	Label            string        `json:"label,omitempty"`
-	ModelFamily      string        `json:"modelFamily"`
-	InputTokens      int64         `json:"inputTokens"`
-	OutputTokens     int64         `json:"outputTokens"`
-	TotalTokens      int64         `json:"totalTokens"`
-	CostUSD          float64       `json:"costUsd"`
-	TurnCount        int64         `json:"turnCount"`
-	Windows          []UsageWindow `json:"windows,omitempty"`
-	SoftTokenLimit   int64         `json:"softTokenLimit,omitempty"`
-	SoftCostLimitUSD float64       `json:"softCostLimitUsd,omitempty"`
-	CooldownUntil    time.Time     `json:"cooldownUntil,omitempty"`
-	CooldownReason   string        `json:"cooldownReason,omitempty"`
-	LastUpdated      time.Time     `json:"lastUpdated,omitempty"`
-	Headroom         float64       `json:"headroom"`
-	Status           string        `json:"status"`
+	Harness        string        `json:"harness"`
+	AccountID      string        `json:"accountId"`
+	Label          string        `json:"label,omitempty"`
+	Active         bool          `json:"active,omitempty"`
+	ModelFamily    string        `json:"modelFamily"`
+	InputTokens    int64         `json:"inputTokens"`
+	OutputTokens   int64         `json:"outputTokens"`
+	TotalTokens    int64         `json:"totalTokens"`
+	CostUSD        float64       `json:"costUsd"`
+	TurnCount      int64         `json:"turnCount"`
+	Windows        []UsageWindow `json:"windows,omitempty"`
+	CooldownUntil  time.Time     `json:"cooldownUntil,omitempty"`
+	CooldownReason string        `json:"cooldownReason,omitempty"`
+	LastUpdated    time.Time     `json:"lastUpdated,omitempty"`
+	Headroom       float64       `json:"headroom"`
+	Status         string        `json:"status"`
 }
 
 // UsageSnapshot is a point-in-time sorted view of all tracked buckets.
@@ -285,13 +283,14 @@ func (s *Store) RecordUsage(harness, accountID, model string, inputTok, outputTo
 	return result
 }
 
-// RecordRateLimit puts (harness, accountID, model) into cooldown for retryAfter.
-// Passing "*" or "all" for model marks an account-wide cooldown.
-func (s *Store) RecordRateLimit(harness, accountID, model string, retryAfter time.Duration, reason string) AccountUsage {
+// RecordRateLimit puts (harness, accountID) into an account-wide cooldown for
+// retryAfter. Cooldowns are always stored on the wildcard ("*") bucket so
+// per-account views never hide an active rate limit.
+func (s *Store) RecordRateLimit(harness, accountID, _ string, retryAfter time.Duration, reason string) AccountUsage {
 	if retryAfter <= 0 {
 		retryAfter = 60 * time.Second
 	}
-	key := normalizeKey(harness, accountID, model, true)
+	key := normalizeKey(harness, accountID, WildcardFamily, true)
 
 	s.mu.Lock()
 	now := s.now().UTC()
@@ -338,37 +337,8 @@ func (s *Store) UpdateWindows(harness, accountID, modelFamily string, windows []
 	return result
 }
 
-// SetSoftLimit configures optional soft token and USD cost budgets for a bucket.
-func (s *Store) SetSoftLimit(harness, accountID, modelFamily string, maxTokens int64, maxCostUSD float64) error {
-	if NormalizeHarness(harness) == "" {
-		return errors.New("quota: harness is required")
-	}
-	if maxTokens < 0 {
-		return fmt.Errorf("quota: maxTokens must be >= 0, got %d", maxTokens)
-	}
-	if maxCostUSD < 0 || math.IsNaN(maxCostUSD) || math.IsInf(maxCostUSD, 0) {
-		return fmt.Errorf("quota: maxCostUSD must be >= 0, got %v", maxCostUSD)
-	}
-
-	key := normalizeKey(harness, accountID, modelFamily, true)
-
-	s.mu.Lock()
-	now := s.now().UTC()
-	u := s.ensureLocked(key)
-	u.SoftTokenLimit = maxTokens
-	u.SoftCostLimitUSD = maxCostUSD
-	u.LastUpdated = now
-	recomputeUsage(u, now)
-	s.updatedAt = now
-	err := s.persistLocked()
-	snap, listeners := s.snapshotLocked(now), s.copyListenersLocked()
-	s.mu.Unlock()
-
-	notifyListeners(listeners, snap)
-	return err
-}
-
 // ClearCooldown clears any active cooldown for (harness, accountID, modelFamily).
+// Passing "*" or "" clears cooldowns across all buckets for that account.
 func (s *Store) ClearCooldown(harness, accountID, modelFamily string) error {
 	if NormalizeHarness(harness) == "" {
 		return errors.New("quota: harness is required")
@@ -376,16 +346,29 @@ func (s *Store) ClearCooldown(harness, accountID, modelFamily string) error {
 	key := normalizeKey(harness, accountID, modelFamily, true)
 
 	s.mu.Lock()
-	u, ok := s.accounts[key]
-	if !ok {
+	now := s.now().UTC()
+	changed := false
+	if key.ModelFamily == WildcardFamily {
+		for k, u := range s.accounts {
+			if k.Harness == key.Harness && k.AccountID == key.AccountID {
+				u.CooldownUntil = time.Time{}
+				u.CooldownReason = ""
+				u.LastUpdated = now
+				recomputeUsage(u, now)
+				changed = true
+			}
+		}
+	} else if u, ok := s.accounts[key]; ok {
+		u.CooldownUntil = time.Time{}
+		u.CooldownReason = ""
+		u.LastUpdated = now
+		recomputeUsage(u, now)
+		changed = true
+	}
+	if !changed {
 		s.mu.Unlock()
 		return nil
 	}
-	now := s.now().UTC()
-	u.CooldownUntil = time.Time{}
-	u.CooldownReason = ""
-	u.LastUpdated = now
-	recomputeUsage(u, now)
 	s.updatedAt = now
 	err := s.persistLocked()
 	snap, listeners := s.snapshotLocked(now), s.copyListenersLocked()
@@ -608,18 +591,6 @@ func recomputeUsage(u *AccountUsage, now time.Time) {
 		}
 		if wh < headroom {
 			headroom = wh
-		}
-	}
-	if u.SoftTokenLimit > 0 {
-		th := clamp01(1.0 - float64(u.TotalTokens)/float64(u.SoftTokenLimit))
-		if th < headroom {
-			headroom = th
-		}
-	}
-	if u.SoftCostLimitUSD > 0 {
-		ch := clamp01(1.0 - u.CostUSD/u.SoftCostLimitUSD)
-		if ch < headroom {
-			headroom = ch
 		}
 	}
 

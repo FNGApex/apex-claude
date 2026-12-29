@@ -3693,7 +3693,6 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
       'apex/app/internal/shell.UsageService.GetProviderTiers',
     );
     expect(USAGE_METHODS.selectForTier).toBe('apex/app/internal/shell.UsageService.SelectForTier');
-    expect(USAGE_METHODS.setSoftLimit).toBe('apex/app/internal/shell.UsageService.SetSoftLimit');
     expect(USAGE_METHODS.clearCooldown).toBe('apex/app/internal/shell.UsageService.ClearCooldown');
     expect(USAGE_METHODS.refreshUsage).toBe('apex/app/internal/shell.UsageService.RefreshUsage');
     expect(EVENT_USAGE_CHANGED).toBe('usage:changed');
@@ -3709,15 +3708,14 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
           harness: 'claude',
           accountId: 'work',
           label: 'Work',
-          modelFamily: 'sonnet',
+          active: true,
+          modelFamily: '*',
           inputTokens: 12000,
           outputTokens: 4000,
           totalTokens: 16000,
           costUsd: 0.42,
           turnCount: 8,
           windows: [{ name: '5h', utilization: 0.78, source: 'oauth' }],
-          softTokenLimit: 100000,
-          softCostLimitUsd: 10,
           headroom: 0.22,
           status: 'constrained',
         },
@@ -3752,7 +3750,6 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
       .mockResolvedValueOnce(usageSnap)
       .mockResolvedValueOnce(groups)
       .mockResolvedValueOnce(decision)
-      .mockResolvedValueOnce(usageSnap)
       .mockResolvedValueOnce({ ...usageSnap, accounts: [{ ...usageSnap.accounts[0], status: 'healthy', headroom: 1 }] })
       .mockResolvedValueOnce(usageSnap);
 
@@ -3760,9 +3757,9 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(snap.accounts).toHaveLength(1);
     expect(snap.accounts[0]).toMatchObject({
       harness: 'claude',
+      active: true,
       status: 'constrained',
       headroom: 0.22,
-      softTokenLimit: 100000,
     });
     expect(snap.accounts[0].windows?.[0]).toMatchObject({ name: '5h', utilization: 0.78 });
 
@@ -3774,17 +3771,10 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(routed.fallbackUsed).toBe(true);
     expect(routed.selected.harness).toBe('claude');
 
-    await client.setSoftLimit({
-      harness: 'claude',
-      accountId: 'work',
-      modelFamily: 'sonnet',
-      maxTokens: 100000,
-      maxCostUsd: 10,
-    });
     const cleared = await client.clearCooldown({
       harness: 'claude',
       accountId: 'work',
-      modelFamily: 'sonnet',
+      modelFamily: '*',
     });
     expect(cleared.accounts[0]?.status).toBe('healthy');
     await expect(client.refreshUsage()).resolves.toMatchObject({ updatedAt: '2026-12-28T11:00:00Z' });

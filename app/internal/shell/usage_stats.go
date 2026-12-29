@@ -1,11 +1,7 @@
 package shell
 
 import (
-	"encoding/json"
-	"errors"
-	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,62 +10,22 @@ import (
 )
 
 const (
-	usageBudgetsFileName = "usage-budgets.json"
-	usageBudgetsVersion  = 1
-
-	UsagePeriodDaily   = "daily"
-	UsagePeriodWeekly  = "weekly"
-	UsagePeriodMonthly = "monthly"
-
 	defaultUsageWindowDays = 7
 	maxUsageWindowDays     = 365
-
-	// Default per-harness token budgets (weekly) so remaining quota bars render meaningfully out of the box.
-	defaultAgyLimitTokens    int64 = 5_000_000
-	defaultClaudeLimitTokens int64 = 5_000_000
-	defaultCodexLimitTokens  int64 = 5_000_000
-	defaultOtherLimitTokens  int64 = 5_000_000
 )
 
-var (
-	ErrInvalidUsageHarness = errors.New("harnessId is required")
-	ErrInvalidUsageLimit   = errors.New("limitTokens must be greater than zero")
-	ErrInvalidUsagePeriod  = errors.New("period must be daily, weekly, or monthly")
-)
-
-// UsageBudgetConfig stores a configurable token/cost quota for one ACP harness.
-type UsageBudgetConfig struct {
-	HarnessID    string  `json:"harnessId"`
-	LimitTokens  int64   `json:"limitTokens"`
-	LimitCostUSD float64 `json:"limitCostUsd,omitempty"`
-	Period       string  `json:"period"` // daily | weekly | monthly
-	UpdatedAt    string  `json:"updatedAt,omitempty"`
-}
-
-type usageBudgetsFile struct {
-	Version int                          `json:"version"`
-	Budgets map[string]UsageBudgetConfig `json:"budgets"`
-}
-
-// ProviderUsageBucket aggregates token, turn, cost, and remaining quota metrics for one ACP harness.
+// ProviderUsageBucket aggregates token, turn, and cost metrics for one ACP harness.
 type ProviderUsageBucket struct {
-	HarnessID         string  `json:"harnessId"`
-	DisplayName       string  `json:"displayName"`
-	InputTokens       int64   `json:"inputTokens"`
-	OutputTokens      int64   `json:"outputTokens"`
-	CachedTokens      int64   `json:"cachedTokens"`
-	TotalTokens       int64   `json:"totalTokens"`
-	TurnCount         int     `json:"turnCount"`
-	SessionCount      int     `json:"sessionCount"`
-	EstimatedCostUSD  float64 `json:"estimatedCostUsd"`
-	ReportedCostUSD   float64 `json:"reportedCostUsd,omitempty"`
-	LimitTokens       int64   `json:"limitTokens"`
-	LimitPeriod       string  `json:"limitPeriod"`
-	UsedPercent       float64 `json:"usedPercent"`
-	RemainingTokens   int64   `json:"remainingTokens"`
-	RemainingPercent  float64 `json:"remainingPercent"`
-	NativeContextSize int64   `json:"nativeContextSize,omitempty"`
-	CustomLimit       bool    `json:"customLimit,omitempty"`
+	HarnessID        string  `json:"harnessId"`
+	DisplayName      string  `json:"displayName"`
+	InputTokens      int64   `json:"inputTokens"`
+	OutputTokens     int64   `json:"outputTokens"`
+	CachedTokens     int64   `json:"cachedTokens"`
+	TotalTokens      int64   `json:"totalTokens"`
+	TurnCount        int     `json:"turnCount"`
+	SessionCount     int     `json:"sessionCount"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd"`
+	ReportedCostUSD  float64 `json:"reportedCostUsd,omitempty"`
 }
 
 // ModelUsageBucket aggregates token, turn, and cost metrics for a specific model + harness pair.
@@ -110,14 +66,12 @@ type UsageStatsSnapshot struct {
 	TotalTurns            int                          `json:"totalTurns"`
 	TotalSessions         int                          `json:"totalSessions"`
 	TotalEstimatedCostUSD float64                      `json:"totalEstimatedCostUsd"`
-	Providers             []ProviderUsageBucket        `json:"providers"`
-	Models                []ModelUsageBucket           `json:"models"`
-	Series                []UsageTimePoint             `json:"series"`
-	Budgets               map[string]UsageBudgetConfig `json:"budgets"`
+	Providers             []ProviderUsageBucket `json:"providers"`
+	Models                []ModelUsageBucket    `json:"models"`
+	Series                []UsageTimePoint      `json:"series"`
 }
 
-// UsageStatsService aggregates token, turn, cost, and quota metrics across live and persisted ACP threads,
-// and manages per-harness budget limits persisted in <stateDir>/usage-budgets.json.
+// UsageStatsService aggregates token, turn, and cost metrics across live and persisted ACP threads.
 type UsageStatsService struct {
 	stateDir string
 	sessions *SessionManager
@@ -125,8 +79,6 @@ type UsageStatsService struct {
 	now      func() time.Time
 
 	mu             sync.Mutex
-	budgets        map[string]UsageBudgetConfig
-	loaded         bool
 	lastWindowDays int
 }
 
@@ -148,61 +100,14 @@ func NewUsageStatsService(stateDir string, sessions *SessionManager, store *Stat
 // ServiceShutdown satisfies the shell service shutdown convention.
 func (s *UsageStatsService) ServiceShutdown() error { return nil }
 
-// GetUsageBudgets returns the effective per-harness budget map (defaults merged with persisted overrides).
-func (s *UsageStatsService) GetUsageBudgets() map[string]UsageBudgetConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ensureLoadedLocked()
-	return mergeWithDefaultBudgets(s.budgets)
-}
-
-// SetUsageBudget updates and persists a harness's token quota and returns a fresh UsageStatsSnapshot.
-func (s *UsageStatsService) SetUsageBudget(harnessID string, limitTokens int64, period string) (UsageStatsSnapshot, error) {
-	id := normalizeHarnessKey(harnessID)
-	if id == "" {
-		return UsageStatsSnapshot{}, ErrInvalidUsageHarness
-	}
-	if limitTokens <= 0 {
-		return UsageStatsSnapshot{}, ErrInvalidUsageLimit
-	}
-	normPeriod, err := normalizeUsagePeriod(period)
-	if err != nil {
-		return UsageStatsSnapshot{}, err
-	}
-
-	s.mu.Lock()
-	s.ensureLoadedLocked()
-	if s.budgets == nil {
-		s.budgets = make(map[string]UsageBudgetConfig)
-	}
-	s.budgets[id] = UsageBudgetConfig{
-		HarnessID:   id,
-		LimitTokens: limitTokens,
-		Period:      normPeriod,
-		UpdatedAt:   s.now().UTC().Format(time.RFC3339),
-	}
-	saveErr := s.saveBudgetsLocked()
-	win := s.lastWindowDays
-	s.mu.Unlock()
-
-	if saveErr != nil {
-		return UsageStatsSnapshot{}, saveErr
-	}
-	return s.GetUsageSnapshot(win), nil
-}
-
 // GetUsageSnapshot aggregates real token, turn, and cost usage over the requested time window (1, 7, or 30 days).
 func (s *UsageStatsService) GetUsageSnapshot(windowDays int) UsageStatsSnapshot {
 	win := normalizeWindowDays(windowDays)
 	now := s.now().UTC()
 
 	s.mu.Lock()
-	s.ensureLoadedLocked()
 	s.lastWindowDays = win
-	customBudgets := cloneBudgetMap(s.budgets)
 	s.mu.Unlock()
-
-	effectiveBudgets := mergeWithDefaultBudgets(customBudgets)
 
 	// Build time-series skeleton.
 	granularity, series, windowStart, windowEnd := buildTimeSeriesSkeleton(now, win)
@@ -211,15 +116,14 @@ func (s *UsageStatsService) GetUsageSnapshot(windowDays int) UsageStatsSnapshot 
 	records := s.collectThreadRecords()
 
 	type providerAcc struct {
-		harnessID         string
-		inputTokens       int64
-		outputTokens      int64
-		cachedTokens      int64
-		turnCount         int
-		sessions          map[string]bool
-		estimatedCostUSD  float64
-		reportedCostUSD   float64
-		nativeContextSize int64
+		harnessID        string
+		inputTokens      int64
+		outputTokens     int64
+		cachedTokens     int64
+		turnCount        int
+		sessions         map[string]bool
+		estimatedCostUSD float64
+		reportedCostUSD  float64
 	}
 	type modelAcc struct {
 		model            string
@@ -388,9 +292,8 @@ func (s *UsageStatsService) GetUsageSnapshot(windowDays int) UsageStatsSnapshot 
 			}
 		}
 
-		// Reconcile live/ACP-reported contextUsed, contextSize, and costAmount when the thread was active in the window.
+		// Reconcile live/ACP-reported contextUsed and costAmount when the thread was active in the window.
 		ctxUsed := max(rec.contextUsed, maxStateCtxUsed)
-		ctxSize := max(rec.contextSize, maxStateCtxSize)
 		reportedCost := max(rec.costAmount, maxStateCost)
 
 		threadRefTime := latestEventTime
@@ -402,13 +305,6 @@ func (s *UsageStatsService) GetUsageSnapshot(windowDays int) UsageStatsSnapshot 
 			}
 		}
 		refInWindow := !threadRefTime.IsZero() && !threadRefTime.Before(windowStart) && !threadRefTime.After(windowEnd)
-
-		if ctxSize > 0 {
-			p := getProvider(harnessID)
-			if ctxSize > p.nativeContextSize {
-				p.nativeContextSize = ctxSize
-			}
-		}
 
 		if (threadActiveInWin || refInWindow) && ctxUsed > threadInTok {
 			delta := ctxUsed - threadInTok
@@ -504,37 +400,23 @@ func (s *UsageStatsService) GetUsageSnapshot(windowDays int) UsageStatsSnapshot 
 		Providers:     make([]ProviderUsageBucket, 0, len(providerKeys)),
 		Models:        make([]ModelUsageBucket, 0, len(models)),
 		Series:        series,
-		Budgets:       effectiveBudgets,
 	}
 
 	for _, k := range providerKeys {
 		p := providers[k]
 		totalTok := p.inputTokens + p.outputTokens + p.cachedTokens
-		budget, hasBudget := effectiveBudgets[k]
-		if !hasBudget || budget.LimitTokens <= 0 {
-			budget = defaultBudgetForHarness(k)
-		}
-		_, isCustom := customBudgets[k]
-		usedPct, remTok, remPct := computeQuotaMetrics(totalTok, budget.LimitTokens)
 
 		snap.Providers = append(snap.Providers, ProviderUsageBucket{
-			HarnessID:         k,
-			DisplayName:       harnessDisplayName(k),
-			InputTokens:       p.inputTokens,
-			OutputTokens:      p.outputTokens,
-			CachedTokens:      p.cachedTokens,
-			TotalTokens:       totalTok,
-			TurnCount:         p.turnCount,
-			SessionCount:      len(p.sessions),
-			EstimatedCostUSD:  round4(p.estimatedCostUSD),
-			ReportedCostUSD:   round4(p.reportedCostUSD),
-			LimitTokens:       budget.LimitTokens,
-			LimitPeriod:       budget.Period,
-			UsedPercent:       usedPct,
-			RemainingTokens:   remTok,
-			RemainingPercent:  remPct,
-			NativeContextSize: p.nativeContextSize,
-			CustomLimit:       isCustom,
+			HarnessID:        k,
+			DisplayName:      harnessDisplayName(k),
+			InputTokens:      p.inputTokens,
+			OutputTokens:     p.outputTokens,
+			CachedTokens:     p.cachedTokens,
+			TotalTokens:      totalTok,
+			TurnCount:        p.turnCount,
+			SessionCount:     len(p.sessions),
+			EstimatedCostUSD: round4(p.estimatedCostUSD),
+			ReportedCostUSD:  round4(p.reportedCostUSD),
 		})
 
 		snap.TotalInputTokens += p.inputTokens
@@ -702,62 +584,6 @@ func mergeDeduplicatedEvents(groups ...[]SessionEvent) []SessionEvent {
 	return out
 }
 
-func (s *UsageStatsService) ensureLoadedLocked() {
-	if s.loaded {
-		return
-	}
-	s.loaded = true
-	s.budgets = make(map[string]UsageBudgetConfig)
-	if s.stateDir == "" {
-		return
-	}
-	p := filepath.Join(s.stateDir, usageBudgetsFileName)
-	data, err := os.ReadFile(p)
-	if err != nil {
-		return
-	}
-	var bf usageBudgetsFile
-	if err := json.Unmarshal(data, &bf); err != nil {
-		return
-	}
-	for k, cfg := range bf.Budgets {
-		id := normalizeHarnessKey(firstNonEmpty(cfg.HarnessID, k))
-		if id == "" || cfg.LimitTokens <= 0 {
-			continue
-		}
-		period, perr := normalizeUsagePeriod(cfg.Period)
-		if perr != nil {
-			period = UsagePeriodWeekly
-		}
-		cfg.HarnessID = id
-		cfg.Period = period
-		s.budgets[id] = cfg
-	}
-}
-
-func (s *UsageStatsService) saveBudgetsLocked() error {
-	if s.stateDir == "" {
-		return nil
-	}
-	if err := os.MkdirAll(s.stateDir, 0o700); err != nil {
-		return fmt.Errorf("create usage state dir: %w", err)
-	}
-	bf := usageBudgetsFile{
-		Version: usageBudgetsVersion,
-		Budgets: s.budgets,
-	}
-	raw, err := json.MarshalIndent(bf, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal usage budgets: %w", err)
-	}
-	raw = append(raw, '\n')
-	p := filepath.Join(s.stateDir, usageBudgetsFileName)
-	if err := writeFileAtomic(p, raw, 0o600); err != nil {
-		return fmt.Errorf("write usage budgets: %w", err)
-	}
-	return nil
-}
-
 func normalizeWindowDays(days int) int {
 	if days <= 0 {
 		return defaultUsageWindowDays
@@ -770,79 +596,6 @@ func normalizeWindowDays(days int) int {
 
 func normalizeHarnessKey(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
-}
-
-func normalizeUsagePeriod(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", UsagePeriodWeekly:
-		return UsagePeriodWeekly, nil
-	case UsagePeriodDaily:
-		return UsagePeriodDaily, nil
-	case UsagePeriodMonthly:
-		return UsagePeriodMonthly, nil
-	default:
-		return "", ErrInvalidUsagePeriod
-	}
-}
-
-func defaultBudgetForHarness(harnessID string) UsageBudgetConfig {
-	limit := defaultOtherLimitTokens
-	switch harnessID {
-	case "agy":
-		limit = defaultAgyLimitTokens
-	case "claude":
-		limit = defaultClaudeLimitTokens
-	case "codex":
-		limit = defaultCodexLimitTokens
-	}
-	return UsageBudgetConfig{
-		HarnessID:   harnessID,
-		LimitTokens: limit,
-		Period:      UsagePeriodWeekly,
-	}
-}
-
-func mergeWithDefaultBudgets(custom map[string]UsageBudgetConfig) map[string]UsageBudgetConfig {
-	out := map[string]UsageBudgetConfig{
-		"agy":    defaultBudgetForHarness("agy"),
-		"claude": defaultBudgetForHarness("claude"),
-		"codex":  defaultBudgetForHarness("codex"),
-	}
-	for k, v := range custom {
-		out[k] = v
-	}
-	return out
-}
-
-func cloneBudgetMap(src map[string]UsageBudgetConfig) map[string]UsageBudgetConfig {
-	out := make(map[string]UsageBudgetConfig, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out
-}
-
-func computeQuotaMetrics(usedTokens, limitTokens int64) (usedPercent float64, remainingTokens int64, remainingPercent float64) {
-	if limitTokens <= 0 {
-		return 0, 0, 100
-	}
-	if usedTokens < 0 {
-		usedTokens = 0
-	}
-	rawUsed := (float64(usedTokens) / float64(limitTokens)) * 100.0
-	usedPercent = math.Round(rawUsed*10) / 10
-	remainingTokens = limitTokens - usedTokens
-	if remainingTokens < 0 {
-		remainingTokens = 0
-	}
-	rawRem := 100.0 - rawUsed
-	if rawRem < 0 {
-		rawRem = 0
-	} else if rawRem > 100 {
-		rawRem = 100
-	}
-	remainingPercent = math.Round(rawRem*10) / 10
-	return usedPercent, remainingTokens, remainingPercent
 }
 
 func buildTimeSeriesSkeleton(now time.Time, windowDays int) (granularity string, series []UsageTimePoint, windowStart, windowEnd time.Time) {

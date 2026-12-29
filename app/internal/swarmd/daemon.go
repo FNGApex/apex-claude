@@ -1499,22 +1499,6 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		return dec, nil
 
-	case "quota.setLimit":
-		var p struct {
-			Harness     string  `json:"harness"`
-			AccountID   string  `json:"accountId"`
-			ModelFamily string  `json:"modelFamily"`
-			MaxTokens   int64   `json:"maxTokens"`
-			MaxCostUSD  float64 `json:"maxCostUsd"`
-		}
-		if err := unmarshalParams(&p); err != nil {
-			return nil, err
-		}
-		if err := d.quota.SetSoftLimit(p.Harness, p.AccountID, p.ModelFamily, p.MaxTokens, p.MaxCostUSD); err != nil {
-			return nil, appErr(err)
-		}
-		return d.quota.Snapshot(), nil
-
 	case "quota.clearCooldown":
 		var p struct {
 			Harness     string `json:"harness"`

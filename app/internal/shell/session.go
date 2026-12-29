@@ -1244,11 +1244,15 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 			title = cfg.Name
 		}
 	}
+	accountID := strings.TrimSpace(req.AccountID)
+	if accountID == "" && m.harnesses != nil {
+		accountID = m.harnesses.ActiveAccountID(harness)
+	}
 	t := m.newThread("t"+n, wsID, title)
 	t.scratch = req.Scratch
 	t.titleSource = titleSource
 	t.userRenamed = (titleSource == TitleSourceUser)
-	t.setAccountID(req.AccountID)
+	t.setAccountID(accountID)
 	t.setModelAndEffort(req.Model, req.Effort)
 	m.threads[t.id] = t
 	m.order = append(m.order, t)

@@ -297,19 +297,6 @@
     void refreshUsageStats(usageWindowDays);
   }
 
-  async function handleSaveUsageBudget(
-    harnessId: string,
-    limitTokens: number,
-    period: string,
-  ): Promise<void> {
-    usageLoading = true;
-    try {
-      usageStatsSnapshot = await client.setUsageBudget(harnessId, limitTokens, period);
-    } finally {
-      usageLoading = false;
-    }
-  }
-
   function handleOpenOnboarding(): void {
     projectModalMode = 'onboard';
     projectModalTab = 'config';
@@ -3029,15 +3016,6 @@
       {/if}
       <button
         type="button"
-        class="topbar-btn"
-        title="Usage & Limits"
-        aria-label="Usage and Limits"
-        onclick={openUsageModal}
-      >
-        Usage
-      </button>
-      <button
-        type="button"
         class="ghostty-add-btn"
         title={isMac ? 'New Screen (⌘T)' : 'New Screen (Ctrl+T)'}
         aria-label="New Screen"
@@ -3102,6 +3080,7 @@
       usageDisplay={uiPrefs.usageDisplay}
       onUpdateUsageDisplay={handleUpdateUsageDisplay}
       onRefreshUsage={handleRefreshUsage}
+      onOpenUsage={openUsageModal}
       onOpenUsageSettings={() => handleOpenSettingsTab('models')}
       onFocusThread={handleFocusThread}
       onOpenNativeSubagent={handleOpenNativeSubagent}
@@ -3371,7 +3350,7 @@
           class:warn={worstQuota === 'constrained'}
           class:err={worstQuota === 'throttled' || worstQuota === 'cooldown'}
           title={constrainedQuotaAccounts
-            .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
+            .map((a) => `${a.harness}/${a.label || a.accountId}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
             .join('\n')}
           onclick={() => handleOpenSettingsTab('models')}
         >
@@ -3483,7 +3462,6 @@
   windowDays={usageWindowDays}
   onClose={() => (usageModalOpen = false)}
   onChangeWindow={(days) => void refreshUsageStats(days)}
-  onSaveBudget={handleSaveUsageBudget}
   onRefresh={() => void refreshUsageStats(usageWindowDays)}
 />
 

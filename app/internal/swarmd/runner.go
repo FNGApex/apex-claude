@@ -818,6 +818,7 @@ func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, mode
 			Tier:             t,
 			Effort:           eff,
 			Harness:          targetH,
+			AccountID:        acc,
 			PreferredHarness: targetH,
 		})
 		if err != nil {

@@ -55,6 +55,7 @@
     usageDisplay?: ThreadsUsagePrefs;
     onUpdateUsageDisplay?: (next: ThreadsUsagePrefs) => void;
     onRefreshUsage?: () => Promise<void> | void;
+    onOpenUsage?: () => void;
     onOpenUsageSettings?: () => void;
     onFocusThread: (threadId: string) => void;
     onOpenNativeSubagent?: (parentThreadId: string, subagentId: string, label?: string) => void;
@@ -95,6 +96,7 @@
     usageDisplay,
     onUpdateUsageDisplay,
     onRefreshUsage,
+    onOpenUsage,
     onOpenUsageSettings,
     onFocusThread,
     onOpenNativeSubagent,
@@ -512,11 +514,13 @@
     };
     return resolvedUsage.harnesses.map((h) => {
       const matching = allAccounts.filter((a) => a.harness.toLowerCase() === h);
-      const win5h = pickUsageWindow(matching, ['5h', 'five_hour', '5_hour']);
-      const winWeekly = pickUsageWindow(matching, ['7d', 'weekly', 'seven_day', '7_day']);
-      const cooldownAcc = matching.find((a) => a.status === 'cooldown');
-      const totalTokens = matching.reduce((acc, a) => acc + (a.totalTokens || 0), 0);
-      const costUsd = matching.reduce((acc, a) => acc + (a.costUsd || 0), 0);
+      const activeAcc = matching.find((a) => a.active);
+      const scoped = activeAcc ? [activeAcc] : matching;
+      const win5h = pickUsageWindow(scoped, ['5h', 'five_hour', '5_hour']);
+      const winWeekly = pickUsageWindow(scoped, ['7d', 'weekly', 'seven_day', '7_day']);
+      const cooldownAcc = scoped.find((a) => a.status === 'cooldown');
+      const totalTokens = scoped.reduce((acc, a) => acc + (a.totalTokens || 0), 0);
+      const costUsd = scoped.reduce((acc, a) => acc + (a.costUsd || 0), 0);
       return {
         harness: h,
         badge: harnessBadge(h, agents),
@@ -1345,7 +1349,14 @@
           {/if}
 
           <div class="usage-foot-head">
-            <span class="usage-foot-title">Usage</span>
+            <button
+              type="button"
+              class="usage-foot-title usage-foot-title-btn"
+              title="Open Usage & Activity"
+              onclick={() => onOpenUsage?.()}
+            >
+              Usage
+            </button>
             <div class="usage-foot-btns">
               {#if onRefreshUsage}
                 <button
@@ -1373,7 +1384,12 @@
             </div>
           </div>
 
-          <div class="usage-rows">
+          <button
+            type="button"
+            class="usage-rows usage-rows-btn"
+            title="Click to open Usage & Activity"
+            onclick={() => onOpenUsage?.()}
+          >
             {#each acpUsageRows as row (row.harness)}
               <div class="usage-row" title={formatUsageRowTooltip(row)}>
                 <span class="usage-acp-badge" translate="no">{row.badge}</span>
@@ -1413,7 +1429,7 @@
                 </div>
               </div>
             {/each}
-          </div>
+          </button>
         </div>
       {/if}
     </section>
@@ -1661,6 +1677,22 @@
     text-transform: uppercase;
   }
 
+  .usage-foot-title-btn {
+    border: none;
+    background: transparent;
+    padding: 2px 4px;
+    border-radius: var(--radius-xs, 4px);
+    cursor: pointer;
+    transition:
+      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .usage-foot-title-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
   .usage-foot-btns {
     display: inline-flex;
     align-items: center;
@@ -1703,6 +1735,20 @@
     align-items: flex-end;
     gap: 4px;
     padding: 0 2px;
+  }
+
+  .usage-rows-btn {
+    border: none;
+    background: transparent;
+    border-radius: var(--radius-sm, 6px);
+    padding: 4px 4px;
+    cursor: pointer;
+    text-align: right;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .usage-rows-btn:hover {
+    background: var(--bg-hover);
   }
 
   .usage-row {

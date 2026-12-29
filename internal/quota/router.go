@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-const preferredBonus = 0.02
-
 // FamilyRef identifies a model-family entry for a single ACP provider.
 type FamilyRef struct {
 	Harness     string `json:"harness"`
@@ -34,13 +32,14 @@ type TierCandidate struct {
 	Available   bool   `json:"available"`
 }
 
-// RouteRequest asks the store to pick the best available account/model within
-// ONE provider for a capability tier. Cross-provider failover is intentionally
-// never performed automatically.
+// RouteRequest asks the store to pick the best available model within ONE
+// provider and ONE account for a capability tier. Cross-provider and
+// cross-account failover are intentionally never performed automatically.
 type RouteRequest struct {
 	Tier             string                 `json:"tier"`
 	Effort           string                 `json:"effort,omitempty"`
 	Harness          string                 `json:"harness,omitempty"`
+	AccountID        string                 `json:"accountId,omitempty"`
 	PreferredHarness string                 `json:"preferredHarness,omitempty"`
 	ExcludeHarnesses []string               `json:"excludeHarnesses,omitempty"`
 	RequireHealthy   bool                   `json:"requireHealthy,omitempty"`
@@ -170,9 +169,9 @@ func DefaultCandidatesForHarnessTier(harness, tier string) []TierCandidate {
 	return out
 }
 
-// SelectForTier chooses the best available account/model for req.Tier strictly
-// within a single ACP provider using live headroom, active cooldowns, and soft
-// limits. It never automatically fails over across distinct providers.
+// SelectForTier chooses the best available model for req.Tier strictly within
+// a single ACP provider and single account using live headroom and active
+// cooldowns. It never automatically fails over across providers or accounts.
 func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	tier := strings.ToLower(strings.TrimSpace(req.Tier))
 	if tier == "" {
@@ -222,8 +221,17 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 		return RouteDecision{}, fmt.Errorf("quota: no eligible provider harness for tier %q", tier)
 	}
 
+	targetAccount := ""
+	if strings.TrimSpace(req.AccountID) != "" {
+		targetAccount = NormalizeAccountID(req.AccountID)
+	}
+
 	candidates := req.Candidates
 	if len(candidates) == 0 {
+		acc := DefaultAccountID
+		if targetAccount != "" {
+			acc = targetAccount
+		}
 		candidates = DefaultCandidatesForHarnessTier(targetHarness, tier)
 		if len(candidates) == 0 {
 			for _, m := range members {
@@ -233,13 +241,36 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 				}
 				candidates = append(candidates, TierCandidate{
 					Harness:     nh,
-					AccountID:   DefaultAccountID,
+					AccountID:   acc,
 					Model:       m.ModelFamily,
 					ModelFamily: m.ModelFamily,
 					Effort:      m.Effort,
 					Available:   true,
 				})
 			}
+		} else {
+			for i := range candidates {
+				candidates[i].AccountID = acc
+			}
+		}
+	}
+
+	// Enforce single-account pinning (never cycle or fail over across accounts).
+	if targetAccount == "" {
+		seenAccounts := make(map[string]struct{})
+		for _, raw := range candidates {
+			if !raw.Available {
+				continue
+			}
+			if NormalizeHarness(raw.Harness) != targetHarness {
+				continue
+			}
+			na := NormalizeAccountID(raw.AccountID)
+			seenAccounts[na] = struct{}{}
+			targetAccount = na
+		}
+		if len(seenAccounts) > 1 {
+			return RouteDecision{}, fmt.Errorf("quota: refusing to route across multiple %s accounts without explicit accountId", targetHarness)
 		}
 	}
 
@@ -276,6 +307,9 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			continue
 		}
 		na := NormalizeAccountID(raw.AccountID)
+		if targetAccount != "" && na != targetAccount {
+			continue
+		}
 		famInput := raw.ModelFamily
 		if strings.TrimSpace(famInput) == "" {
 			famInput = raw.Model
@@ -303,10 +337,6 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 
 		headroom, status, cooldownUntil, cooldownReason := effectiveQuota(byKey, nh, na, nf)
 		score := headroom
-		isPreferred := na == DefaultAccountID
-		if isPreferred && status != StatusCooldown {
-			score += preferredBonus
-		}
 
 		reason := status
 		if status == StatusCooldown && cooldownReason != "" {
@@ -318,7 +348,6 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 			Headroom:  headroom,
 			Status:    status,
 			Score:     score,
-			Preferred: isPreferred,
 			Reason:    reason,
 			cooldown:  cooldownUntil,
 			groupRank: meta.rank,
@@ -377,11 +406,11 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 
 	chosen := eligible[0]
 
-	// Flag fallback only if another account/model on the SAME provider was bypassed due to cooldown/exhaustion.
+	// Flag fallback only if another model on the SAME account was bypassed due to cooldown/exhaustion.
 	fallbackUsed := false
 	var bypassedDesc string
 	for _, sc := range matched {
-		if (sc.Candidate.AccountID != chosen.Candidate.AccountID || sc.Candidate.Model != chosen.Candidate.Model) &&
+		if sc.Candidate.Model != chosen.Candidate.Model &&
 			(sc.Status == StatusCooldown || sc.Headroom <= ExhaustedHeadroom) {
 			fallbackUsed = true
 			bypassedDesc = fmt.Sprintf("%s/%s/%s (%s)", sc.Candidate.Harness, sc.Candidate.AccountID, sc.Candidate.ModelFamily, sc.Status)
@@ -418,9 +447,9 @@ func (s *Store) SelectForTier(req RouteRequest) (RouteDecision, error) {
 	reason := fmt.Sprintf("selected %s/%s/%s (headroom=%.2f, %s)",
 		chosen.Candidate.Harness, chosen.Candidate.AccountID, chosen.Candidate.Model, chosen.Headroom, chosen.Status)
 	if fallbackUsed && bypassedDesc != "" {
-		reason += "; same-provider fallback from " + bypassedDesc
+		reason += "; same-account model fallback from " + bypassedDesc
 	} else if allConstrained {
-		reason += "; provider constrained"
+		reason += "; account constrained"
 	}
 
 	return RouteDecision{

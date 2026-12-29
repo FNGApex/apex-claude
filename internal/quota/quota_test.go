@@ -76,19 +76,16 @@ func TestStorePersistenceAndFileMode(t *testing.T) {
 	if u.TotalTokens != 1500 || u.TurnCount != 1 || u.ModelFamily != "sonnet" || u.Headroom != 1.0 || u.Status != StatusHealthy {
 		t.Fatalf("unexpected usage: %+v", u)
 	}
-	if err := s.SetSoftLimit("claude", "acc-1", "sonnet", 2000, 1.0); err != nil {
-		t.Fatalf("SetSoftLimit: %v", err)
-	}
-	s.UpdateWindows("claude", "acc-1", "sonnet", []UsageWindow{
-		{Name: "5h", Utilization: 0.4, ResetsAt: base.Add(2 * time.Hour), Source: "header"},
+	s.UpdateWindows("claude", "acc-1", WildcardFamily, []UsageWindow{
+		{Name: "5h", Utilization: 0.75, ResetsAt: base.Add(2 * time.Hour), Source: "oauth"},
 	})
 
-	if notified.Load() != 3 {
-		t.Fatalf("expected 3 notifications, got %d", notified.Load())
+	if notified.Load() != 2 {
+		t.Fatalf("expected 2 notifications, got %d", notified.Load())
 	}
 	mu.Lock()
-	if lastCount != 1 {
-		t.Fatalf("expected 1 account in snapshot, got %d", lastCount)
+	if lastCount != 2 {
+		t.Fatalf("expected 2 buckets in snapshot, got %d", lastCount)
 	}
 	mu.Unlock()
 
@@ -104,57 +101,43 @@ func TestStorePersistenceAndFileMode(t *testing.T) {
 	// Reload in a fresh store instance.
 	s2 := NewStore(dir).WithClock(func() time.Time { return base })
 	snap := s2.Snapshot()
-	if len(snap.Accounts) != 1 {
-		t.Fatalf("expected 1 persisted account, got %d", len(snap.Accounts))
+	if len(snap.Accounts) != 2 {
+		t.Fatalf("expected 2 persisted buckets, got %d", len(snap.Accounts))
 	}
-	got := snap.Accounts[0]
-	if got.InputTokens != 1200 || got.OutputTokens != 300 || got.TotalTokens != 1500 {
-		t.Fatalf("token mismatch after reload: %+v", got)
+	var gotWild, gotSonnet AccountUsage
+	for _, a := range snap.Accounts {
+		if a.ModelFamily == WildcardFamily {
+			gotWild = a
+		} else {
+			gotSonnet = a
+		}
 	}
-	// Soft token limit headroom = 1 - 1500/2000 = 0.25 (lower than 1 - 0.4 = 0.60).
-	if got.Headroom < 0.249 || got.Headroom > 0.251 || got.Status != StatusConstrained {
-		t.Fatalf("expected headroom=0.25 constrained, got %.4f %s", got.Headroom, got.Status)
+	if gotSonnet.InputTokens != 1200 || gotSonnet.OutputTokens != 300 || gotSonnet.TotalTokens != 1500 {
+		t.Fatalf("token mismatch after reload: %+v", gotSonnet)
+	}
+	// 5h window headroom = 1 - 0.75 = 0.25 (constrained).
+	if gotWild.Headroom < 0.249 || gotWild.Headroom > 0.251 || gotWild.Status != StatusConstrained {
+		t.Fatalf("expected headroom=0.25 constrained, got %.4f %s", gotWild.Headroom, gotWild.Status)
 	}
 }
 
-func TestSoftLimitsAndWindowExpiry(t *testing.T) {
+func TestWindowHeadroomAndExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	s := NewStore("").WithClock(func() time.Time { return now })
 
-	if err := s.SetSoftLimit("agy", "default", "neon", 1000, 2.0); err != nil {
-		t.Fatal(err)
-	}
-	u := s.RecordUsage("agy", "default", "gemini-4-neon", 800, 160, 0.20)
-	if u.Headroom < 0.039 || u.Headroom > 0.041 || u.Status != StatusThrottled {
-		t.Fatalf("expected throttled at 0.04 headroom, got %.4f %s", u.Headroom, u.Status)
-	}
-
-	// Cost limit lower than token limit takes precedence.
-	if err := s.SetSoftLimit("agy", "default", "helium", 0, 1.0); err != nil {
-		t.Fatal(err)
-	}
-	u2 := s.RecordUsage("agy", "default", "gemini-helium", 100, 50, 0.80)
-	if u2.Headroom < 0.199 || u2.Headroom > 0.201 || u2.Status != StatusConstrained {
-		t.Fatalf("expected constrained at 0.20 cost headroom, got %.4f %s", u2.Headroom, u2.Status)
-	}
-
 	// Window resets automatically once clock passes ResetsAt.
-	s.UpdateWindows("claude", "default", "opus", []UsageWindow{
+	s.UpdateWindows("claude", "default", WildcardFamily, []UsageWindow{
 		{Name: "5h", Utilization: 0.98, ResetsAt: now.Add(30 * time.Minute), Source: "oauth"},
+		{Name: "7d", Utilization: 0.20, ResetsAt: now.Add(48 * time.Hour), Source: "oauth"},
 	})
-	if st := s.Snapshot().Accounts[2].Status; st != StatusThrottled {
+	if st := s.Snapshot().Accounts[0].Status; st != StatusThrottled {
 		t.Fatalf("expected throttled before reset, got %s", st)
 	}
 	now = now.Add(31 * time.Minute)
 	snap := s.Snapshot()
-	var opus AccountUsage
-	for _, a := range snap.Accounts {
-		if a.Harness == "claude" && a.ModelFamily == "opus" {
-			opus = a
-		}
-	}
-	if opus.Headroom != 1.0 || opus.Status != StatusHealthy {
-		t.Fatalf("expected opus recovered after window reset, got %.2f %s", opus.Headroom, opus.Status)
+	acc := snap.Accounts[0]
+	if acc.Headroom < 0.799 || acc.Headroom > 0.801 || acc.Status != StatusHealthy {
+		t.Fatalf("expected recovered to 7d headroom ~0.80 after 5h reset, got %.2f %s", acc.Headroom, acc.Status)
 	}
 }
 
@@ -163,8 +146,8 @@ func TestCooldownExpiryAndClear(t *testing.T) {
 	s := NewStore("").WithClock(func() time.Time { return now })
 
 	u := s.RecordRateLimit("claude", "default", "claude-sonnet-4-6", 2*time.Minute, "429")
-	if u.Status != StatusCooldown || u.Headroom != 0.0 || u.CooldownReason != "429" {
-		t.Fatalf("expected cooldown, got %+v", u)
+	if u.ModelFamily != WildcardFamily || u.Status != StatusCooldown || u.Headroom != 0.0 || u.CooldownReason != "429" {
+		t.Fatalf("expected account-wide cooldown, got %+v", u)
 	}
 
 	// Advance past cooldown expiry.
@@ -176,7 +159,7 @@ func TestCooldownExpiryAndClear(t *testing.T) {
 
 	// Explicit clear before expiry.
 	s.RecordRateLimit("claude", "default", "claude-sonnet-4-6", 10*time.Minute, "overloaded")
-	if err := s.ClearCooldown("claude", "default", "sonnet"); err != nil {
+	if err := s.ClearCooldown("claude", "default", WildcardFamily); err != nil {
 		t.Fatalf("ClearCooldown: %v", err)
 	}
 	snap = s.Snapshot()
@@ -237,8 +220,8 @@ func TestClaudeOAuthProbe(t *testing.T) {
 	if sawBeta != "oauth-2025-04-20" || !sawAuth {
 		t.Fatalf("unexpected headers: beta=%q authOK=%v", sawBeta, sawAuth)
 	}
-	if len(windows) != 5 {
-		t.Fatalf("expected 5 windows, got %d: %+v", len(windows), windows)
+	if len(windows) != 2 {
+		t.Fatalf("expected 2 account-wide windows (5h, 7d), got %d: %+v", len(windows), windows)
 	}
 
 	// Ensure secret token is never persisted in usage_limits.json.
@@ -251,18 +234,11 @@ func TestClaudeOAuthProbe(t *testing.T) {
 	}
 
 	snap := store.Snapshot()
-	byFam := map[string]AccountUsage{}
-	for _, a := range snap.Accounts {
-		byFam[a.ModelFamily] = a
+	if len(snap.Accounts) != 1 || snap.Accounts[0].ModelFamily != WildcardFamily {
+		t.Fatalf("expected only wildcard account bucket, got %+v", snap.Accounts)
 	}
-	if byFam[WildcardFamily].Headroom < 0.349 || byFam[WildcardFamily].Headroom > 0.351 {
-		t.Fatalf("expected wildcard headroom ~0.35, got %+v", byFam[WildcardFamily])
-	}
-	if byFam["sonnet"].Headroom < 0.079 || byFam["sonnet"].Headroom > 0.081 {
-		t.Fatalf("expected sonnet headroom ~0.08, got %+v", byFam["sonnet"])
-	}
-	if byFam["opus"].Headroom < 0.849 || byFam["opus"].Headroom > 0.851 {
-		t.Fatalf("expected opus headroom ~0.85, got %+v", byFam["opus"])
+	if snap.Accounts[0].Headroom < 0.349 || snap.Accounts[0].Headroom > 0.351 {
+		t.Fatalf("expected wildcard headroom ~0.35, got %+v", snap.Accounts[0])
 	}
 
 	// Missing credentials fail gracefully.
@@ -351,23 +327,50 @@ func TestPerProviderTierSelectionAndMultiAccountFailover(t *testing.T) {
 		t.Fatal("expected error when RequireHealthy and claude is in cooldown")
 	}
 
-	// Multi-account failover WITHIN the same provider still works seamlessly.
+	// TOS compliance: NEVER automatically cycle across accounts.
+	// 1. Multiple accounts without explicit AccountID must return an error.
 	s.RecordRateLimit("claude", "acc-1", "claude-sonnet-4-6", 5*time.Minute, "429")
-	dec, err = s.SelectForTier(RouteRequest{
+	if _, err := s.SelectForTier(RouteRequest{
 		Tier:             "standard",
 		PreferredHarness: "claude",
 		Candidates: []TierCandidate{
 			{Harness: "claude", AccountID: "acc-1", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
 			{Harness: "claude", AccountID: "acc-2", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
-			// Even if another provider candidate is passed, it is strictly excluded when target is claude.
 			{Harness: "agy", AccountID: "acc-5", Model: "Gemini Helium (High)", ModelFamily: "helium", Available: true},
+		},
+	}); err == nil {
+		t.Fatal("expected error when routing across multiple accounts without explicit AccountID")
+	}
+
+	// 2. Pinned exhausted/cooldown account MUST NOT swap to healthy acc-2.
+	dec, err = s.SelectForTier(RouteRequest{
+		Tier:             "standard",
+		Harness:          "claude",
+		AccountID:        "acc-1",
+		Candidates: []TierCandidate{
+			{Harness: "claude", AccountID: "acc-1", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
+			{Harness: "claude", AccountID: "acc-2", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
 		},
 	})
 	if err != nil {
-		t.Fatalf("SelectForTier multi-account: %v", err)
+		t.Fatalf("SelectForTier pinned acc-1 under cooldown: %v", err)
 	}
-	if dec.Selected.Harness != HarnessClaude || dec.Selected.AccountID != "acc-2" || !dec.FallbackUsed {
-		t.Fatalf("expected same-provider failover to claude/acc-2, got %+v", dec)
+	if dec.Selected.AccountID != "acc-1" || dec.Status != StatusCooldown || dec.FallbackUsed {
+		t.Fatalf("must stay pinned to acc-1 (never cycle to acc-2), got %+v", dec)
+	}
+
+	// 3. RequireHealthy with pinned exhausted account returns error instead of swapping to acc-2.
+	if _, err := s.SelectForTier(RouteRequest{
+		Tier:           "standard",
+		Harness:        "claude",
+		AccountID:      "acc-1",
+		RequireHealthy: true,
+		Candidates: []TierCandidate{
+			{Harness: "claude", AccountID: "acc-1", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
+			{Harness: "claude", AccountID: "acc-2", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
+		},
+	}); err == nil {
+		t.Fatal("expected error when RequireHealthy and pinned account is in cooldown")
 	}
 
 	// Account-wide wildcard window affects every family of that account.
@@ -377,6 +380,7 @@ func TestPerProviderTierSelectionAndMultiAccountFailover(t *testing.T) {
 	_, err = s.SelectForTier(RouteRequest{
 		Tier:           "standard",
 		Harness:        "claude",
+		AccountID:      "acc-2",
 		RequireHealthy: true,
 		Candidates: []TierCandidate{
 			{Harness: "claude", AccountID: "acc-2", Model: "claude-sonnet-4-6", ModelFamily: "sonnet", Available: true},
@@ -402,65 +406,29 @@ func TestPerProviderTierSelectionAndMultiAccountFailover(t *testing.T) {
 	}
 }
 
-func TestAllConstrainedSameProviderCooldownRanking(t *testing.T) {
+func TestPinnedAccountExhaustedNeverCycles(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 	cands := []TierCandidate{
-		{Harness: "claude", AccountID: "default", Model: "claude-opus-4-6", ModelFamily: "opus", Available: true},
+		{Harness: "claude", AccountID: "acc-1", Model: "claude-opus-4-6", ModelFamily: "opus", Available: true},
 		{Harness: "claude", AccountID: "acc-2", Model: "claude-opus-4-6", ModelFamily: "opus", Available: true},
 	}
 
-	// 1. Default account in hard 429 cooldown must not beat non-cooldown throttled account on same provider.
-	s1 := NewStore("").WithClock(func() time.Time { return now })
-	s1.RecordRateLimit("claude", "default", "claude-opus-4-6", 10*time.Minute, "429")
-	s1.UpdateWindows("claude", "acc-2", "opus", []UsageWindow{
-		{Name: "5h", Utilization: 0.99, ResetsAt: now.Add(time.Hour), Source: "local"},
+	s := NewStore("").WithClock(func() time.Time { return now })
+	s.UpdateWindows("claude", "acc-1", WildcardFamily, []UsageWindow{
+		{Name: "5h", Utilization: 0.99, ResetsAt: now.Add(time.Hour), Source: "oauth"},
 	})
-	dec, err := s1.SelectForTier(RouteRequest{
+	dec, err := s.SelectForTier(RouteRequest{
 		Tier:       "deep",
 		Harness:    "claude",
+		AccountID:  "acc-1",
 		Candidates: cands,
 	})
 	if err != nil {
-		t.Fatalf("SelectForTier throttled vs cooldown: %v", err)
+		t.Fatalf("SelectForTier pinned exhausted acc-1: %v", err)
 	}
-	if dec.Selected.AccountID != "acc-2" || dec.Status != StatusThrottled || !dec.FallbackUsed {
-		t.Fatalf("expected non-cooldown throttled claude/acc-2, got %+v", dec)
-	}
-
-	// 2. Non-cooldown account at 0.00 headroom (soft limit) still beats default account in hard cooldown.
-	s2 := NewStore("").WithClock(func() time.Time { return now })
-	s2.RecordRateLimit("claude", "default", "claude-opus-4-6", 10*time.Minute, "429")
-	if err := s2.SetSoftLimit("claude", "acc-2", "opus", 100, 0); err != nil {
-		t.Fatal(err)
-	}
-	s2.RecordUsage("claude", "acc-2", "claude-opus-4-6", 100, 0, 0.01)
-	dec, err = s2.SelectForTier(RouteRequest{
-		Tier:       "deep",
-		Harness:    "claude",
-		Candidates: cands,
-	})
-	if err != nil {
-		t.Fatalf("SelectForTier zero-headroom throttled vs cooldown: %v", err)
-	}
-	if dec.Selected.AccountID != "acc-2" || dec.Status != StatusThrottled {
-		t.Fatalf("expected non-cooldown claude/acc-2 at 0.00 headroom, got %+v", dec)
-	}
-
-	// 3. When all accounts are in hard cooldown, soonest expiry wins over preferredBonus.
-	s3 := NewStore("").WithClock(func() time.Time { return now })
-	s3.RecordRateLimit("claude", "default", "claude-opus-4-6", 10*time.Minute, "429")
-	s3.RecordRateLimit("claude", "acc-2", "claude-opus-4-6", 1*time.Minute, "429")
-	dec, err = s3.SelectForTier(RouteRequest{
-		Tier:       "deep",
-		Harness:    "claude",
-		Candidates: cands,
-	})
-	if err != nil {
-		t.Fatalf("SelectForTier all-cooldown: %v", err)
-	}
-	if dec.Selected.AccountID != "acc-2" || dec.Status != StatusCooldown || !dec.FallbackUsed {
-		t.Fatalf("expected soonest-expiring cooldown claude/acc-2, got %+v", dec)
+	if dec.Selected.AccountID != "acc-1" || dec.Status != StatusThrottled || dec.FallbackUsed {
+		t.Fatalf("expected pinned exhausted claude/acc-1 without cycling, got %+v", dec)
 	}
 }
 

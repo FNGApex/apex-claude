@@ -63,6 +63,7 @@
     OnboardProjectResult,
     ProviderModelCatalog,
     UIPrefs,
+    UsageWindow,
     UITheme,
     UsageSnapshot,
     VaultMCPConfig,
@@ -226,25 +227,34 @@
   }
   let usageRefreshing = $state(false);
   let usageError = $state<string | null>(null);
-  let editingLimitKey = $state<string | null>(null);
-  let softTokenDraft = $state('');
-  let softCostDraft = $state('');
   let limitBusyKey = $state<string | null>(null);
+  let expandedAccountModels = $state<Record<string, boolean>>({});
 
   function usageAccountKey(acc: AccountUsage): string {
-    return `${acc.harness}:${acc.accountId}:${acc.modelFamily}`;
+    return `${acc.harness}:${acc.accountId}`;
   }
 
-  function formatCompactTokens(n: number): string {
-    if (!Number.isFinite(n) || n <= 0) return '0';
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-    return String(Math.floor(n));
+  function findAccountWindow(acc: AccountUsage, names: string[]): UsageWindow | null {
+    for (const w of acc.windows ?? []) {
+      if (names.includes(w.name.toLowerCase())) {
+        return w;
+      }
+    }
+    return null;
   }
 
-  function formatUsageCost(usd: number): string {
-    if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
-    return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+  function formatWindowReset(iso?: string): string {
+    if (!iso) return '';
+    const ms = Date.parse(iso) - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const totalMin = Math.round(ms / 60000);
+    if (totalMin < 60) return `resets in ${totalMin}m`;
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    if (hours < 24) return mins > 0 ? `resets in ${hours}h ${mins}m` : `resets in ${hours}h`;
+    const days = Math.floor(hours / 24);
+    const remH = hours % 24;
+    return remH > 0 ? `resets in ${days}d ${remH}h` : `resets in ${days}d`;
   }
 
   function formatFamilyLabel(family: string, effort?: string): string {
@@ -269,47 +279,6 @@
       usageError = formatError(err);
     } finally {
       usageRefreshing = false;
-    }
-  }
-
-  function openSoftLimitEditor(acc: AccountUsage): void {
-    const key = usageAccountKey(acc);
-    if (editingLimitKey === key) {
-      editingLimitKey = null;
-      return;
-    }
-    editingLimitKey = key;
-    softTokenDraft = acc.softTokenLimit ? String(acc.softTokenLimit) : '';
-    softCostDraft = acc.softCostLimitUsd ? String(acc.softCostLimitUsd) : '';
-    usageError = null;
-  }
-
-  async function handleSaveSoftLimit(acc: AccountUsage): Promise<void> {
-    const key = usageAccountKey(acc);
-    if (limitBusyKey === key) return;
-    const rawTok = softTokenDraft.trim();
-    const rawCost = softCostDraft.trim();
-    const maxTokens = rawTok === '' ? 0 : Math.max(0, Math.floor(Number(rawTok)));
-    const maxCostUsd = rawCost === '' ? 0 : Math.max(0, Number(rawCost));
-    if (!Number.isFinite(maxTokens) || !Number.isFinite(maxCostUsd)) {
-      usageError = 'Enter valid non-negative numbers for token and cost soft limits.';
-      return;
-    }
-    limitBusyKey = key;
-    usageError = null;
-    try {
-      localUsageSnapshot = await client.setSoftLimit({
-        harness: acc.harness,
-        accountId: acc.accountId,
-        modelFamily: acc.modelFamily,
-        maxTokens,
-        maxCostUsd,
-      });
-      editingLimitKey = null;
-    } catch (err) {
-      usageError = formatError(err);
-    } finally {
-      limitBusyKey = null;
     }
   }
 
@@ -822,14 +791,6 @@
       });
   }
 
-  let catalogByHarness = $derived.by(() => {
-    const map: Record<string, ProviderModelCatalog> = {};
-    for (const p of modelRepo?.providers ?? []) {
-      map[p.harnessId] = p;
-    }
-    return map;
-  });
-
   let accountCatalogByKey = $derived.by(() => {
     const map: Record<string, ProviderModelCatalog> = {};
     for (const c of modelRepo?.accounts ?? []) {
@@ -839,7 +800,7 @@
   });
 
   function catalogForAccount(harnessId: string, accountId: string): ProviderModelCatalog | undefined {
-    return accountCatalogByKey[`${harnessId}:${accountId}`] ?? catalogByHarness[harnessId];
+    return accountCatalogByKey[`${harnessId}:${accountId}`];
   }
 
   function mergedModelOptionsForHarness(harnessId: string): { value: string; label: string }[] {
@@ -1586,10 +1547,6 @@
       }
       if (addingModelFor) {
         addingModelFor = null;
-        return;
-      }
-      if (editingLimitKey) {
-        editingLimitKey = null;
         return;
       }
       if (activeTab === 'vault' && vaultPaneRef?.closeForm()) {
@@ -2595,22 +2552,6 @@
                           <span>{prefs.showSystemLogs ? 'All' : 'Errors only'}</span>
                         </button>
                       </div>
-
-                      <div class="pref-row">
-                        <div class="pref-meta">
-                          <span class="pref-label">Threads Usage Box</span>
-                          <span class="pref-desc">Show 5-hour and weekly ACP limits in the bottom-right of the Threads sidebar</span>
-                        </div>
-                        <button
-                          type="button"
-                          class="pill-toggle"
-                          class:selected={resolvedUsageDisplay.enabled}
-                          onclick={() => updateUsageDisplay({ enabled: !resolvedUsageDisplay.enabled })}
-                        >
-                          <span class="toggle-dot" aria-hidden="true"></span>
-                          <span>{resolvedUsageDisplay.enabled ? 'Shown' : 'Hidden'}</span>
-                        </button>
-                      </div>
                     </div>
                   </section>
                 {:else}
@@ -3051,24 +2992,40 @@
                                             : 'Sign in needed'}
                                         </span>
                                         <div class="btn-group">
-                                          <button
-                                            type="button"
-                                            class="btn-secondary btn-sm"
-                                            onclick={() => void handleLaunchSignIn(h.id, acc.id)}
-                                          >
-                                            Sign In
-                                          </button>
-                                          <button
-                                            type="button"
-                                            class="btn-secondary btn-sm"
-                                            class:pill-accent-btn={acc.hasApiKey}
-                                            onclick={() => {
-                                              editingKeyFor = editingKeyFor === keyId ? null : keyId;
-                                              apiKeyDraft = '';
-                                            }}
-                                          >
-                                            {acc.hasApiKey ? 'Key ✓' : 'API Key'}
-                                          </button>
+                                          {#if acc.authStatus !== 'ready'}
+                                            <button
+                                              type="button"
+                                              class="btn-secondary btn-sm"
+                                              onclick={() => void handleLaunchSignIn(h.id, acc.id)}
+                                            >
+                                              Sign In
+                                            </button>
+                                            <button
+                                              type="button"
+                                              class="btn-secondary btn-sm"
+                                              class:pill-accent-btn={acc.hasApiKey}
+                                              onclick={() => {
+                                                editingKeyFor = editingKeyFor === keyId ? null : keyId;
+                                                apiKeyDraft = '';
+                                              }}
+                                            >
+                                              {acc.hasApiKey ? 'Key ✓' : 'API Key'}
+                                            </button>
+                                          {/if}
+                                          {#if h.installed && !acc.active}
+                                            <button
+                                              type="button"
+                                              class="btn-ghost btn-sm"
+                                              onclick={() => {
+                                                expandedAccountModels = {
+                                                  ...expandedAccountModels,
+                                                  [keyId]: !expandedAccountModels[keyId],
+                                                };
+                                              }}
+                                            >
+                                              {expandedAccountModels[keyId] ? 'Hide models' : 'Models'}
+                                            </button>
+                                          {/if}
                                           <button
                                             type="button"
                                             class="btn-danger btn-icon-sm"
@@ -3081,7 +3038,7 @@
                                         </div>
                                       </div>
 
-                                      {#if editingKeyFor === keyId}
+                                      {#if acc.authStatus !== 'ready' && editingKeyFor === keyId}
                                         <form
                                           class="inline-form"
                                           onsubmit={(e) => {
@@ -3103,7 +3060,7 @@
                                         </form>
                                       {/if}
 
-                                      {#if h.installed}
+                                      {#if h.installed && (acc.active || expandedAccountModels[keyId])}
                                         {@const cat = catalogForAccount(h.id, acc.id)}
                                         {@const probeKey = `${h.id}:${acc.id}`}
                                         {@const accModels = cat?.models ?? []}
@@ -3242,7 +3199,7 @@
                     <div class="section-header">
                       <h3 class="section-title">Usage Limits (5h &amp; Weekly)</h3>
                       <p class="hint">
-                        Live per-ACP 5-hour and weekly quota windows, soft budgets, and cooldown status. Each provider stays isolated (no cross-provider pooling).
+                        Live per-account 5-hour and weekly provider windows and cooldown status. Each provider and account stays isolated (no cross-provider pooling or automatic account cycling).
                       </p>
                     </div>
                     <button
@@ -3348,22 +3305,24 @@
 
                   <div class="settings-card">
                     <div class="quota-subhead">
-                      <span class="sub-section-title">Provider Headroom &amp; Limits</span>
+                      <span class="sub-section-title">Account Headroom (5h &amp; Weekly)</span>
                       <span class="meta-chip">
-                        {(effectiveUsageSnapshot?.accounts ?? []).length} tracked
+                        {(effectiveUsageSnapshot?.accounts ?? []).length} accounts
                       </span>
                     </div>
                     {#if !effectiveUsageSnapshot || effectiveUsageSnapshot.accounts.length === 0}
                       <div class="quota-empty">
-                        No provider usage recorded yet. Usage and rate-limit headroom populate automatically as sessions run or after Refresh Usage.
+                        No account limits recorded yet. Click Refresh Usage to query live 5-hour and weekly provider windows.
                       </div>
                     {:else}
                       <ul class="quota-list">
                         {#each effectiveUsageSnapshot.accounts as acc (usageAccountKey(acc))}
                           {@const accKey = usageAccountKey(acc)}
-                          {@const headroomPct = Math.round(Math.max(0, Math.min(1, acc.headroom)) * 100)}
-                          {@const isEditing = editingLimitKey === accKey}
                           {@const isBusy = limitBusyKey === accKey}
+                          {@const win5h = findAccountWindow(acc, ['5h', '5-hour', '5hour'])}
+                          {@const winWeekly = findAccountWindow(acc, ['7d', 'weekly', 'week'])}
+                          {@const pct5h = win5h ? Math.round(Math.max(0, Math.min(1, win5h.utilization)) * 100) : null}
+                          {@const pctWeekly = winWeekly ? Math.round(Math.max(0, Math.min(1, winWeekly.utilization)) * 100) : null}
                           <li class="quota-row">
                             <div class="quota-row-top">
                               <div class="quota-id-group">
@@ -3371,7 +3330,9 @@
                                 <span class="quota-name">
                                   {acc.label || acc.accountId}
                                 </span>
-                                <span class="model-row-id" translate="no">{acc.modelFamily}</span>
+                                {#if acc.active}
+                                  <span class="meta-chip">Active</span>
+                                {/if}
                                 <span
                                   class="status-pill"
                                   class:pill-ok={acc.status === 'healthy'}
@@ -3381,8 +3342,8 @@
                                   {acc.status}
                                 </span>
                               </div>
-                              <div class="btn-group">
-                                {#if acc.status === 'cooldown'}
+                              {#if acc.status === 'cooldown'}
+                                <div class="btn-group">
                                   <button
                                     type="button"
                                     class="btn-secondary btn-sm"
@@ -3391,93 +3352,58 @@
                                   >
                                     {isBusy ? 'Clearing…' : 'Clear Cooldown'}
                                   </button>
-                                {/if}
-                                <button
-                                  type="button"
-                                  class="btn-secondary btn-sm"
-                                  disabled={isBusy}
-                                  onclick={() => openSoftLimitEditor(acc)}
-                                >
-                                  {isEditing
-                                    ? 'Cancel'
-                                    : acc.softTokenLimit || acc.softCostLimitUsd
-                                      ? 'Edit Limit'
-                                      : 'Set Limit'}
-                                </button>
+                                </div>
+                              {/if}
+                            </div>
+
+                            {#if pct5h !== null}
+                              {@const reset5h = formatWindowReset(win5h?.resetsAt)}
+                              <div class="quota-bar-row">
+                                <span class="quota-win-label">5-hour</span>
+                                <div class="quota-bar-track" aria-label={`5-hour window ${pct5h}% used`}>
+                                  <div
+                                    class="quota-bar-fill"
+                                    class:tone-ok={pct5h < 70}
+                                    class:tone-warn={pct5h >= 70 && pct5h < 90}
+                                    class:tone-err={pct5h >= 90}
+                                    style="width: {pct5h}%"
+                                  ></div>
+                                </div>
+                                <span class="quota-pct mono-num">
+                                  {pct5h}% used ({100 - pct5h}% left){reset5h ? ` · ${reset5h}` : ''}
+                                </span>
                               </div>
-                            </div>
+                            {/if}
 
-                            <div class="quota-bar-row">
-                              <div class="quota-bar-track" aria-label={`Headroom ${headroomPct}%`}>
-                                <div
-                                  class="quota-bar-fill"
-                                  class:tone-ok={acc.status === 'healthy'}
-                                  class:tone-warn={acc.status === 'constrained'}
-                                  class:tone-err={acc.status === 'throttled' || acc.status === 'cooldown'}
-                                  style="width: {headroomPct}%"
-                                ></div>
+                            {#if pctWeekly !== null}
+                              {@const resetWk = formatWindowReset(winWeekly?.resetsAt)}
+                              <div class="quota-bar-row">
+                                <span class="quota-win-label">Weekly</span>
+                                <div class="quota-bar-track" aria-label={`Weekly window ${pctWeekly}% used`}>
+                                  <div
+                                    class="quota-bar-fill"
+                                    class:tone-ok={pctWeekly < 70}
+                                    class:tone-warn={pctWeekly >= 70 && pctWeekly < 90}
+                                    class:tone-err={pctWeekly >= 90}
+                                    style="width: {pctWeekly}%"
+                                  ></div>
+                                </div>
+                                <span class="quota-pct mono-num">
+                                  {pctWeekly}% used ({100 - pctWeekly}% left){resetWk ? ` · ${resetWk}` : ''}
+                                </span>
                               </div>
-                              <span class="quota-pct mono-num">{headroomPct}% headroom</span>
-                            </div>
+                            {/if}
 
-                            <div class="quota-metrics">
-                              <span class="mono-num">{formatCompactTokens(acc.totalTokens)} tok</span>
-                              <span class="quota-sep" aria-hidden="true">·</span>
-                              <span class="mono-num">{formatUsageCost(acc.costUsd)}</span>
-                              <span class="quota-sep" aria-hidden="true">·</span>
-                              <span class="mono-num">{acc.turnCount} turns</span>
-                              {#if acc.windows && acc.windows.length > 0}
-                                {#each acc.windows as win (win.name)}
-                                  <span class="quota-sep" aria-hidden="true">·</span>
-                                  <span class="quota-win-chip mono-num" title={win.resetsAt ? `Resets at ${win.resetsAt}` : win.source}>
-                                    {win.name}: {Math.round(win.utilization * 100)}%
-                                  </span>
-                                {/each}
-                              {/if}
-                              {#if acc.softTokenLimit}
-                                <span class="quota-sep" aria-hidden="true">·</span>
-                                <span class="quota-limit-tag mono-num">cap {formatCompactTokens(acc.softTokenLimit)} tok</span>
-                              {/if}
-                              {#if acc.softCostLimitUsd}
-                                <span class="quota-sep" aria-hidden="true">·</span>
-                                <span class="quota-limit-tag mono-num">cap {formatUsageCost(acc.softCostLimitUsd)}</span>
-                              {/if}
-                              {#if acc.cooldownReason}
-                                <span class="quota-sep" aria-hidden="true">·</span>
-                                <span class="quota-cooldown-note">{acc.cooldownReason}</span>
-                              {/if}
-                            </div>
+                            {#if pct5h === null && pctWeekly === null && !acc.cooldownReason}
+                              <div class="quota-metrics">
+                                <span class="muted">No live 5h or weekly window reported yet</span>
+                              </div>
+                            {/if}
 
-                            {#if isEditing}
-                              <form
-                                class="inline-form quota-limit-form"
-                                onsubmit={(e) => {
-                                  e.preventDefault();
-                                  void handleSaveSoftLimit(acc);
-                                }}
-                              >
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="1000"
-                                  class="text-field"
-                                  aria-label="Soft token limit"
-                                  bind:value={softTokenDraft}
-                                  placeholder="Max tokens (0 = off)"
-                                />
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="0.5"
-                                  class="text-field"
-                                  aria-label="Soft USD cost limit"
-                                  bind:value={softCostDraft}
-                                  placeholder="Max USD (0 = off)"
-                                />
-                                <button type="submit" class="btn-primary btn-sm" disabled={isBusy}>
-                                  {isBusy ? 'Saving…' : 'Save Limit'}
-                                </button>
-                              </form>
+                            {#if acc.cooldownReason}
+                              <div class="quota-metrics">
+                                <span class="quota-cooldown-note">Cooldown: {acc.cooldownReason}</span>
+                              </div>
                             {/if}
                           </li>
                         {/each}
@@ -6200,6 +6126,14 @@
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .quota-win-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--fg-muted);
+    min-width: 48px;
+    flex-shrink: 0;
   }
 
   .quota-bar-track {

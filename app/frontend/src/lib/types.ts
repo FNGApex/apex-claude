@@ -2123,14 +2123,6 @@ export interface TranscriptResult {
   isPreview: boolean;
 }
 
-export interface UsageBudgetConfig {
-  harnessId: string;
-  limitTokens: number;
-  limitCostUsd?: number;
-  period: 'daily' | 'weekly' | 'monthly' | string;
-  updatedAt?: string;
-}
-
 export interface ProviderUsageBucket {
   harnessId: string;
   displayName: string;
@@ -2142,13 +2134,6 @@ export interface ProviderUsageBucket {
   sessionCount: number;
   estimatedCostUsd: number;
   reportedCostUsd?: number;
-  limitTokens: number;
-  limitPeriod: string;
-  usedPercent: number;
-  remainingTokens: number;
-  remainingPercent: number;
-  nativeContextSize?: number;
-  customLimit?: boolean;
 }
 
 export interface ModelUsageBucket {
@@ -2189,7 +2174,6 @@ export interface UsageStatsSnapshot {
   providers: ProviderUsageBucket[];
   models: ModelUsageBucket[];
   series: UsageTimePoint[];
-  budgets: Record<string, UsageBudgetConfig>;
 }
 
 export interface VoiceCaptureReadyResult {
@@ -2629,6 +2613,7 @@ export interface AccountUsage {
   harness: string;
   accountId: string;
   label?: string;
+  active?: boolean;
   modelFamily: string;
   inputTokens: number;
   outputTokens: number;
@@ -2636,8 +2621,6 @@ export interface AccountUsage {
   costUsd: number;
   turnCount: number;
   windows?: UsageWindow[];
-  softTokenLimit?: number;
-  softCostLimitUsd?: number;
   cooldownUntil?: string;
   cooldownReason?: string;
   lastUpdated?: string;
@@ -2674,6 +2657,7 @@ export interface QuotaRouteRequest {
   tier: string;
   effort?: string;
   harness?: string;
+  accountId?: string;
   preferredHarness?: string;
   excludeHarnesses?: string[];
   requireHealthy?: boolean;
@@ -2698,14 +2682,6 @@ export interface QuotaRouteDecision {
   reason: string;
   fallbackUsed: boolean;
   alternates?: ScoredCandidate[];
-}
-
-export interface SetSoftLimitRequest {
-  harness: string;
-  accountId: string;
-  modelFamily: string;
-  maxTokens: number;
-  maxCostUsd: number;
 }
 
 export interface ClearCooldownRequest {

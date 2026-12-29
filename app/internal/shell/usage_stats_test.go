@@ -206,15 +206,12 @@ func TestUsageLiveSessionReconcilesACPUsageAndCost(t *testing.T) {
 	if agyBucket == nil {
 		t.Fatal("missing agy provider bucket")
 	}
-	if agyBucket.NativeContextSize != 200000 {
-		t.Fatalf("NativeContextSize = %d, want 200000", agyBucket.NativeContextSize)
-	}
 	if agyBucket.ReportedCostUSD != 0.042 {
 		t.Fatalf("ReportedCostUSD = %v, want 0.042", agyBucket.ReportedCostUSD)
 	}
 }
 
-func TestUsageBudgetPersistenceAndRemainingQuota(t *testing.T) {
+func TestUsageStatsProviderTotals(t *testing.T) {
 	stateDir := t.TempDir()
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
@@ -233,23 +230,7 @@ func TestUsageBudgetPersistenceAndRemainingQuota(t *testing.T) {
 	svc := NewUsageStatsService(stateDir, sm, nil)
 	svc.now = func() time.Time { return now }
 
-	// Validation errors.
-	if _, err := svc.SetUsageBudget("", 100000, "daily"); err == nil {
-		t.Fatal("expected error for empty harnessId")
-	}
-	if _, err := svc.SetUsageBudget("claude", 0, "daily"); err == nil {
-		t.Fatal("expected error for non-positive limitTokens")
-	}
-	if _, err := svc.SetUsageBudget("claude", 100000, "yearly"); err == nil {
-		t.Fatal("expected error for invalid period")
-	}
-
-	// Set Claude limit to 100,000 tokens daily -> 80,000 used = 80% used, 20,000 remaining (20%).
-	snap, err := svc.SetUsageBudget("claude", 100000, "daily")
-	if err != nil {
-		t.Fatalf("SetUsageBudget failed: %v", err)
-	}
-
+	snap := svc.GetUsageSnapshot(7)
 	var claude *ProviderUsageBucket
 	for i := range snap.Providers {
 		if snap.Providers[i].HarnessID == "claude" {
@@ -260,32 +241,7 @@ func TestUsageBudgetPersistenceAndRemainingQuota(t *testing.T) {
 	if claude == nil {
 		t.Fatal("missing claude provider bucket")
 	}
-	if claude.LimitTokens != 100000 || claude.LimitPeriod != "daily" || !claude.CustomLimit {
-		t.Fatalf("claude budget = (%d, %q, custom=%v), want (100000, daily, true)", claude.LimitTokens, claude.LimitPeriod, claude.CustomLimit)
-	}
-	if claude.UsedPercent != 80 || claude.RemainingTokens != 20000 || claude.RemainingPercent != 20 {
-		t.Fatalf("claude quota = (used=%.1f%%, rem=%d, remPct=%.1f%%), want (80.0%%, 20000, 20.0%%)", claude.UsedPercent, claude.RemainingTokens, claude.RemainingPercent)
-	}
-
-	// Verify persistence on disk by constructing a brand-new UsageStatsService pointing at the same stateDir.
-	svc2 := NewUsageStatsService(stateDir, sm, nil)
-	svc2.now = func() time.Time { return now }
-	snap2 := svc2.GetUsageSnapshot(7)
-	b, ok := snap2.Budgets["claude"]
-	if !ok || b.LimitTokens != 100000 || b.Period != "daily" {
-		t.Fatalf("reloaded budget = %+v (ok=%v), want limit=100000 period=daily", b, ok)
-	}
-
-	// Over-limit clamping: set limit below used (50,000 < 80,000) -> remainingTokens = 0, remainingPercent = 0, usedPercent = 160.
-	snapOver, err := svc2.SetUsageBudget("claude", 50000, "weekly")
-	if err != nil {
-		t.Fatalf("SetUsageBudget over-limit failed: %v", err)
-	}
-	for _, p := range snapOver.Providers {
-		if p.HarnessID == "claude" {
-			if p.RemainingTokens != 0 || p.RemainingPercent != 0 || p.UsedPercent != 160 {
-				t.Fatalf("over-limit quota = (used=%.1f%%, rem=%d, remPct=%.1f%%), want (160.0%%, 0, 0.0%%)", p.UsedPercent, p.RemainingTokens, p.RemainingPercent)
-			}
-		}
+	if claude.TotalTokens != 80000 || claude.SessionCount != 1 {
+		t.Fatalf("claude bucket = (tokens=%d, sessions=%d), want (80000, 1)", claude.TotalTokens, claude.SessionCount)
 	}
 }

@@ -149,7 +149,6 @@ import type {
   ScoredCandidate,
   SessionEvent,
   SessionSnapshot,
-  SetSoftLimitRequest,
   SettingsNavigateEvent,
   ShellCommandResult,
   SkillDetail,
@@ -276,7 +275,6 @@ export const USAGE_METHODS = {
   getUsageSnapshot: `${USAGE_SERVICE_FQN}.GetUsageSnapshot`,
   getProviderTiers: `${USAGE_SERVICE_FQN}.GetProviderTiers`,
   selectForTier: `${USAGE_SERVICE_FQN}.SelectForTier`,
-  setSoftLimit: `${USAGE_SERVICE_FQN}.SetSoftLimit`,
   clearCooldown: `${USAGE_SERVICE_FQN}.ClearCooldown`,
   refreshUsage: `${USAGE_SERVICE_FQN}.RefreshUsage`,
 } as const;
@@ -672,7 +670,6 @@ export interface BackendClient {
   checkHarnessUpdates(): Promise<HarnessUpdateInfo[]>;
   updateHarness(harnessId: string): Promise<HarnessUpdateResult>;
   getUsageStatsSnapshot(windowDays: number): Promise<UsageStatsSnapshot>;
-  setUsageBudget(harnessId: string, limitTokens: number, period: string): Promise<UsageStatsSnapshot>;
   addAccount(harnessId: string, label: string): Promise<HarnessAccount>;
   setActiveAccount(harnessId: string, accountId: string): Promise<void>;
   removeAccount(harnessId: string, accountId: string): Promise<void>;
@@ -966,7 +963,6 @@ export interface BackendClient {
   getUsageSnapshot(): Promise<UsageSnapshot>;
   getProviderTiers(): Promise<ProviderTier[]>;
   selectForTier(req: QuotaRouteRequest): Promise<QuotaRouteDecision>;
-  setSoftLimit(req: SetSoftLimitRequest): Promise<UsageSnapshot>;
   clearCooldown(req: ClearCooldownRequest): Promise<UsageSnapshot>;
   refreshUsage(): Promise<UsageSnapshot>;
   onUsageChanged(handler: (snap: UsageSnapshot) => void): () => void;
@@ -3198,21 +3194,12 @@ export function normalizeAccountUsage(raw: unknown): AccountUsage | null {
     status: asString(raw.status) || 'healthy',
   };
   if (typeof raw.label === 'string' && raw.label) out.label = raw.label;
+  if (typeof raw.active === 'boolean') out.active = raw.active;
   if (Array.isArray(raw.windows)) {
     const wins = raw.windows
       .map(normalizeUsageWindow)
       .filter((w): w is UsageWindow => w !== null);
     if (wins.length > 0) out.windows = wins;
-  }
-  if (typeof raw.softTokenLimit === 'number' && Number.isFinite(raw.softTokenLimit) && raw.softTokenLimit > 0) {
-    out.softTokenLimit = Math.floor(raw.softTokenLimit);
-  }
-  if (
-    typeof raw.softCostLimitUsd === 'number' &&
-    Number.isFinite(raw.softCostLimitUsd) &&
-    raw.softCostLimitUsd > 0
-  ) {
-    out.softCostLimitUsd = raw.softCostLimitUsd;
   }
   if (
     typeof raw.cooldownUntil === 'string' &&
@@ -5870,11 +5857,6 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return unwrapEventData(result) as UsageStatsSnapshot;
     },
 
-    async setUsageBudget(harnessId: string, limitTokens: number, period: string): Promise<UsageStatsSnapshot> {
-      const result = await adapter.callByName(`${USAGE_STATS_SERVICE_FQN}.SetUsageBudget`, harnessId, limitTokens, period);
-      return unwrapEventData(result) as UsageStatsSnapshot;
-    },
-
     async addAccount(harnessId: string, label: string): Promise<HarnessAccount> {
       const result = await adapter.callByName(HARNESS_METHODS.addAccount, harnessId, label);
       return unwrapEventData(result) as HarnessAccount;
@@ -6722,11 +6704,6 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeQuotaRouteDecision(result);
     },
 
-    async setSoftLimit(req: SetSoftLimitRequest): Promise<UsageSnapshot> {
-      const result = await adapter.callByName(USAGE_METHODS.setSoftLimit, req);
-      return normalizeUsageSnapshot(result);
-    },
-
     async clearCooldown(req: ClearCooldownRequest): Promise<UsageSnapshot> {
       const result = await adapter.callByName(USAGE_METHODS.clearCooldown, req);
       return normalizeUsageSnapshot(result);
@@ -7310,7 +7287,6 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         case SWARM_METHODS.consumeReflections:
           return [] satisfies SwarmReflection[];
         case `${USAGE_STATS_SERVICE_FQN}.GetUsageSnapshot`:
-        case `${USAGE_STATS_SERVICE_FQN}.SetUsageBudget`:
           return {
             windowDays: 7,
             granularity: 'day',
@@ -7325,10 +7301,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             providers: [],
             models: [],
             series: [],
-            budgets: {},
           } satisfies UsageStatsSnapshot;
         case USAGE_METHODS.getUsageSnapshot:
-        case USAGE_METHODS.setSoftLimit:
         case USAGE_METHODS.clearCooldown:
         case USAGE_METHODS.refreshUsage:
           return {

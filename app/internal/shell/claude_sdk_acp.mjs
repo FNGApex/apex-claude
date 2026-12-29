@@ -388,6 +388,7 @@ async function handlePrompt(id, params) {
   }
 
   let stream = null;
+  let lastContextUsed = 0;
   try {
     stream = query({ prompt: promptStream, options });
     sess.activeStream = stream;
@@ -477,6 +478,17 @@ async function handlePrompt(id, params) {
 
       if (msg.type === 'assistant' && msg.message && Array.isArray(msg.message.content)) {
         const parentToolId = typeof msg.parent_tool_use_id === 'string' && msg.parent_tool_use_id ? msg.parent_tool_use_id : '';
+        if (!parentToolId && msg.message.usage && typeof msg.message.usage === 'object') {
+          const u = msg.message.usage;
+          const ctx =
+            Number(u.input_tokens ?? 0) +
+            Number(u.cache_read_input_tokens ?? 0) +
+            Number(u.cache_creation_input_tokens ?? 0) +
+            Number(u.output_tokens ?? 0);
+          if (ctx > 0) {
+            lastContextUsed = ctx;
+          }
+        }
         if (parentToolId) {
           // Route nested Claude subagent steps directly into its parent subagent tool call log.
           let updatedLog = '';
@@ -571,19 +583,15 @@ async function handlePrompt(id, params) {
         if (typeof msg.session_id === 'string' && msg.session_id) {
           sess.sdkSessionId = msg.session_id;
         }
-        if (msg.usage && typeof msg.usage === 'object') {
-          const used =
-            Number(msg.usage.input_tokens ?? 0) +
-            Number(msg.usage.cache_read_input_tokens ?? 0) +
-            Number(msg.usage.cache_creation_input_tokens ?? 0) +
-            Number(msg.usage.output_tokens ?? 0);
-          if (used > 0) {
-            sendUpdate(sessionId, {
-              sessionUpdate: 'usage_update',
-              used,
-              size: 200000,
-            });
-          }
+        let used = lastContextUsed;
+        if (used <= 0 && msg.usage && typeof msg.usage === 'object') {
+          used = Number(msg.usage.input_tokens ?? 0) + Number(msg.usage.output_tokens ?? 0);
+        }
+        if (used > 0) {
+          sendUpdate(sessionId, {
+            sessionUpdate: 'usage_update',
+            used,
+          });
         }
         if (msg.is_error) {
           const errText =

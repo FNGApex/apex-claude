@@ -56,23 +56,13 @@ type claudeOAuthCreds struct {
 }
 
 type claudeOAuthUsageResponse struct {
-	FiveHour       *claudeOAuthWindow `json:"five_hour"`
-	SevenDay       *claudeOAuthWindow `json:"seven_day"`
-	SevenDaySonnet *claudeOAuthWindow `json:"seven_day_sonnet"`
-	SevenDayOpus   *claudeOAuthWindow `json:"seven_day_opus"`
-	ExtraUsage     *claudeExtraUsage  `json:"extra_usage"`
+	FiveHour *claudeOAuthWindow `json:"five_hour"`
+	SevenDay *claudeOAuthWindow `json:"seven_day"`
 }
 
 type claudeOAuthWindow struct {
 	Utilization float64 `json:"utilization"`
 	ResetsAt    string  `json:"resets_at"`
-}
-
-type claudeExtraUsage struct {
-	IsEnabled    bool    `json:"is_enabled"`
-	MonthlyLimit float64 `json:"monthly_limit"`
-	UsedCredits  float64 `json:"used_credits"`
-	Utilization  float64 `json:"utilization"`
 }
 
 // ProbeClaudeOAuth runs a best-effort, 4s-bounded usage probe against
@@ -152,25 +142,12 @@ func (p *ClaudeOAuthProbe) Probe(ctx context.Context, store *Store, accountID st
 		return nil, fmt.Errorf("quota: decode claude oauth response: %w", err)
 	}
 
-	accountWindows, sonnetWindows, opusWindows := parseClaudeOAuthWindows(parsed)
-	all := make([]UsageWindow, 0, len(accountWindows)+len(sonnetWindows)+len(opusWindows))
-	all = append(all, accountWindows...)
-	all = append(all, sonnetWindows...)
-	all = append(all, opusWindows...)
-
-	if store != nil {
-		if len(accountWindows) > 0 {
-			store.UpdateWindows(HarnessClaude, accountID, WildcardFamily, accountWindows)
-		}
-		if len(sonnetWindows) > 0 {
-			store.UpdateWindows(HarnessClaude, accountID, "sonnet", sonnetWindows)
-		}
-		if len(opusWindows) > 0 {
-			store.UpdateWindows(HarnessClaude, accountID, "opus", opusWindows)
-		}
+	accountWindows := parseClaudeOAuthWindows(parsed)
+	if store != nil && len(accountWindows) > 0 {
+		store.UpdateWindows(HarnessClaude, accountID, WildcardFamily, accountWindows)
 	}
 
-	return all, nil
+	return accountWindows, nil
 }
 
 func readClaudeAccessToken(configDir string, now time.Time) (string, error) {
@@ -248,7 +225,8 @@ func readClaudeKeychainCredentials(configDir string) ([]byte, bool) {
 	return nil, false
 }
 
-func parseClaudeOAuthWindows(r claudeOAuthUsageResponse) (account, sonnet, opus []UsageWindow) {
+func parseClaudeOAuthWindows(r claudeOAuthUsageResponse) []UsageWindow {
+	var account []UsageWindow
 	if r.FiveHour != nil {
 		account = append(account, UsageWindow{
 			Name:        "5h",
@@ -265,34 +243,7 @@ func parseClaudeOAuthWindows(r claudeOAuthUsageResponse) (account, sonnet, opus 
 			Source:      "oauth",
 		})
 	}
-	if r.ExtraUsage != nil && r.ExtraUsage.IsEnabled {
-		util := r.ExtraUsage.Utilization
-		if util == 0 && r.ExtraUsage.MonthlyLimit > 0 && r.ExtraUsage.UsedCredits > 0 {
-			util = r.ExtraUsage.UsedCredits / r.ExtraUsage.MonthlyLimit
-		}
-		account = append(account, UsageWindow{
-			Name:        "extra",
-			Utilization: normalizeOAuthUtilization(util),
-			Source:      "oauth",
-		})
-	}
-	if r.SevenDaySonnet != nil {
-		sonnet = append(sonnet, UsageWindow{
-			Name:        "7d",
-			Utilization: normalizeOAuthUtilization(r.SevenDaySonnet.Utilization),
-			ResetsAt:    parseRFC3339(r.SevenDaySonnet.ResetsAt),
-			Source:      "oauth",
-		})
-	}
-	if r.SevenDayOpus != nil {
-		opus = append(opus, UsageWindow{
-			Name:        "7d",
-			Utilization: normalizeOAuthUtilization(r.SevenDayOpus.Utilization),
-			ResetsAt:    parseRFC3339(r.SevenDayOpus.ResetsAt),
-			Source:      "oauth",
-		})
-	}
-	return account, sonnet, opus
+	return account
 }
 
 // Anthropic's OAuth usage endpoint reports utilization as 0..100 percentages;

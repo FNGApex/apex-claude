@@ -372,6 +372,7 @@ type SwarmConcludeArgs struct {
 type QuotaSelectArgs struct {
 	Tier             string   `json:"tier"`
 	Effort           string   `json:"effort,omitempty"`
+	AccountID        string   `json:"accountId,omitempty"`
 	PreferredHarness string   `json:"preferredHarness,omitempty"`
 	ExcludeHarnesses []string `json:"excludeHarnesses,omitempty"`
 	RequireHealthy   bool     `json:"requireHealthy,omitempty"`
