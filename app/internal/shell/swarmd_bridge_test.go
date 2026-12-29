@@ -1921,7 +1921,8 @@ func TestSwarmHostLockLeaseExpiry(t *testing.T) {
 	setLockTiming(svc, 10*time.Millisecond, func() time.Time { return time.Now().Add(time.Duration(skew.Load())) })
 	notices := watchLockNotices(svc)
 	hostID := addTestHost(t, svc, "Studio", proxy.url)
-	if _, err := svc.AcquireSwarmLock(hostID, id, false); err != nil {
+	lock, err := svc.AcquireSwarmLock(hostID, id, false)
+	if err != nil {
 		t.Fatal(err)
 	}
 	proxy.down.Store(true)
@@ -1934,7 +1935,39 @@ func TestSwarmHostLockLeaseExpiry(t *testing.T) {
 		t.Fatal("expired lease still owned")
 	}
 	waitUntil(t, "expired lease forgotten", func() bool {
-		return trackedLocks(svc) == 0 && lastNotice(notices(id)) == lockNotice{}
+		return trackedLocks(svc) == 0 && lastNotice(notices(id)) == lockNotice{"holder:" + lock.ClientID, false}
+	})
+	// Once the host answers again, it says whether the swarm is unlocked.
+	if err := host.d.Store().ReleaseLock(id, lock.LockID, lock.ClientID, false); err != nil {
+		t.Fatal(err)
+	}
+	proxy.down.Store(false)
+	if _, err := svc.ListHostSwarms(hostID); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "unlocked by the host", func() bool { return lastNotice(notices(id)) == lockNotice{} })
+}
+
+func TestSwarmHostLockFailedRelease(t *testing.T) {
+	host := startTestSwarmHost(t)
+	id := host.create(t, "failed-release")
+	proxy := newSwarmProxy(t, host)
+	svc, _, _ := newHostTestService(t, t.TempDir())
+	notices := watchLockNotices(svc)
+	hostID := addTestHost(t, svc, "Studio", proxy.url)
+	lock, err := svc.AcquireSwarmLock(hostID, id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.broken.Store("swarm.lock.release", true)
+	if err := svc.ReleaseSwarmLock(hostID, id); err == nil {
+		t.Fatal("failed release reported as done")
+	}
+	if trackedLocks(svc) != 0 || host.lock(t, id) == nil {
+		t.Fatalf("tracked %d, host lock %+v", trackedLocks(svc), host.lock(t, id))
+	}
+	waitUntil(t, "still shown as locked", func() bool {
+		return lastNotice(notices(id)) == lockNotice{"holder:" + lock.ClientID, false}
 	})
 }
 

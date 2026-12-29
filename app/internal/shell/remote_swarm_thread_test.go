@@ -964,9 +964,6 @@ func TestHostedLeaseExpiryIsPublished(t *testing.T) {
 }
 
 func TestHostedRejectedLockGoesViewOnly(t *testing.T) {
-	if !errors.Is(swarmHostError(&swarm.RPCError{Code: -32001}), swarm.ErrSwarmLocked) {
-		t.Skip("swarmHostError is still a stub")
-	}
 	m, h, _ := newHostedTest(t)
 	id := attachHosted(t, m, false).ThreadID
 	h.takeOver("other")
@@ -976,6 +973,35 @@ func TestHostedRejectedLockGoesViewOnly(t *testing.T) {
 	waitHosted(t, m, id, "new holder", func(s SessionSnapshot) bool { return !s.LockOwned && s.LockHolderLabel == "other label" })
 	if len(h.sent()) != 0 {
 		t.Fatal("prompt accepted under a lost lock")
+	}
+}
+
+func TestHostedErrorsRedactToken(t *testing.T) {
+	const token = "host-bearer"
+	m, h, _ := newHostedTest(t)
+	info := h.client.Info()
+	info.Token = token
+	h.client = swarm.NewClient(info)
+	fail := func(text string) func() error {
+		return func() error { return errors.New(text + ": Bearer " + token) }
+	}
+	check := func(what string, err error) {
+		t.Helper()
+		if err == nil || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), "[redacted]") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	h.set(func() { h.before["swarm.get"] = fail("bad gateway") })
+	_, err := m.AttachHostSession(AttachHostSessionRequest{HostID: fakeHostID, SwarmID: fakeSwarmID})
+	check("attach", err)
+	h.set(func() { delete(h.before, "swarm.get") })
+
+	id := attachHosted(t, m, false).ThreadID
+	h.set(func() { h.before["host.session.config"] = fail("host session busy") })
+	err = m.SetModel(id, "big")
+	check("config", err)
+	if !isHostBusy(err) || mayHaveArrived(err) {
+		t.Errorf("redaction changed how %v is classified", err)
 	}
 }
 
@@ -1320,9 +1346,6 @@ func TestHostedThreadEndToEnd(t *testing.T) {
 		svc.findBin = func() string { return "" } // never launch a daemon
 		t.Cleanup(func() { m.Shutdown(); _ = svc.ServiceShutdown() })
 		m.SetSwarmService(svc)
-		if _, _, err := svc.hostClient("probe"); errors.Is(err, errNotImplemented) {
-			t.Skip("SwarmService host half is not integrated yet")
-		}
 		adder, ok := any(svc).(swarmHostAdder)
 		if !ok {
 			t.Fatal("SwarmService has no AddHost(AddSwarmHostRequest) (SwarmHostStatus, error)")

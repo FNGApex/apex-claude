@@ -36,8 +36,6 @@ const (
 	swarmStateLockTimeout   = 5 * time.Second
 )
 
-var errNotImplemented = errors.New("not implemented")
-
 // SwarmHostProfile is a configured host as the frontend sees it. The bearer token is only ever on disk.
 type SwarmHostProfile struct {
 	ID              string `json:"id"`
@@ -167,8 +165,17 @@ func redactSwarmError(err error, token string) error {
 	if err == nil || token == "" || !strings.Contains(err.Error(), token) {
 		return err
 	}
-	return errors.New(strings.ReplaceAll(err.Error(), token, "[redacted]"))
+	return &redactedSwarmError{message: strings.ReplaceAll(err.Error(), token, "[redacted]"), cause: err}
 }
+
+// redactedSwarmError keeps the cause so callers can still classify the failure.
+type redactedSwarmError struct {
+	message string
+	cause   error
+}
+
+func (e *redactedSwarmError) Error() string { return e.message }
+func (e *redactedSwarmError) Unwrap() error { return e.cause }
 
 func swarmRPCCode(err error) int {
 	var rpcErr *swarm.RPCError
@@ -1267,10 +1274,12 @@ func (s *SwarmService) heartbeatHostLock(key swarmLockKey, held *heldSwarmLock, 
 		}
 		sent := k.now()
 		remaining := held.expires.Sub(sent)
-		lockID, ttlSec, client := held.lock.LockID, held.lock.TTLSeconds, held.client
+		lockID, ttlSec, client, lost := held.lock.LockID, held.lock.TTLSeconds, held.client, held.lock
 		k.mu.Unlock()
 		if remaining <= 0 {
-			s.loseHostLock(key, held, nil, false)
+			// Only the host can say the swarm is unlocked.
+			lost.LockID = ""
+			s.loseHostLock(key, held, &lost, false)
 			return
 		}
 		if current := s.liveHostClient(key.hostID); current != nil {
@@ -1321,8 +1330,9 @@ func (s *SwarmService) releaseHostLock(ctx context.Context, hostID, swarmID stri
 		return nil
 	}
 	k.dropLocked(key, held)
-	lockID, client, gaveUp := held.lock.LockID, held.client, held.lock.FencingToken
+	client, last := held.client, held.lock
 	k.mu.Unlock()
+	lockID, gaveUp := last.LockID, last.FencingToken
 
 	clientID, _, err := s.clientIdentity()
 	if err != nil {
@@ -1345,6 +1355,10 @@ func (s *SwarmService) releaseHostLock(ctx context.Context, hostID, swarmID stri
 	var current *swarm.SwarmLock
 	if swarmRPCCode(err) == swarmLockedCode {
 		current, err = s.hostLockStatus(client, swarmID, conflictHolder(err)), nil
+	} else if err != nil {
+		// The release may not have reached the host, so the swarm still reads as locked.
+		last.LockID = ""
+		current = &last
 	}
 	k.mu.Lock()
 	if k.held[key] == nil && !k.overtakenLocked(key, gaveUp, current) {

@@ -660,7 +660,7 @@ func (t *thread) syncRemote(run *remoteRun, full bool) error {
 
 	fetch := func() (snap swarm.HostSessionSnapshot, err error) {
 		err = client.Call(ctx, "host.session.snapshot", map[string]any{"swarmId": r.swarmID, "sinceSeq": since}, &snap)
-		return snap, err
+		return snap, hostCallError(err, client)
 	}
 	snap, err := fetch()
 	if err == nil && snap.LastSeq < since {
@@ -680,7 +680,7 @@ func (t *thread) syncRemote(run *remoteRun, full bool) error {
 	var sw remoteSwarm
 	if full {
 		if err := client.Call(ctx, "swarm.get", map[string]string{"swarmId": r.swarmID}, &sw); err != nil {
-			return err
+			return hostCallError(err, client)
 		}
 	}
 	ok := t.mirror(run, func(*remoteRun) []SessionEvent {
@@ -778,7 +778,7 @@ func (t *thread) remoteCall(ctx context.Context, method string, params map[strin
 		params = map[string]any{}
 	}
 	params["swarmId"], params["lockId"] = r.swarmID, lock.LockID
-	err = swarmHostError(client.Call(ctx, method, params, out))
+	err = hostCallError(client.Call(ctx, method, params, out), client)
 	if errors.Is(err, swarm.ErrSwarmLocked) {
 		r.svc.hostLockRejected(r.hostID, r.swarmID, lock.LockID)
 		t.dropRemoteLock(lock.LockID)
@@ -1285,7 +1285,7 @@ func (m *SessionManager) registerRemote(key remoteKey, svc remoteHostService, lo
 	}
 	var sw remoteSwarm
 	if err := client.Call(ctx, "swarm.get", map[string]string{"swarmId": key.swarmID}, &sw); err != nil {
-		return nil, err
+		return nil, hostCallError(err, client)
 	}
 	if !sw.Live {
 		return nil, fmt.Errorf("swarm %q is not live", key.swarmID)
@@ -1442,7 +1442,7 @@ func (t *thread) acquireRemote(run *remoteRun, force bool) error {
 		var holder *swarm.SwarmLock
 		if err == nil {
 			// Not client.GetLock, which rejects a lock whose lockId the host has redacted.
-			err = client.Call(ctx, "swarm.lock.status", map[string]any{"swarmId": r.swarmID}, &holder)
+			err = hostCallError(client.Call(ctx, "swarm.lock.status", map[string]any{"swarmId": r.swarmID}, &holder), client)
 		}
 		cancel()
 		if err != nil {
