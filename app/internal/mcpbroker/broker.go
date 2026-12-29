@@ -117,7 +117,8 @@ const ServerInstructions = `ApexCode provides native cross-ACP communication and
 - swarm_start / swarm_request / swarm_status / swarm_post / swarm_read / swarm_conclude: Manage persistent elastic cross-ACP swarms hosted by apex-swarmd.
 - quota_status / quota_select: Inspect provider usage headroom/cooldowns and select the best equivalent harness/model for a capability tier.
 - reflection_list / reflection_digest: List sign-off reflections or generate a Markdown digest for improvement cycles.
-When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.`
+When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.
+- When listed in tools/list: run_background_command / bg_command_status / bg_command_output / bg_command_stop run long shell commands (builds, tests, servers) without blocking. End your turn instead of polling; ApexCode wakes you when the command exits or its notifyOnPattern matches.`
 
 // ErrBrokerClosed is returned when issuing tokens on a closed broker.
 var ErrBrokerClosed = errors.New("mcpbroker: broker closed")
@@ -1132,6 +1133,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		if _, ok := b.backend.(ToolsParityBackend); ok {
 			tools = append(tools, parityToolDefinitions()...)
 		}
+		if _, ok := b.backend.(BackgroundCommandBackend); ok {
+			tools = append(tools, backgroundCommandToolDefinitions()...)
+		}
 		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
 			tools = append(tools, swarmQuotaToolDefinitions()...)
 		}
@@ -1319,6 +1323,18 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 			return invoke(ctx, callerID, name, rawArgs, p.HTMLRender)
 		case ToolRequestSecret:
 			return invoke(ctx, callerID, name, rawArgs, p.RequestSecret)
+		}
+	}
+	if p, ok := b.backend.(BackgroundCommandBackend); ok {
+		switch name {
+		case ToolRunBackgroundCommand:
+			return invoke(ctx, callerID, name, rawArgs, p.RunBackgroundCommand)
+		case ToolBgCommandStatus:
+			return invoke(ctx, callerID, name, rawArgs, p.BgCommandStatus)
+		case ToolBgCommandOutput:
+			return invoke(ctx, callerID, name, rawArgs, p.BgCommandOutput)
+		case ToolBgCommandStop:
+			return invoke(ctx, callerID, name, rawArgs, p.BgCommandStop)
 		}
 	}
 	return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
@@ -2067,6 +2083,49 @@ func parityToolDefinitions() []toolDefinition {
 			"saveToVault": prop("boolean", "Also store it in the vault."),
 			"timeoutSec":  prop("integer", "How long to wait."),
 		}, "label")},
+	}
+}
+
+func backgroundCommandToolDefinitions() []toolDefinition {
+	bounded := func(desc string, lo, hi int) map[string]any {
+		p := prop("integer", desc)
+		p["minimum"] = lo
+		if hi > 0 {
+			p["maximum"] = hi
+		}
+		return p
+	}
+	id := prop("string", "Command id returned by run_background_command.")
+	return []toolDefinition{
+		{ToolRunBackgroundCommand, "Start a long-running shell command (build, test suite, server, watcher) in the background and return immediately. " +
+			"End your turn instead of polling: ApexCode wakes you with the exit code and output tail when it finishes. " +
+			"The whole process tree ends when the shell exits or is stopped, so run servers in the foreground of the command and do not daemonize them. " +
+			"Runs in PowerShell on Windows, /bin/sh elsewhere. Not available to sandboxed, non-local or remote-hosted threads.", objectSchema(map[string]any{
+			"command":         prop("string", "Shell command to run."),
+			"cwd":             prop("string", "Working directory (default: your thread's cwd)."),
+			"label":           prop("string", "Optional short label."),
+			"timeoutSeconds":  bounded("Kill the command after this many seconds; 0 (default) = no timeout, max 86400.", 0, 86400),
+			"notifyOnExit":    prop("boolean", "Wake you when the command finishes (default true)."),
+			"notifyOnPattern": prop("string", "RE2 regex; wakes you once on the first matching stdout or stderr line (e.g. a server's ready message)."),
+		}, "command")},
+		{ToolBgCommandStatus, "Inspect your background commands: status, exit code, duration and output tail. " +
+			"Statuses: running, exited (exit code 0), failed (non-zero), stopped (by bg_command_stop), timed_out. " +
+			"Omit id to list your own commands. Do not poll while waiting; end your turn and ApexCode wakes you.", objectSchema(map[string]any{
+			"id":        prop("string", "Command id; omit to list all of your commands."),
+			"tailLines": bounded("Output lines to include per command (default 20).", 0, 0),
+		})},
+		{ToolBgCommandOutput, "Read a slice of a background command's combined stdout and stderr log. " +
+			"Page forward by passing the returned nextOffsetBytes as offsetBytes, or use tailLines for the end of the log. " +
+			"offsetBytes and tailLines are mutually exclusive.", objectSchema(map[string]any{
+			"id":          id,
+			"offsetBytes": bounded("Byte offset to read from (default 0). Not with tailLines.", 0, 0),
+			"maxBytes":    bounded("Most bytes to return (default 32768, cap 262144).", 1, 262144),
+			"tailLines":   bounded("Return the last N lines. Not with offsetBytes.", 0, 0),
+		}, "id")},
+		{ToolBgCommandStop, "Stop a background command and its whole process tree. Stopping suppresses the exit wake-up.", objectSchema(map[string]any{
+			"id":    id,
+			"force": prop("boolean", "Skip the graceful termination period."),
+		}, "id")},
 	}
 }
 
