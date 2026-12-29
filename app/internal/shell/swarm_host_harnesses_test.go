@@ -2,6 +2,7 @@ package shell
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -156,6 +157,33 @@ func TestHostHarnessOutdatedDaemon(t *testing.T) {
 	}
 	if _, err := svc.StartHostHarnessLogin(id, "claude", "acc-1"); err != errHostHarnessOutdated {
 		t.Fatalf("start: %v", err)
+	}
+}
+
+func TestOpenHostHarnessLogin(t *testing.T) {
+	svc, _, _ := newHostTestService(t, t.TempDir())
+	var opened []string
+	svc.openURL = func(page string) error { opened = append(opened, page); return nil }
+	for harness, page := range map[string]string{
+		"claude": mockClaudeURL, "codex": mockCodexURL, "grok": mockGrokURL, "vibe": mockVibeURL, "agy": mockAgyURL,
+	} {
+		if err := svc.OpenHostHarnessLogin(harness, page); err != nil || opened[len(opened)-1] != page {
+			t.Errorf("%s: %v", harness, err)
+		}
+	}
+	opened = nil
+	for _, tc := range [][2]string{
+		{"codex", mockClaudeURL}, {"codex", "https://openai.com.evil.example/"}, {"codex", "http://auth.openai.com/"},
+		{"codex", "file:///c:/windows/system32/calc.exe"}, {"codex", ""}, {"nope", mockCodexURL}, {"", mockCodexURL},
+		{"codex", "https://auth.openai.com/ --flag"},
+	} {
+		if err := svc.OpenHostHarnessLogin(tc[0], tc[1]); err == nil || len(opened) > 0 {
+			t.Errorf("%v: %v, opened %v", tc, err, opened)
+		}
+	}
+	svc.openURL = func(string) error { return errors.New("exec: not found") }
+	if err := svc.OpenHostHarnessLogin("codex", mockCodexURL); err == nil || strings.Contains(err.Error(), "exec") {
+		t.Error(err)
 	}
 }
 

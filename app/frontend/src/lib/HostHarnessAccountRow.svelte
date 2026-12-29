@@ -10,6 +10,7 @@
     unencrypted: boolean;
     busy: boolean;
     onSignIn: () => void;
+    onOpen: (page: string) => void;
     onSubmit: (loginId: string, input: string) => void;
     onCancel: (loginId: string) => void;
     onActivate: () => void;
@@ -17,7 +18,7 @@
   }
 
   let {
-    harness, account, login, unencrypted, busy, onSignIn, onSubmit, onCancel, onActivate, onRemove,
+    harness, account, login, unencrypted, busy, onSignIn, onOpen, onSubmit, onCancel, onActivate, onRemove,
   }: Props = $props();
 
   let code = $state('');
@@ -42,12 +43,12 @@
     onSubmit(active.loginId, input);
   }
 
-  async function copy(text: string) {
+  async function copy(text: string, what: string) {
     try {
       await navigator.clipboard.writeText(text);
-      copied = 'Copied';
+      copied = `Copied the ${what}.`;
     } catch {
-      copied = 'Copy failed: select the code instead';
+      copied = `Could not copy the ${what}.`;
     }
   }
 </script>
@@ -86,17 +87,17 @@
       {:else if prompt}
         <ol>
           <li>
-            <a href={prompt.url} target="_blank" rel="noopener noreferrer" title={prompt.url}>
-              Open {new URL(prompt.url).hostname} in your browser
-            </a>
+            <button type="button" class="primary" title={prompt.url} onclick={() => onOpen(prompt.url)}>
+              Open {new URL(prompt.url).hostname} in Your Browser
+            </button>
+            <button type="button" onclick={() => void copy(prompt.url, 'link')}>Copy Link</button>
           </li>
           {#if prompt.kind === 'device-code'}
             {@const userCode = prompt.userCode ?? ''}
             <li>
               Enter or confirm this code there:
               <code translate="no">{userCode || 'missing'}</code>
-              <button type="button" disabled={!userCode} onclick={() => void copy(userCode)}>Copy Code</button>
-              <span class="muted" role="status">{copied}</span>
+              <button type="button" disabled={!userCode} onclick={() => void copy(userCode, 'code')}>Copy Code</button>
             </li>
           {:else}
             <li>
@@ -110,6 +111,7 @@
             </li>
           {/if}
         </ol>
+        <p class="muted" role="status">{copied}</p>
         {#if active.message}<p class="muted">{active.message}</p>{/if}
         {#if unencrypted}
           <p class="muted">This host uses plain HTTP: others on its network can read this page link and code.</p>
@@ -140,6 +142,7 @@
   form { align-items: flex-end; }
   .grow { flex: 1 1 120px; min-width: 0; }
   p, ol { margin: 0; }
+  p:empty { display: none; }
   ol { padding-left: 18px; display: grid; gap: 8px; }
   .login {
     display: grid;
@@ -164,7 +167,6 @@
   .warn { color: var(--warn); background: var(--warn-soft); }
   .error, .danger { color: var(--err); }
   .primary { color: var(--accent); background: var(--accent-soft); }
-  a { color: var(--accent); }
   code { font-family: var(--font-mono); font-size: 14px; font-weight: 600; user-select: text; }
   label { display: grid; gap: 4px; color: var(--fg-muted); font-size: 12px; }
   input { color: var(--fg); min-width: 0; width: 100%; font-size: 13px; }

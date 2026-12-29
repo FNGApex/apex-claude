@@ -56,6 +56,15 @@
     }
   }
 
+  async function open(harness: string, page: string) {
+    error = '';
+    try {
+      await client.openHostHarnessLogin(harness, page);
+    } catch (err) {
+      error = `Could not open the sign-in page. ${formatSafeError(err)}`;
+    }
+  }
+
   function add(event: SubmitEvent, harness: string) {
     event.preventDefault();
     const name = label.trim();
@@ -103,6 +112,7 @@
             unencrypted={isUnencryptedHost(host.url)}
             onSignIn={() => void run('Could not start the sign-in.',
               () => client.startHostHarnessLogin(host.id, harness.id, account.id))}
+            onOpen={(page) => void open(harness.id, page)}
             onSubmit={(loginId, input) => void run('Could not send the code.',
               () => client.submitHostHarnessLogin(host.id, loginId, input), input)}
             onCancel={(loginId) => void cancel(loginId)}

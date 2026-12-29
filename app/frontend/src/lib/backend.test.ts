@@ -413,6 +413,7 @@ describe('SwarmService host and attachment contract', () => {
     expect(await client.startHostHarnessLogin('h1', 'codex', 'acc-1')).toEqual(signIn);
     expect(await client.submitHostHarnessLogin('h1', 'login-1', 'the-code')).toEqual(signIn);
     expect(await client.cancelHostHarnessLogin('h1', 'login-1')).toEqual(signIn);
+    await client.openHostHarnessLogin('codex', signIn.prompt.url);
     await client.setActiveHostHarnessAccount('h1', 'codex', 'acc-1');
     await client.removeHostHarnessAccount('h1', 'codex', 'acc-1');
     const service = SWARM_SERVICE_FQN + '.';
@@ -424,6 +425,7 @@ describe('SwarmService host and attachment contract', () => {
       [service + 'StartHostHarnessLogin', 'h1', 'codex', 'acc-1'],
       [service + 'SubmitHostHarnessLogin', 'h1', 'login-1', 'the-code'],
       [service + 'CancelHostHarnessLogin', 'h1', 'login-1'],
+      [service + 'OpenHostHarnessLogin', 'codex', signIn.prompt.url],
       [service + 'SetActiveHostHarnessAccount', 'h1', 'codex', 'acc-1'],
       [service + 'RemoveHostHarnessAccount', 'h1', 'codex', 'acc-1'],
     ]);

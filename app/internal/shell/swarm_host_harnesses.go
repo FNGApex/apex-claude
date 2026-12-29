@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -139,6 +141,36 @@ func (s *SwarmService) CancelHostHarnessLogin(hostID, loginID string) (swarm.Har
 	var out swarm.HarnessLogin
 	err := s.callHostHarness(hostID, "harness.login.cancel", map[string]any{"loginId": loginID}, &out, "")
 	return out, err
+}
+
+// OpenHostHarnessLogin opens the sign-in page of a harness in the operator's browser. The page comes from the host, so
+// only the pages that this harness is known to use are opened.
+func (s *SwarmService) OpenHostHarnessLogin(harness, page string) error {
+	if signInURL(page, loginSpecs[harness].hosts) == "" {
+		return errors.New("the host sent a page that is not a known sign-in page of this harness, so it was not opened")
+	}
+	if err := s.openURL(page); err != nil {
+		return errors.New("no browser could be opened; copy the link instead")
+	}
+	return nil
+}
+
+func openInBrowser(page string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows": // not through cmd.exe, which would interpret the & in a URL
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", page)
+	case "darwin":
+		cmd = exec.Command("open", page)
+	default:
+		cmd = exec.Command("xdg-open", page)
+	}
+	hideWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // handleHostHarnessEvent passes the harness events of a paired host on. The local host's accounts have their own view.

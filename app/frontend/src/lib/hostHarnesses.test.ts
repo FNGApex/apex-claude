@@ -138,7 +138,7 @@ describe('HostHarnessAccountRow', () => {
     render(HostHarnessAccountRow, {
       props: {
         harness, account, unencrypted: false, busy: false,
-        onSignIn: noop, onSubmit: noop, onCancel: noop, onActivate: noop, onRemove: noop, ...props,
+        onSignIn: noop, onOpen: noop, onSubmit: noop, onCancel: noop, onActivate: noop, onRemove: noop, ...props,
       },
     }).body.replace(/<!--.*?-->/g, '').replace(/\s+/g, ' ');
 
@@ -156,9 +156,8 @@ describe('HostHarnessAccountRow', () => {
 
   it('shows the page and the code of a device sign-in', () => {
     const html = row({ login });
-    expect(html).toContain('href="https://auth.openai.com/codex/device"');
-    expect(html).toContain('rel="noopener noreferrer"');
-    expect(html).toContain('Open auth.openai.com in your browser');
+    expect(html).not.toContain('href='); // the desktop shell opens no links; the page is opened by a call
+    expect(html).toContain('Open auth.openai.com in Your Browser');
     expect(html).toContain('TOG8-E1N33');
     expect(html).toContain('Copy Code');
     expect(html).toContain('Cancel Sign-In');
@@ -179,7 +178,7 @@ describe('HostHarnessAccountRow', () => {
 
   it('does not link to a refused page, and escapes what a host sends', () => {
     const html = row({ login: { ...login, prompt: { kind: 'device-code', url: '' } } });
-    expect(html).not.toContain('<a ');
+    expect(html).not.toContain('in Your Browser');
     expect(html).toContain('will not open');
     const failed = row({ login: { ...login, state: 'failed', prompt: undefined, message: '<img src=x onerror=alert(1)>' } });
     expect(failed).not.toContain('<img');

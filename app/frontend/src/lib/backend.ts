@@ -269,6 +269,7 @@ export const SWARM_METHODS = {
   hostHarnessLogins: `${SWARM_SERVICE_FQN}.HostHarnessLogins`,
   submitHostHarnessLogin: `${SWARM_SERVICE_FQN}.SubmitHostHarnessLogin`,
   cancelHostHarnessLogin: `${SWARM_SERVICE_FQN}.CancelHostHarnessLogin`,
+  openHostHarnessLogin: `${SWARM_SERVICE_FQN}.OpenHostHarnessLogin`,
   listSwarms: `${SWARM_SERVICE_FQN}.ListSwarms`,
   listArchivedSwarms: `${SWARM_SERVICE_FQN}.ListArchivedSwarms`,
   getSwarm: `${SWARM_SERVICE_FQN}.GetSwarm`,
@@ -954,6 +955,8 @@ export interface BackendClient {
   hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]>;
   submitHostHarnessLogin(hostId: string, loginId: string, input: string): Promise<HostHarnessLogin>;
   cancelHostHarnessLogin(hostId: string, loginId: string): Promise<HostHarnessLogin>;
+  /** Opens a sign-in page in the operator's browser. Refuses pages that are not the harness vendor's. */
+  openHostHarnessLogin(harness: string, page: string): Promise<void>;
   onSwarmHostHarness(handler: (event: SwarmHostHarnessEvent) => void): () => void;
   listApexSwarms(): Promise<ApexSwarmSnapshot[]>;
   listArchivedApexSwarms(): Promise<ApexSwarmSnapshot[]>;
@@ -6713,6 +6716,10 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
         await adapter.callByName(SWARM_METHODS.cancelHostHarnessLogin, hostId, loginId));
     },
 
+    async openHostHarnessLogin(harness: string, page: string): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.openHostHarnessLogin, harness, page);
+    },
+
     onSwarmHostHarness(handler: (event: SwarmHostHarnessEvent) => void): () => void {
       return adapter.onEvent(EVENT_SWARM_HOST_HARNESS, (event) => {
         const change = normalizeSwarmHostHarnessEvent(event.data);
@@ -7385,6 +7392,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           if (!login.acceptsInput) throw new Error('this sign-in is not waiting for a code');
           return changeHostLogin(String(args[0]), login, { state: 'succeeded' });
         }
+        case SWARM_METHODS.openHostHarnessLogin:
+          return;
         case SWARM_METHODS.cancelHostHarnessLogin: {
           const login = getHostLogin(String(args[0]), String(args[1]));
           return login.prompt ? changeHostLogin(String(args[0]), login, { state: 'cancelled' }) : login;

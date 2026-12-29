@@ -762,13 +762,13 @@ func TestSwarmHITLDedupeAndReconnectFlush(t *testing.T) {
 	stateDir := t.TempDir()
 	token := "dedupe-token-123"
 	var (
-		mu             sync.Mutex
-		hitlAllParams  []bool
-		ackedSeqs      []int
-		sseConns       atomic.Int32
-		sseEvents      = make(chan swarm.DaemonEvent, 16)
-		done           = make(chan struct{})
-		snap           = swarm.SwarmSnapshot{
+		mu            sync.Mutex
+		hitlAllParams []bool
+		ackedSeqs     []int
+		sseConns      atomic.Int32
+		sseEvents     = make(chan swarm.DaemonEvent, 16)
+		done          = make(chan struct{})
+		snap          = swarm.SwarmSnapshot{
 			SwarmID:      "swarm-dedupe-1",
 			Title:        "Dedupe Swarm",
 			RootThreadID: "t-dedupe",
@@ -2456,6 +2456,7 @@ func TestSwarmHostRPCSurface(t *testing.T) {
 		"AcquireSwarmLock": 3, "ReleaseSwarmLock": 2, "AttachHostSession": 1, "DetachHostSession": 1,
 		"ListHostHarnesses": 1, "AddHostHarnessAccount": 3, "RemoveHostHarnessAccount": 3, "SetActiveHostHarnessAccount": 3,
 		"StartHostHarnessLogin": 3, "HostHarnessLogins": 1, "SubmitHostHarnessLogin": 3, "CancelHostHarnessLogin": 2,
+		"OpenHostHarnessLogin": 2,
 	}
 	service := reflect.TypeOf(&SwarmService{})
 	for name, params := range want {
