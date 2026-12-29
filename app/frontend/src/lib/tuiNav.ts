@@ -27,6 +27,7 @@ export interface GlobalTuiNavOptions {
 export interface AutoFocusComposerOptions {
   focused: boolean;
   hasPendingPermission?: boolean;
+  hasPendingQuestion?: boolean;
   hasPendingVaultRequest?: boolean;
   hasTextSelection?: boolean;
   activeElement?: unknown;
@@ -514,7 +515,7 @@ export function shouldAutoFocusComposer(opts: AutoFocusComposerOptions): boolean
     opts.modalOpen !== undefined ? Boolean(opts.modalOpen) : hasVisibleAriaModal();
   if (modalOpen) return false;
 
-  if (opts.hasPendingPermission || opts.hasPendingVaultRequest) return false;
+  if (opts.hasPendingPermission || opts.hasPendingQuestion || opts.hasPendingVaultRequest) return false;
 
   const hasSelection =
     opts.hasTextSelection !== undefined

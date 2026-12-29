@@ -538,6 +538,8 @@ export interface ThreadInfo extends SwarmSessionFields {
   guestCwd?: string;
   sandboxMode?: string;
   sandboxBackend?: string;
+  /** Open `ask_question` cards waiting for the operator. */
+  pendingQuestionCount?: number;
 }
 
 export interface ThreadRoster {
@@ -624,6 +626,40 @@ export interface PermissionResponse {
   outcome: PermissionOutcome;
 }
 
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+/** One question of an agent's `ask_question` call. Every text is agent-written: render it as plain text only. */
+export interface AgentQuestion {
+  question: string;
+  options: QuestionOption[];
+  isMultiSelect: boolean;
+  allowOther: boolean;
+}
+
+/** An open `ask_question` card. */
+export interface QuestionRequest {
+  requestId: string;
+  questions: AgentQuestion[];
+  createdAt?: string;
+}
+
+/** The answer to the question at the same index: selected option labels and/or free text. */
+export interface QuestionAnswer {
+  selected: string[];
+  other?: string;
+}
+
+export interface QuestionResponse {
+  requestId: string;
+  outcome: 'answered' | 'dismissed';
+  answers?: QuestionAnswer[];
+}
+
+export type QuestionOutcome = QuestionResponse['outcome'] | 'cancelled';
+
 export type SessionEventKind =
   | 'state'
   | 'user_message'
@@ -635,6 +671,8 @@ export type SessionEventKind =
   | 'plan'
   | 'permission_request'
   | 'permission_resolved'
+  | 'question_request'
+  | 'question_resolved'
   | 'turn_complete'
   | 'system'
   | 'error'
@@ -731,7 +769,10 @@ export interface SessionEvent {
   requestId?: string;
   options?: PermissionOption[];
   optionId?: string;
-  outcome?: PermissionOutcome;
+  outcome?: PermissionOutcome | QuestionOutcome;
+
+  // question_request
+  questions?: AgentQuestion[];
 
   // turn_complete
   stopReason?: StopReason | string;
@@ -786,6 +827,7 @@ export interface SessionSnapshot extends SwarmSessionFields {
   truncated: boolean;
   hasEarlierHistory?: boolean;
   pendingPermissions: PermissionRequest[];
+  pendingQuestions?: QuestionRequest[];
   queuedPrompts?: QueuedPromptItem[];
   activeToolCount?: number;
   queuePaused?: boolean;

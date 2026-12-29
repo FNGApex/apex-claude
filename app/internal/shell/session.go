@@ -101,6 +101,7 @@ type SessionManager struct {
 	parity            *ParityService
 	appSvc                 *AppService
 	commsInstructions      string // guarded by regMu; injected on first turn of each ACP session
+	questionWait           time.Duration // overrides questionWaitFor when positive; set before use, for tests
 	autoApprovePermissions bool   // guarded by regMu; runs all ACP sessions in Turbo/Bypass permissions mode
 
 	repoLocksMu sync.Mutex

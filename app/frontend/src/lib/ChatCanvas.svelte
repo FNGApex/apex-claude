@@ -44,6 +44,7 @@
     parseSwarmSystemBlock,
   } from './messages';
   import PermissionPrompt from './PermissionPrompt.svelte';
+  import QuestionCard from './QuestionCard.svelte';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
   import {
     attachVoiceOwner,
@@ -98,6 +99,7 @@
     EnvironmentStatus,
     FileMatch,
     PermissionResponse,
+    QuestionResponse,
     PromptDeliveryMode,
     SkillSummary,
     SwarmQuotaHostContext,
@@ -312,6 +314,7 @@
   let loadingHistory = $state(false);
   let actionBusy = $state(false);
   let respondingPermissionId = $state<string | null>(null);
+  let respondingQuestionId = $state<string | null>(null);
   let resolvingVaultReqId = $state<string | null>(null);
   let vaultReqError = $state<string | null>(null);
   let localError = $state<string | null>(null);
@@ -969,6 +972,7 @@
   let session = $derived(thread.session);
   let effectiveCwd = $derived((session.cwd || thread.info.cwd || '').trim());
   let activePermission = $derived(session.pendingPermissions[0] ?? null);
+  let activeQuestion = $derived(session.pendingQuestions[0] ?? null);
   let isRecovering = $derived(session.recovering);
   let isRecoveryExhausted = $derived(
     !session.recovering && session.runState === 'error' && session.crashCount > 0,
@@ -990,6 +994,7 @@
     if (session.recovering) {
       return session.runState === 'starting' ? 'Reconnecting' : 'Recovering';
     }
+    if (activeQuestion && session.runState !== 'waiting-permission') return 'Answer needed';
     switch (session.runState) {
       case 'idle':
         return 'Idle';
@@ -1007,7 +1012,9 @@
         return session.runState;
     }
   });
-  let displayStateClass = $derived(session.recovering ? 'recovering' : session.runState);
+  let displayStateClass = $derived(
+    session.recovering ? 'recovering' : activeQuestion ? 'waiting-permission' : session.runState,
+  );
   let threadHarness = $derived(session.harness || thread.info.harness || 'agy');
   let badge = $derived(harnessBadge(threadHarness, agents));
   let effectiveEnvTarget = $derived(
@@ -1328,6 +1335,7 @@
     return shouldAutoFocusComposer({
       focused,
       hasPendingPermission: Boolean(activePermission),
+      hasPendingQuestion: Boolean(activeQuestion),
       hasPendingVaultRequest: Boolean(activeVaultRequest),
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
       promptEl,
@@ -1471,6 +1479,7 @@
     void session.blocks.length;
     void session.blocks.at(-1);
     void activePermission?.requestId;
+    void activeQuestion?.requestId;
     const totalHeight = layoutMetrics.totalHeight;
     if (!pinnedToBottom || !streamEl || (searchOpen && activeSearchQuery.length > 0)) return;
     const targetTop = Math.max(0, totalHeight - viewportHeight);
@@ -1861,6 +1870,19 @@
       localError = formatError(err);
     } finally {
       respondingPermissionId = null;
+    }
+  }
+
+  async function handleRespondQuestion(response: QuestionResponse): Promise<void> {
+    if (isViewOnly() || respondingQuestionId === response.requestId) return;
+    respondingQuestionId = response.requestId;
+    localError = null;
+    try {
+      await client.respondQuestion(threadId, response);
+    } catch (err) {
+      localError = formatError(err);
+    } finally {
+      respondingQuestionId = null;
     }
   }
 
@@ -2556,6 +2578,9 @@
         shellMode = false;
       } else if (localNotice) {
         localNotice = null;
+      } else if (activeQuestion) {
+        // The least destructive meaning: a second Escape still cancels the turn.
+        void handleRespondQuestion({ requestId: activeQuestion.requestId, outcome: 'dismissed' });
       } else if (isTurnActive) {
         void handleCancelTurn();
       } else {
@@ -2659,6 +2684,7 @@
       shouldAutoFocusComposer({
         focused,
         hasPendingPermission: Boolean(activePermission),
+        hasPendingQuestion: Boolean(activeQuestion),
         hasPendingVaultRequest: Boolean(activeVaultRequest),
         activeElement: activeEl,
         promptEl,
@@ -3484,6 +3510,18 @@
         <div class="host-notice" role="status">
           <span>Permission requested: {activePermission.title}. The lock holder has to answer.</span>
         </div>
+      {/if}
+
+      {#if !viewOnly}
+        {#each session.pendingQuestions.slice(0, 1) as shown (shown.requestId)}
+          <QuestionCard
+            request={shown}
+            queueCount={session.pendingQuestions.length}
+            busy={respondingQuestionId === shown.requestId}
+            {focused}
+            onRespond={(resp) => void handleRespondQuestion(resp)}
+          />
+        {/each}
       {/if}
 
       <!-- Keyed by id so Approve and Deny act on the request that was on screen. -->

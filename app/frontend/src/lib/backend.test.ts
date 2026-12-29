@@ -105,6 +105,7 @@ import type {
   AgentInfo,
   ApexChangedEvent,
   PermissionResponse,
+  QuestionResponse,
   RedockEvent,
   SessionEvent,
   SessionSnapshot,
@@ -724,6 +725,7 @@ describe('createWailsBackend', () => {
       lastSeq: 2,
       truncated: false,
       pendingPermissions: [],
+      pendingQuestions: [],
       events: [],
     };
     const permResp: PermissionResponse = {
@@ -785,6 +787,57 @@ describe('createWailsBackend', () => {
     expect(callByName).toHaveBeenNthCalledWith(10, SESSION_METHODS.stopThread, 't1');
     expect(callByName).toHaveBeenNthCalledWith(11, SESSION_METHODS.restartThread, 't1');
     expect(callByName).toHaveBeenNthCalledWith(12, SESSION_METHODS.closeThread, 't1');
+  });
+
+  it('answers and dismisses questions through RespondQuestion', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    callByName.mockResolvedValue(undefined);
+    const client = createWailsBackend(adapter);
+    const answered: QuestionResponse = {
+      requestId: 'q1',
+      outcome: 'answered',
+      answers: [{ selected: ['A'], other: 'more' }],
+    };
+    await client.respondQuestion('t1', answered);
+    await client.respondQuestion('t1', { requestId: 'q2', outcome: 'dismissed' });
+    expect(SESSION_METHODS.respondQuestion).toBe(
+      'apex/app/internal/shell.SessionService.RespondQuestion',
+    );
+    expect(callByName.mock.calls).toEqual([
+      [SESSION_METHODS.respondQuestion, 't1', answered],
+      [SESSION_METHODS.respondQuestion, 't1', { requestId: 'q2', outcome: 'dismissed' }],
+    ]);
+  });
+
+  it('normalizes question events, snapshots and thread counts', () => {
+    const base = { threadId: 't1', seq: 3, timestamp: '2026-12-29T00:00:00Z' };
+    expect(
+      normalizeSessionEvent({
+        ...base,
+        kind: 'question_request',
+        requestId: 'q1',
+        questions: [{ question: 'Name?' }],
+      }),
+    ).toMatchObject({
+      kind: 'question_request',
+      requestId: 'q1',
+      questions: [{ question: 'Name?', options: [], isMultiSelect: false, allowOther: true }],
+    });
+    expect(normalizeSessionEvent({ ...base, kind: 'question_request', requestId: 'q1' })).toBeNull();
+    expect(
+      normalizeSessionEvent({ ...base, kind: 'question_resolved', requestId: 'q1', outcome: 'dismissed' }),
+    ).toMatchObject({ kind: 'question_resolved', requestId: 'q1', outcome: 'dismissed' });
+
+    const snap = normalizeSessionSnapshot({
+      threadId: 't1',
+      pendingQuestions: [{ requestId: 'q1', questions: [{ question: 'Name?' }] }, { requestId: 'bad' }],
+    });
+    expect(snap.pendingQuestions?.map((q) => q.requestId)).toEqual(['q1']);
+    expect(normalizeSessionSnapshot({ threadId: 't1' }).pendingQuestions).toEqual([]);
+
+    const info = { threadId: 't1', title: 'T', harness: 'claude', state: 'idle' };
+    expect(normalizeThreadInfo({ ...info, pendingQuestionCount: 2 })?.pendingQuestionCount).toBe(2);
+    expect(normalizeThreadInfo(info)?.pendingQuestionCount).toBeUndefined();
   });
 
   it('subscribes to session:event, threads:changed, workspaces:changed, and windows:changed', () => {
