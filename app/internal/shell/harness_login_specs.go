@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +20,10 @@ type loginSpec struct {
 	// pages are the host and path of every page where this harness lets an operator sign in. Anything else that it
 	// prints, such as a callback address, is not shown.
 	pages []string
+	// query are the parameters that such a page can have, and back is where it may send the browser afterwards. That is
+	// never this host: the browser runs on the operator's machine.
+	query []string
+	back  string
 	// files are what a sign-in writes to its directory, the credentials first. The others are optional.
 	files []string
 	hint  string // shown with the prompt and when nobody finished the sign-in
@@ -28,9 +31,14 @@ type loginSpec struct {
 	appServer bool
 }
 
+var (
+	deviceQuery    = []string{"user_code"}
+	authorizeQuery = []string{"client_id", "code_challenge", "code_challenge_method", "redirect_uri", "response_type", "scope", "state"}
+)
+
 var loginSpecs = map[string]loginSpec{
 	"codex": {
-		kind: swarm.HarnessPromptDeviceCode, pages: []string{"auth.openai.com/codex/device"}, files: []string{"auth.json"},
+		kind: swarm.HarnessPromptDeviceCode, pages: []string{"auth.openai.com/codex/device"}, query: deviceQuery, files: []string{"auth.json"},
 		hint: "If ChatGPT refuses the code, allow device code sign-in in its security settings, or ask the workspace admin to.",
 	},
 	"claude": {
@@ -39,18 +47,20 @@ var loginSpecs = map[string]loginSpec{
 			"claude.com/cai/oauth/authorize", "claude.ai/oauth/authorize", "platform.claude.com/oauth/authorize",
 			"console.anthropic.com/oauth/authorize",
 		},
+		query: append([]string{"code"}, authorizeQuery...), back: "https://platform.claude.com/oauth/code/callback",
 		files: []string{".credentials.json"}, // and the account's name in .claude.json, see mergeClaudeAccount
 	},
 	"grok": {
-		kind: swarm.HarnessPromptDeviceCode, pages: []string{"accounts.x.ai/oauth2/device"}, files: []string{"auth.json"},
+		kind: swarm.HarnessPromptDeviceCode, pages: []string{"accounts.x.ai/oauth2/device"}, query: deviceQuery, files: []string{"auth.json"},
 	},
 	"vibe": {
 		kind: swarm.HarnessPromptDeviceCode, pages: []string{"auth.mistral.ai/oauth2/device/verify"},
-		files: []string{"oidc_tokens.json", "auth_mechanism.json"}, appServer: true,
+		query: deviceQuery, files: []string{"oidc_tokens.json", "auth_mechanism.json"}, appServer: true,
 	},
 	"agy": {
 		kind:  swarm.HarnessPromptPasteCode,
 		pages: []string{"accounts.google.com/o/oauth2/auth", "accounts.google.com/o/oauth2/v2/auth"},
+		query: append([]string{"access_type", "prompt"}, authorizeQuery...), back: "https://antigravity.google/oauth-callback",
 		files: []string{
 			filepath.Join("antigravity-cli", "antigravity-oauth-token"),
 			filepath.Join("antigravity-cli", "cache", "acp-auth-state.json"),
@@ -85,10 +95,10 @@ func (m *HarnessManager) loginCommand(harnessID, binPath, dir string) (bin strin
 
 // loginUnsupported explains why sign-in is not offered for an installed harness, or returns "".
 func (m *HarnessManager) loginUnsupported(harnessID, binPath string) string {
-	if harnessID == "agy" && runtime.GOOS != "linux" {
+	if harnessID == "agy" && m.hostOS != "linux" {
 		return "Antigravity accounts can be signed in remotely only on Linux hosts. Elsewhere it may keep one login for the whole machine."
 	}
-	if harnessID == "claude" && runtime.GOOS == "darwin" {
+	if harnessID == "claude" && m.hostOS == "darwin" {
 		return "Claude Code keeps its login in the macOS keychain, where a remote sign-in cannot check or replace it safely. Sign in on that Mac."
 	}
 	if _, ok := loginSpecs[harnessID]; !ok {
@@ -187,7 +197,7 @@ func signInURL(raw string, spec loginSpec) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" ||
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Port() != "" || strings.Contains(raw, "#") ||
 		!slices.Contains(spec.pages, strings.ToLower(u.Host)+u.EscapedPath()) {
 		return ""
 	}
@@ -196,29 +206,24 @@ func signInURL(raw string, spec loginSpec) string {
 		return ""
 	}
 	for key, values := range query {
-		for _, v := range values {
-			if !signInParam(spec.kind, key, v) {
-				return ""
-			}
+		if len(values) != 1 || !slices.Contains(spec.query, key) || !signInValue(spec, key, values[0]) {
+			return ""
 		}
 	}
 	return raw
 }
 
-// signInParam reports whether a sign-in page can have this query parameter: the user code of a device page, or what
-// starts an authorization. A secret or the result of an authorization is neither.
-func signInParam(kind, key, value string) bool {
-	if kind == swarm.HarnessPromptDeviceCode {
-		return key == "user_code" && userCodeRe.MatchString(value)
-	}
-	switch strings.ToLower(key) {
-	case "code":
-		return key == "code" && value == "true" // Claude asks its page to show the code
-	case "access_token", "refresh_token", "id_token", "token", "client_secret", "code_verifier", "device_code", "user_code", "error":
-		return false
-	case "redirect_uri": // a page that sends the browser back to this host is of no use: it runs on the operator's machine
-		back, err := url.Parse(value)
-		return err == nil && back.Scheme == "https" && back.RawQuery == "" && back.Hostname() != "localhost" && net.ParseIP(back.Hostname()) == nil
+// signInValue checks the parameters that could carry a secret or the result of an authorization.
+func signInValue(spec loginSpec, key, value string) bool {
+	switch key {
+	case "user_code":
+		return userCodeRe.MatchString(value)
+	case "code": // Claude asks its page to show the code
+		return value == "true"
+	case "response_type":
+		return value == "code"
+	case "redirect_uri":
+		return value == spec.back
 	}
 	return true
 }
@@ -251,6 +256,7 @@ const (
 	loginNoDirectory   = "The host could not prepare a directory for the sign-in."
 	loginNotStarted    = "The host could not start the sign-in command."
 	loginRestartNote   = "Sessions that were already running may need a restart to use the new login."
+	loginNotRestored   = "The new login does not work, and the previous one could not be put back completely. Sign in again. The previous files are in harnesses/sign-in-backups in the state directory of apex-swarmd."
 	loginRemoved       = "The account was removed."
 	loginNoNetwork     = "The host could not reach the sign-in service. Check its network connection."
 	loginDeclined      = "The sign-in was declined in the browser."
@@ -260,7 +266,7 @@ const (
 
 var loginMessages = []string{
 	loginStoppedByHost, loginNoPrompt, loginTooLong, loginNotSeen, loginNotSaved, loginNoDirectory, loginNotStarted,
-	loginRestartNote, loginRemoved, loginFailedMessage,
+	loginRestartNote, loginNotRestored, loginRemoved, loginFailedMessage,
 }
 
 func loginFailure(output string) string {

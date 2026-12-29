@@ -70,7 +70,7 @@ func mockCredential(name string) string {
 	switch name {
 	case "auth.json":
 		if slices.Contains(os.Args, "--no-auto-update") {
-			return `{"https://auth.x.ai::client":{"auth_mode":"oidc","refresh_token":"` + mockToken + `"}}`
+			return `{"https://auth.x.ai::client":{"auth_mode":"oidc","key":"k","refresh_token":"` + mockToken + `"}}`
 		}
 		return `{"auth_mode":"chatgpt","tokens":{"access_token":"` + mockToken + `"}}`
 	case ".credentials.json":
@@ -82,7 +82,7 @@ func mockCredential(name string) string {
 	case "acp-auth-state.json":
 		return `{"methodId":"oauth-personal"}`
 	}
-	return `{"token":"` + mockToken + `"}`
+	return `{"token":{"access_token":"` + mockToken + `"},"auth_method":"consumer"}`
 }
 
 // runMockHarness plays a harness CLI. Scenarios: "ok"; "silent" never shows a page; "no-login" succeeds without saving
@@ -110,6 +110,9 @@ func runMockHarness() {
 		if has("auth") {
 			_, err := os.Stat(filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), ".credentials.json"))
 			fmt.Printf(`{"loggedIn":%v,"email":"mock@example.com"}`, err == nil)
+			if err != nil {
+				os.Exit(1)
+			}
 			return
 		}
 		if scenario == "shared" {
@@ -255,9 +258,11 @@ func mockVibeServer(scenario string) {
 func installMockHarnesses(t *testing.T, stateDir string) {
 	t.Helper()
 	home := t.TempDir() // nothing here may look at the logins and settings of whoever runs the tests
-	for _, key := range []string{"HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "VIBE_HOME"} {
+	for _, key := range []string{"HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "VIBE_HOME", "GEMINI_CONFIG_DIR"} {
 		t.Setenv(key, home)
 	}
+	t.Setenv("APEX_SCRATCH_DIR", filepath.Join(home, "scratch"))
+	t.Setenv("APEX_MACHINE_CONFIG", filepath.Join(home, "machine.json"))
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

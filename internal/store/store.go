@@ -57,6 +57,11 @@ func IDs(dir, ext string) ([]int, error) {
 // Write writes data to a synced, world-readable temp file in dir, then places it at dir/name with place (os.Link to
 // create, failing if the name is taken; os.Rename to replace), so readers and crashes never see a partial file.
 func Write(dir, name string, data []byte, place func(oldpath, newpath string) error) error {
+	return WriteMode(dir, name, data, 0o644, place)
+}
+
+// WriteMode is Write with other permissions. The temp file never has more than those.
+func WriteMode(dir, name string, data []byte, perm os.FileMode, place func(oldpath, newpath string) error) error {
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
@@ -64,7 +69,7 @@ func Write(dir, name string, data []byte, place func(oldpath, newpath string) er
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(data)
 	if err == nil {
-		err = tmp.Chmod(0o644)
+		err = tmp.Chmod(perm)
 	}
 	if err == nil {
 		err = tmp.Sync()

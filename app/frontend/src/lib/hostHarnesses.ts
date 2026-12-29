@@ -26,14 +26,8 @@ export function hostLoginRunning(login: HostHarnessLogin | undefined): login is 
   return !!login && (login.state === 'starting' || login.state === 'waiting' || login.state === 'verifying');
 }
 
-/**
- * Adds a change of a sign-in. Changes can arrive twice and out of order; the highest `seq` of an account wins. A sign-in
- * belongs to one account: a host that names another one for it is ignored.
- */
+/** Adds a change of a sign-in. Changes can arrive twice and out of order; the highest `seq` of an account wins. */
 export function mergeHostLogin(logins: HostHarnessLogin[], next: HostHarnessLogin): HostHarnessLogin[] {
-  if (logins.some((l) => l.loginId === next.loginId && (l.harness !== next.harness || l.accountId !== next.accountId))) {
-    return logins;
-  }
   const known = logins.find((l) => l.harness === next.harness && l.accountId === next.accountId);
   if (known && known.seq >= next.seq) return logins;
   return [...logins.filter((l) => l !== known), next];
@@ -74,6 +68,15 @@ export function watchHostHarnesses(
   let again = false;
   /** What arrived while the state was being read, and may be newer than it. */
   let arrived: HostHarnessLogin[] = [];
+  /** The account of each sign-in. A host that names another one later is wrong: codes would reach the wrong account. */
+  const accounts = new Map<string, string>();
+
+  function fits(login: HostHarnessLogin): boolean {
+    const account = JSON.stringify([login.harness, login.accountId]);
+    const known = accounts.get(login.loginId) ?? account;
+    accounts.set(login.loginId, known);
+    return known === account;
+  }
 
   function update(change: Partial<HostHarnessView>) {
     if (stopped) return;
@@ -82,13 +85,14 @@ export function watchHostHarnesses(
   }
 
   function received(login: HostHarnessLogin) {
+    if (!fits(login)) return;
     if (running) arrived.push(login);
     update({ logins: mergeHostLogin(view.logins, login) });
   }
 
   /** The host's own list replaces what is known, so a sign-in that the host forgot does not stay. */
   function snapshot(logins: HostHarnessLogin[]) {
-    update({ logins: [...logins, ...arrived].reduce(mergeHostLogin, []) });
+    update({ logins: [...logins.filter(fits), ...arrived].reduce(mergeHostLogin, []) });
   }
 
   async function load() {
@@ -100,7 +104,7 @@ export function watchHostHarnesses(
       const logins = client.hostHarnessLogins(hostId)
         .then((list) => {
           snapshot(list);
-          arrived.push(...list); // the list below can be older
+          arrived.push(...list.filter(fits)); // the list below can be older
         })
         .catch(() => {});
       try {
@@ -110,6 +114,7 @@ export function watchHostHarnesses(
         snapshot(list.logins);
       } catch (err) {
         update({ error: formatSafeError(err) });
+        await logins; // an answer that comes later would undo newer changes
       }
     } while (again && !stopped); // the list can be older than a change that arrived meanwhile
     update({ loading: false });

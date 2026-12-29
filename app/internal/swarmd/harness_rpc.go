@@ -21,6 +21,7 @@ type HarnessHost interface {
 
 	List() swarm.HostHarnessList
 	ActiveAccountID(harness string) string
+	HasAccount(harness, accountID string) bool
 	AddAccount(harness, label string) (swarm.HostHarnessAccount, error)
 	SetActiveAccount(harness, accountID string) error
 	RemoveAccount(harness, accountID string) error

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,6 +70,7 @@ func newLoginRig(t *testing.T, scenario string) *loginRig {
 
 func (r *loginRig) open() {
 	r.m = NewHarnessManager(r.stateDir, nil)
+	r.m.hostOS = "linux" // where every harness can be signed in
 	r.l = NewHarnessLogins(r.m)
 	r.l.pollInterval = 20 * time.Millisecond
 	r.l.Start(func(event string, payload any) {
@@ -186,11 +188,7 @@ func (r *loginRig) assertNoSecrets(more ...string) {
 }
 
 func loginHarnesses() []string {
-	all := []string{"claude", "codex", "grok", "vibe"}
-	if runtime.GOOS == "linux" {
-		all = append(all, "agy")
-	}
-	return all
+	return []string{"claude", "codex", "grok", "vibe", "agy"} // the rig says that it is a Linux host
 }
 
 func TestHarnessLoginSucceeds(t *testing.T) {
@@ -552,14 +550,6 @@ func TestHarnessLoginRefused(t *testing.T) {
 	if h := r.harness("codex"); h.Installed || h.LoginSupported || h.LoginNote == "" {
 		t.Errorf("not installed: %+v", h)
 	}
-	if h := r.harness("agy"); h.LoginSupported != (runtime.GOOS == "linux") || h.LoginSupported == (h.LoginNote != "") {
-		t.Errorf("agy: %+v", h)
-	}
-	if runtime.GOOS != "linux" {
-		if _, err := r.l.StartLogin("agy", r.account("agy")); err == nil {
-			t.Error("agy sign-in started")
-		}
-	}
 }
 
 func TestHarnessLoginSurvivesRestart(t *testing.T) {
@@ -719,6 +709,25 @@ func TestHarnessRegistryErrors(t *testing.T) {
 	if got, _ := os.ReadFile(m.registryPath()); string(got) != `{"accounts":[` {
 		t.Errorf("the damaged file was replaced: %s", got)
 	}
+	for _, bad := range []string{
+		"", "null", "{}", `{"version":2}`, `{"version":1,"accounts":[{"id":"../x","harness":"grok"}]}`,
+		`{"version":1,"accounts":[{"id":"acc-1","harness":"grok"},{"id":"acc-1","harness":"grok"}]}`,
+	} {
+		if err := os.WriteFile(m.registryPath(), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewHarnessManager(filepath.Dir(m.root), nil).AddAccount("grok", "More"); err == nil { // reads it first
+			t.Errorf("%q was taken for a registry", bad)
+		}
+	}
+	if err := os.Remove(m.registryPath()); err != nil {
+		t.Fatal(err)
+	}
+	// Without a registry, a new account does not get the directory of an old one.
+	other := NewHarnessManager(filepath.Dir(m.root), nil)
+	if more, err := other.AddAccount("grok", "More"); err != nil || more.ID != "acc-2" || other.RemoveAccount("grok", more.ID) != nil {
+		t.Errorf("without a registry: %+v %v", more, err)
+	}
 	if err := os.Remove(m.registryPath()); err != nil {
 		t.Fatal(err)
 	}
@@ -734,6 +743,23 @@ func TestHarnessRegistryErrors(t *testing.T) {
 	}
 	if err := m.RemoveAccount("grok", acc.ID); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestHarnessLoginUnsupported(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	for goos, refused := range map[string][]string{"linux": nil, "windows": {"agy"}, "darwin": {"agy", "claude"}} {
+		r.m.hostOS = goos
+		for _, h := range r.l.List().Harnesses {
+			if want := !slices.Contains(refused, h.ID); h.LoginSupported != want || (h.LoginNote == "") != want {
+				t.Errorf("%s on %s: %v %q", h.ID, goos, h.LoginSupported, h.LoginNote)
+			}
+		}
+	}
+	acc := r.account("claude")
+	r.m.hostOS = "darwin"
+	if _, err := r.l.StartLogin("claude", acc); err == nil || !strings.Contains(err.Error(), "keychain") {
+		t.Errorf("claude on a Mac: %v", err)
 	}
 }
 
@@ -883,12 +909,46 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 			t.Errorf("%s: %s %v", name, got, err)
 		}
 	}
+	noBackups := func(what string) {
+		t.Helper()
+		if left, _ := os.ReadDir(r.m.loginBackups("claude", acc)); len(left) > 0 {
+			t.Errorf("%s: backups are left: %v", what, left)
+		}
+	}
+	noBackups("undone")
+
+	// If that is not possible, the operator is told, and the old login stays in the backup.
+	credentials := filepath.Join(dir, ".credentials.json")
+	r.m.probeAuth = func(harness, d string) (bool, string) {
+		if d == dir { // something else takes the place of the file
+			_ = os.Remove(credentials)
+			_ = os.MkdirAll(filepath.Join(credentials, "in the way"), 0o700)
+		}
+		return d != dir, ""
+	}
+	if st := signIn(); st.State != swarm.HarnessLoginFailed || st.Message != loginNotRestored {
+		t.Fatalf("final: %+v", st)
+	}
+	kept, _ := filepath.Glob(filepath.Join(r.m.loginBackups("claude", acc), "*", ".credentials.json"))
+	if len(kept) != 1 {
+		t.Fatalf("backups: %v", kept)
+	}
+	if got, err := os.ReadFile(kept[0]); err != nil || string(got) != old[".credentials.json"] {
+		t.Errorf("backup: %s %v", got, err)
+	}
 	r.l.Close() // ends the probes of the first sign-in
+	if err := os.RemoveAll(credentials); err != nil {
+		t.Fatal(err)
+	}
 	r.open()
+	if err := os.WriteFile(credentials, []byte(old[".credentials.json"]), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	r.m.probeAuth = probe
 	if st := signIn(); st.State != swarm.HarnessLoginSucceeded || st.Message != loginRestartNote {
 		t.Fatalf("final: %+v", st)
 	}
+	noBackups("signed in")
 	var state struct {
 		OAuthAccount struct{ EmailAddress string }
 		Projects     map[string]int
@@ -898,6 +958,204 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	if err != nil || json.Unmarshal(data, &state) != nil || state.OAuthAccount.EmailAddress != "new@example.com" ||
 		state.Projects["a"] != 1 || state.UserID != "" {
 		t.Errorf("%s: %s %v", claudeStateFile, data, err)
+	}
+}
+
+// A sign-in command cannot put a link to another file, or a file that is not a login, into the account.
+func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
+	const good, first, second = `{"token":{"access_token":"x"}}`, "antigravity-cli/antigravity-oauth-token", "antigravity-cli/cache/acp-auth-state.json"
+	for name, tc := range map[string]struct {
+		staged, account func(dir string) error
+		ok              bool
+	}{
+		"good":        {nil, nil, true},
+		"not JSON":    {func(dir string) error { return os.WriteFile(filepath.Join(dir, second), []byte("x"), 0o600) }, nil, false},
+		"a directory": {func(dir string) error { return os.Mkdir(filepath.Join(dir, second), 0o700) }, nil, false},
+		"linked file": {func(dir string) error { return os.Symlink(filepath.Join(dir, first), filepath.Join(dir, second)) }, nil, false},
+		"linked parent": {func(dir string) error {
+			return errors.Join(os.Remove(filepath.Join(dir, "antigravity-cli", "cache")), os.Symlink(t.TempDir(), filepath.Join(dir, "antigravity-cli", "cache")),
+				os.WriteFile(filepath.Join(dir, second), []byte("{}"), 0o600))
+		}, nil, false},
+		"linked account": {nil, func(dir string) error {
+			return os.Symlink(t.TempDir(), filepath.Join(dir, "antigravity-cli"))
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, accDir := t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "antigravity-cli", "cache"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, first), []byte(good), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for f, d := range map[*func(string) error]string{&tc.staged: dir, &tc.account: accDir} {
+				if *f != nil {
+					if err := (*f)(d); err != nil {
+						t.Skip(err) // Windows without the right to make links
+					}
+				}
+			}
+			p := loginPromotion{backups: filepath.Join(t.TempDir(), "backups")}
+			err := p.promote(loginTarget{spec: loginSpecs["agy"], harness: "agy", accDir: accDir}, dir)
+			if (err == nil) != tc.ok {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(accDir, first)); (err == nil) != tc.ok {
+				t.Errorf("credentials in the account: %v", err)
+			}
+			if err := p.undo(); err != nil {
+				t.Error(err)
+			}
+			if _, err := os.Stat(filepath.Join(accDir, first)); err == nil {
+				t.Error("still there after undo")
+			}
+		})
+	}
+}
+
+// A file that cannot be deleted yet is deleted later, or at the latest when the daemon starts again.
+func TestHarnessLoginDiscardsLater(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	r.l.sweepInterval = 50 * time.Millisecond
+	dir := filepath.Join(r.l.stagingDir(), "claude-1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release := keepUndeletable(t, dir)
+	r.l.discard(dir)
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("the test directory could be deleted: %v", err)
+	}
+	release()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("not deleted")
+		}
+	}
+}
+
+// keepUndeletable makes deleting dir fail until release is called.
+func keepUndeletable(t *testing.T, dir string) (release func()) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(dir, "open"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" { // an open file cannot be deleted
+		release = func() { _ = f.Close() }
+	} else {
+		_ = f.Close()
+		if os.Geteuid() == 0 {
+			t.Skip("root can delete everything")
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		release = func() { _ = os.Chmod(dir, 0o700) }
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// The default account of another process is used, and a registry that cannot be read stops a change of the models.
+func TestModelChangesReadTheRegistry(t *testing.T) {
+	dir := t.TempDir()
+	a, b := NewHarnessManager(dir, nil), NewHarnessManager(dir, nil)
+	for range 2 {
+		if _, err := a.AddAccount("grok", "Work"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.SetActiveAccount("grok", "acc-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddCustomModel("grok", "", "grok-test", ""); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	_, saved := b.loadModelRepoLocked().Accounts[accountCatalogKey("grok", "acc-2")]
+	b.mu.Unlock()
+	if !saved {
+		t.Error("the model was not added to the default account")
+	}
+	if err := os.WriteFile(b.registryPath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for what, change := range map[string]func() (ModelRepositorySnapshot, error){
+		"add":     func() (ModelRepositorySnapshot, error) { return b.AddCustomModel("grok", "", "grok-more", "") },
+		"disable": func() (ModelRepositorySnapshot, error) { return b.SetModelEnabled("grok", "", "grok-test", false) },
+		"remove":  func() (ModelRepositorySnapshot, error) { return b.RemoveCustomModel("grok", "", "grok-test") },
+	} {
+		if _, err := change(); err == nil {
+			t.Errorf("%s: no error", what)
+		}
+	}
+}
+
+func TestSavedLoginNeedsCredentials(t *testing.T) {
+	for harness, files := range map[string]map[string]bool{
+		"claude": {`{"claudeAiOauth":{"accessToken":"x"}}`: true, `{"claudeAiOauth":{"accessToken":""}}`: false, `{"claudeAiOauth":null}`: false},
+		"codex":  {`{"tokens":{"access_token":"x"}}`: true, `{"tokens":{"access_token":" "}}`: false, `{"tokens":{"id_token":"x"}}`: false},
+		"grok": {
+			`{"s":{"key":"x","refresh_token":"y","auth_mode":"oidc"}}`: true, `{"s":{}}`: false, `{"s":{"key":"x","auth_mode":"api_key"}}`: false,
+		},
+		"vibe": {`{"version":1,"entries":{"s":"x"}}`: true, `{"version":1,"entries":{"s":null}}`: false, `{"version":1,"entries":{"s":""}}`: false},
+		"agy":  {`{"token":{"access_token":"x"}}`: true, `{"token":{}}`: false},
+	} {
+		for _, bad := range []string{"", "null", "[]", "{}", "x"} {
+			files[bad] = false
+		}
+		for data, want := range files {
+			dir := t.TempDir()
+			path := filepath.Join(dir, loginSpecs[harness].files[0])
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := savedLogin(harness, dir); got != want {
+				t.Errorf("%s %s: %v", harness, data, got)
+			}
+		}
+	}
+}
+
+// Close waits for a login check that runs, and starts no other.
+func TestHarnessLoginsCloseEndsChecks(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	for range 3 {
+		r.account("grok")
+	}
+	var checks atomic.Int32
+	checking, proceed := make(chan struct{}), make(chan struct{})
+	r.m.probeAuth = func(string, string) (bool, string) {
+		if checks.Add(1) == 1 {
+			close(checking)
+			<-proceed
+		}
+		return false, ""
+	}
+	go r.l.publishHarness("grok")
+	<-checking
+	closed := make(chan struct{})
+	go func() {
+		r.l.Close()
+		close(closed)
+	}()
+	<-r.l.quit
+	select {
+	case <-closed:
+		t.Fatal("closed during a check")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(proceed)
+	<-closed
+	if n := checks.Load(); n != 1 {
+		t.Errorf("%d checks", n)
 	}
 }
 
@@ -1012,7 +1270,7 @@ func TestParseLoginPrompt(t *testing.T) {
 		want string
 	}{
 		"incomplete url":  {claude, "visit: https://claude.com/cai/oauth/auth", ""},
-		"complete url":    {claude, "visit: https://claude.com/cai/oauth/authorize?a=b\nPaste", "https://claude.com/cai/oauth/authorize?a=b"},
+		"complete url":    {claude, "visit: https://claude.com/cai/oauth/authorize?state=b\nPaste", "https://claude.com/cai/oauth/authorize?state=b"},
 		"code missing":    {codex, mockCodexURL + "\n", ""},
 		"code incomplete": {codex, mockCodexURL + "\nTOG8-E1", ""},
 		"code":            {codex, mockCodexURL + "\r\n \x1b[94mTOG8-E1N33\x1b[0m \r\n", mockCodexURL + " TOG8-E1N33"},
@@ -1057,14 +1315,26 @@ func TestSignInURL(t *testing.T) {
 		{"claude", authorize + "?code=the-code&state=1", false},
 		{"claude", authorize + "?code=true&code=the-code", false},
 		{"claude", authorize + "?Code=the-code", false},
-		{"claude", authorize + "?a=1;code=the-code", false},
-		{"claude", authorize + "?a=%zz", false},
+		{"claude", authorize + "?state=1;code=the-code", false},
+		{"claude", authorize + "?state=%zz", false},
+		{"claude", authorize + "?state=1&next=x", false},
+		{"claude", authorize + "?state=1&state=2", false},
+		{"claude", authorize + "?response_type=token", false},
+		{"claude", authorize + "#", false},
+		{"claude", "https:claude.com/cai/oauth/authorize", false},
 		{"claude", authorize + "\"onclick=", false},
 		{"claude", "javascript:alert(1)//" + authorize, false},
 		{"claude", "https://platform.claude.com/oauth/code/callback?code=the-code&state=1", false},
 		{"claude", authorize + "?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback", false},
 		{"claude", authorize + "?redirect_uri=https%3A%2F%2F127.0.0.1%2Fcallback", false},
 		{"claude", authorize + "?redirect_uri=https%3A%2F%2Fclaude.com%2Fcallback%3Fcode%3D1", false},
+		{"claude", authorize + "?redirect_uri=https%3A%2F%2Fevil.example%2Foauth%2Fcode%2Fcallback", false},
+		{"claude", authorize + "?redirect_uri=https%3A%2F%2Fx%40platform.claude.com%2Foauth%2Fcode%2Fcallback", false},
+		{"claude", authorize + "?redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback%23", false},
+		{"claude", authorize + "?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback", false},
+		{"agy", mockAgyURL + "&code=true", false},
+		{"agy", mockAgyURL + "&access_type=offline&prompt=consent&response_type=code&scope=x&code_challenge=y&code_challenge_method=S256", true},
+		{"claude", mockClaudeURL + "&response_type=code&scope=x&code_challenge=y&code_challenge_method=S256", true},
 		{"grok", "https://accounts.x.ai/oauth2/device?code=the-code", false},
 		{"grok", "https://accounts.x.ai/oauth2/device?user_code=" + strings.Repeat("a", 40), false},
 		{"codex", "https://auth.openai.com/codex/device?token=1", false},

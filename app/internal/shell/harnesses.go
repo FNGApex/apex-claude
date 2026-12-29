@@ -311,6 +311,23 @@ type harnessRegistryFile struct {
 	Accounts       []persistedAccount                 `json:"accounts"`
 }
 
+// check refuses a file that this version did not write whole. Taking it for a registry without accounts would hand their
+// directories to new ones.
+func (f *harnessRegistryFile) check() error {
+	if f.Version != 1 {
+		return fmt.Errorf("the harness registry has version %d, not 1", f.Version)
+	}
+	seen := map[string]bool{}
+	for _, a := range f.Accounts {
+		key := a.Harness + "/" + a.ID
+		if a.Harness == "" || a.ID == "" || a.ID != filepath.Base(a.ID) || a.ID == "." || a.ID == ".." || seen[key] {
+			return errors.New("the harness registry has an invalid or repeated account")
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
 // HarnessManager owns ApexCode-managed harness installations and isolated per-harness account profiles.
 type HarnessManager struct {
 	stateDir    string
@@ -323,6 +340,7 @@ type HarnessManager struct {
 	probeModels func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error)
 
 	mu              sync.Mutex
+	hostOS          string // runtime.GOOS; tests set another
 	registryData    []byte // the registry.json that the fields below were loaded from or saved to
 	nextAccountID   int
 	installs        map[string]persistedHarnessInstall
@@ -350,6 +368,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 		activeAccounts: map[string]string{},
 	}
 	m.probeAuth = m.defaultProbeAccountAuth
+	m.hostOS = runtime.GOOS
 	m.load()
 	return m
 }
@@ -537,11 +556,14 @@ func (m *HarnessManager) reloadLocked() error {
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(data, m.registryData) { // it is small, and its size and time can stay the same after a change
+	if m.registryData != nil && bytes.Equal(data, m.registryData) { // its size and time can stay the same after a change
 		return nil
 	}
 	var f harnessRegistryFile
 	if err := json.Unmarshal(data, &f); err != nil {
+		return err
+	}
+	if err := f.check(); err != nil {
 		return err
 	}
 	m.registryData = data
@@ -571,6 +593,9 @@ var (
 // changes unless the result is on disk. fn runs under m.mu.
 func (m *HarnessManager) change(fn func() error) error {
 	if m.root != "" {
+		if err := os.MkdirAll(m.root, 0o700); err != nil { // the lock would make it readable for others
+			return err
+		}
 		// Beside the registry: two processes can have different temporary directories.
 		fl, err := store.Lock(filepath.Join(m.root, "registry.lock"), registryLockTimeout)
 		if err != nil {
@@ -639,13 +664,7 @@ func (m *HarnessManager) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	err = store.Write(filepath.Dir(p), filepath.Base(p), data, func(tmp, dst string) error {
-		if err := os.Chmod(tmp, 0o600); err != nil {
-			return err
-		}
-		return os.Rename(tmp, dst)
-	})
-	if err != nil {
+	if err := store.WriteMode(filepath.Dir(p), filepath.Base(p), data, 0o600, os.Rename); err != nil {
 		return err
 	}
 	m.registryData = data
@@ -668,11 +687,11 @@ func (m *HarnessManager) emitChangedWith(list []ManagedHarnessStatus) {
 // Snapshots registry state under m.mu and runs filesystem/CLI probes outside the lock so concurrent
 // ResolveLaunch / ListModels / swarm-watcher callers are never blocked by subprocess probes.
 func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
-	return m.listHarnesses("")
+	return m.listHarnesses("", nil)
 }
 
-// listHarnesses lists one harness, or all of them if only is empty.
-func (m *HarnessManager) listHarnesses(only string) []ManagedHarnessStatus {
+// listHarnesses lists one harness, or all of them if only is empty. After stop is closed it skips the login checks.
+func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []ManagedHarnessStatus {
 	m.mu.Lock()
 	m.syncLocked()
 	installs := make(map[string]persistedHarnessInstall, len(m.installs))
@@ -747,7 +766,7 @@ func (m *HarnessManager) listHarnesses(only string) []ManagedHarnessStatus {
 						authDetail = "xAI login (used instead of the saved API key)"
 					}
 				}
-			} else if probeAuth != nil {
+			} else if probeAuth != nil && !isClosed(stop) {
 				if ok, detail := probeAuth(spec.id, accDir); ok {
 					status = "ready"
 					authDetail = detail
@@ -1005,17 +1024,28 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 	return err
 }
 
-// newAccountLocked appends an account with an empty directory.
+// newAccountLocked appends an account with an empty directory. It never takes a directory that exists: that one can hold
+// the login of an account that is gone, or that the registry has lost.
 func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAccount, error) {
-	m.nextAccountID++
-	rec := persistedAccount{
-		ID:        fmt.Sprintf("acc-%d", m.nextAccountID),
-		Harness:   harnessID,
-		Label:     label,
-		CreatedAt: m.now().UTC().Format(time.RFC3339),
-	}
-	if dir := m.accountDir(harnessID, rec.ID); dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+	rec := persistedAccount{Harness: harnessID, Label: label, CreatedAt: m.now().UTC().Format(time.RFC3339)}
+	for {
+		m.nextAccountID++
+		rec.ID = fmt.Sprintf("acc-%d", m.nextAccountID)
+		if m.accountIndexLocked(harnessID, rec.ID) >= 0 {
+			continue
+		}
+		dir := m.accountDir(harnessID, rec.ID)
+		if dir == "" {
+			break
+		}
+		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+			return rec, fmt.Errorf("create account dir: %w", err)
+		}
+		err := os.Mkdir(dir, 0o700)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
 			return rec, fmt.Errorf("create account dir: %w", err)
 		}
 	}
@@ -1115,7 +1145,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		if spec.id == "claude" {
 			logoutClaudeAccount(m.installDir("claude"), accDir)
 		}
-		if err = os.RemoveAll(accDir); err != nil {
+		if err = errors.Join(os.RemoveAll(accDir), os.RemoveAll(m.loginBackups(spec.id, accountID))); err != nil {
 			err = fmt.Errorf("%w: %v", ErrAccountFilesLeft, err)
 		}
 	}
@@ -1207,12 +1237,13 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 			binPath = ""
 		}
 	}
-	// The terminal cannot hold the lock, but it must not start during a sign-in from another machine.
+	// Not during a sign-in from another machine. The terminal itself cannot hold the lock. If one is started from
+	// another machine while the terminal is open, both end with a whole login and the later one stays.
 	fl, err := m.lockAccount(spec.id, accountID, 0)
 	if err != nil {
 		return SignInResult{}, err
 	}
-	fl.Release()
+	defer fl.Release()
 	if accDir != "" {
 		_ = os.MkdirAll(accDir, 0o700)
 	}
@@ -1234,6 +1265,15 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 		Command:  fullCmd,
 		Detail:   detail,
 	}, nil
+}
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default: // also for nil
+		return false
+	}
 }
 
 // ActiveAccountID returns the active managed account ID for harnessID without
@@ -1821,13 +1861,16 @@ func probeClaudeAuthWithDir(installDir, accDir string) (bool, string) {
 	if claudePath := resolveClaudeCLI(installDir); claudePath != "" {
 		cmd := exec.Command(claudePath, "auth", "status")
 		cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
-		if out, err := runAuthProbe(cmd, false); err == nil {
+		if out, err := runAuthProbe(cmd, false); len(out) > 0 {
 			var st struct {
-				LoggedIn   bool   `json:"loggedIn"`
+				LoggedIn   *bool  `json:"loggedIn"`
 				Email      string `json:"email"`
 				AuthMethod string `json:"authMethod"`
 			}
-			if json.Unmarshal(out, &st) == nil && st.LoggedIn {
+			if json.Unmarshal(out, &st) == nil && st.LoggedIn != nil && !*st.LoggedIn {
+				return false, "" // it knows better than the size of the file; it says so with exit code 1
+			}
+			if err == nil && st.LoggedIn != nil {
 				if st.Email != "" {
 					return true, st.Email
 				}

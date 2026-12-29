@@ -54,6 +54,7 @@ func (f *fakeHarnessHost) List() swarm.HostHarnessList {
 	return swarm.HostHarnessList{Harnesses: []swarm.HostHarness{{ID: "claude"}}, Logins: []swarm.HarnessLogin{fakeLogin}}
 }
 func (f *fakeHarnessHost) ActiveAccountID(string) string { return f.active }
+func (f *fakeHarnessHost) HasAccount(_, id string) bool  { return id != "gone" }
 func (f *fakeHarnessHost) AddAccount(h, label string) (swarm.HostHarnessAccount, error) {
 	return swarm.HostHarnessAccount{ID: "acc-1", Label: label}, f.call("add", h, label)
 }
@@ -348,6 +349,9 @@ func TestAccountUse(t *testing.T) {
 		t.Error(err)
 	} else {
 		end()
+	}
+	if _, _, err := u.launch(resolve, "claude", "gone"); err == nil || len(launched) != 3 {
+		t.Error("a session started on an account that does not exist")
 	}
 	endNamed()
 	if len(u.sessions) != 0 || len(u.removing) != 0 {

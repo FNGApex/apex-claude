@@ -282,17 +282,22 @@ func (m *HarnessManager) saveModelRepoLocked(repo persistedModelRepo) error {
 	return writeAtomicJSON(path, repo)
 }
 
-func (m *HarnessManager) resolveAccountForModelsLocked(harnessID, accountID string) (string, string) {
+// resolveAccountForModelsLocked returns the id and label of an account, or of the default one. After an error they come
+// from what was read last, which is good enough to look at the models but not to change them.
+func (m *HarnessManager) resolveAccountForModelsLocked(harnessID, accountID string) (id, label string, err error) {
+	if err = m.reloadLocked(); err != nil {
+		err = fmt.Errorf("read the harness registry: %w", err)
+	}
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		accountID = strings.TrimSpace(m.activeAccounts[harnessID])
 	}
 	for _, acc := range m.accounts {
 		if acc.Harness == harnessID && (accountID == "" || acc.ID == accountID) {
-			return acc.ID, acc.Label
+			return acc.ID, acc.Label, err
 		}
 	}
-	return accountID, ""
+	return accountID, "", err
 }
 
 func buildAccountCatalog(spec harnessSpec, accountID, accountLabel string, saved ProviderModelCatalog, hasSaved bool) ProviderModelCatalog {
@@ -363,12 +368,11 @@ func buildAccountCatalog(spec harnessSpec, accountID, accountLabel string, saved
 // per-account catalog.
 func (m *HarnessManager) ListModels() ModelRepositorySnapshot {
 	m.mu.Lock()
-	m.syncLocked()
 	repo := m.loadModelRepoLocked()
 	path := m.modelsRepoPath()
 	activeByHarness := make(map[string]struct{ id, label string }, len(managedHarnessSpecs))
 	for _, spec := range managedHarnessSpecs {
-		id, label := m.resolveAccountForModelsLocked(spec.id, "")
+		id, label, _ := m.resolveAccountForModelsLocked(spec.id, "")
 		activeByHarness[spec.id] = struct{ id, label string }{id: id, label: label}
 	}
 	allAccounts := slices.Clone(m.accounts)
@@ -638,8 +642,7 @@ func (m *HarnessManager) DiscoverModels(ctx context.Context, harnessID, accountI
 			return ModelRepositorySnapshot{}, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 		}
 		m.mu.Lock()
-		m.syncLocked()
-		resolvedID, resolvedLabel := m.resolveAccountForModelsLocked(spec.id, accountID)
+		resolvedID, resolvedLabel, _ := m.resolveAccountForModelsLocked(spec.id, accountID)
 		m.mu.Unlock()
 		targets = []probeTarget{{spec: spec, accountID: resolvedID, accountLabel: resolvedLabel}}
 	}
@@ -780,7 +783,11 @@ func (m *HarnessManager) SetModelEnabled(harnessID, accountID, modelID string, e
 	}
 
 	m.mu.Lock()
-	resolvedID, resolvedLabel := m.resolveAccountForModelsLocked(spec.id, accountID)
+	resolvedID, resolvedLabel, err := m.resolveAccountForModelsLocked(spec.id, accountID)
+	if err != nil {
+		m.mu.Unlock()
+		return ModelRepositorySnapshot{}, err
+	}
 	repo := m.loadModelRepoLocked()
 	key := accountCatalogKey(spec.id, resolvedID)
 	cat := buildAccountCatalog(spec, resolvedID, resolvedLabel, repo.Accounts[key], repo.Accounts[key].HarnessID != "")
@@ -791,7 +798,7 @@ func (m *HarnessManager) SetModelEnabled(harnessID, accountID, modelID string, e
 		}
 	}
 	repo.Accounts[key] = cat
-	err := m.saveModelRepoLocked(repo)
+	err = m.saveModelRepoLocked(repo)
 	m.mu.Unlock()
 	if err != nil {
 		return ModelRepositorySnapshot{}, err
@@ -823,7 +830,11 @@ func (m *HarnessManager) AddCustomModel(harnessID, accountID, modelID, name stri
 	}
 
 	m.mu.Lock()
-	resolvedID, resolvedLabel := m.resolveAccountForModelsLocked(spec.id, accountID)
+	resolvedID, resolvedLabel, err := m.resolveAccountForModelsLocked(spec.id, accountID)
+	if err != nil {
+		m.mu.Unlock()
+		return ModelRepositorySnapshot{}, err
+	}
 	repo := m.loadModelRepoLocked()
 	key := accountCatalogKey(spec.id, resolvedID)
 	cat := buildAccountCatalog(spec, resolvedID, resolvedLabel, repo.Accounts[key], repo.Accounts[key].HarnessID != "")
@@ -856,7 +867,7 @@ func (m *HarnessManager) AddCustomModel(harnessID, accountID, modelID, name stri
 		})
 	}
 	repo.Accounts[key] = cat
-	err := m.saveModelRepoLocked(repo)
+	err = m.saveModelRepoLocked(repo)
 	m.mu.Unlock()
 	if err != nil {
 		return ModelRepositorySnapshot{}, err
@@ -877,7 +888,11 @@ func (m *HarnessManager) RemoveCustomModel(harnessID, accountID, modelID string)
 	}
 
 	m.mu.Lock()
-	resolvedID, resolvedLabel := m.resolveAccountForModelsLocked(spec.id, accountID)
+	resolvedID, resolvedLabel, err := m.resolveAccountForModelsLocked(spec.id, accountID)
+	if err != nil {
+		m.mu.Unlock()
+		return ModelRepositorySnapshot{}, err
+	}
 	repo := m.loadModelRepoLocked()
 	key := accountCatalogKey(spec.id, resolvedID)
 	cat := buildAccountCatalog(spec, resolvedID, resolvedLabel, repo.Accounts[key], repo.Accounts[key].HarnessID != "")
@@ -885,7 +900,7 @@ func (m *HarnessManager) RemoveCustomModel(harnessID, accountID, modelID string)
 		return strings.EqualFold(rm.ID, modelID) && rm.Source == ModelSourceCustom
 	})
 	repo.Accounts[key] = cat
-	err := m.saveModelRepoLocked(repo)
+	err = m.saveModelRepoLocked(repo)
 	m.mu.Unlock()
 	if err != nil {
 		return ModelRepositorySnapshot{}, err

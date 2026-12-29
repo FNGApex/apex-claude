@@ -49,9 +49,10 @@ type HarnessLogins struct {
 	ended    []swarm.HarnessLogin // no longer in latest, but how they ended can still be asked for
 	removing map[loginKey]bool
 	open     bool
+	quit     chan struct{}  // closed by Close; made by Start
 	running  sync.WaitGroup // Add only under mu while open
 
-	timeout, promptTimeout, unknownPage, pollInterval time.Duration // shortened by tests
+	timeout, promptTimeout, unknownPage, pollInterval, sweepInterval time.Duration // shortened by tests
 }
 
 type loginKey struct{ harness, account string }
@@ -74,6 +75,7 @@ func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
 	l := &HarnessLogins{
 		m: m, latest: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
 		timeout: loginTimeout, promptTimeout: loginPromptTimeout, unknownPage: loginUnknownPage, pollInterval: 2 * time.Second,
+		sweepInterval: time.Minute,
 	}
 	if m.root != "" {
 		l.file = filepath.Join(m.root, loginsFile)
@@ -86,13 +88,16 @@ func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
 func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.emit, l.open = emit, true
+	l.emit, l.open, l.quit = emit, true, make(chan struct{})
 	if l.file == "" {
 		return
 	}
 	// Left behind if the daemon was killed during a sign-in.
 	if err := os.RemoveAll(l.stagingDir()); err != nil {
 		log.Print("apex-swarmd: could not delete the files of an interrupted harness sign-in")
+	}
+	if left, _ := filepath.Glob(filepath.Join(l.m.loginBackups("*", "*"), "*")); len(left) > 0 {
+		log.Print("apex-swarmd: a harness sign-in ended while it replaced a login; the previous files are in harnesses/sign-in-backups until the account is signed in again or removed")
 	}
 	data, err := os.ReadFile(l.file)
 	if err != nil {
@@ -123,6 +128,9 @@ func (l *HarnessLogins) stagingDir() string { return filepath.Join(l.m.root, "si
 // Close ends every running sign-in with its processes and refuses new ones.
 func (l *HarnessLogins) Close() {
 	l.mu.Lock()
+	if l.open {
+		close(l.quit)
+	}
 	l.open = false
 	for _, lg := range l.latest {
 		l.stopLocked(lg, swarm.HarnessLoginCancelled, loginStoppedByHost)
@@ -163,7 +171,7 @@ func (l *HarnessLogins) hostHarness(h ManagedHarnessStatus) swarm.HostHarness {
 	return out
 }
 
-var authDetailRe = regexp.MustCompile(`^(?:[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}|oauth|oauth-personal|google oauth|credentials|chatgpt|api key|claude\.ai|xAI login|Mistral account)$`)
+var authDetailRe = regexp.MustCompile(`^(?:[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}|oauth|oauth-personal|google oauth|credentials|chatgpt|api key|claude\.ai|xAI login|xAI login \(used instead of the saved API key\)|Mistral account)$`)
 
 // safeAuthDetail returns detail if it is an email address or a known kind of login. The probes take it from what the
 // CLIs print.
@@ -185,15 +193,19 @@ func sharedLogin(a HarnessAccount) bool {
 
 // publishHarness emits the current state of one harness.
 func (l *HarnessLogins) publishHarness(harnessID string) {
-	l.publishMu.Lock()
-	defer l.publishMu.Unlock()
 	l.mu.Lock()
 	open := l.open
+	if open {
+		l.running.Add(1)
+		defer l.running.Done()
+	}
 	l.mu.Unlock()
 	if !open {
-		return // the probes would only delay the shutdown
+		return
 	}
-	for _, h := range l.m.listHarnesses(harnessID) {
+	l.publishMu.Lock()
+	defer l.publishMu.Unlock()
+	for _, h := range l.m.listHarnesses(harnessID, l.quit) { // at the shutdown, only a probe that already runs is waited for
 		state := l.hostHarness(h)
 		l.mu.Lock()
 		if l.emit != nil && l.open {
@@ -224,6 +236,14 @@ func harnessRequestError(err error) error {
 // ActiveAccountID returns the account that new sessions of a harness use by default.
 func (l *HarnessLogins) ActiveAccountID(harnessID string) string {
 	return l.m.ActiveAccountID(harnessID)
+}
+
+// HasAccount reports whether an account exists. A harness that has no accounts here takes any id.
+func (l *HarnessLogins) HasAccount(harnessID, accountID string) bool {
+	if _, ok := specByID(harnessID); !ok {
+		return true
+	}
+	return l.m.resolveAccountDir(harnessID, accountID) != ""
 }
 
 // AddAccount creates an account without a login.
@@ -387,6 +407,10 @@ func (l *HarnessLogins) StartLogin(harnessID, accountID string) (swarm.HarnessLo
 	if err != nil {
 		return swarm.HarnessLogin{}, harnessRequestError(err)
 	}
+	if t, err = l.target(harnessID, accountID); err != nil { // another process may have changed it before the lock
+		lock.Release()
+		return swarm.HarnessLogin{}, err
+	}
 	now := time.Now().UTC()
 	lg := &harnessLogin{
 		st: swarm.HarnessLogin{
@@ -422,7 +446,7 @@ func (l *HarnessLogins) SubmitLogin(loginID, input string) (swarm.HarnessLogin, 
 	if !lg.st.AcceptsInput {
 		return swarm.HarnessLogin{}, errLoginNotWaiting
 	}
-	lg.st.AcceptsInput, lg.st.State = false, swarm.HarnessLoginVerifying
+	lg.st.State, lg.st.Prompt, lg.st.AcceptsInput = swarm.HarnessLoginVerifying, nil, false
 	lg.input <- input // never blocks: AcceptsInput is set once per sign-in
 	l.publishLocked(lg)
 	return lg.st, nil
@@ -481,6 +505,7 @@ func (l *HarnessLogins) saveLocked() {
 }
 
 func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
+	defer l.running.Done()
 	state, msg := l.attempt(lg, t)
 	lg.lock.Release()
 	l.mu.Lock()
@@ -490,7 +515,6 @@ func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
 	l.saveLocked()
 	l.mu.Unlock()
 	close(lg.done)
-	l.running.Done()
 	l.publishHarness(t.harness)
 }
 
@@ -506,7 +530,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	if err != nil {
 		return swarm.HarnessLoginFailed, loginNoDirectory
 	}
-	defer os.RemoveAll(dir)
+	defer l.discard(dir)
 	bin, args, env := l.m.loginCommand(t.harness, t.binPath, dir)
 	if bin == "" {
 		return swarm.HarnessLoginFailed, loginNotStarted
@@ -555,44 +579,30 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	}
 	_, err = os.Stat(filepath.Join(t.accDir, t.spec.files[0]))
 	replaced := err == nil
-	undo, err := promoteLogin(t, dir)
-	if err != nil {
-		undo()
-		return swarm.HarnessLoginFailed, loginNotSaved
+	p := loginPromotion{backups: l.m.loginBackups(t.harness, lg.st.AccountID)}
+	msg = ""
+	if err := p.promote(t, dir); err != nil {
+		msg = loginNotSaved
+	} else if !l.probeLogin(t.harness, t.accDir, nil) {
+		msg = loginNotSeen
 	}
-	if !l.probeLogin(t.harness, t.accDir, nil) {
-		undo()
-		return swarm.HarnessLoginFailed, loginNotSeen
+	if msg != "" {
+		if p.undo() != nil {
+			return swarm.HarnessLoginFailed, loginNotRestored // with the backup in place
+		}
+		if p.dir != "" {
+			l.discard(p.dir)
+		}
+		return swarm.HarnessLoginFailed, msg
+	}
+	old, _ := os.ReadDir(p.backups) // also of earlier sign-ins that could not be undone
+	for _, e := range old {
+		l.discard(filepath.Join(p.backups, e.Name()))
 	}
 	if replaced {
 		return swarm.HarnessLoginSucceeded, loginRestartNote
 	}
 	return swarm.HarnessLoginSucceeded, ""
-}
-
-// savedLogin reports whether a sign-in saved a login in dir. The auth probes alone are not strict enough: some only
-// look at the size of the file.
-func savedLogin(harnessID, dir string) bool {
-	path := filepath.Join(dir, loginSpecs[harnessID].files[0])
-	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
-		return false
-	}
-	section := map[string]string{"claude": "claudeAiOauth", "codex": "tokens", "vibe": "entries"}[harnessID]
-	switch harnessID {
-	case "agy": // no known format
-		return true
-	case "grok":
-		var entries map[string]struct{} // grokLogin takes anything else for a login
-		login, _ := grokLogin(dir)
-		return login && json.Unmarshal(data, &entries) == nil
-	}
-	var file map[string]json.RawMessage
-	var entries map[string]any
-	return json.Unmarshal(data, &file) == nil && json.Unmarshal(file[section], &entries) == nil && len(entries) > 0
 }
 
 // probeLogin asks the usual auth probe whether dir holds a login of its own.
@@ -610,74 +620,6 @@ func (l *HarnessLogins) probeLogin(harnessID, dir string, stop <-chan struct{}) 
 		}
 	}
 	return false
-}
-
-// promoteLogin moves the login in dir into the account. undo puts back what the account had, also after an error.
-func promoteLogin(t loginTarget, dir string) (undo func(), err error) {
-	type change struct{ path, backup string } // backup is "" for a file the account did not have
-	var changes []change
-	undo = func() {
-		for _, c := range slices.Backward(changes) {
-			if c.backup == "" {
-				_ = os.Remove(c.path)
-			} else {
-				_ = os.Rename(c.backup, c.path)
-			}
-		}
-	}
-	files := slices.Clone(t.spec.files)
-	if t.harness == "claude" && mergeClaudeAccount(t.accDir, dir) {
-		files = append(files, claudeStateFile)
-	}
-	for i, name := range files {
-		from, to := filepath.Join(dir, name), filepath.Join(t.accDir, name)
-		if _, err := os.Stat(from); errors.Is(err, os.ErrNotExist) && i > 0 {
-			continue
-		}
-		backup := ""
-		if old, err := os.ReadFile(to); err == nil {
-			backup = from + ".old"
-			if err := os.WriteFile(backup, old, 0o600); err != nil {
-				return undo, err
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return undo, err
-		}
-		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
-			return undo, err
-		}
-		if err := os.Rename(from, to); err != nil { // the account has either its old file or the new one
-			return undo, err
-		}
-		changes = append(changes, change{to, backup})
-	}
-	return undo, nil
-}
-
-const claudeStateFile = ".claude.json"
-
-// mergeClaudeAccount prepares the .claude.json of the sign-in in dir for the account: what the account has there, with
-// the name of the new login. Claude keeps settings and history in the same file.
-func mergeClaudeAccount(accDir, dir string) bool {
-	var signedIn, account map[string]json.RawMessage
-	path := filepath.Join(dir, claudeStateFile)
-	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &signedIn) != nil {
-		return false
-	}
-	data, err = os.ReadFile(filepath.Join(accDir, claudeStateFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	if err != nil || json.Unmarshal(data, &account) != nil || account == nil {
-		return false
-	}
-	delete(account, "oauthAccount")
-	if name, ok := signedIn["oauthAccount"]; ok {
-		account["oauthAccount"] = name
-	}
-	data, err = json.MarshalIndent(account, "", "  ")
-	return err == nil && os.WriteFile(path, data, 0o600) == nil
 }
 
 // setPrompt shows the operator what to do. expiresIn is 0 if the harness does not say how long the code is valid.

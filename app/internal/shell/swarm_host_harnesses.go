@@ -109,23 +109,52 @@ func decodeFromHost(raw []byte, token string, out any) error {
 // cleanHostLogin keeps only what a sign-in of a paired host can say: a known page and a known message. So the host
 // cannot send back a pasted code, or show the operator text of its own.
 func cleanHostLogin(st *swarm.HarnessLogin) {
+	switch st.State {
+	case swarm.HarnessLoginStarting, swarm.HarnessLoginWaiting, swarm.HarnessLoginVerifying,
+		swarm.HarnessLoginSucceeded, swarm.HarnessLoginFailed, swarm.HarnessLoginCancelled, swarm.HarnessLoginTimedOut:
+	default:
+		st.State = swarm.HarnessLoginFailed
+	}
+	st.StartedAt, st.UpdatedAt, st.ExpiresAt = cleanTime(st.StartedAt), cleanTime(st.UpdatedAt), cleanTime(st.ExpiresAt)
 	if st.Message != "" && !knownLoginMessage(st.Harness, st.Message) {
 		st.Message = ""
 		if st.State == swarm.HarnessLoginFailed {
 			st.Message = loginFailedMessage
 		}
 	}
-	if st.Prompt != nil {
-		st.Prompt.URL = signInURL(st.Prompt.URL, loginSpecs[st.Harness])
-		if !userCodeRe.MatchString(st.Prompt.UserCode) {
-			st.Prompt.UserCode = ""
+	spec := loginSpecs[st.Harness]
+	if st.State != swarm.HarnessLoginWaiting {
+		st.Prompt = nil
+	}
+	if p := st.Prompt; p != nil {
+		if p.URL = signInURL(p.URL, spec); p.Kind != spec.kind {
+			p.URL = ""
+		}
+		if p.Kind = spec.kind; p.Kind != swarm.HarnessPromptDeviceCode || !userCodeRe.MatchString(p.UserCode) {
+			p.UserCode = ""
 		}
 	}
+	st.AcceptsInput = st.AcceptsInput && st.Prompt != nil && st.Prompt.URL != "" && spec.kind == swarm.HarnessPromptPasteCode
+}
+
+func cleanTime(s string) string {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func cleanHostHarness(h *swarm.HostHarness) {
 	for i := range h.Accounts {
-		h.Accounts[i].AuthDetail = safeAuthDetail(h.Accounts[i].AuthDetail)
+		cleanHostAccount(&h.Accounts[i])
+	}
+}
+
+func cleanHostAccount(a *swarm.HostHarnessAccount) {
+	a.AuthDetail, a.CreatedAt = safeAuthDetail(a.AuthDetail), cleanTime(a.CreatedAt)
+	if a.AuthStatus != "ready" {
+		a.AuthStatus = "auth-needed"
 	}
 }
 
@@ -173,6 +202,7 @@ func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, err
 func (s *SwarmService) AddHostHarnessAccount(hostID, harness, label string) (swarm.HostHarnessAccount, error) {
 	var out swarm.HostHarnessAccount
 	err := s.callHostHarness(hostID, "harness.account.add", map[string]any{"harness": harness, "label": label}, &out)
+	cleanHostAccount(&out)
 	return out, err
 }
 
@@ -217,7 +247,10 @@ func (s *SwarmService) SubmitHostHarnessLogin(hostID, loginID, input string) (sw
 		return swarm.HarnessLogin{}, err
 	}
 	out, err := s.callHostLogin(hostID, "harness.login.submit", map[string]any{"loginId": loginID, "input": input},
-		func(st swarm.HarnessLogin) bool { return st.LoginID == loginID })
+		func(st swarm.HarnessLogin) bool {
+			return st.LoginID == loginID && !strings.Contains(st.Harness, input) && !strings.Contains(st.AccountID, input)
+		})
+	out.Prompt, out.AcceptsInput = nil, false // the answer only confirms the state
 	// Whatever else failed, the text could quote the request with the code.
 	var refused hostHarnessError
 	switch {

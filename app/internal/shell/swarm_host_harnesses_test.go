@@ -20,7 +20,9 @@ func newHarnessHost(t *testing.T) (*testSwarmHost, *SwarmService, *captureEmitte
 	t.Setenv(mockLoginDir, t.TempDir())
 	host := startTestSwarmHost(t, func(cfg *swarmd.Config) {
 		installMockHarnesses(t, cfg.StateDir)
-		cfg.HarnessHost = NewHarnessLogins(NewHarnessManager(cfg.StateDir, nil))
+		m := NewHarnessManager(cfg.StateDir, nil)
+		m.hostOS = "linux"
+		cfg.HarnessHost = NewHarnessLogins(m)
 	})
 	svc, em, _ := newHostTestService(t, t.TempDir())
 	added, err := svc.AddHost(AddSwarmHostRequest{Name: "Remote", URL: host.d.URL(), Token: testHostToken})
@@ -187,6 +189,32 @@ func TestOpenHostHarnessLogin(t *testing.T) {
 	}
 }
 
+func TestCleanHostLogin(t *testing.T) {
+	paste, device := swarm.HarnessPromptPasteCode, swarm.HarnessPromptDeviceCode
+	type prompt = swarm.HarnessLoginPrompt
+	for name, tc := range map[string]struct {
+		harness   string
+		state     swarm.HarnessLoginState
+		got, want *prompt
+		input     bool // stays possible
+	}{
+		"paste":            {"claude", swarm.HarnessLoginWaiting, &prompt{Kind: paste, URL: mockClaudeURL}, &prompt{Kind: paste, URL: mockClaudeURL}, true},
+		"device":           {"codex", swarm.HarnessLoginWaiting, &prompt{Kind: device, URL: mockCodexURL, UserCode: "TOG8-E1N33"}, &prompt{Kind: device, URL: mockCodexURL, UserCode: "TOG8-E1N33"}, false},
+		"wrong kind":       {"codex", swarm.HarnessLoginWaiting, &prompt{Kind: paste, URL: mockCodexURL}, &prompt{Kind: device}, false},
+		"wrong page":       {"claude", swarm.HarnessLoginWaiting, &prompt{Kind: paste, URL: mockCodexURL}, &prompt{Kind: paste}, false},
+		"code with paste":  {"claude", swarm.HarnessLoginWaiting, &prompt{Kind: paste, URL: mockClaudeURL, UserCode: "ABCD"}, &prompt{Kind: paste, URL: mockClaudeURL}, true},
+		"ended":            {"claude", swarm.HarnessLoginFailed, &prompt{Kind: paste, URL: mockClaudeURL}, nil, false},
+		"checking":         {"claude", swarm.HarnessLoginVerifying, &prompt{Kind: paste, URL: mockClaudeURL}, nil, false},
+		"input, no prompt": {"claude", swarm.HarnessLoginWaiting, nil, nil, false},
+	} {
+		st := swarm.HarnessLogin{Harness: tc.harness, State: tc.state, Prompt: tc.got, AcceptsInput: true}
+		cleanHostLogin(&st)
+		if (st.Prompt == nil) != (tc.want == nil) || st.Prompt != nil && *st.Prompt != *tc.want || st.AcceptsInput != tc.input {
+			t.Errorf("%s: %+v %+v", name, st, st.Prompt)
+		}
+	}
+}
+
 // answeringHost pairs a host whose harness.* methods all give the same answer.
 func answeringHost(t *testing.T, answer func(w http.ResponseWriter, params string)) *SwarmService {
 	t.Helper()
@@ -263,13 +291,22 @@ func TestHostHarnessAnswersAreChecked(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
 			"loginId": st.LoginID, "harness": st.Harness, "accountId": st.AccountID, "state": st.State, "seq": st.Seq, "message": st.Message,
 			"prompt": st.Prompt, "acceptsInput": true, "logins": []any{st}, "harnesses": []any{harness},
+			"startedAt": "you sent " + echoedCode, "authDetail": "you sent " + echoedCode, "authStatus": echoedCode, "createdAt": echoedCode,
 		}})
 	})
 	got, err := svc.SubmitHostHarnessLogin("h1", "login-1", echoedCode)
-	if err != nil || got.Seq != st.Seq || got.State != st.State {
+	if err != nil || got.Seq != st.Seq || got.State != st.State || got.Prompt != nil || got.AcceptsInput {
 		t.Fatalf("submit: %+v %v", got, err)
 	}
 	check("submit", got)
+	if got, err := svc.SubmitHostHarnessLogin("h1", "login-1", st.AccountID); err == nil || got.AccountID != "" { // the host sends the input back
+		t.Fatalf("echo: %+v %v", got, err)
+	}
+	added, err := svc.AddHostHarnessAccount("h1", "claude", "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("add", added)
 	list, err := svc.ListHostHarnesses("h1")
 	if err != nil || len(list.Harnesses) != 1 || len(list.Logins) != 1 {
 		t.Fatalf("list: %+v %v", list, err)

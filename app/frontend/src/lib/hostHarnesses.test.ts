@@ -34,10 +34,18 @@ describe('mergeHostLogin', () => {
 });
 
 describe('a host that is wrong about its sign-ins', () => {
-  it('cannot use one sign-in for two accounts', () => {
-    const list = [login];
-    expect(mergeHostLogin(list, { ...login, accountId: 'acc-2', seq: 9 })).toBe(list);
-    expect(mergeHostLogin(list, { ...login, harness: 'grok', seq: 9 })).toBe(list);
+  it('cannot use one sign-in for two accounts', async () => {
+    const h = fakeHost({ logins: [login, { ...login, accountId: 'acc-2' }] });
+    await h.watch.reload();
+    expect(h.view().logins).toEqual([login]);
+    h.emit({ hostId: 'h1', login: { ...login, harness: 'grok', seq: 9 } });
+    h.watch.received({ ...login, accountId: 'acc-2', seq: 9 });
+    expect(h.view().logins).toEqual([login]);
+    const moved = [{ ...login, accountId: 'acc-2', seq: 9 }];
+    h.logins.mockResolvedValue(moved);
+    h.list.mockResolvedValue({ hostId: 'h1', supported: true, harnesses: [harness], logins: moved });
+    await h.watch.reload();
+    expect(h.view().logins).toEqual([]);
   });
 
   it('cannot show two rows for one account', () => {
@@ -107,6 +115,21 @@ describe('watchHostHarnesses', () => {
     const ended = { ...other, state: 'failed' as const, seq: 0, prompt: undefined };
     h.list.mockResolvedValue({ hostId: 'h1', supported: true, harnesses: [harness], logins: [ended] });
     await h.watch.reload();
+    expect(h.view().logins).toEqual([ended]);
+  });
+
+  it('does not go back to an answer that a failed read left behind', async () => {
+    const h = fakeHost();
+    await h.watch.reload();
+    let late!: (list: HostHarnessLogin[]) => void;
+    h.logins.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
+    h.list.mockRejectedValueOnce(new Error('connection refused'));
+    const reload = h.watch.reload();
+    await vi.waitFor(() => expect(h.view().error).toBe('connection refused'));
+    const ended = { ...login, state: 'failed' as const, seq: 6 };
+    h.emit({ hostId: 'h1', login: ended });
+    late([login]);
+    await reload;
     expect(h.view().logins).toEqual([ended]);
   });
 
