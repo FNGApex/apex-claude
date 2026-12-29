@@ -755,14 +755,20 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		LockID  string `json:"lockId"`
 	}
 	var lockID *string // nil denotes an internal host operation
+	var current swarm.SwarmSnapshot
 	switch method {
 	case "swarm.lock.acquire", "swarm.lock.heartbeat", "swarm.lock.release",
 		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
-		"swarm.conclude", "swarm.archive.checkpoint",
+		"swarm.conclude", "swarm.archive.checkpoint", "swarm.hitl.ack",
+		"swarm.member.add", "swarm.member.retire", "swarm.feature.complete",
+		"swarm.merge.submit", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
 		"host.session.start", "host.session.prompt", "host.session.cancel",
 		"host.session.permission", "host.session.config", "host.session.stop":
 		if err := unmarshalParams(&target); err != nil {
 			return nil, err
+		}
+		if target.SwarmID == "" && strings.HasPrefix(method, "watchdog.tool.") {
+			break // Global watchdog requests have no attachment.
 		}
 		if !swarm.IsSafeID(target.SwarmID) {
 			return nil, &daemonRPCError{Code: -32602, Message: "invalid swarmId"}
@@ -780,6 +786,16 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, appErr(err)
+		}
+		// A filesystem alias can select the right files but the wrong
+		// in-memory runtimes and tokens. Require their exact persisted key.
+		var err error
+		current, err = d.store.LoadSwarm(target.SwarmID)
+		if err != nil {
+			return nil, appErr(err)
+		}
+		if current.SwarmID != target.SwarmID {
+			return nil, &daemonRPCError{Code: -32602, Message: "noncanonical swarmId"}
 		}
 		if !trustedHITL && !leaseChange {
 			lockID = &target.LockID
@@ -816,13 +832,9 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 	case "host.session.start", "host.session.snapshot", "host.session.prompt", "host.session.cancel",
 		"host.session.permission", "host.session.config", "host.session.stop":
 		if method == "host.session.prompt" || method == "host.session.start" {
-			sw, err := d.store.LoadSwarm(target.SwarmID)
-			if err != nil {
-				return nil, appErr(err)
-			}
-			if sw.Live && sw.PowerState == swarm.PowerStateSleeping {
+			if current.Live && current.PowerState == swarm.PowerStateSleeping {
 				// The manager owns session resume and the wakeTriggered result.
-				if _, err := d.wakeSwarm(sw.SwarmID, lockID, false); err != nil {
+				if _, err := d.wakeSwarm(current.SwarmID, lockID, false); err != nil {
 					return nil, appErr(err)
 				}
 			}
@@ -1024,10 +1036,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if strings.TrimSpace(p.Prompt) == "" {
 			return nil, &daemonRPCError{Code: -32602, Message: "prompt is required"}
 		}
-		snap, err := d.store.LoadSwarm(p.SwarmID)
-		if err != nil {
-			return nil, appErr(err)
-		}
+		snap := current
 		if snap.Live && snap.PowerState == swarm.PowerStateSleeping {
 			if _, err := d.wakeSwarm(p.SwarmID, lockID, d.hostSessions.ShouldResume(p.SwarmID)); err != nil {
 				return nil, appErr(err)

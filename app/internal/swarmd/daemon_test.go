@@ -436,6 +436,8 @@ func TestClientLockFencing(t *testing.T) {
 	}
 	for _, method := range []string{
 		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
+		"swarm.hitl.ack", "swarm.member.add", "swarm.member.retire", "swarm.feature.complete",
+		"swarm.merge.submit", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
 		"swarm.conclude", "swarm.archive.checkpoint", "host.session.start", "host.session.prompt",
 		"host.session.cancel", "host.session.permission", "host.session.config", "host.session.stop",
 	} {
@@ -539,6 +541,18 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 	lock, err := client.AcquireLock(ctx, id, "owner", "", "", 60, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// An alias can resolve on disk even though the runtime map is case-sensitive.
+	alias := strings.ToUpper(id)
+	if _, err := client.SleepSwarm(ctx, alias, "alias", lock.LockID); err == nil {
+		t.Fatal("accepted a differently cased swarm ID for sleep")
+	}
+	if _, err := client.AcquireLock(ctx, alias, "alias", "", "", 60, true); err == nil {
+		t.Fatal("accepted a differently cased swarm ID for takeover")
+	}
+	if sw, err := d.store.LoadSwarm(id); err != nil || sw.PowerState != swarm.PowerStateAwake ||
+		sw.Lock == nil || sw.Lock.LockID != lock.LockID || session.isClosed() {
+		t.Fatalf("alias affected active swarm: %+v, %v", sw, err)
 	}
 	var meta swarm.SwarmMeta
 	if err := client.Call(ctx, "swarm.autosleep.set", map[string]any{

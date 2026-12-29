@@ -551,3 +551,50 @@ func TestHostMCPReadBoardWireFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestHostReportsRespectSleepAndStop(t *testing.T) {
+	h := newHostFixture(t)
+	h.rpc("start", map[string]any{"autoApprove": true}, nil)
+	_ = hostReceive(t, h.f.starts)
+	assertLogged := func(state, text string) {
+		t.Helper()
+		since := h.snapshot(0).LastSeq
+		h.d.hostSessions.Notify(h.id, text)
+		snap := h.snapshot(since)
+		if snap.State != state || !snap.AutoApprovePermissions || len(snap.Events) != 1 || snap.Events[0].Kind != "system" || snap.Events[0].Text != text {
+			t.Fatalf("late report changed session: %+v", snap)
+		}
+		select {
+		case <-h.f.starts:
+			t.Fatal("late report relaunched ACP")
+		default:
+		}
+	}
+	if _, err := h.client.SleepSwarm(t.Context(), h.id, "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	assertLogged(swarm.HostSessionSleeping, "deferred report")
+	if _, err := h.client.WakeSwarm(t.Context(), h.id, ""); err != nil {
+		t.Fatal(err)
+	}
+	c := hostReceive(t, h.f.starts)
+	if got := hostReceive(t, c.prompts); !strings.Contains(got, "deferred report") {
+		t.Fatalf("lost deferred report: %q", got)
+	}
+	h.idle()
+	if _, err := h.client.SleepSwarm(t.Context(), h.id, "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	assertLogged(swarm.HostSessionSleeping, "another report")
+	h.prompt("user first", true)
+	c = hostReceive(t, h.f.starts)
+	if got := hostReceive(t, c.prompts); !strings.HasSuffix(got, "user first") {
+		t.Fatalf("report displaced prompt: %q", got)
+	}
+	if got := hostReceive(t, c.prompts); !strings.Contains(got, "another report") {
+		t.Fatalf("lost report: %q", got)
+	}
+	h.idle()
+	h.rpc("stop", nil, nil)
+	assertLogged(swarm.HostSessionStopped, "logged only")
+}
