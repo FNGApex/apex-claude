@@ -2,10 +2,16 @@
   import { onMount, setContext } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { backend, type BackendClient } from './lib/backend';
-  import { swarmLockState } from './lib/swarm';
+  import {
+    applyLiveSwarmLock,
+    createHostSwarmRelay,
+    fetchLiveSwarm,
+    isOlderSwarmLock,
+    planSwarmLockRereads,
+  } from './lib/swarm';
   import SwarmHostsModal from './lib/SwarmHostsModal.svelte';
   import type {
-    SessionSnapshot, SwarmHostStatus, SwarmQuotaHostContext, ThreadInfo, ThreadRoster,
+    SessionSnapshot, SwarmHostStatus, SwarmLock, SwarmQuotaHostContext, ThreadInfo, ThreadRoster,
   } from './lib/types';
   import DetachedShell from './lib/DetachedShell.svelte';
   import MainShell from './lib/MainShell.svelte';
@@ -20,20 +26,35 @@
   let openAttachedThread: ((threadId: string) => void) | undefined;
   let hostRevision = 0;
 
+  // applyThreadSnapshot rebuilds ThreadInfo without the optional host fields.
+  // Keep them through hydration and share lock changes across panes in this window.
+  const hostThreads = new SvelteMap<string, ThreadInfo>();
+  // Every swarm snapshot the shells see is tagged with its host and linked to its local thread.
+  const swarmRelay = createHostSwarmRelay(() => hostThreads.values());
+
+  function setSwarmHosts(hosts: SwarmHostStatus[]): void {
+    swarmHosts = hosts;
+    swarmRelay.setHosts(hosts.map((h) => h.profile.id));
+  }
+
   async function refreshHosts(): Promise<void> {
     const revision = ++hostRevision;
     const hosts = await backend.listHosts();
-    if (revision === hostRevision) swarmHosts = hosts;
+    if (revision === hostRevision) setSwarmHosts(hosts);
   }
 
   onMount(() => {
     if (route.kind === 'settings') return;
-    const unsubscribe = backend.onSwarmHostsChanged((hosts) => {
+    const offHosts = backend.onSwarmHostsChanged((hosts) => {
       hostRevision++;
-      swarmHosts = hosts;
+      setSwarmHosts(hosts);
     });
+    const offSwarms = backend.onSwarmChanged((snap) => void swarmRelay.received(snap));
     void refreshHosts().catch(() => {}); // The modal surfaces errors on refresh.
-    return unsubscribe;
+    return () => {
+      offHosts();
+      offSwarms();
+    };
   });
 
   setContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onOpenSwarmHosts' | 'onRefreshSwarmHosts'>>(
@@ -48,9 +69,6 @@
     },
   );
 
-  // applyThreadSnapshot rebuilds ThreadInfo without the optional host fields.
-  // Keep them through hydration and share lock changes across panes in this window.
-  const hostThreads = new SvelteMap<string, ThreadInfo>();
   setContext('apexcode:host-threads', hostThreads);
   let rosterVersion = -1;
   let publishRoster: ((roster: ThreadRoster) => void) | undefined;
@@ -65,6 +83,7 @@
       removed.delete(info.threadId);
     }
     for (const id of removed) hostThreads.delete(id);
+    swarmRelay.relink();
   }
 
   function rememberSnapshot(snapshot: SessionSnapshot): void {
@@ -83,39 +102,75 @@
       remoteHostId, remoteHostName, remoteSwarmId, remoteNetworkMode,
       swarmPowerState, swarmLock, lockOwned, lockHolderLabel,
     });
+    swarmRelay.relink();
   }
 
-  // One timer covers all panes and sidebar entries. Roster renewals replace
-  // the entries and reschedule it, even for threads in the background.
-  $effect(() => {
-    let nextExpiry = Infinity;
-    for (const host of hostThreads.values()) {
-      if (!host.swarmLock) continue;
-      const expires = Date.parse(host.swarmLock.expiresAt);
-      if (Number.isFinite(expires)) nextExpiry = Math.min(nextExpiry, expires);
-    }
-    if (!Number.isFinite(nextExpiry)) return;
+  // Lock results can cross a re-read on the wire, so re-reads need to know about them.
+  let lockEpoch = 0;
+  let lockActions = 0;
 
-    let timer: ReturnType<typeof setTimeout>;
-    function scheduleExpiry(): void {
-      const delay = Math.max(0, Math.min(nextExpiry - Date.now(), 2_147_483_647));
-      timer = setTimeout(() => {
-        if (Date.now() < nextExpiry) return scheduleExpiry();
-        for (const [id, host] of hostThreads) {
-          if (swarmLockState(host.swarmLock).expired) {
-            hostThreads.set(id, { ...host, lockOwned: false, swarmLock: null, lockHolderLabel: undefined });
-          }
-        }
-      }, delay);
+  async function lockAction<Result>(action: () => Promise<Result>): Promise<Result> {
+    lockEpoch++;
+    lockActions++;
+    try {
+      return await action();
+    } finally {
+      lockActions--;
+      lockEpoch++;
     }
-    scheduleExpiry();
+  }
+
+  // The host sends no event when another client's lease expires, so ask again.
+  // One timer covers all panes and sidebar entries, including background threads.
+  const lockAttempts = new Map<string, number>();
+  let lockTick = $state(0);
+
+  async function rereadLocks(hostId: string, targets: ThreadInfo[]): Promise<void> {
+    const epoch = lockEpoch;
+    function apply(target: ThreadInfo, live: SwarmLock | null | undefined): void {
+      if (lockActions > 0 || epoch !== lockEpoch) return;
+      if (hostThreads.get(target.threadId) !== target) return;
+      if (isOlderSwarmLock(live, target.swarmLock)) return;
+      hostThreads.set(target.threadId, applyLiveSwarmLock(target, live));
+    }
+    // A failed read keeps the last known lock until the next attempt.
+    if (hostId === 'local') {
+      await Promise.all([...new Set(targets.map((t) => t.remoteSwarmId!))].map(async (swarmId) => {
+        try {
+          const live = await fetchLiveSwarm(client, hostId, swarmId);
+          for (const target of targets) {
+            if (target.remoteSwarmId === swarmId) apply(target, live?.lock);
+          }
+        } catch {}
+      }));
+      return;
+    }
+    try {
+      const swarms = await client.listHostSwarms(hostId);
+      for (const target of targets) {
+        apply(target, swarms.find((s) => s.swarmId === target.remoteSwarmId)?.lock);
+      }
+    } catch {}
+  }
+
+  $effect(() => {
+    void lockTick; // A failed attempt changes no thread, but still needs a new timer.
+    const { delay } = planSwarmLockRereads(hostThreads.values(), lockAttempts);
+    if (delay === null) return;
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      for (const [hostId, targets] of planSwarmLockRereads(hostThreads.values(), lockAttempts, now).due) {
+        lockAttempts.set(hostId, now);
+        void rereadLocks(hostId, targets);
+      }
+      lockTick++;
+    }, delay);
     return () => clearTimeout(timer);
   });
 
-  // Background windows can throttle timers. Always check the clock at dispatch.
   function readOnlyHost(threadId: string): ThreadInfo | undefined {
     const host = hostThreads.get(threadId);
-    return host && (!host.lockOwned || swarmLockState(host.swarmLock).expired) ? host : undefined;
+    return host && !host.lockOwned ? host : undefined;
   }
 
   // Shell shortcuts and initial prompts can bypass ChatCanvas.
@@ -161,6 +216,41 @@
     sendPrompt: withSwarmLock(backend.sendPrompt),
     sendPromptWithFiles: withSwarmLock(backend.sendPromptWithFiles),
     resumePromptQueue: withSwarmLock(backend.resumePromptQueue),
+
+    onSwarmChanged: (handler) => swarmRelay.subscribe(handler),
+    async listHostSwarms(hostId) {
+      const mark = swarmRelay.mark();
+      return swarmRelay.listed(hostId, await backend.listHostSwarms(hostId), mark);
+    },
+    async createSwarmOnHost(hostId, req) {
+      return swarmRelay.received(await backend.createSwarmOnHost(hostId, req), hostId);
+    },
+    async sleepSwarm(hostId, swarmId) {
+      return swarmRelay.received(await backend.sleepSwarm(hostId, swarmId), hostId);
+    },
+    async wakeSwarm(hostId, swarmId) {
+      return swarmRelay.received(await backend.wakeSwarm(hostId, swarmId), hostId);
+    },
+    async setAutoSleep(hostId, swarmId, seconds) {
+      return swarmRelay.received(await backend.setAutoSleep(hostId, swarmId, seconds), hostId);
+    },
+    acquireSwarmLock: (hostId, swarmId, forceTakeover) => lockAction(async () => {
+      const lock = await backend.acquireSwarmLock(hostId, swarmId, forceTakeover);
+      swarmRelay.setLock(hostId, swarmId, { ...lock, lockId: '' });
+      return lock;
+    }),
+    releaseSwarmLock: (hostId, swarmId) => lockAction(async () => {
+      await backend.releaseSwarmLock(hostId, swarmId);
+      swarmRelay.setLock(hostId, swarmId, null);
+    }),
+    attachHostSession: (req) => lockAction(async () => {
+      const session = await backend.attachHostSession(req);
+      if (session.swarmLock) {
+        swarmRelay.setLock(req.hostId, req.swarmId, { ...session.swarmLock, lockId: '' });
+      }
+      return session;
+    }),
+    detachHostSession: (threadId) => lockAction(() => backend.detachHostSession(threadId)),
   };
 
   function closeHosts(): void {
@@ -168,9 +258,10 @@
     openAttachedThread = undefined;
   }
 
-  function handleAttached(snapshot: SessionSnapshot): void {
-    const openThread = openAttachedThread;
-    closeHosts();
+  function handleAttached(snapshot: SessionSnapshot, dialogOpen: boolean): void {
+    // An attach can outlive its dialog. Leave focus, and any reopened dialog, alone then.
+    const openThread = dialogOpen ? openAttachedThread : undefined;
+    if (dialogOpen) closeHosts();
     rememberSnapshot(snapshot);
     // Focus via the initiating shell even in popouts without a sidebar. MainShell
     // hydrates visible threads when their roster entry arrives in either order.

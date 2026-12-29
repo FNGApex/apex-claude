@@ -1,8 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { BackendClient } from './backend';
+  import { formatSafeError, type BackendClient } from './backend';
   import {
     hostModeLabel,
+    mergeApexSwarmSnapshot,
+    refreshListedSwarms,
+    swarmListRecheckDelay,
+    swarmLockKey,
     swarmLockState,
     swarmPowerLabel,
     validateSwarmHostInput,
@@ -21,7 +25,7 @@
     hosts: SwarmHostStatus[];
     onRefresh: () => Promise<void>;
     onClose: () => void;
-    onAttached: (snapshot: SessionSnapshot) => void;
+    onAttached: (snapshot: SessionSnapshot, dialogOpen: boolean) => void;
   }
 
   let { client, hosts, onRefresh, onClose, onAttached }: Props = $props();
@@ -30,6 +34,10 @@
   type Section = (typeof sections)[number];
   let section = $state<Section>('Connected Hosts');
   let dialog: HTMLDialogElement;
+  // False once unmounted: a late attach or `close` event must not act on a newer dialog.
+  let alive = false;
+  let localInfoError = $state('');
+  let daemonError = $state('');
   let clientId = $state('');
   let pending = $state('');
   let attaching = $state(false);
@@ -52,7 +60,11 @@
   let repoPath = $state('');
   let harness = $state('');
   let removing = $state('');
-  let takeover = $state<ApexSwarmSnapshot | null>(null);
+  // Keyed by lease, so a confirmation survives a re-read of the same lock.
+  let takeover = $state<{ swarmId: string; lockKey: string } | null>(null);
+  let actionCount = 0;
+  let lastListed = 0;
+  let listChecks = $state(0);
 
   function blankHost(): AddSwarmHostRequest {
     return { name: '', url: '', token: '', mode: 'lan', defaultRepoPath: '' };
@@ -65,31 +77,46 @@
 
   onMount(() => {
     const modal = dialog;
+    alive = true;
     modal.showModal();
+    void run('Refreshing hosts…', 'Could not refresh hosts.', onRefresh);
+    // Problems with this machine stay on the Local row; other hosts remain usable.
     if (!hosts.some((h) => h.profile.id === 'local')) {
       void client.getHostInfo('local').then((info) => {
         local.hostInfo = info;
         local.swarmCount = info.swarmCount;
-      }).catch(() => {});
+      }).catch((err) => {
+        localInfoError = `Could not read this machine’s details. ${formatSafeError(err)}`;
+      });
     }
     void client.getSwarmDaemonStatus().then((status) => {
       clientId = status.clientId ?? '';
       local.connected = status.running;
-    }).catch(() => {
-      // A networked host may still be reachable when the local daemon is down.
+      if (status.error) daemonError = formatSafeError(status.error);
+    }).catch((err) => {
+      daemonError = `Could not reach the local swarm daemon. ${formatSafeError(err)}`;
     });
-    return () => modal.close();
+    return () => {
+      alive = false;
+      modal.close();
+    };
   });
 
-  // Never surface raw connection errors. They can contain credentials or request bodies.
+  function secrets(): string[] {
+    return [draft.token.trim(), pairing?.token ?? ''];
+  }
+
+  // Connection errors can echo credentials, so they only ever pass through formatSafeError.
   async function run(label: string, failure: string, action: () => Promise<void>) {
     if (pending) return;
     pending = label;
+    actionCount++;
     error = notice = '';
+    const before = secrets(); // The action may reset the form.
     try {
       await action();
-    } catch {
-      error = failure;
+    } catch (err) {
+      error = `${failure} ${formatSafeError(err, [...before, ...secrets()])}`;
     } finally {
       pending = '';
     }
@@ -127,11 +154,38 @@
   }
 
   async function loadSwarms(hostId: string) {
-    takeover = null;
+    lastListed = Date.now();
     swarms = (await client.listHostSwarms(hostId)).filter((sw) => sw.live);
   }
 
+  // A background re-read: no status text and no cleared list, so nothing flickers.
+  async function rereadSwarms(hostId: string) {
+    lastListed = Date.now();
+    const before = swarms;
+    const actions = actionCount;
+    try {
+      const list = await client.listHostSwarms(hostId);
+      if (actions !== actionCount || expanded !== hostId || swarms !== before) return;
+      swarms = refreshListedSwarms(before, list.filter((sw) => sw.live));
+    } catch {
+      // Keep the last known locks.
+    } finally {
+      listChecks++;
+    }
+  }
+
+  $effect(() => {
+    void listChecks; // A failed or ignored re-read still needs a new timer.
+    const hostId = expanded;
+    if (!hostId || pending) return;
+    const delay = swarmListRecheckDelay(swarms, clientId, lastListed);
+    if (delay === null) return;
+    const timer = setTimeout(() => void rereadSwarms(hostId), delay);
+    return () => clearTimeout(timer);
+  });
+
   function toggleHost(hostId: string) {
+    takeover = null;
     removing = '';
     creating = false;
     expanded = expanded === hostId ? '' : hostId;
@@ -143,6 +197,7 @@
   }
 
   function refresh() {
+    takeover = null;
     void run('Refreshing hosts…', 'Could not refresh hosts or swarms.', async () => {
       await onRefresh();
       if (expanded) await loadSwarms(expanded);
@@ -153,7 +208,10 @@
     void run('Testing connection…', 'Could not reach the host or refresh the list.', async () => {
       const info = await client.getHostInfo(hostId);
       notice = `Connected to ${info.hostName || hostId} · ${info.version}`;
-      if (hostId === 'local') local = { ...local, connected: true, hostInfo: info, swarmCount: info.swarmCount };
+      if (hostId === 'local') {
+        local = { ...local, connected: true, hostInfo: info, swarmCount: info.swarmCount };
+        localInfoError = daemonError = '';
+      }
       await onRefresh();
     });
   }
@@ -186,7 +244,10 @@
       preview = null;
       void run('Testing connection…', 'Connection failed. Check the URL and bearer token.', async () => {
         preview = await client.testHost(request);
-        if (!preview.connected) error = 'Connection failed. Check the URL and bearer token.';
+        if (!preview.connected) {
+          const detail = preview.error ? formatSafeError(preview.error, [request.token]) : '';
+          error = `Connection failed. Check the URL and bearer token. ${detail}`;
+        }
       });
       return;
     }
@@ -203,21 +264,54 @@
       const updated = wake
         ? await client.wakeSwarm(hostId, sw.swarmId)
         : await client.sleepSwarm(hostId, sw.swarmId);
-      swarms = swarms.map((item) => item.swarmId === sw.swarmId ? updated : item);
+      swarms = swarms.map((item) =>
+        item.swarmId === sw.swarmId ? mergeApexSwarmSnapshot(item, updated) : item);
     });
   }
 
   async function attach(hostId: string, swarmId: string, forceTakeover = false) {
     takeover = null;
     const session = await client.attachHostSession({ hostId, swarmId, forceTakeover });
-    onAttached(session);
+    onAttached(session, alive);
+  }
+
+  function confirmingTakeover(sw: ApexSwarmSnapshot): boolean {
+    return takeover?.swarmId === sw.swarmId && takeover.lockKey === swarmLockKey(sw.lock);
+  }
+
+  function chooseTakeover(sw: ApexSwarmSnapshot) {
+    takeover = { swarmId: sw.swarmId, lockKey: swarmLockKey(sw.lock) };
+  }
+
+  // Another client may hold the lock by now. Offer the takeover; the user still confirms it.
+  async function recoverAttach(hostId: string, swarmId: string, failure: string, err: unknown) {
+    let holder = '';
+    try {
+      await loadSwarms(hostId);
+      const target = swarms.find((sw) => sw.swarmId === swarmId);
+      const lock = swarmLockState(target?.lock, clientId);
+      if (target && lock.status === 'other') {
+        chooseTakeover(target);
+        holder = `${lock.label}. Confirm the takeover to attach.`;
+      }
+    } catch {
+      // The attach failure is the one to report.
+    }
+    error = [failure, holder, formatSafeError(err, secrets())].filter(Boolean).join(' ');
   }
 
   function attachExisting(hostId: string, sw: ApexSwarmSnapshot) {
     const force = swarmLockState(sw.lock, clientId).status === 'other';
-    if (force && takeover !== sw) return;
-    void runAttachment('Attaching…', 'Could not attach. Refresh the swarm list and check the lock.',
-      () => attach(hostId, sw.swarmId, force));
+    if (force && !confirmingTakeover(sw)) return;
+    const failure = 'Could not attach. Refresh the swarm list and check the lock.';
+    void runAttachment('Attaching…', failure, async () => {
+      try {
+        await attach(hostId, sw.swarmId, force);
+      } catch (err) {
+        if (force) throw err;
+        await recoverAttach(hostId, sw.swarmId, failure, err);
+      }
+    });
   }
 
   function create(event: SubmitEvent, hostId: string) {
@@ -234,8 +328,9 @@
       // Keep the new swarm available for a retry if attaching fails.
       try {
         await attach(hostId, sw.swarmId);
-      } catch {
-        error = 'Swarm created. Attachment failed. Refresh and choose Attach to retry.';
+      } catch (err) {
+        await recoverAttach(hostId, sw.swarmId,
+          'Swarm created. Attachment failed. Refresh and choose Attach to retry.', err);
       }
     });
   }
@@ -270,7 +365,9 @@
   </button>
 {/snippet}
 
-<dialog bind:this={dialog} aria-modal="true" aria-labelledby="hosts-title" oncancel={requestClose}>
+<!-- Chromium closes on a second Esc even when `cancel` was prevented. -->
+<dialog bind:this={dialog} aria-modal="true" aria-labelledby="hosts-title" oncancel={requestClose}
+  onclose={() => { if (alive) onClose(); }}>
   <header class="row">
     <h2 id="hosts-title">Swarm Hosts</h2>
     <button type="button" aria-label="Close swarm hosts" disabled={attaching} onclick={requestClose}>×</button>
@@ -314,6 +411,11 @@
             {/if}
           </div>
           {@render machine(host.hostInfo, host.swarmCount)}
+          {#if host.error}<p class="error">{formatSafeError(host.error)}</p>{/if}
+          {#if id === 'local'}
+            {#if localInfoError}<p class="error">{localInfoError}</p>{/if}
+            {#if daemonError && daemonError !== host.error}<p class="error">{daemonError}</p>{/if}
+          {/if}
           {#if open}
             <div class="swarms">
               {#each swarms as sw (sw.swarmId)}
@@ -327,8 +429,8 @@
                   </span>
                   <button type="button" disabled={!!pending || sw.powerState === 'waking' || lock.status === 'other'}
                     onclick={() => togglePower(id, sw)}>{sleeping ? 'Wake' : 'Sleep'}</button>
-                  {#if lock.status === 'other' && takeover !== sw}
-                    <button type="button" disabled={!!pending} onclick={() => (takeover = sw)}>Take Over &amp; Attach</button>
+                  {#if lock.status === 'other' && !confirmingTakeover(sw)}
+                    <button type="button" disabled={!!pending} onclick={() => chooseTakeover(sw)}>Take Over &amp; Attach</button>
                   {:else if lock.status === 'other'}
                     <div class="row confirm">
                       <span class="grow">Replace the current holder’s lock?</span>

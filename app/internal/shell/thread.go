@@ -107,6 +107,7 @@ var handshakeTimeout = 2 * time.Minute
 // start, a crash), so callbacks and turn results from an abandoned client are dropped. onState runs after both locks
 // are released.
 type thread struct {
+	remote      *remoteThread // set for life on threads attached to a host-owned session; nil on local ones
 	id          string
 	workspaceID string
 	createdAt   string
@@ -278,7 +279,10 @@ func (t *thread) update(fn func() []SessionEvent) {
 	transcriptChanged := false
 	for i := range evs {
 		t.seq++
-		evs[i].Seq, evs[i].Timestamp, evs[i].ThreadID = t.seq, ts, t.id
+		evs[i].Seq, evs[i].ThreadID = t.seq, t.id
+		if evs[i].Timestamp == "" { // host events bring their own
+			evs[i].Timestamp = ts
+		}
 		stateChanged = stateChanged || evs[i].Kind == EvState
 		transcriptChanged = transcriptChanged || evs[i].Kind != EvState
 		if evs[i].SessionID == "" {
@@ -561,7 +565,7 @@ func (t *thread) drainPendingSteerLocked() []queuedUserPrompt {
 func (t *thread) drainSteerNudge() []string {
 	var texts []string
 	t.update(func() []SessionEvent {
-		if t.queuePaused || t.cancelling || (t.state != StateRunning && t.state != StateWaitingPermission) {
+		if t.remote != nil || t.queuePaused || t.cancelling || (t.state != StateRunning && t.state != StateWaitingPermission) {
 			return nil
 		}
 		batch := t.drainPendingSteerLocked()
@@ -594,6 +598,7 @@ func (t *thread) Snapshot() SessionSnapshot {
 	if !t.lastActiveAt.IsZero() {
 		lastActive = t.lastActiveAt.UTC().Format(time.RFC3339)
 	}
+	rv := t.remoteViewLocked()
 	return SessionSnapshot{
 		ThreadID: t.id, WorkspaceID: t.workspaceID, Scratch: t.scratch, Title: t.title, TitleSource: t.titleSource,
 		SessionID: t.sessionID, State: t.state, Archived: t.archived, Harness: t.harness, AccountID: t.accountID,
@@ -611,6 +616,8 @@ func (t *thread) Snapshot() SessionSnapshot {
 		LastSeq: t.seq, Truncated: t.truncatedLocked(), HasEarlierHistory: t.hasEarlierHistoryLocked(), PendingPermissions: perms,
 		QueuedPrompts: t.queuedPromptItemsLocked(), ActiveToolCount: len(t.activeTools), QueuePaused: t.queuePaused,
 		Events: t.ring.snapshot(),
+		RemoteHostID: rv.hostID, RemoteHostName: rv.hostName, RemoteSwarmID: rv.swarmID, RemoteNetworkMode: rv.networkMode,
+		SwarmPowerState: rv.power, SwarmLock: rv.lock, LockOwned: rv.owned, LockHolderLabel: rv.holder,
 	}
 }
 
@@ -622,6 +629,7 @@ func (t *thread) info() ThreadInfo {
 	if !t.lastActiveAt.IsZero() {
 		lastActive = t.lastActiveAt.UTC().Format(time.RFC3339)
 	}
+	rv := t.remoteViewLocked()
 	return ThreadInfo{
 		ThreadID: t.id, Title: t.title, TitleSource: t.titleSource, WorkspaceID: t.workspaceID, Scratch: t.scratch,
 		Harness: t.harness, AccountID: t.accountID, Cwd: t.cwd,
@@ -632,6 +640,8 @@ func (t *thread) info() ThreadInfo {
 		Recovering: t.recovering, CrashCount: t.crashCount,
 		CreatedAt: t.createdAt, LastActiveAt: lastActive, ParentThreadID: t.parentThreadID, WorkerID: t.workerID,
 		WorkerRepoPath: t.workerRepoPath, Role: t.role,
+		RemoteHostID: rv.hostID, RemoteHostName: rv.hostName, RemoteSwarmID: rv.swarmID, RemoteNetworkMode: rv.networkMode,
+		SwarmPowerState: rv.power, SwarmLock: rv.lock, LockOwned: rv.owned, LockHolderLabel: rv.holder,
 	}
 }
 
@@ -693,7 +703,7 @@ func (t *thread) setArchived(archived bool, archivedAt string) bool {
 func (t *thread) isIdleSince(cutoff time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || t.archived || t.state != StateIdle || len(t.pending) > 0 || len(t.inbox) > 0 || len(t.promptQueue) > 0 {
+	if t.remote != nil || t.closed || t.archived || t.state != StateIdle || len(t.pending) > 0 || len(t.inbox) > 0 || len(t.promptQueue) > 0 {
 		return false
 	}
 	if t.lastActiveAt.IsZero() {
@@ -742,6 +752,9 @@ func (t *thread) Resume() (SessionSnapshot, error) {
 
 // begin resolves the harness and cwd and moves the thread to starting with an empty history. finish must follow.
 func (t *thread) begin(req StartSessionRequest) (*startPlan, error) {
+	if t.remote != nil { // never a local child; the cwd is another machine's
+		return nil, fmt.Errorf("local sessions are %w", errRemoteUnsupported)
+	}
 	cfg, err := t.lookup(req.Harness)
 	if err != nil {
 		return nil, err
@@ -820,6 +833,9 @@ func (t *thread) begin(req StartSessionRequest) (*startPlan, error) {
 // beginResume resolves the thread's existing harness and cwd and moves it to starting while preserving eventRing,
 // lastSessionID, and any queued A2A inbox turns. finish must follow.
 func (t *thread) beginResume() (*startPlan, error) {
+	if t.remote != nil {
+		return nil, fmt.Errorf("local sessions are %w", errRemoteUnsupported)
+	}
 	t.mu.Lock()
 	rawHarness, rawCwd := t.harness, t.cwd
 	t.mu.Unlock()
@@ -892,6 +908,9 @@ func (t *thread) beginResume() (*startPlan, error) {
 // beginAutoResume transitions a recovering thread from backoff wait into its active recovery handshake, preserving
 // eventRing, lastSessionID, recovering=true, crashCount=attempt, and queued A2A turns.
 func (t *thread) beginAutoResume(expectedGen uint64, attempt int) (*startPlan, error) {
+	if t.remote != nil {
+		return nil, fmt.Errorf("local sessions are %w", errRemoteUnsupported)
+	}
 	t.mu.Lock()
 	if t.closed || t.gen != expectedGen || !t.recovering {
 		t.mu.Unlock()
@@ -2192,6 +2211,10 @@ func (t *thread) deliverIncoming(ev SessionEvent, qt queuedTurn) (string, int, e
 	t.update(func() []SessionEvent {
 		if t.closed {
 			err = ErrThreadClosed
+			return nil
+		}
+		if t.remote != nil {
+			err = fmt.Errorf("messages from other threads are %w (thread %s)", errRemoteUnsupported, t.id)
 			return nil
 		}
 		switch t.state {
