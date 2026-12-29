@@ -94,7 +94,7 @@ type HarnessLogin struct {
 	Prompt    *HarnessLoginPrompt `json:"prompt,omitempty"`
 	// AcceptsInput means harness.login.submit is possible now.
 	AcceptsInput bool   `json:"acceptsInput"`
-	Message      string `json:"message,omitempty"` // fixed text, never process output
+	Message      string `json:"message,omitempty"` // a hint or how it ended; fixed text, never process output
 	StartedAt    string `json:"startedAt"`
 	UpdatedAt    string `json:"updatedAt"`
 	ExpiresAt    string `json:"expiresAt,omitempty"`

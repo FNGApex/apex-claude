@@ -110,6 +110,7 @@
             </li>
           {/if}
         </ol>
+        {#if active.message}<p class="muted">{active.message}</p>{/if}
         {#if unencrypted}
           <p class="muted">This host uses plain HTTP: others on its network can read this page link and code.</p>
         {/if}
@@ -129,7 +130,7 @@
       </div>
     </div>
   {:else if login?.message}
-    <p class="error">{login.message}</p>
+    <p class={login.state === 'succeeded' ? 'muted' : 'error'}>{login.message}</p>
   {/if}
 </div>
 

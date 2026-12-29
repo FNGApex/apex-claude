@@ -164,6 +164,7 @@ describe('HostHarnessAccountRow', () => {
     expect(html).toContain('Cancel Sign-In');
     expect(html).not.toContain('<input');
     expect(html).not.toContain('plain HTTP');
+    expect(row({ login: { ...login, message: 'Allow device codes first.' } })).toMatch(/class="muted[^>]*>Allow device codes first/);
     expect(row({ login, unencrypted: true })).toContain('plain HTTP');
   });
 

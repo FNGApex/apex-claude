@@ -77,7 +77,8 @@ func mockCredential(name string) string {
 }
 
 // runMockHarness plays a harness CLI. Scenarios: "ok"; "silent" never shows a page; "no-login" succeeds without saving
-// a login; "evil" sends the operator to another site; "crash" fails before it shows a page.
+// a login; "no-prompt" succeeds without asking for anything; "evil" sends the operator to another site; "crash" fails
+// before it shows a page.
 func runMockHarness() {
 	scenario := os.Getenv(mockLoginEnv)
 	args := os.Args[1:]
@@ -116,8 +117,13 @@ func runMockHarness() {
 		fmt.Fprintln(os.Stderr, "Error: error sending request for url (https://auth.example.com/"+mockLeak+")")
 		os.Exit(1)
 	case "evil":
-		fmt.Println("Open https://openai.com.evil.example/login?x=" + mockLeak + "\nTOG8-E1N33")
-		time.Sleep(time.Minute)
+		if has("--device-auth") {
+			fmt.Println("Open https://openai.com.evil.example/login?x=" + mockLeak + "\nTOG8-E1N33")
+			time.Sleep(time.Minute)
+		}
+	case "no-prompt":
+		fmt.Println("Already signed in.")
+		return
 	}
 	device := func(save ...string) {
 		mockApproved()
@@ -182,7 +188,9 @@ func mockVibeServer(scenario string) {
 			res = map[string]any{"attemptId": "attempt-1"}
 		case "setup/oidc-poll":
 			poll := map[string]any{"status": "waiting", "verificationUriComplete": mockVibeURL, "userCode": "WXYZ-1234", "expiresIn": 599}
-			if _, err := os.Stat(filepath.Join(os.Getenv(mockLoginDir), "approved")); err == nil {
+			if scenario == "evil" {
+				poll["verificationUriComplete"] = "https://mistral.ai.evil.example/"
+			} else if _, err := os.Stat(filepath.Join(os.Getenv(mockLoginDir), "approved")); err == nil {
 				poll["status"] = "completed"
 				if scenario != "no-login" {
 					mockSave(os.Getenv("VIBE_HOME"), "oidc_tokens.json")

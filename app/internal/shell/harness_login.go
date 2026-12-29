@@ -22,6 +22,7 @@ import (
 const (
 	loginTimeout       = 15 * time.Minute // no longer than the device codes are valid
 	loginPromptTimeout = time.Minute      // until the sign-in page is known
+	loginUnknownPage   = 10 * time.Second // the same after a link that is not recognized
 	loginOutputLimit   = 64 << 10
 	loginsFile         = "logins.json"
 
@@ -47,7 +48,7 @@ type HarnessLogins struct {
 	open     bool
 	running  sync.WaitGroup // Add only under mu while open
 
-	timeout, promptTimeout, pollInterval time.Duration // shortened by tests
+	timeout, promptTimeout, unknownPage, pollInterval time.Duration // shortened by tests
 }
 
 type loginKey struct{ harness, account string }
@@ -67,7 +68,7 @@ type harnessLogin struct {
 func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
 	l := &HarnessLogins{
 		m: m, latest: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
-		timeout: loginTimeout, promptTimeout: loginPromptTimeout, pollInterval: 2 * time.Second,
+		timeout: loginTimeout, promptTimeout: loginPromptTimeout, unknownPage: loginUnknownPage, pollInterval: 2 * time.Second,
 	}
 	if m.root != "" {
 		l.file = filepath.Join(m.root, loginsFile)
@@ -313,6 +314,9 @@ func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error)
 	if accountID == "" || accDir == "" {
 		return none, swarm.HarnessError("this account no longer exists on the host")
 	}
+	if harnessID == "codex" && codexUsesOtherStore(accDir) {
+		return none, swarm.HarnessError("the config.toml of this account keeps the Codex login in another store than its files; remove cli_auth_credentials_store there")
+	}
 	if accountHasAPIKey(accDir) {
 		return none, swarm.HarnessError("this account uses a saved API key, which would win over a sign-in; add another account")
 	}
@@ -451,6 +455,8 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 		}
 		defer os.RemoveAll(dir)
 	}
+	saved := filepath.Join(t.accDir, t.spec.credential)
+	before, _ := os.Stat(saved)
 	bin, args, env := l.m.loginCommand(t.harness, t.binPath, dir)
 	if bin == "" {
 		return swarm.HarnessLoginFailed, "The sign-in program of this harness is missing on the host."
@@ -469,18 +475,22 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	if !ok {
 		l.mu.Lock()
 		defer l.mu.Unlock()
+		state := swarm.HarnessLoginFailed
 		if lg.stopped {
-			return lg.stopReason, lg.stopMsg
+			state, msg = lg.stopReason, lg.stopMsg
 		}
-		return swarm.HarnessLoginFailed, msg
+		if t.spec.hint != "" && (msg == loginTooLong || msg == loginFailedMessage) {
+			msg += " " + t.spec.hint
+		}
+		return state, msg
 	}
 
 	l.mu.Lock()
-	lg.st.State, lg.st.Prompt, lg.st.AcceptsInput = swarm.HarnessLoginVerifying, nil, false
+	lg.st.State, lg.st.Prompt, lg.st.AcceptsInput, lg.st.Message = swarm.HarnessLoginVerifying, nil, false, ""
 	l.publishLocked(lg)
 	l.mu.Unlock()
 	if !l.ownLogin(t.harness, dir) {
-		return swarm.HarnessLoginFailed, "The sign-in command finished, but the host does not see a login for this account."
+		return swarm.HarnessLoginFailed, loginNotSeen
 	}
 	if t.spec.staged {
 		// One rename: the account has either its old login or the new one.
@@ -488,8 +498,14 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 			return swarm.HarnessLoginFailed, "The host could not save the new login. The account keeps its old one."
 		}
 		if !l.ownLogin(t.harness, t.accDir) {
-			return swarm.HarnessLoginFailed, "The sign-in command finished, but the host does not see a login for this account."
+			return swarm.HarnessLoginFailed, loginNotSeen
 		}
+	}
+	if before != nil {
+		if after, err := os.Stat(saved); err == nil && after.ModTime().Equal(before.ModTime()) && after.Size() == before.Size() {
+			return swarm.HarnessLoginFailed, "The sign-in command finished without saving a new login. The account keeps its old one."
+		}
+		return swarm.HarnessLoginSucceeded, "Sessions that were already running may need a restart to use the new login."
 	}
 	return swarm.HarnessLoginSucceeded, ""
 }
@@ -508,13 +524,13 @@ func (l *HarnessLogins) ownLogin(harnessID, dir string) bool {
 }
 
 // setPrompt shows the operator what to do. expiresIn is 0 if the harness does not say how long the code is valid.
-func (l *HarnessLogins) setPrompt(lg *harnessLogin, p *swarm.HarnessLoginPrompt, expiresIn time.Duration) {
+func (l *HarnessLogins) setPrompt(lg *harnessLogin, p *swarm.HarnessLoginPrompt, hint string, expiresIn time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if expiresIn > 0 && expiresIn < l.timeout {
 		lg.st.ExpiresAt = time.Now().UTC().Add(expiresIn).Format(time.RFC3339)
 	}
-	lg.st.State, lg.st.Prompt = swarm.HarnessLoginWaiting, p
+	lg.st.State, lg.st.Prompt, lg.st.Message = swarm.HarnessLoginWaiting, p, hint
 	lg.st.AcceptsInput = p.Kind == swarm.HarnessPromptPasteCode
 	l.publishLocked(lg)
 }
@@ -577,16 +593,17 @@ func (o *loginOutput) String() string {
 	return string(o.data)
 }
 
-// timeUp stops lg because it took too long.
-func (l *HarnessLogins) timeUp(lg *harnessLogin, msg string) {
+// giveUp stops lg from inside its attempt.
+func (l *HarnessLogins) giveUp(lg *harnessLogin, state swarm.HarnessLoginState, msg string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.stopLocked(lg, swarm.HarnessLoginTimedOut, msg)
+	l.stopLocked(lg, state, msg)
 }
 
 const (
-	loginNoPrompt = "The sign-in command did not show a sign-in page that ApexCode recognizes. Update the harness or apex-swarmd on the host."
+	loginNoPrompt = "The sign-in of the harness version on this host is not recognized. Update the harness and apex-swarmd there."
 	loginTooLong  = "Nobody finished the sign-in in time. Start again to get a new code."
+	loginNotSeen  = "The sign-in command finished, but the host does not see a login for this account."
 )
 
 // runCommand runs a sign-in command that prints its prompt. ok means that the command reported success.
@@ -600,14 +617,17 @@ func (l *HarnessLogins) runCommand(lg *harnessLogin, cmd *exec.Cmd, spec loginSp
 	overall, prompt := time.NewTimer(l.timeout), time.NewTimer(l.promptTimeout)
 	defer overall.Stop()
 	defer prompt.Stop()
-	prompted, killed := false, false
+	prompted, unknown, killed := false, false, false
 	for ended := false; !ended; {
 		select {
 		case <-out.more:
 			if !prompted {
 				if found := parseLoginPrompt(spec, out.String()); found != nil {
 					prompted = true
-					l.setPrompt(lg, found, 0)
+					l.setPrompt(lg, found, spec.hint, 0)
+				} else if !unknown && loginURLRe.MatchString(out.String()) {
+					unknown = true
+					prompt.Reset(min(l.unknownPage, l.promptTimeout)) // the rest of a known prompt follows at once
 				}
 			}
 		case input := <-lg.input:
@@ -615,10 +635,10 @@ func (l *HarnessLogins) runCommand(lg *harnessLogin, cmd *exec.Cmd, spec loginSp
 			_, _ = io.WriteString(p.stdin, input+"\n")
 		case <-prompt.C:
 			if !prompted {
-				l.timeUp(lg, loginNoPrompt)
+				l.giveUp(lg, swarm.HarnessLoginFailed, loginNoPrompt)
 			}
 		case <-overall.C:
-			l.timeUp(lg, loginTooLong)
+			l.giveUp(lg, swarm.HarnessLoginTimedOut, loginTooLong)
 		case <-lg.stop:
 			select {
 			case <-p.exit:
@@ -636,10 +656,13 @@ func (l *HarnessLogins) runCommand(lg *harnessLogin, cmd *exec.Cmd, spec loginSp
 	if killed && runtime.GOOS == "windows" {
 		return false, loginFailedMessage
 	}
-	if cmd.ProcessState != nil && cmd.ProcessState.Success() {
-		return true, ""
+	if cmd.ProcessState == nil || !cmd.ProcessState.Success() {
+		return false, loginFailure(out.String())
 	}
-	return false, loginFailure(out.String())
+	if !prompted {
+		return false, loginNoPrompt // whatever it did, the operator did not sign in
+	}
+	return true, ""
 }
 
 // --- vibe-app-server ---
@@ -738,10 +761,10 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 				return nil, nil
 			case <-prompt.C:
 				if !prompted {
-					l.timeUp(lg, loginNoPrompt)
+					l.giveUp(lg, swarm.HarnessLoginFailed, loginNoPrompt)
 				}
 			case <-overall.C:
-				l.timeUp(lg, loginTooLong)
+				l.giveUp(lg, swarm.HarnessLoginTimedOut, loginTooLong)
 			case <-lg.stop:
 				return nil, errStopped
 			}
@@ -785,6 +808,9 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 		}
 		switch poll.Status {
 		case "completed":
+			if !prompted {
+				return false, loginNoPrompt
+			}
 			// Let it end by itself: it may still be writing its files.
 			_ = p.stdin.Close()
 			for grace := time.After(appServerExitGrace); ; {
@@ -803,8 +829,10 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 		page := signInURL(firstNonEmpty(poll.VerificationURIComplete, poll.VerificationURI), spec.hosts)
 		if !prompted && page != "" && userCodeRe.MatchString(poll.UserCode) {
 			prompted = true
-			l.setPrompt(lg, &swarm.HarnessLoginPrompt{Kind: spec.kind, URL: page, UserCode: poll.UserCode},
+			l.setPrompt(lg, &swarm.HarnessLoginPrompt{Kind: spec.kind, URL: page, UserCode: poll.UserCode}, spec.hint,
 				time.Duration(poll.ExpiresIn)*time.Second)
+		} else if !prompted && poll.UserCode != "" {
+			return false, loginNoPrompt
 		}
 		if _, err := wait(0, l.pollInterval); err != nil {
 			return false, loginFailedMessage

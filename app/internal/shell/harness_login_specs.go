@@ -20,10 +20,12 @@ type loginSpec struct {
 	kind  string   // a swarm.HarnessPrompt* kind
 	hosts []string // the sign-in page is on one of these domains
 
+	// credential is the file in the account directory that a sign-in writes. On macOS, Claude uses the keychain instead.
+	credential string
 	// staged logins run in an empty directory, and credential is moved into the account after success. Codex needs
 	// it: it deletes the login the account already has as soon as a new sign-in starts.
-	staged     bool
-	credential string
+	staged bool
+	hint   string // shown with the prompt and when nobody finished the sign-in
 	// appServer logins are RPCs of vibe-app-server: the only sign-in command of Vibe is a full-screen wizard.
 	appServer bool
 }
@@ -32,13 +34,20 @@ var loginSpecs = map[string]loginSpec{
 	"codex": {
 		kind: swarm.HarnessPromptDeviceCode, hosts: []string{"openai.com", "chatgpt.com"},
 		staged: true, credential: "auth.json",
+		hint: "If ChatGPT refuses the code, allow device code sign-in in its security settings, or ask the workspace admin to.",
 	},
 	"claude": {
 		kind: swarm.HarnessPromptPasteCode, hosts: []string{"claude.ai", "claude.com", "anthropic.com"},
+		credential: ".credentials.json",
 	},
-	"grok": {kind: swarm.HarnessPromptDeviceCode, hosts: []string{"x.ai", "grok.com"}},
-	"vibe": {kind: swarm.HarnessPromptDeviceCode, hosts: []string{"mistral.ai"}, appServer: true},
-	"agy":  {kind: swarm.HarnessPromptPasteCode, hosts: []string{"google.com"}},
+	"grok": {kind: swarm.HarnessPromptDeviceCode, hosts: []string{"x.ai", "grok.com"}, credential: "auth.json"},
+	"vibe": {
+		kind: swarm.HarnessPromptDeviceCode, hosts: []string{"mistral.ai"}, credential: "oidc_tokens.json", appServer: true,
+	},
+	"agy": {
+		kind: swarm.HarnessPromptPasteCode, hosts: []string{"google.com"},
+		credential: filepath.Join("antigravity-cli", "antigravity-oauth-token"),
+	},
 }
 
 // loginCommand returns the sign-in command of a harness that writes its login to dir. An empty bin means that the
@@ -80,14 +89,30 @@ func (m *HarnessManager) loginUnsupported(harnessID, binPath string) string {
 	return ""
 }
 
-// agyFileStorageEnv makes agy keep an account's login in its --gemini-dir instead of the OS keyring, which could mix
-// up accounts. agy does that when it sees an SSH session; it has no documented switch for it.
+// agyFileStorageEnv makes agy keep an account's login in its --gemini-dir instead of the OS keyring. It relies on a side
+// effect: agy avoids the keyring when it sees an SSH session, and has no documented switch for it. The sign-in and every
+// session of the account need it. Checked with agy 1.6.5, a running gnome-keyring and a machine-wide `agy login`:
+// without it the account's sign-in is refused, and a session silently uses the machine-wide login instead of the
+// account's own. Tools that agy runs in the session see the variable too.
 func agyFileStorageEnv() []string {
 	if runtime.GOOS != "linux" || os.Getenv("SSH_CONNECTION") != "" {
 		return nil
 	}
 	return []string{"SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22"}
 }
+
+// codexUsesOtherStore reports whether the config.toml of an account makes Codex keep its login somewhere else than in
+// auth.json, where the sign-in saves it.
+func codexUsesOtherStore(accDir string) bool {
+	data, err := os.ReadFile(filepath.Join(accDir, "config.toml"))
+	if err != nil {
+		return false
+	}
+	m := codexStoreRe.FindSubmatch(data)
+	return m != nil && string(m[1]) != "file"
+}
+
+var codexStoreRe = regexp.MustCompile(`(?m)^\s*"?cli_auth_credentials_store"?\s*=\s*["']([^"']*)["']`)
 
 // agyKeepsLoginInFile reports whether a sign-in with agyFileStorageEnv saved this account's login.
 func agyKeepsLoginInFile(accDir string) bool {

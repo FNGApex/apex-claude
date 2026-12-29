@@ -564,13 +564,16 @@ func (m *HarnessManager) syncLocked() {
 	m.accounts = f.Accounts
 }
 
+// The OS drops the lock of a process that died, so only a hanging one makes others wait this long.
+const registryLockTimeout = 3 * time.Second
+
 // lockForChange locks m.mu for a change that ends in saveLocked. It also keeps other processes from changing the
 // registry meanwhile, and starts from what they wrote.
 func (m *HarnessManager) lockForChange() (unlock func()) {
 	var fl *store.FileLock
 	if m.root != "" {
 		// Without the lock the change is still made: a stuck process must not block account changes.
-		fl, _ = store.Lock(store.LockPath(m.root, "harness-registry"), 5*time.Second)
+		fl, _ = store.Lock(store.LockPath(m.root, "harness-registry"), registryLockTimeout)
 	}
 	m.mu.Lock()
 	m.registryStamp = registryStamp{} // two writes in a row can have the same size and time
@@ -1460,7 +1463,7 @@ func buildSignInCommand(spec harnessSpec, installDir, binPath, accDir string) st
 			}
 		}
 		// Modern Antigravity CLI (>= 1.5.28) uses top-level `agy login` for unified Google OAuth;
-		// `agy acp --login` refuses whenever an existing unified Google session is active.
+		// `agy acp --login` refuses while such a session is in the OS keyring (see agyFileStorageEnv).
 		if agySupportsTopLevelLogin(bin) {
 			if bin == "agy" {
 				return "agy login"
