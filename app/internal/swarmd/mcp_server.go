@@ -1112,10 +1112,15 @@ func mcpToolOutcome(res any, err error) mcpCallToolResult {
 	if mErr != nil {
 		return mcpToolError(mErr)
 	}
-	return mcpCallToolResult{
-		Content:           []mcpTextContent{{Type: "text", Text: string(b)}},
-		StructuredContent: res,
+	result := mcpCallToolResult{
+		Content: []mcpTextContent{{Type: "text", Text: string(b)}},
 	}
+	// MCP requires structuredContent to be an object. Keep the original
+	// JSON in text for all tools, including the array returned by swarm_read.
+	if len(b) > 0 && b[0] == '{' {
+		result.StructuredContent = res
+	}
+	return result
 }
 
 func mcpErrResp(id json.RawMessage, code int, msg string) mcpRPCResponse {
