@@ -121,12 +121,24 @@ func writeLockFile(dir string, l SwarmLock) error {
 	if err != nil {
 		return err
 	}
-	return store.Write(dir, fileLockJSON, append(data, '\n'), func(oldpath, newpath string) error {
-		// store.Write leaves its temp file world-readable; a lock id authorizes mutations, so restrict it.
-		if err := os.Chmod(oldpath, 0o600); err != nil {
-			return err
-		}
-		return os.Rename(oldpath, newpath)
+	// A lock ID authorizes mutations. CreateTemp keeps it private (0600) from the first write.
+	tmp, err := os.CreateTemp(dir, ".lock-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(append(data, '\n')); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return retryFileOp(func() error {
+		return os.Rename(tmp.Name(), filepath.Join(dir, fileLockJSON))
 	})
 }
 
@@ -300,8 +312,15 @@ func (s *Store) ReleaseLock(swarmID, lockID, clientID string, force bool) error 
 // is the active lock, otherwise a *LockedError.
 func (s *Store) ValidateLock(swarmID, lockID string) error {
 	cur, err := s.GetLock(swarmID)
-	if err != nil || cur == nil || cur.LockID == strings.TrimSpace(lockID) {
+	if err != nil {
 		return err
 	}
-	return &LockedError{Current: *cur}
+	return cur.validate(lockID)
+}
+
+func (l *SwarmLock) validate(lockID string) error {
+	if l != nil && l.LockID != strings.TrimSpace(lockID) {
+		return &LockedError{Current: *l}
+	}
+	return nil
 }

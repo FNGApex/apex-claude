@@ -608,13 +608,39 @@ func moveMemberStates(dir, state string, match func(current string) bool) error 
 	return writeJSONAtomic(dir, fileMembersJSON, mf)
 }
 
-// SleepSwarm puts a live swarm to sleep: non-killed members become stopped, and all other state is kept so WakeSwarm
-// can resume it. Sleeping an already sleeping swarm keeps the original SleepingAt and SleepReason.
-func (s *Store) SleepSwarm(swarmID, reason string) (SwarmMeta, error) {
+// mutatePower checks the attachment under the same file lock as the transition.
+// Only the original host operations pass nil. An empty ID still requires an unlocked swarm.
+func (s *Store) mutatePower(swarmID string, lockID *string, fn func(string, *SwarmMeta) error) (SwarmMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return s.mutateLiveMeta(swarmID, func(dir string, meta *SwarmMeta) error {
+		if lockID != nil {
+			cur, err := s.activeLock(dir)
+			if err != nil {
+				return err
+			}
+			if err := cur.validate(*lockID); err != nil {
+				return err
+			}
+		}
+		return fn(dir, meta)
+	})
+}
+
+// SleepSwarm puts a live swarm to sleep: non-killed members become stopped, and all other state is kept so WakeSwarm
+// can resume it. Sleeping an already sleeping swarm keeps the original SleepingAt and SleepReason.
+func (s *Store) SleepSwarm(swarmID, reason string) (SwarmMeta, error) {
+	return s.sleepSwarm(swarmID, reason, nil)
+}
+
+// SleepSwarmWithLock sleeps the swarm only if any active lock matches lockID.
+func (s *Store) SleepSwarmWithLock(swarmID, reason, lockID string) (SwarmMeta, error) {
+	return s.sleepSwarm(swarmID, reason, &lockID)
+}
+
+func (s *Store) sleepSwarm(swarmID, reason string, lockID *string) (SwarmMeta, error) {
+	return s.mutatePower(swarmID, lockID, func(dir string, meta *SwarmMeta) error {
 		// Members go first: if this is interrupted, a retry still sees the swarm awake and finishes the job.
 		if err := moveMemberStates(dir, MemberStateStopped, func(string) bool { return true }); err != nil {
 			return err
@@ -643,20 +669,24 @@ func (s *Store) MarkSwarmWaking(swarmID string) (SwarmMeta, error) {
 
 // WakeSwarm marks a live swarm awake and returns its stopped members to waiting.
 func (s *Store) WakeSwarm(swarmID string) (SwarmMeta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.mutatePower(swarmID, nil, s.wakeSwarm)
+}
 
-	return s.mutateLiveMeta(swarmID, func(dir string, meta *SwarmMeta) error {
-		isStopped := func(state string) bool { return state == MemberStateStopped }
-		if err := moveMemberStates(dir, MemberStateWaiting, isStopped); err != nil {
-			return err
-		}
-		meta.PowerState = PowerStateAwake
-		meta.SleepingAt = ""
-		meta.SleepReason = ""
-		meta.LastActivityAt = s.stamp()
-		return nil
-	})
+// WakeSwarmWithLock wakes the swarm only if any active lock matches lockID.
+func (s *Store) WakeSwarmWithLock(swarmID, lockID string) (SwarmMeta, error) {
+	return s.mutatePower(swarmID, &lockID, s.wakeSwarm)
+}
+
+func (s *Store) wakeSwarm(dir string, meta *SwarmMeta) error {
+	isStopped := func(state string) bool { return state == MemberStateStopped }
+	if err := moveMemberStates(dir, MemberStateWaiting, isStopped); err != nil {
+		return err
+	}
+	meta.PowerState = PowerStateAwake
+	meta.SleepingAt = ""
+	meta.SleepReason = ""
+	meta.LastActivityAt = s.stamp()
+	return nil
 }
 
 // TouchSwarmActivity records activity on a live swarm, which postpones auto-sleep.

@@ -114,6 +114,54 @@ func TestLockExclusionRenewalAndRelease(t *testing.T) {
 	}
 }
 
+func TestPowerTransitionsRejectStaleLock(t *testing.T) {
+	st, advance := newLockStore(t)
+	if _, err := st.AddMember("sw", Member{Name: "worker", Role: RoleSwarmWorker, State: MemberStateWorking}); err != nil {
+		t.Fatal(err)
+	}
+	old := mustAcquire(t, st, "a", false)
+	other := NewStore(st.StateDir())
+	other.now = st.now
+	current := mustAcquire(t, other, "b", true)
+
+	for _, id := range []string{old.LockID, ""} {
+		_, err := st.SleepSwarmWithLock("sw", "stale", id)
+		wantLockedBy(t, "sleep", err, current.LockID)
+	}
+	if snap, err := st.LoadSwarm("sw"); err != nil || snap.PowerState != PowerStateAwake || snap.SleepReason != "" {
+		t.Fatalf("after rejected sleep: %+v, %v", snap, err)
+	}
+	if got := memberStates(t, st, "sw")["worker"]; got != MemberStateWorking {
+		t.Fatalf("after rejected sleep: member state = %q", got)
+	}
+	if meta, err := st.SleepSwarmWithLock("sw", "idle", current.LockID); err != nil || meta.PowerState != PowerStateSleeping {
+		t.Fatalf("authorized sleep: %+v, %v", meta, err)
+	}
+
+	next := mustAcquire(t, other, "c", true)
+	for _, id := range []string{current.LockID, ""} {
+		_, err := st.WakeSwarmWithLock("sw", id)
+		wantLockedBy(t, "wake", err, next.LockID)
+	}
+	if snap, err := st.LoadSwarm("sw"); err != nil || snap.PowerState != PowerStateSleeping || snap.SleepReason != "idle" {
+		t.Fatalf("after rejected wake: %+v, %v", snap, err)
+	}
+	if got := memberStates(t, st, "sw")["worker"]; got != MemberStateStopped {
+		t.Fatalf("after rejected wake: member state = %q", got)
+	}
+	if meta, err := st.WakeSwarmWithLock("sw", next.LockID); err != nil || meta.PowerState != PowerStateAwake {
+		t.Fatalf("authorized wake: %+v, %v", meta, err)
+	}
+
+	advance(time.Minute)
+	if _, err := st.SleepSwarmWithLock("sw", "idle", ""); err != nil {
+		t.Fatalf("sleep after expiry: %v", err)
+	}
+	if _, err := st.WakeSwarmWithLock("sw", ""); err != nil {
+		t.Fatalf("wake after expiry: %v", err)
+	}
+}
+
 func TestLockTTLBounds(t *testing.T) {
 	st, _ := newLockStore(t)
 	for _, tc := range []struct{ in, want int }{
