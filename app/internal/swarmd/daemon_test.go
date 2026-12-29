@@ -575,10 +575,12 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 	// shutdown holds the operation mutex and takeover is waiting.
 	permissionCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var conflict *swarm.RPCError
-	err = client.Call(permissionCtx, "host.session.permission", map[string]string{"swarmId": id}, nil)
-	if !errors.As(err, &conflict) || conflict.Code != -32001 {
-		t.Fatalf("permission blocked or unfenced: %v", err)
+	for _, method := range []string{"host.session.permission", "host.session.cancel"} {
+		var conflict *swarm.RPCError
+		err = client.Call(permissionCtx, method, map[string]string{"swarmId": id}, nil)
+		if !errors.As(err, &conflict) || conflict.Code != -32001 {
+			t.Fatalf("%s blocked or unfenced: %v", method, err)
+		}
 	}
 	if _, err := client.AcquireLock(ctx, "other", "owner", "", "", 60, false); err != nil {
 		t.Fatal(err)
@@ -625,6 +627,65 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 	})
 	if sw, err := d.store.LoadSwarm(id); err != nil || sw.PowerState != swarm.PowerStateAwake || len(sw.Features) != 1 {
 		t.Fatalf("auto-wake: %+v, %v", sw, err)
+	}
+}
+
+func TestAutoSleepExplicitOffSurvivesRestart(t *testing.T) {
+	state := t.TempDir()
+	d, err := New(Config{StateDir: state, DefaultAutoSleep: 30 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := t.Context()
+	for _, id := range []string{"off", "inherited"} {
+		raw, _ := json.Marshal(map[string]any{"swarmId": id, "autoStart": false})
+		got, rpcErr := d.dispatchRPC(ctx, "swarm.create", raw)
+		if rpcErr != nil || got.(swarm.SwarmSnapshot).AutoSleepAfterSec != 1800 {
+			t.Fatalf("create should report inherited timeout: %+v, %v", got, rpcErr)
+		}
+	}
+	off := json.RawMessage(`{"swarmId":"off","afterSec":0}`)
+	if _, rpcErr := d.dispatchRPC(ctx, "swarm.autosleep.set", json.RawMessage(`{"swarmId":"inherited"}`)); rpcErr == nil || rpcErr.Code != -32602 {
+		t.Fatalf("missing afterSec should not disable inheritance: %v", rpcErr)
+	}
+	for range 2 {
+		got, rpcErr := d.dispatchRPC(ctx, "swarm.autosleep.set", off)
+		if rpcErr != nil || got.(swarm.SwarmMeta).AutoSleepAfterSec != 0 {
+			t.Fatalf("Off: %+v, %v", got, rpcErr)
+		}
+	}
+	list, rpcErr := d.dispatchRPC(ctx, "swarm.list", nil)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	for _, sw := range list.([]swarm.SwarmSnapshot) {
+		if (sw.AutoSleepAfterSec == 0) != (sw.SwarmID == "off") {
+			t.Fatalf("list reported wrong effective timeout: %+v", sw)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(Config{StateDir: state, DefaultAutoSleep: time.Nanosecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	restarted.tickWatchdog()
+	for id, want := range map[string]string{"off": swarm.PowerStateAwake, "inherited": swarm.PowerStateSleeping} {
+		got, rpcErr := restarted.dispatchRPC(ctx, "swarm.get", json.RawMessage(fmt.Sprintf(`{"swarmId":%q}`, id)))
+		if rpcErr != nil || got.(swarm.SwarmSnapshot).PowerState != want {
+			t.Fatalf("after restart %s: %+v, %v", id, got, rpcErr)
+		}
+	}
+	got, rpcErr := restarted.dispatchRPC(ctx, "swarm.autosleep.set", json.RawMessage(`{"swarmId":"off","afterSec":900}`))
+	if rpcErr != nil || got.(swarm.SwarmMeta).AutoSleepAfterSec != 900 {
+		t.Fatalf("re-enable: %+v, %v", got, rpcErr)
+	}
+	got, rpcErr = restarted.dispatchRPC(ctx, "swarm.get", json.RawMessage(`{"swarmId":"off"}`))
+	if rpcErr != nil || got.(swarm.SwarmSnapshot).AutoSleepAfterSec != 900 {
+		t.Fatalf("explicit timeout did not override Off: %+v, %v", got, rpcErr)
 	}
 }
 
