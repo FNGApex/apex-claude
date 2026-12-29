@@ -598,3 +598,66 @@ func TestHostReportsRespectSleepAndStop(t *testing.T) {
 	h.rpc("stop", nil, nil)
 	assertLogged(swarm.HostSessionStopped, "logged only")
 }
+
+func TestHostJournalRecoveryAfterRestart(t *testing.T) {
+	h := newHostFixture(t)
+	h.rpc("start", nil, nil)
+	h.rpc("stop", nil, nil)
+	before := h.snapshot(0)
+	dir := h.d.cfg.StateDir
+	path := filepath.Join(h.d.Store().SwarmDir(h.id), hostEventsFile)
+	if err := h.d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prefix, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restart := func() {
+		h.d, h.client, _ = newTestDaemon(t, newFakeFactory(), func(cfg *Config) { cfg.StateDir = dir; cfg.HostSessionFactory = h.f })
+	}
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(string(prefix) + `{"seq":`)
+	restart()
+	restored := h.snapshot(0)
+	if restored.LastSeq != before.LastSeq || len(restored.Events) != len(before.Events) {
+		t.Fatalf("lost history: %+v", restored)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != string(prefix) {
+		t.Fatalf("prefix changed: %v", err)
+	}
+	h.rpc("start", nil, nil)
+	h.rpc("stop", nil, nil)
+	after := h.snapshot(before.LastSeq)
+	if len(after.Events) == 0 || after.Events[0].Seq != before.LastSeq+1 {
+		t.Fatalf("sequence after repair: %+v", after)
+	}
+	if err := h.d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if got := h.snapshot(0); got.LastSeq != after.LastSeq {
+		t.Fatalf("second restore: %+v", got)
+	}
+	if err := h.d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"{\"seq\":\n" + string(prefix), string(prefix) + "{invalid"} {
+		write(bad)
+		restart()
+		if err := h.client.Call(t.Context(), "host.session.snapshot", map[string]string{"swarmId": h.id}, nil); err == nil {
+			t.Fatal("accepted corrupt journal")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != bad {
+			t.Fatalf("modified corrupt journal: %v", err)
+		}
+		if err := h.d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
