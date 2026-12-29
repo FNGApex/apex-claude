@@ -118,6 +118,13 @@ CEFHOST_API int cefhost_close_embedded_tab(const char* tab_id);
 CEFHOST_API int cefhost_focus_embedded_tab(const char* tab_id);
 CEFHOST_API int cefhost_toggle_devtools(const char* tab_id);
 CEFHOST_API int cefhost_send_devtools_message(const char* tab_id, const void* json_bytes, size_t len);
+CEFHOST_API char* cefhost_inspect_overlay(const char* tab_id); /* caller frees with cefhost_free() or free() */
+CEFHOST_API char* cefhost_test_native_input(const char* window_id,
+                                            const char* tab_id,
+                                            const char* kind,
+                                            int x,
+                                            int y,
+                                            const char* text); /* caller frees with cefhost_free() or free() */
 
 /* Platform abstraction implemented in platform_darwin.m / platform_linux.c / platform_windows.c. */
 void* cefhost_platform_load_lib(const char* explicit_path,
@@ -131,12 +138,56 @@ void* cefhost_platform_get_sym(void* lib, const char* name);
 void cefhost_platform_init_app(const char* app_name);
 int cefhost_platform_app_is_active(void);
 char* cefhost_platform_pick_folder(const char* title);
+char* cefhost_platform_inspect_window(void* native_window_handle, void* embedded_browser_handle);
+char* cefhost_platform_dispatch_test_input(void* parent_window_handle,
+                                           void* embedded_browser_handle,
+                                           const char* kind,
+                                           int x,
+                                           int y,
+                                           const char* text);
+#if defined(__APPLE__)
+void* cefhost_platform_create_embedded_container(void* parent_window_handle,
+                                                 int x,
+                                                 int y,
+                                                 int w,
+                                                 int h,
+                                                 int visible);
+void cefhost_platform_update_embedded_container(void* container_handle,
+                                                void* parent_window_handle,
+                                                void* embedded_view_handle,
+                                                int x,
+                                                int y,
+                                                int w,
+                                                int h,
+                                                int visible,
+                                                int preserve_shell_focus);
+void cefhost_platform_destroy_embedded_container(void* container_handle,
+                                                 void* embedded_view_handle);
+void cefhost_platform_focus_shell_view(void* parent_window_handle);
+int cefhost_platform_embedded_container_info(void* container_handle,
+                                             void* parent_window_handle,
+                                             int* out_valid,
+                                             int* out_visible,
+                                             int* out_drawn,
+                                             int* out_x,
+                                             int* out_y,
+                                             int* out_w,
+                                             int* out_h,
+                                             int* out_sx,
+                                             int* out_sy,
+                                             int* out_sw,
+                                             int* out_sh,
+                                             int* out_has_focus);
+#endif
 #if defined(_WIN32)
 void cefhost_platform_configure_window(void* hwnd);
 #endif
 
 /* URL guard helper (exposed for unit tests too). */
 CEFHOST_API int cefhost_is_blocked_shell_url(const char* url, int shell_rpc_port);
+
+/* Embedded overlay guard helpers (exposed for unit tests too). */
+CEFHOST_API int cefhost_should_show_embedded_on_focus(int has_bounds, int w, int h, int bg_mode);
 
 /* Child process launch circuit breaker helpers (exposed for unit tests). */
 CEFHOST_API void cefhost_reset_child_launch_tracker(void);

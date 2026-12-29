@@ -53,6 +53,7 @@ var (
 	pFocusEmbeddedTab    *syscall.Proc
 	pToggleDevTools      *syscall.Proc
 	pSendDevToolsMessage *syscall.Proc
+	pInspectOverlay      *syscall.Proc
 	pIsBlockedShellURL   *syscall.Proc
 )
 
@@ -231,6 +232,9 @@ func ensureBridge() error {
 				return
 			}
 			*s.dst = p
+		}
+		if p, err := dll.FindProc("cefhost_inspect_overlay"); err == nil {
+			pInspectOverlay = p
 		}
 
 		winCallbacksRef = cCefhostCallbacks{
@@ -717,6 +721,30 @@ func (h *Host) SendDevToolsMessage(tabID string, rawJSON []byte) error {
 		return fmt.Errorf("failed to send CDP message to tab %q", tabID)
 	}
 	return nil
+}
+
+// InspectOverlay returns a JSON snapshot of the CEF overlay controller and hosting shell window.
+func (h *Host) InspectOverlay(tabID string) (string, error) {
+	if err := ensureBridge(); err != nil {
+		return "", err
+	}
+	if pInspectOverlay == nil {
+		return "", fmt.Errorf("cefhost_inspect_overlay unavailable in bridge DLL")
+	}
+	cTab := cStringBytes(tabID)
+	r1, _, _ := pInspectOverlay.Call(cStrPtr(cTab))
+	runtime.KeepAlive(cTab)
+	if r1 == 0 {
+		return "", fmt.Errorf("failed to inspect overlay for tab %q", tabID)
+	}
+	res := goStringFromPtr(r1)
+	_, _, _ = pFree.Call(r1)
+	return res, nil
+}
+
+// TestNativeInput is not implemented on Windows bridge yet.
+func (h *Host) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (string, error) {
+	return "", fmt.Errorf("cefhost_test_native_input unavailable on windows")
 }
 
 func cbOnStarted() uintptr {
