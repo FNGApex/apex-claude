@@ -363,12 +363,12 @@ func (d *Daemon) tickWatchdog() {
 	d.broadcast("watchdog.updated", snap)
 }
 
-// Permission replies can unblock a pending session start. Lease changes
+// Permission replies and cancellation can unblock a pending start. Lease changes
 // exclude both kinds of mutation, always taking operation first so a queued
 // takeover cannot block the permission reply needed to finish startup.
 type swarmMutations struct {
-	operation  sync.Mutex
-	permission sync.Mutex
+	operation sync.Mutex
+	control   sync.Mutex
 }
 
 func (d *Daemon) mutationsFor(id string) *swarmMutations {
@@ -390,7 +390,68 @@ func (d *Daemon) idleForSleep(sw swarm.SwarmSnapshot) bool {
 	if sw.AutoSleepAfterSec > 0 {
 		return idle/time.Second >= time.Duration(sw.AutoSleepAfterSec)
 	}
-	return d.cfg.DefaultAutoSleep > 0 && idle >= d.cfg.DefaultAutoSleep
+	timeout := d.inheritedAutoSleep(sw.SwarmID)
+	return timeout > 0 && idle >= timeout
+}
+
+// swarm.json omits zero, so an explicit Off needs a durable distinction
+// from an unset timeout. Positive values always take precedence.
+func (d *Daemon) autoSleepOffPath(id string) string {
+	return filepath.Join(d.store.SwarmDir(id), "autosleep.off")
+}
+
+func (d *Daemon) inheritedAutoSleep(id string) time.Duration {
+	if d.cfg.DefaultAutoSleep > 0 {
+		if _, err := os.Stat(d.autoSleepOffPath(id)); errors.Is(err, os.ErrNotExist) {
+			return d.cfg.DefaultAutoSleep
+		}
+	}
+	return 0
+}
+
+// The wire format uses whole seconds. Round up for display while preserving
+// the configured duration (including sub-second values) in the watchdog.
+func (d *Daemon) autoSleepSeconds(id string, seconds int) int {
+	if seconds > 0 {
+		return seconds
+	}
+	if timeout := d.inheritedAutoSleep(id); timeout > 0 {
+		return int(1 + (timeout-1)/time.Second)
+	}
+	return 0
+}
+
+func (d *Daemon) setAutoSleep(id string, seconds int) (swarm.SwarmMeta, error) {
+	if seconds != 0 {
+		return d.store.SetAutoSleep(id, seconds)
+	}
+	// The caller has validated the swarm and holds its mutation mutex.
+	// Create the marker before clearing a positive timeout so readers
+	// never see an inherited default between the two writes.
+	path := d.autoSleepOffPath(id)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return d.store.SetAutoSleep(id, 0)
+	}
+	if err != nil {
+		return swarm.SwarmMeta{}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return swarm.SwarmMeta{}, err
+	}
+	meta, err := d.store.SetAutoSleep(id, 0)
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return meta, err
+}
+
+func (d *Daemon) clientSnapshot(sw swarm.SwarmSnapshot) swarm.SwarmSnapshot {
+	if sw.Live {
+		sw.AutoSleepAfterSec = d.autoSleepSeconds(sw.SwarmID, sw.AutoSleepAfterSec)
+	}
+	return sw
 }
 
 func (d *Daemon) autoSleep(id string) {
@@ -494,7 +555,7 @@ func (d *Daemon) emitSwarmUpdated(swarmID string) {
 	if err != nil {
 		return
 	}
-	d.broadcast("swarm.updated", snap)
+	d.broadcast("swarm.updated", d.clientSnapshot(snap))
 }
 
 func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -708,13 +769,14 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		mu := d.mutationsFor(target.SwarmID)
 		leaseChange := strings.HasPrefix(method, "swarm.lock.")
-		if method != "host.session.permission" {
+		control := method == "host.session.permission" || method == "host.session.cancel"
+		if !control {
 			mu.operation.Lock()
 			defer mu.operation.Unlock()
 		}
-		if method == "host.session.permission" || leaseChange {
-			mu.permission.Lock()
-			defer mu.permission.Unlock()
+		if control || leaseChange {
+			mu.control.Lock()
+			defer mu.control.Unlock()
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, appErr(err)
@@ -816,7 +878,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		var p struct {
 			Reason           string `json:"reason"`
 			StartHostSession bool   `json:"startHostSession"`
-			AfterSec         int    `json:"afterSec"`
+			AfterSec         *int   `json:"afterSec"`
 		}
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
@@ -830,7 +892,10 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			meta, err := d.wakeSwarm(id, lockID, p.StartHostSession || d.hostSessions.ShouldResume(id))
 			return meta, appErr(err)
 		default:
-			meta, err := d.store.SetAutoSleep(id, p.AfterSec)
+			if p.AfterSec == nil {
+				return nil, &daemonRPCError{Code: -32602, Message: "afterSec is required"}
+			}
+			meta, err := d.setAutoSleep(id, *p.AfterSec)
 			if err == nil {
 				d.emitSwarmUpdated(id)
 			}
@@ -848,6 +913,9 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		swarms, err := d.store.ListSwarms()
 		if err != nil {
 			return nil, appErr(err)
+		}
+		for i := range swarms {
+			swarms[i] = d.clientSnapshot(swarms[i])
 		}
 		return swarms, nil
 
@@ -898,7 +966,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if err != nil {
 			return nil, appErr(err)
 		}
-		return snap, nil
+		return d.clientSnapshot(snap), nil
 
 	case "swarm.create":
 		var p struct {
@@ -937,6 +1005,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if err != nil {
 			return nil, appErr(err)
 		}
+		snap = d.clientSnapshot(snap)
 		d.broadcast("swarm.updated", snap)
 		return snap, nil
 
@@ -1427,6 +1496,7 @@ func (d *Daemon) sleepSwarm(id, reason string, lockID *string) (swarm.SwarmMeta,
 	}
 	d.runner.StopSwarm(id)
 	err = d.hostSessions.Sleep(id, reason)
+	meta.AutoSleepAfterSec = d.autoSleepSeconds(id, meta.AutoSleepAfterSec)
 	d.broadcast("swarm.power", meta)
 	d.emitSwarmUpdated(id)
 	return meta, err
@@ -1448,6 +1518,7 @@ func (d *Daemon) wakeSwarm(id string, lockID *string, resumeHost bool) (swarm.Sw
 	if resumeHost {
 		err = d.hostSessions.Wake(id)
 	}
+	meta.AutoSleepAfterSec = d.autoSleepSeconds(id, meta.AutoSleepAfterSec)
 	d.broadcast("swarm.power", meta)
 	d.emitSwarmUpdated(id)
 	return meta, err
