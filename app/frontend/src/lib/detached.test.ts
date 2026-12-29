@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyDetachedRestartInfo,
   applyDetachedRoster,
@@ -10,6 +10,8 @@ import {
   createDetachedThreadModel,
   detachedWindowByThreadId,
   formatDetachedDocumentTitle,
+  postOpenChildRequest,
+  subscribeOpenChildRequests,
   pruneDetachedFromLayout,
   updateDetachedSession,
 } from './detached';
@@ -456,5 +458,79 @@ describe('main window detach, re-dock, and sidebar detached lookup', () => {
     expect(model.record.session.crashCount).toBe(0);
     expect(model.record.info.recovering).toBeUndefined();
     expect(model.record.info.crashCount).toBeUndefined();
+  });
+});
+
+describe('open-child relay', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubChannel(): { emit: (data: unknown) => void; open: () => number } {
+    const live = new Set<FakeChannel>();
+    class FakeChannel {
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      constructor(readonly name: string) {
+        live.add(this);
+      }
+      postMessage(data: unknown): void {
+        for (const other of live) {
+          if (other !== this && other.name === this.name) other.onmessage?.({ data });
+        }
+      }
+      close(): void {
+        live.delete(this);
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    return {
+      emit: (data) => {
+        for (const channel of live) channel.onmessage?.({ data });
+      },
+      open: () => live.size,
+    };
+  }
+
+  it('delivers thread and subagent requests until unsubscribed', () => {
+    const bus = stubChannel();
+    const handler = vi.fn();
+    const off = subscribeOpenChildRequests(handler);
+    const thread = { kind: 'thread', threadId: 'c' } as const;
+    const sub = { kind: 'subagent', parentThreadId: 'p', subagentId: 's', label: 'Scout' } as const;
+    postOpenChildRequest('p', thread);
+    postOpenChildRequest('p', sub);
+    expect(handler.mock.calls).toEqual([
+      [{ hostThreadId: 'p', child: thread }],
+      [{ hostThreadId: 'p', child: sub }],
+    ]);
+    off();
+    expect(bus.open()).toBe(0);
+    postOpenChildRequest('p', thread);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops malformed payloads', () => {
+    const bus = stubChannel();
+    const handler = vi.fn();
+    const off = subscribeOpenChildRequests(handler);
+    for (const data of [
+      null,
+      'x',
+      { hostThreadId: 'p' },
+      { child: { kind: 'thread', threadId: 'c' } },
+      { hostThreadId: 'p', child: { kind: 'thread', threadId: '' } },
+      { hostThreadId: 'p', child: { kind: 'subagent', parentThreadId: 'p' } },
+      { hostThreadId: 'p', child: { kind: 'other' } },
+    ]) {
+      bus.emit(data);
+    }
+    expect(handler).not.toHaveBeenCalled();
+    off();
+  });
+
+  it('is a no-op without BroadcastChannel', () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    expect(() => postOpenChildRequest('p', { kind: 'thread', threadId: 'c' })).not.toThrow();
+    expect(() => subscribeOpenChildRequests(() => {})()).not.toThrow();
   });
 });

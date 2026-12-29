@@ -9,6 +9,13 @@
   Leaves the apex CLI (~/.local/bin/apex.exe), ~/.config/apex/manifest, and all T3 Code / harness
   skills completely untouched.
 
+  Unless -SkipVoiceEngine or -NoUninstallEntry is passed, it also pre-installs the local
+  whisper.cpp voice engine into <state dir>\voice\bin (the state dir is APEXCODE_STATE_DIR, or
+  %AppData%\ApexCode, or %AppData%\ApexCode Canary). An x64 machine with an NVIDIA GPU and driver
+  551.78 or newer gets the CUDA build (735 MB download, 1.33 GB on disk); everything else, or a
+  voice config that sets gpuAcceleration to "cpu", gets the CPU build. This step is best effort:
+  a failure prints a warning and the installation still succeeds.
+
   Runs on Windows PowerShell 5.1 and PowerShell 7+. Undo from Windows Settings -> Installed Apps
   or by running scripts/uninstall-apexcode.ps1.
 
@@ -51,7 +58,11 @@
   Override Desktop directory (mainly for isolated tests).
 
 .PARAMETER NoUninstallEntry
-  Skip writing the HKCU Uninstall registry key (mainly for isolated tests).
+  Skip writing the HKCU Uninstall registry key (mainly for isolated tests). Also skips the voice
+  engine pre-install, so isolated tests never download anything.
+
+.PARAMETER SkipVoiceEngine
+  Do not download or update the local whisper.cpp voice engine.
 #>
 [CmdletBinding()]
 param(
@@ -68,7 +79,8 @@ param(
   [switch]$HotSwap,
   [string]$StartMenuDir,
   [string]$DesktopDir,
-  [switch]$NoUninstallEntry
+  [switch]$NoUninstallEntry,
+  [switch]$SkipVoiceEngine
 )
 
 $ErrorActionPreference = 'Stop'
@@ -197,6 +209,248 @@ function Stop-ProcessesInDir {
     }
     # Brief pause so Windows releases DLL file handles cleanly.
     Start-Sleep -Milliseconds 250
+  }
+}
+
+# Voice engine pre-install (whisper.cpp). The release tag and asset names must match the app's
+# app/internal/voice package.
+function Get-VoiceStateDir {
+  param([string]$Channel)
+  if ($env:APEXCODE_STATE_DIR -and $env:APEXCODE_STATE_DIR.Trim()) {
+    return Resolve-FullPath $env:APEXCODE_STATE_DIR.Trim()
+  }
+  if (-not $env:APPDATA) { throw 'APPDATA is not set' }
+  $leaf = 'ApexCode'
+  if ($Channel -eq 'canary') { $leaf = 'ApexCode Canary' }
+  return Join-Path $env:APPDATA $leaf
+}
+
+function Get-VoiceNativeArch {
+  if ($env:PROCESSOR_ARCHITEW6432) { return $env:PROCESSOR_ARCHITEW6432 }
+  return $env:PROCESSOR_ARCHITECTURE
+}
+
+function Test-VoiceGpuSupport {
+  if ((Get-VoiceNativeArch) -ne 'AMD64') { return $false }
+  try {
+    # A 32-bit PowerShell sees SysWOW64 as System32; Sysnative is the real one.
+    $sysLeaf = 'System32'
+    if ($env:PROCESSOR_ARCHITEW6432) { $sysLeaf = 'Sysnative' }
+    $sysDir = Join-Path $env:SystemRoot $sysLeaf
+    if (-not (Test-Path -LiteralPath (Join-Path $sysDir 'nvcuda.dll') -PathType Leaf)) { return $false }
+    $smi = Join-Path $sysDir 'nvidia-smi.exe'
+    if (-not (Test-Path -LiteralPath $smi -PathType Leaf)) {
+      $cmd = Get-Command 'nvidia-smi' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if (-not $cmd) { return $false }
+      $smi = $cmd.Source
+    }
+    # Windows PowerShell turns redirected native stderr into errors under 'Stop'.
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& $smi '--query-gpu=name,driver_version' '--format=csv,noheader' 2>$null)
+    if ($LASTEXITCODE -ne 0) { return $false }
+    foreach ($line in $lines) {
+      $driver = ([string]$line).Split(',')[-1].Trim()
+      $parsed = $null
+      if ([version]::TryParse($driver, [ref]$parsed) -and $parsed -ge [version]'551.78') { return $true }
+    }
+  } catch {
+    return $false
+  }
+  return $false
+}
+
+function Get-VoiceGpuPreference {
+  param([string]$ConfigPath)
+  try {
+    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+      $doc = [IO.File]::ReadAllText($ConfigPath) | ConvertFrom-Json
+      if ($doc.config.gpuAcceleration -eq 'cpu') { return 'cpu' }
+    }
+  } catch {}
+  return 'auto'
+}
+
+function Get-VoiceEngineAsset {
+  param([ValidateSet('cuda', 'x64', 'arm64')][string]$Build)
+  $base = 'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/'
+  switch ($Build) {
+    'cuda' {
+      $name = 'whisper-bin-win-cuda-12.4.0-x64.zip'
+      $sha = '34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039'
+      $label = 'NVIDIA GPU (CUDA) build, 735 MB, 1.33 GB unpacked'
+    }
+    'x64' {
+      $name = 'whisper-bin-x64.zip'
+      $sha = 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b'
+      $label = 'CPU build, 9.2 MB'
+    }
+    'arm64' {
+      $name = 'whisper-bin-win-cpu-arm64.zip'
+      $sha = '4e522946827dcbc517d3cd7ee8d6cfe760e8143076924ac8513622694aa3ccfd'
+      $label = 'ARM64 CPU build, 4.4 MB'
+    }
+  }
+  return @{ Name = $name; Uri = $base + $name; Sha256 = $sha; Label = $label; Cuda = ($Build -eq 'cuda') }
+}
+
+# True when BinDir holds a usable engine; with -Cuda, only when it is the GPU build.
+function Test-VoiceEngine {
+  param([string]$BinDir, [switch]$Cuda, [switch]$AllowCli)
+  if (-not (Test-Path -LiteralPath $BinDir -PathType Container)) { return $false }
+  $names = @('whisper-server.exe')
+  if ($AllowCli.IsPresent) { $names += 'whisper-cli.exe' }
+  foreach ($exe in @(Get-ChildItem -LiteralPath $BinDir -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+    if ($names -notcontains $exe.Name) { continue }
+    if (-not $Cuda.IsPresent) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $exe.DirectoryName 'ggml-cuda.dll') -PathType Leaf) { return $true }
+  }
+  return $false
+}
+
+function Get-VoiceFileSha256 {
+  param([string]$Path)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+      return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+function Save-VoiceDownload {
+  param([string]$Uri, [string]$OutFile)
+  # The progress bar makes Invoke-WebRequest very slow. This assignment is local to the function.
+  $ProgressPreference = 'SilentlyContinue'
+  $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = $oldProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+  } finally {
+    [Net.ServicePointManager]::SecurityProtocol = $oldProtocol
+  }
+}
+
+# Download, verify and unpack one build, then swap it into <VoiceDir>\bin. Throws on any failure,
+# leaving the previous bin directory in place.
+function Install-VoiceEngineBuild {
+  param([string]$VoiceDir, [hashtable]$Asset)
+  $binDir = Join-Path $VoiceDir 'bin'
+  $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+  $archive = Join-Path $VoiceDir ".installer-$id.zip"
+  $staging = Join-Path $VoiceDir ".installer-stage-$id"
+  $oldDir = Join-Path $VoiceDir ".installer-old-$id"
+  # Find out before a large download whether bin can be replaced at all. The app's warm
+  # whisper-server uses bin\Release as its working directory, which blocks the rename.
+  if (Test-Path -LiteralPath $binDir) {
+    try {
+      [IO.Directory]::Move($binDir, $oldDir)
+    } catch {
+      throw "cannot replace $binDir (is it in use? quit ApexCode and re-run): $($_.Exception.Message)"
+    }
+    [IO.Directory]::Move($oldDir, $binDir)
+  }
+  try {
+    Write-Host "     Voice engine: downloading $($Asset.Label)..."
+    Save-VoiceDownload -Uri $Asset.Uri -OutFile $archive
+    $actual = Get-VoiceFileSha256 -Path $archive
+    if ($actual -ne $Asset.Sha256) {
+      throw "SHA-256 mismatch for $($Asset.Name) (got $actual)"
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $staging)
+    if (-not (Test-VoiceEngine -BinDir $staging -Cuda:$Asset.Cuda)) {
+      throw "$($Asset.Name) does not contain the expected engine files"
+    }
+    # Directory.Move is a plain rename: it succeeds or changes nothing, so a file held open by a
+    # running app cannot leave a half-replaced engine (Move-Item can).
+    $hadOld = Test-Path -LiteralPath $binDir
+    if ($hadOld) {
+      try {
+        [IO.Directory]::Move($binDir, $oldDir)
+      } catch {
+        throw "cannot replace $binDir (is it in use? quit ApexCode and re-run): $($_.Exception.Message)"
+      }
+    }
+    try {
+      [IO.Directory]::Move($staging, $binDir)
+    } catch {
+      if ($hadOld) { [IO.Directory]::Move($oldDir, $binDir) }
+      throw
+    }
+  } finally {
+    foreach ($path in @($archive, $staging)) {
+      if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+    # Only delete the old engine once the new one is in place.
+    if ((Test-Path -LiteralPath $oldDir) -and (Test-Path -LiteralPath $binDir)) {
+      Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# Best effort: never throws, and prints at most one warning.
+function Install-VoiceEngine {
+  param([string]$Channel)
+  try {
+    $voiceDir = Join-Path (Get-VoiceStateDir -Channel $Channel) 'voice'
+    $binDir = Join-Path $voiceDir 'bin'
+    $arch = Get-VoiceNativeArch
+    if ($arch -ne 'AMD64' -and $arch -ne 'ARM64') { throw "unsupported processor architecture: $arch" }
+
+    # Leftovers from an earlier run whose old engine was still in use.
+    if (Test-Path -LiteralPath $binDir) {
+      foreach ($stale in @(Get-ChildItem -LiteralPath $voiceDir -Directory -Force -Filter '.installer-old-*' -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    $preference = Get-VoiceGpuPreference -ConfigPath (Join-Path $voiceDir 'config.json')
+    $builds = @('x64')
+    if ($arch -eq 'ARM64') {
+      $builds = @('arm64')
+    } elseif ($preference -ne 'cpu' -and (Test-VoiceGpuSupport)) {
+      $builds = @('cuda', 'x64')
+    }
+
+    if ($builds[0] -eq 'cuda') {
+      $current = Test-VoiceEngine -BinDir $binDir -Cuda
+    } else {
+      $current = Test-VoiceEngine -BinDir $binDir -AllowCli
+    }
+    if ($current) {
+      Write-Host "     Voice engine: already installed in $binDir"
+      return
+    }
+
+    New-Item -ItemType Directory -Force -Path $voiceDir | Out-Null
+
+    $failures = @()
+    foreach ($build in $builds) {
+      try {
+        Install-VoiceEngineBuild -VoiceDir $voiceDir -Asset (Get-VoiceEngineAsset -Build $build)
+        Write-Host "     Voice engine: installed to $binDir"
+        if ($failures.Count -gt 0) {
+          Write-Warning "Voice engine GPU build failed, installed the CPU build instead: $($failures -join '; ')"
+        }
+        return
+      } catch {
+        $failures += $_.Exception.Message
+        if (Test-VoiceEngine -BinDir $binDir -AllowCli) {
+          Write-Warning "Voice engine not updated, keeping the installed one: $($failures -join '; ')"
+          return
+        }
+      }
+    }
+    throw ($failures -join '; ')
+  } catch {
+    Write-Warning "Voice engine not installed (ApexCode can download it later): $($_.Exception.Message)"
   }
 }
 
@@ -451,6 +705,11 @@ try {
   Write-Host "     Start Menu: $startLink"
   if ($desktopLink) { Write-Host "     Desktop:    $desktopLink" }
   Write-Host '     (apex CLI and T3 Code skills were not modified)'
+
+  # -NoUninstallEntry marks an isolated test run, which must never download anything.
+  if (-not $SkipVoiceEngine.IsPresent -and -not $NoUninstallEntry.IsPresent) {
+    Install-VoiceEngine -Channel $Channel
+  }
 
   if ($Launch.IsPresent) {
     Start-Process -FilePath $exeDest -WorkingDirectory $env:USERPROFILE | Out-Null

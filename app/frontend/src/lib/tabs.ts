@@ -3,6 +3,7 @@ import {
   closeTab,
   createInitialLayout,
   enforceSingleOwnerLayout,
+  findPaneContainingTab,
   focusOrOpenTab,
   focusOrOpenThread,
   getActivePane,
@@ -13,6 +14,7 @@ import {
   openTabInPane,
   openThreadInPane,
   pruneThread,
+  resolveTab,
   serializeLayout,
   type LayoutState,
   type ScreenOwner,
@@ -143,12 +145,52 @@ export function updateAllTabLayouts(
   return changed ? { ...state, tabs: nextTabs } : state;
 }
 
+/** Returns the parent thread ID of `threadId`, or undefined when it is a root. */
+export type ParentLookup = (threadId: string) => string | undefined;
+
+/** Ancestors of `threadId`, nearest first, excluding itself; stops at self-references and cycles. */
+export function threadAncestry(threadId: string, parentOf: ParentLookup): string[] {
+  const ancestors: string[] = [];
+  const seen = new Set([threadId]);
+  let parent = parentOf(threadId);
+  while (parent && !seen.has(parent)) {
+    ancestors.push(parent);
+    seen.add(parent);
+    parent = parentOf(parent);
+  }
+  return ancestors;
+}
+
+function hasThreadTab(layout: LayoutState, threadId: string): boolean {
+  return (
+    findPaneContainingTab(layout.root, threadId) !== null &&
+    resolveTab(layout, threadId).kind === 'thread'
+  );
+}
+
+/**
+ * A Screen keeps its recorded owner while that thread is still a tab in it, so activating a
+ * child tab never hands the Screen over to the child.
+ */
 export function getScreenOwner(tab: WorkspaceTab): ScreenOwner | null {
+  if (tab.ownerThreadId && hasThreadTab(tab.layout, tab.ownerThreadId)) {
+    return { kind: 'thread', threadId: tab.ownerThreadId };
+  }
   return getLayoutOwner(tab.layout);
 }
 
 export function getScreenOwnerThreadId(tab: WorkspaceTab): string | null {
-  return getLayoutOwnerThreadId(tab.layout);
+  const owner = getScreenOwner(tab);
+  return owner?.kind === 'thread' ? owner.threadId : null;
+}
+
+/** The owner `tab` should record once its layout becomes `nextLayout`. */
+function nextOwnerThreadId(tab: WorkspaceTab, nextLayout: LayoutState): string | undefined {
+  const previous = getScreenOwnerThreadId(tab);
+  if (previous && hasThreadTab(nextLayout, previous)) {
+    return previous;
+  }
+  return getLayoutOwnerThreadId(nextLayout) ?? undefined;
 }
 
 export function isScreenEmpty(tab: WorkspaceTab): boolean {
@@ -171,7 +213,7 @@ export function focusOrOpenThreadScreen(state: TabStripState, threadId: string):
   const existing = findTabWithThread(state, threadId);
   if (existing) {
     const nextLayout = focusOrOpenThread(existing.layout, threadId);
-    const ownerThreadId = getLayoutOwnerThreadId(nextLayout) ?? undefined;
+    const ownerThreadId = nextOwnerThreadId(existing, nextLayout);
     if (
       state.activeTabId === existing.id &&
       nextLayout === existing.layout &&
@@ -205,6 +247,94 @@ export function focusOrOpenThreadScreen(state: TabStripState, threadId: string):
     ...added,
     tabs: added.tabs.map((t) => (t.id === addedId ? { ...t, ownerThreadId: threadId } : t)),
   };
+}
+
+/** Records `host`'s owner, preferring the one it has, else the topmost of `chain` it holds. */
+function placeInHost(
+  state: TabStripState,
+  host: WorkspaceTab,
+  chain: readonly string[],
+  layout: LayoutState,
+): TabStripState {
+  const recorded =
+    host.ownerThreadId && hasThreadTab(host.layout, host.ownerThreadId)
+      ? host.ownerThreadId
+      : undefined;
+  const ownerThreadId =
+    recorded ??
+    [...chain].reverse().find((id) => hasThreadTab(host.layout, id)) ??
+    nextOwnerThreadId(host, layout);
+  if (
+    state.activeTabId === host.id &&
+    layout === host.layout &&
+    ownerThreadId === host.ownerThreadId
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    activeTabId: host.id,
+    tabs: state.tabs.map((t) => (t.id === host.id ? { ...t, ownerThreadId, layout } : t)),
+  };
+}
+
+/** Opens a child thread as a tab inside its parent's Screen, creating that Screen if needed. */
+export function focusOrOpenThreadInParentScreen(
+  state: TabStripState,
+  threadId: string,
+  parentOf: ParentLookup,
+): TabStripState {
+  const ancestors = threadAncestry(threadId, parentOf);
+  if (ancestors.length === 0) {
+    return focusOrOpenThreadScreen(state, threadId);
+  }
+
+  let next = state;
+  const existing = findTabWithThread(state, threadId);
+  if (existing) {
+    const withAncestor = ancestors.some((id) => hasThreadTab(existing.layout, id));
+    const loneTab = listLeaves(existing.layout.root).flatMap((leaf) => leaf.tabs).length === 1;
+    if (withAncestor || !loneTab) {
+      return focusOrOpenThreadScreen(state, threadId);
+    }
+    next = closeWorkspaceTab(state, existing.id);
+  }
+
+  const root = ancestors[ancestors.length - 1];
+  let host =
+    findTabWithThread(next, root) ??
+    ancestors.map((id) => findTabWithThread(next, id)).find((tab) => tab !== null);
+  if (!host) {
+    next = focusOrOpenThreadScreen(next, root);
+    host = getActiveWorkspaceTab(next);
+  }
+
+  const hostLayout = host.layout;
+  const ancestorPane = ancestors
+    .map((id) => findPaneContainingTab(hostLayout.root, id))
+    .find((pane) => pane !== null);
+  const layout = openThreadInPane(hostLayout, ancestorPane?.id ?? hostLayout.activePaneId, threadId);
+  return placeInHost(next, host, ancestors, layout);
+}
+
+/** Opens a native subagent as a tab inside its parent thread's Screen. */
+export function openSubagentInParentScreen(
+  state: TabStripState,
+  tab: SubagentPaneTab,
+  parentOf: ParentLookup,
+): TabStripState {
+  const parentId = tab.parentThreadId;
+  let next = state;
+  let host = findTabWithThread(next, parentId);
+  if (!host) {
+    next = focusOrOpenThreadInParentScreen(next, parentId, parentOf);
+    host = findTabWithThread(next, parentId) ?? getActiveWorkspaceTab(next);
+  }
+  const pane =
+    findPaneContainingTab(host.layout.root, tab.id) ??
+    findPaneContainingTab(host.layout.root, parentId);
+  const layout = openTabInPane(host.layout, pane?.id ?? host.layout.activePaneId, tab);
+  return placeInHost(next, host, [parentId, ...threadAncestry(parentId, parentOf)], layout);
 }
 
 export function openSubagentAsOwnScreen(state: TabStripState, tab: SubagentPaneTab): TabStripState {
@@ -257,7 +387,7 @@ export function closeTabInScreen(
   if (hadOwner && getLayoutOwner(nextLayout) === null) {
     return closeWorkspaceTab(state, screenId);
   }
-  const ownerThreadId = getLayoutOwnerThreadId(nextLayout) ?? undefined;
+  const ownerThreadId = nextOwnerThreadId(screen, nextLayout);
   return {
     ...state,
     tabs: state.tabs.map((t) =>
@@ -287,7 +417,7 @@ export function pruneThreadFromTabStrip(state: TabStripState, threadId: string):
       }
       continue;
     }
-    const ownerThreadId = nextOwner?.kind === 'thread' ? nextOwner.threadId : undefined;
+    const ownerThreadId = nextOwnerThreadId(tab, nextLayout);
     if (nextLayout !== tab.layout || ownerThreadId !== tab.ownerThreadId) {
       changed = true;
       surviving.push({ ...tab, ownerThreadId, layout: nextLayout });
@@ -365,10 +495,46 @@ export function serializeTabStrip(state: TabStripState): string {
   });
 }
 
+/**
+ * Prunes a restored layout down to one owner. With `parentOf`, the owner is the persisted one
+ * (else the topmost ancestor present) and the owner's descendants keep their tabs.
+ */
+function restoreSingleOwner(
+  layout: LayoutState,
+  persistedOwnerId: unknown,
+  parentOf?: ParentLookup,
+): { layout: LayoutState; ownerThreadId: string | undefined } {
+  const current = getLayoutOwnerThreadId(layout);
+  if (parentOf && current) {
+    const primary =
+      typeof persistedOwnerId === 'string' && hasThreadTab(layout, persistedOwnerId)
+        ? persistedOwnerId
+        : ([...threadAncestry(current, parentOf)]
+            .reverse()
+            .find((id) => hasThreadTab(layout, id)) ?? current);
+    const children = new Set(
+      listLeaves(layout.root)
+        .flatMap((leaf) => leaf.tabs)
+        .filter(
+          (id) =>
+            resolveTab(layout, id).kind === 'thread' &&
+            threadAncestry(id, parentOf).includes(primary),
+        ),
+    );
+    return {
+      layout: enforceSingleOwnerLayout(layout, children, primary),
+      ownerThreadId: primary,
+    };
+  }
+  const enforced = enforceSingleOwnerLayout(layout);
+  return { layout: enforced, ownerThreadId: getLayoutOwnerThreadId(enforced) ?? undefined };
+}
+
 export function deserializeTabStrip(
   raw: string,
   validThreadIds: ReadonlySet<string>,
   validWorkspaceRoots?: ReadonlySet<string>,
+  parentOf?: ParentLookup,
 ): TabStripState | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -390,8 +556,11 @@ export function deserializeTabStrip(
           validThreadIds,
           validWorkspaceRoots,
         );
-        const layout = enforceSingleOwnerLayout(hydrated.layout);
-        const ownerThreadId = getLayoutOwnerThreadId(layout) ?? undefined;
+        const { layout, ownerThreadId } = restoreSingleOwner(
+          hydrated.layout,
+          rec.ownerThreadId,
+          parentOf,
+        );
         const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined;
         tabs.push({ id, title, ownerThreadId, layout });
       }
@@ -410,8 +579,7 @@ export function deserializeTabStrip(
     // Legacy v1 single LayoutState upgrade: wrap into Screen 1.
     const legacy = hydrateLayout(trimmed, validThreadIds, validWorkspaceRoots);
     if (legacy.restored) {
-      const layout = enforceSingleOwnerLayout(legacy.layout);
-      const ownerThreadId = getLayoutOwnerThreadId(layout) ?? undefined;
+      const { layout, ownerThreadId } = restoreSingleOwner(legacy.layout, undefined, parentOf);
       return {
         version: 2,
         tabs: [{ id: 'tab-1', ownerThreadId, layout }],
