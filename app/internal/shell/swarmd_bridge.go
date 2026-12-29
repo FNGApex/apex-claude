@@ -194,9 +194,14 @@ func (s *SwarmService) handleDaemonEvent(ev swarm.DaemonEvent) {
 		if err := json.Unmarshal(ev.Data, &snap); err != nil {
 			return
 		}
-		if snap.SwarmID != "" && snap.RootThreadID != "" {
+		if snap.SwarmID != "" {
 			s.mu.Lock()
-			s.roots[snap.SwarmID] = snap.RootThreadID
+			if !snap.Live {
+				delete(s.roots, snap.SwarmID)
+				delete(s.deliveredHITL, snap.SwarmID)
+			} else if snap.RootThreadID != "" {
+				s.roots[snap.SwarmID] = snap.RootThreadID
+			}
 			s.mu.Unlock()
 		}
 		if s.emitter != nil {
@@ -824,7 +829,60 @@ func (s *SwarmService) ListToolRequests(swarmID string) ([]swarm.HardwareToolReq
 	return wdState.ToolRequests, nil
 }
 
-// ConcludeSwarm explicitly concludes a persistent swarm while preserving board history and reflections.
+// ListArchivedSwarms returns concluded/archived swarms stored under <stateDir>/swarms-archive/.
+func (s *SwarmService) ListArchivedSwarms() ([]swarm.SwarmSnapshot, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var out []swarm.SwarmSnapshot
+		if err := c.Call(ctx, "swarm.archived.list", nil, &out); err == nil {
+			if out == nil {
+				out = []swarm.SwarmSnapshot{}
+			}
+			return out, nil
+		}
+	}
+	out, err := swarm.NewStore(s.stateDir).ListArchivedSwarms()
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []swarm.SwarmSnapshot{}
+	}
+	return out, nil
+}
+
+// ArchiveCheckpoint archives completed features, resolved merges, delivered HITL notices, and
+// older board posts on a live swarm into <stateDir>/swarms-archive/<swarmId>/checkpoints/ to
+// prevent context leak while keeping the swarm live.
+func (s *SwarmService) ArchiveCheckpoint(swarmID string) (swarm.ArchiveCheckpoint, error) {
+	if c := s.tryConnect(); c != nil {
+		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
+		defer cancel()
+		var resp struct {
+			Archived   bool                    `json:"archived"`
+			Checkpoint swarm.ArchiveCheckpoint `json:"checkpoint"`
+		}
+		params := map[string]any{"swarmId": swarmID, "force": true}
+		if err := c.Call(ctx, "swarm.archive.checkpoint", params, &resp); err == nil {
+			return resp.Checkpoint, nil
+		}
+	}
+	st := swarm.NewStore(s.stateDir)
+	cp, archived, err := st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
+	if err != nil {
+		return swarm.ArchiveCheckpoint{}, err
+	}
+	if archived && s.emitter != nil {
+		if snap, sErr := st.LoadSwarm(swarmID); sErr == nil {
+			s.emitter.Emit(EventSwarmChanged, snap)
+		}
+	}
+	return cp, nil
+}
+
+// ConcludeSwarm explicitly concludes a persistent swarm, archives its conversation out of active
+// swarms into <stateDir>/swarms-archive/<swarmId>/, and notifies connected UIs to remove it.
 func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmMeta, error) {
 	if c := s.tryConnect(); c != nil {
 		ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
@@ -832,10 +890,28 @@ func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmM
 		params := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(reflectionID)}
 		var meta swarm.SwarmMeta
 		if err := c.Call(ctx, "swarm.conclude", params, &meta); err == nil {
+			s.mu.Lock()
+			delete(s.roots, swarmID)
+			delete(s.deliveredHITL, swarmID)
+			s.mu.Unlock()
 			return meta, nil
 		}
 	}
-	return swarm.NewStore(s.stateDir).ConcludeSwarm(swarmID, strings.TrimSpace(reflectionID))
+	st := swarm.NewStore(s.stateDir)
+	meta, err := st.ConcludeSwarm(swarmID, strings.TrimSpace(reflectionID))
+	if err != nil {
+		return swarm.SwarmMeta{}, err
+	}
+	s.mu.Lock()
+	delete(s.roots, swarmID)
+	delete(s.deliveredHITL, swarmID)
+	s.mu.Unlock()
+	if s.emitter != nil {
+		if snap, sErr := st.LoadSwarm(swarmID); sErr == nil {
+			s.emitter.Emit(EventSwarmChanged, snap)
+		}
+	}
+	return meta, nil
 }
 
 func (s *SwarmService) resolveReflectionsDir(repoPath string) string {

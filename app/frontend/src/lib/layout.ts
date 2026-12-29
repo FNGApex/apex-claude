@@ -1074,6 +1074,30 @@ export function closeTab(state: LayoutState, paneId: string, tabId: string): Lay
 }
 
 /**
+ * Closes every swarm tab in `state` matching `shouldPrune`, collapsing any split pane left
+ * empty so concluded/archived swarms cleanly disappear from the TUI.
+ */
+export function pruneSwarmTabs(
+  state: LayoutState,
+  shouldPrune: (tab: SwarmPaneTab) => boolean,
+): LayoutState {
+  let next = state;
+  const targets: Array<{ paneId: string; tabId: string }> = [];
+  for (const leaf of listLeaves(next.root)) {
+    for (const tabId of leaf.tabs) {
+      const meta = next.tabsById?.[tabId];
+      if (meta?.kind === 'swarm' && shouldPrune(meta)) {
+        targets.push({ paneId: leaf.id, tabId });
+      }
+    }
+  }
+  for (const { paneId, tabId } of targets) {
+    next = closeTab(next, paneId, tabId);
+  }
+  return next;
+}
+
+/**
  * Swaps tab stacks between two leaf panes while preserving split tree geometry.
  * Unzooms if zoom is active so both swapped panes are visible, and follows active focus.
  */

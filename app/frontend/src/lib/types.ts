@@ -2247,9 +2247,27 @@ export interface SwarmMeta {
   repoPaths: string[];
   createdAt: string;
   concludedAt?: string;
+  archivedAt?: string;
+  archivePath?: string;
+  archiveCount?: number;
+  lastArchivedAt?: string;
   live: boolean;
   elastic: boolean;
   reflectionId?: string;
+}
+
+export interface SwarmArchiveCheckpoint {
+  id: string;
+  swarmId: string;
+  createdAt: string;
+  archivePath: string;
+  archivedPosts: number;
+  archivedFeatures: number;
+  archivedMerges: number;
+  archivedHitl: number;
+  archivedMembers: number;
+  retainedPosts: number;
+  lastSeq: number;
 }
 
 export interface ApexSwarmMember {
@@ -2408,6 +2426,11 @@ export interface ApexSwarmSnapshot {
   rootThreadId?: string;
   repoPaths: string[];
   createdAt?: string;
+  concludedAt?: string;
+  archivedAt?: string;
+  archivePath?: string;
+  archiveCount?: number;
+  lastArchivedAt?: string;
   live: boolean;
   elastic: boolean;
   workingCount: number;

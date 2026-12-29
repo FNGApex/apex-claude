@@ -632,6 +632,7 @@ export function latestPostSnippet(
 
 export interface ResolveThreadSwarmOptions {
   harness?: string;
+  liveOnlyApex?: boolean;
   liveOnlyAgy?: boolean;
 }
 
@@ -640,8 +641,9 @@ function apexSwarmCreatedAtMs(snap: ApexSwarmSnapshot): number {
 }
 
 /**
- * Resolves the swarm snapshot associated with a thread, preferring persistent
+ * Resolves the active swarm snapshot associated with a thread, preferring persistent
  * `apex-swarmd` swarms over native Antigravity swarms.
+ * By default only live swarms are returned so concluded/archived swarms disappear from the UI.
  */
 export function resolveThreadSwarm(
   threadId: string,
@@ -651,11 +653,13 @@ export function resolveThreadSwarm(
 ): ApexSwarmSnapshot | AgySwarmSnapshot | null {
   if (!threadId) return null;
 
+  const liveOnlyApex = opts.liveOnlyApex !== false;
   let bestApex: ApexSwarmSnapshot | null = null;
   let bestApexMs = -Infinity;
   for (const s of Object.values(apexSwarms)) {
     if (!s.swarmId) continue;
     if (s.rootThreadId !== threadId && s.swarmId !== threadId) continue;
+    if (liveOnlyApex && !s.live) continue;
     if (!s.live && !(s.postCount > 0) && !((s.members?.length ?? 0) > 0)) continue;
     const ms = apexSwarmCreatedAtMs(s);
     if (!bestApex) {
@@ -682,6 +686,20 @@ export function resolveThreadSwarm(
   if (!agy || !agy.exists) return null;
   if (opts.liveOnlyAgy !== false && !agy.live) return null;
   return agy;
+}
+
+/**
+ * Reports whether `threadId` currently owns any live swarm (either cross-ACP apex-swarmd or native AGY).
+ */
+export function hasLiveSwarmForThread(
+  threadId: string,
+  apexSwarms: Record<string, ApexSwarmSnapshot>,
+  agySwarms: Record<string, AgySwarmSnapshot>,
+): boolean {
+  return resolveThreadSwarm(threadId, apexSwarms, agySwarms, {
+    liveOnlyApex: true,
+    liveOnlyAgy: true,
+  }) !== null;
 }
 
 /**

@@ -42,6 +42,10 @@ const (
 )
 
 var (
+	// ErrThreadHasLiveSwarm is returned when attempting to start a second live swarm on a TUI thread
+	// that already owns an active swarm (enforcing the 1-swarm-per-TUI invariant).
+	ErrThreadHasLiveSwarm = errors.New("thread already has a live swarm")
+
 	screenshotLineRe = regexp.MustCompile(`^Screenshot:\s*(.+?)\s*\|\s*(.+)$`)
 	mentionTokenRe   = regexp.MustCompile(`@([A-Za-z0-9][A-Za-z0-9_-]*)`)
 	slugCleanupRe    = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -81,6 +85,16 @@ func (s *Store) SwarmsRoot() string {
 // SwarmDir returns <stateDir>/swarms/<swarmId>.
 func (s *Store) SwarmDir(swarmID string) string {
 	return filepath.Join(s.SwarmsRoot(), swarmID)
+}
+
+// ArchiveRoot returns <stateDir>/swarms-archive.
+func (s *Store) ArchiveRoot() string {
+	return filepath.Join(s.stateDir, "swarms-archive")
+}
+
+// ArchiveDir returns <stateDir>/swarms-archive/<swarmId>.
+func (s *Store) ArchiveDir(swarmID string) string {
+	return filepath.Join(s.ArchiveRoot(), swarmID)
 }
 
 func (s *Store) stamp() string {
@@ -154,10 +168,83 @@ func (s *Store) requireSwarmDir(swarmID string) (string, error) {
 	return dir, nil
 }
 
+// requireAnySwarmDir locates swarmID in active swarms first, falling back to swarms-archive
+// for read-only historical inspection (board/HITL/snapshot).
+func (s *Store) requireAnySwarmDir(swarmID string) (string, bool, error) {
+	if err := validateSwarmID(swarmID); err != nil {
+		return "", false, err
+	}
+	activeDir := s.SwarmDir(swarmID)
+	if _, err := os.Stat(filepath.Join(activeDir, fileSwarmJSON)); err == nil {
+		return activeDir, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
+	}
+	archDir := s.ArchiveDir(swarmID)
+	if _, err := os.Stat(filepath.Join(archDir, fileSwarmJSON)); err == nil {
+		return archDir, true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
+	}
+	return "", false, fmt.Errorf("%w: swarm %q", exit.NotFound, swarmID)
+}
+
+// LiveSwarmForThread returns the active live swarm owned by rootThreadID, if any.
+func (s *Store) LiveSwarmForThread(rootThreadID string) (SwarmSnapshot, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.liveSwarmForThreadLocked(strings.TrimSpace(rootThreadID))
+}
+
+func (s *Store) liveSwarmForThreadLocked(rootThreadID string) (SwarmSnapshot, bool, error) {
+	if rootThreadID == "" {
+		return SwarmSnapshot{}, false, nil
+	}
+	root := s.SwarmsRoot()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return SwarmSnapshot{}, false, nil
+		}
+		return SwarmSnapshot{}, false, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !IsSafeID(e.Name()) {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		meta, mErr := readSwarmMeta(dir)
+		if mErr != nil || !meta.Live {
+			continue
+		}
+		if strings.TrimSpace(meta.RootThreadID) == rootThreadID {
+			snap, lErr := s.loadSwarmFromDirLocked(dir)
+			if lErr != nil {
+				return SwarmSnapshot{}, false, lErr
+			}
+			return snap, true, nil
+		}
+	}
+	return SwarmSnapshot{}, false, nil
+}
+
 // CreateSwarm initializes a new persistent elastic swarm directory and files.
+// Enforces the 1-live-swarm-per-TUI invariant whenever RootThreadID is set.
 func (s *Store) CreateSwarm(opts CreateSwarmOpts) (SwarmMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	rootThreadID := strings.TrimSpace(opts.RootThreadID)
+	if rootThreadID != "" {
+		existing, found, err := s.liveSwarmForThreadLocked(rootThreadID)
+		if err != nil {
+			return SwarmMeta{}, err
+		}
+		if found {
+			return SwarmMeta{}, fmt.Errorf("%w: %w: thread %q already has active swarm %q; reuse it or conclude it first",
+				exit.Transition, ErrThreadHasLiveSwarm, rootThreadID, existing.SwarmID)
+		}
+	}
 
 	id := strings.TrimSpace(opts.SwarmID)
 	if id == "" {
@@ -177,6 +264,9 @@ func (s *Store) CreateSwarm(opts CreateSwarmOpts) (SwarmMeta, error) {
 	if _, err := os.Stat(filepath.Join(dir, fileSwarmJSON)); err == nil {
 		return SwarmMeta{}, fmt.Errorf("%w: swarm %q already exists", exit.Transition, id)
 	}
+	if _, err := os.Stat(filepath.Join(s.ArchiveDir(id), fileSwarmJSON)); err == nil {
+		return SwarmMeta{}, fmt.Errorf("%w: swarm %q already exists in archive", exit.Transition, id)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return SwarmMeta{}, err
 	}
@@ -187,7 +277,7 @@ func (s *Store) CreateSwarm(opts CreateSwarmOpts) (SwarmMeta, error) {
 		SwarmID:      id,
 		Title:        strings.TrimSpace(opts.Title),
 		Backend:      BackendApexSwarmd,
-		RootThreadID: strings.TrimSpace(opts.RootThreadID),
+		RootThreadID: rootThreadID,
 		RepoPaths:    repos,
 		CreatedAt:    s.stamp(),
 		Live:         true,
@@ -232,10 +322,14 @@ func (s *Store) LoadSwarm(swarmID string) (SwarmSnapshot, error) {
 }
 
 func (s *Store) loadSwarmLocked(swarmID string) (SwarmSnapshot, error) {
-	dir, err := s.requireSwarmDir(swarmID)
+	dir, _, err := s.requireAnySwarmDir(swarmID)
 	if err != nil {
 		return SwarmSnapshot{}, err
 	}
+	return s.loadSwarmFromDirLocked(dir)
+}
+
+func (s *Store) loadSwarmFromDirLocked(dir string) (SwarmSnapshot, error) {
 	meta, err := readSwarmMeta(dir)
 	if err != nil {
 		return SwarmSnapshot{}, err
@@ -267,18 +361,23 @@ func (s *Store) loadSwarmLocked(swarmID string) (SwarmSnapshot, error) {
 	members := make([]Member, 0, len(mf.Members))
 
 	snap := SwarmSnapshot{
-		SwarmID:      meta.SwarmID,
-		Title:        meta.Title,
-		Backend:      meta.Backend,
-		RootThreadID: meta.RootThreadID,
-		RepoPaths:    nonNilStrings(meta.RepoPaths),
-		CreatedAt:    meta.CreatedAt,
-		Live:         meta.Live,
-		Elastic:      true,
-		Plan:         plan,
-		Features:     nonNilFeatures(features),
-		MergeQueue:   nonNilMergeRequests(mergeQueue),
-		Watchdog:     wdState.Latest,
+		SwarmID:        meta.SwarmID,
+		Title:          meta.Title,
+		Backend:        meta.Backend,
+		RootThreadID:   meta.RootThreadID,
+		RepoPaths:      nonNilStrings(meta.RepoPaths),
+		CreatedAt:      meta.CreatedAt,
+		ConcludedAt:    meta.ConcludedAt,
+		ArchivedAt:     meta.ArchivedAt,
+		ArchivePath:    meta.ArchivePath,
+		ArchiveCount:   meta.ArchiveCount,
+		LastArchivedAt: meta.LastArchivedAt,
+		Live:           meta.Live,
+		Elastic:        true,
+		Plan:           plan,
+		Features:       nonNilFeatures(features),
+		MergeQueue:     nonNilMergeRequests(mergeQueue),
+		Watchdog:       wdState.Latest,
 	}
 	if snap.Backend == "" {
 		snap.Backend = BackendApexSwarmd
@@ -371,8 +470,8 @@ func (s *Store) loadSwarmLocked(swarmID string) (SwarmSnapshot, error) {
 	return snap, nil
 }
 
-// ListSwarms returns snapshots for every swarm under <stateDir>/swarms/, sorted Live first,
-// then newest CreatedAt, then SwarmID.
+// ListSwarms returns snapshots for active live swarms under <stateDir>/swarms/, sorted newest CreatedAt first.
+// Concluded/archived swarms live under <stateDir>/swarms-archive/ and are returned by ListArchivedSwarms.
 func (s *Store) ListSwarms() ([]SwarmSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -390,19 +489,20 @@ func (s *Store) ListSwarms() ([]SwarmSnapshot, error) {
 		if !e.IsDir() || !IsSafeID(e.Name()) {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(root, e.Name(), fileSwarmJSON)); err != nil {
+		dir := filepath.Join(root, e.Name())
+		if _, err := os.Stat(filepath.Join(dir, fileSwarmJSON)); err != nil {
 			continue
 		}
-		snap, err := s.loadSwarmLocked(e.Name())
+		snap, err := s.loadSwarmFromDirLocked(dir)
 		if err != nil {
 			return nil, err
+		}
+		if !snap.Live {
+			continue
 		}
 		out = append(out, snap)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Live != out[j].Live {
-			return out[i].Live
-		}
 		if out[i].CreatedAt != out[j].CreatedAt {
 			return out[i].CreatedAt > out[j].CreatedAt
 		}
@@ -621,6 +721,10 @@ func (s *Store) postMessageLocked(swarmID, agent, text, channel, kind string) (P
 	if agent == "" {
 		return PostResult{}, fmt.Errorf("%w: post agent is required", exit.Usage)
 	}
+	meta, err := readSwarmMeta(dir)
+	if err != nil {
+		return PostResult{}, err
+	}
 	mf, err := readMembersFile(dir)
 	if err != nil {
 		return PostResult{}, err
@@ -630,10 +734,11 @@ func (s *Store) postMessageLocked(swarmID, agent, text, channel, kind string) (P
 	if err != nil {
 		return PostResult{}, err
 	}
-	nextSeq := 1
-	if len(existing) > 0 {
-		nextSeq = existing[len(existing)-1].Seq + 1
+	lastSeq := meta.LastArchivedSeq
+	if len(existing) > 0 && existing[len(existing)-1].Seq > lastSeq {
+		lastSeq = existing[len(existing)-1].Seq
 	}
+	nextSeq := lastSeq + 1
 
 	post := BoardPost{
 		Seq:      nextSeq,
@@ -677,7 +782,7 @@ func (s *Store) ReadBoard(swarmID string, since, limit int, seqs []int) ([]Board
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	dir, err := s.requireSwarmDir(swarmID)
+	dir, _, err := s.requireAnySwarmDir(swarmID)
 	if err != nil {
 		return nil, err
 	}
@@ -734,13 +839,18 @@ func (s *Store) CreateFeature(swarmID string, opts CreateFeatureOpts) (FeatureTa
 	if title == "" {
 		return FeatureTask{}, fmt.Errorf("%w: feature title is required", exit.Usage)
 	}
+	meta, err := readSwarmMeta(dir)
+	if err != nil {
+		return FeatureTask{}, err
+	}
 	features, err := readFeaturesFile(dir)
 	if err != nil {
 		return FeatureTask{}, err
 	}
 	id := strings.TrimSpace(opts.ID)
 	if id == "" {
-		id = fmt.Sprintf("feat-%03d", nextNumericID(featuresIDs(features))+1)
+		maxNum := max(nextNumericID(featuresIDs(features)), meta.LastFeatureNum)
+		id = fmt.Sprintf("feat-%03d", maxNum+1)
 	}
 	if err := validateSwarmID(id); err != nil {
 		return FeatureTask{}, fmt.Errorf("%w: invalid feature id %q", exit.Usage, id)
@@ -894,9 +1004,14 @@ func (s *Store) SubmitMergeRequest(swarmID string, opts SubmitMergeRequestOpts) 
 		resolver = findMergeResolver(mf.Members, repoPath)
 	}
 
+	meta, err := readSwarmMeta(dir)
+	if err != nil {
+		return MergeRequest{}, err
+	}
 	now := s.stamp()
+	maxMergeNum := max(nextNumericID(mergeIDs(queue)), meta.LastMergeNum)
 	mr := MergeRequest{
-		ID:           fmt.Sprintf("mr-%03d", nextNumericID(mergeIDs(queue))+1),
+		ID:           fmt.Sprintf("mr-%03d", maxMergeNum+1),
 		FeatureID:    ft.ID,
 		RepoPath:     repoPath,
 		Branch:       branch,
@@ -1138,14 +1253,19 @@ func (s *Store) EnqueueHITL(swarmID string, msg HITLMessage) (HITLMessage, error
 	if !ValidHITLKind(msg.Kind) {
 		return HITLMessage{}, fmt.Errorf("%w: invalid HITL message kind %q", exit.Usage, msg.Kind)
 	}
+	meta, err := readSwarmMeta(dir)
+	if err != nil {
+		return HITLMessage{}, err
+	}
 	existing, err := readHITLFile(dir)
 	if err != nil {
 		return HITLMessage{}, err
 	}
-	nextSeq := 1
-	if len(existing) > 0 {
-		nextSeq = existing[len(existing)-1].Seq + 1
+	lastSeq := meta.LastHITLSeq
+	if len(existing) > 0 && existing[len(existing)-1].Seq > lastSeq {
+		lastSeq = existing[len(existing)-1].Seq
 	}
+	nextSeq := lastSeq + 1
 	msg.Seq = nextSeq
 	msg.SwarmID = swarmID
 	msg.CreatedAt = s.stamp()
@@ -1184,7 +1304,7 @@ func (s *Store) ListHITL(swarmID string, includeDelivered bool) ([]HITLMessage, 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	dir, err := s.requireSwarmDir(swarmID)
+	dir, _, err := s.requireAnySwarmDir(swarmID)
 	if err != nil {
 		return nil, err
 	}
@@ -1232,37 +1352,19 @@ func (s *Store) AckHITL(swarmID string, upToSeq int) (int, error) {
 	return acked, nil
 }
 
-// ConcludeSwarm marks a swarm non-live via explicit operator shutdown while preserving
-// all members, board history, features, merge records, HITL inbox, and reflections.
+// ConcludeSwarm marks a swarm non-live, renders its full conversation transcript, and archives
+// the swarm directory out of <stateDir>/swarms/ into <stateDir>/swarms-archive/<swarmId>/ so it
+// disappears from active listings while preserving all board history, features, merges, and reflections.
 func (s *Store) ConcludeSwarm(swarmID, reflectionID string) (SwarmMeta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	dir, err := s.requireSwarmDir(swarmID)
-	if err != nil {
-		return SwarmMeta{}, err
-	}
-	meta, err := readSwarmMeta(dir)
-	if err != nil {
-		return SwarmMeta{}, err
-	}
-	meta.Live = false
-	meta.ConcludedAt = s.stamp()
-	if r := strings.TrimSpace(reflectionID); r != "" {
-		meta.ReflectionID = r
-	}
-	if err := writeJSONAtomic(dir, fileSwarmJSON, meta); err != nil {
-		return SwarmMeta{}, err
-	}
-	return meta, nil
+	return s.ConcludeSwarmWithLogs(swarmID, reflectionID, nil)
 }
 
-// LoadWatchdogState reads watchdog.json for a swarm.
+// LoadWatchdogState reads watchdog.json for an active or archived swarm.
 func (s *Store) LoadWatchdogState(swarmID string) (WatchdogState, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	dir, err := s.requireSwarmDir(swarmID)
+	dir, _, err := s.requireAnySwarmDir(swarmID)
 	if err != nil {
 		return WatchdogState{}, err
 	}

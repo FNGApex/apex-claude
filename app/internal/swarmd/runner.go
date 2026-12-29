@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -536,6 +537,76 @@ func (r *Runner) GetMemberLog(swarmID, name string, limit int) []MemberLogEntry 
 		return []MemberLogEntry{}
 	}
 	return mr.getLogs(limit)
+}
+
+// SnapshotSwarmLogs captures all in-memory member conversation logs for swarmID as JSONL-ready
+// raw entries so ConcludeSwarmWithLogs can persist them into the swarm archive before StopSwarm.
+func (r *Runner) SnapshotSwarmLogs(swarmID string) map[string][]json.RawMessage {
+	prefix := swarmID + "\x00"
+	r.mu.RLock()
+	runtimes := make([]*memberRuntime, 0)
+	for k, mr := range r.members {
+		if strings.HasPrefix(k, prefix) {
+			runtimes = append(runtimes, mr)
+		}
+	}
+	r.mu.RUnlock()
+
+	if len(runtimes) == 0 {
+		return nil
+	}
+	out := make(map[string][]json.RawMessage, len(runtimes))
+	for _, mr := range runtimes {
+		entries := mr.getLogs(0)
+		if len(entries) == 0 {
+			continue
+		}
+		raws := make([]json.RawMessage, 0, len(entries))
+		for _, entry := range entries {
+			if b, err := json.Marshal(entry); err == nil {
+				raws = append(raws, b)
+			}
+		}
+		if len(raws) > 0 {
+			out[mr.name] = raws
+		}
+	}
+	return out
+}
+
+// ResetIdleCoreSessions closes idle/waiting long-lived core ACP sessions (swarm-orchestrator,
+// merge-resolver, hardware-watchdog) for swarmID so their next wake starts a fresh context window
+// after wave checkpoint archiving. Busy sessions or those with queued wakes are left untouched.
+func (r *Runner) ResetIdleCoreSessions(swarmID string) int {
+	prefix := swarmID + "\x00"
+	var toReset []*memberRuntime
+
+	r.mu.Lock()
+	for k, mr := range r.members {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		switch mr.role {
+		case swarm.RoleSwarmOrchestrator, swarm.RoleMergeResolver, swarm.RoleHardwareWatchdog:
+		default:
+			continue
+		}
+		mr.mu.Lock()
+		idle := !mr.busy && len(mr.pending) == 0 && !mr.stopped
+		mr.mu.Unlock()
+		if !idle {
+			continue
+		}
+		delete(r.members, k)
+		delete(r.tokens, k)
+		toReset = append(toReset, mr)
+	}
+	r.mu.Unlock()
+
+	for _, mr := range toReset {
+		r.stopRuntime(mr)
+	}
+	return len(toReset)
 }
 
 // IsMemberBusy reports whether (swarmID, name) is currently executing a prompt turn.

@@ -159,6 +159,8 @@ func (d *Daemon) Start(_ context.Context) error {
 	if !d.started.CompareAndSwap(false, true) {
 		return errors.New("swarmd: already started")
 	}
+	// Migrate any legacy concluded swarms left in <stateDir>/swarms/ into <stateDir>/swarms-archive/.
+	_, _ = d.store.ArchiveStaleConcluded()
 	ln, err := net.Listen("tcp", d.cfg.ListenAddr)
 	if err != nil {
 		d.started.Store(false)
@@ -281,6 +283,9 @@ func (d *Daemon) tickWatchdog() {
 				repoPath = sw.RepoPaths[0]
 			}
 			_, _ = d.watchdogFor(sw.SwarmID).PersistSnapshot(repoPath)
+			if sw.WorkingCount == 0 && !hasActiveFeatures(sw.Features) {
+				d.maybeAutoArchiveWave(sw.SwarmID)
+			}
 		}
 	}
 	d.broadcast("watchdog.updated", snap)
@@ -540,6 +545,42 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 			return nil, appErr(err)
 		}
 		return swarms, nil
+
+	case "swarm.archived.list":
+		archived, err := d.store.ListArchivedSwarms()
+		if err != nil {
+			return nil, appErr(err)
+		}
+		return archived, nil
+
+	case "swarm.archive.checkpoint":
+		var p struct {
+			SwarmID              string `json:"swarmId"`
+			MaxPosts             int    `json:"maxPosts,omitempty"`
+			RetainPosts          int    `json:"retainPosts,omitempty"`
+			MaxCompletedFeatures int    `json:"maxCompletedFeatures,omitempty"`
+			Force                *bool  `json:"force,omitempty"`
+		}
+		if err := unmarshalParams(&p); err != nil {
+			return nil, err
+		}
+		force := true
+		if p.Force != nil {
+			force = *p.Force
+		}
+		cp, archived, err := d.archiveWaveCheckpoint(p.SwarmID, swarm.ArchiveCheckpointOpts{
+			MaxPosts:             p.MaxPosts,
+			RetainPosts:          p.RetainPosts,
+			MaxCompletedFeatures: p.MaxCompletedFeatures,
+			Force:                force,
+		})
+		if err != nil {
+			return nil, appErr(err)
+		}
+		return map[string]any{
+			"archived":   archived,
+			"checkpoint": cp,
+		}, nil
 
 	case "swarm.get":
 		var p struct {
@@ -847,12 +888,14 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
 		}
+		logs := d.runner.SnapshotSwarmLogs(p.SwarmID)
 		d.runner.StopSwarm(p.SwarmID)
-		meta, err := d.store.ConcludeSwarm(p.SwarmID, p.ReflectionID)
+		meta, err := d.store.ConcludeSwarmWithLogs(p.SwarmID, p.ReflectionID, logs)
 		if err != nil {
 			return nil, appErr(err)
 		}
 		d.emitSwarmUpdated(p.SwarmID)
+		d.broadcast("swarm.archived", meta)
 		return meta, nil
 
 	case "watchdog.status":
@@ -1248,7 +1291,37 @@ func (d *Daemon) completeFeatureAndWake(swarmID, featureID, summary, reflectionI
 		prompt := fmt.Sprintf("Feature %s (%s) completed: %s", ft.ID, ft.Title, ft.Summary)
 		go func() { _ = d.runner.WakeMember(swarmID, soName, prompt) }()
 	}
+	if snap, sErr := d.store.LoadSwarm(swarmID); sErr == nil && snap.Live && !hasActiveFeatures(snap.Features) {
+		d.maybeAutoArchiveWave(swarmID)
+	}
 	return ft, nil
+}
+
+func hasActiveFeatures(features []swarm.FeatureTask) bool {
+	for _, f := range features {
+		if f.Status != swarm.FeatureStatusCompleted && f.Status != swarm.FeatureStatusFailed {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) maybeAutoArchiveWave(swarmID string) {
+	_, _, _ = d.archiveWaveCheckpoint(swarmID, swarm.ArchiveCheckpointOpts{Force: false})
+}
+
+func (d *Daemon) archiveWaveCheckpoint(swarmID string, opts swarm.ArchiveCheckpointOpts) (swarm.ArchiveCheckpoint, bool, error) {
+	cp, archived, err := d.store.ArchiveCompletedWork(swarmID, opts)
+	if err != nil || !archived {
+		return cp, archived, err
+	}
+	// Reset idle core sessions at quiet wave boundaries so long-running orchestrators/resolvers
+	// start the next wave with a fresh context window instead of leaking old wave history.
+	if snap, sErr := d.store.LoadSwarm(swarmID); sErr == nil && snap.Live && !hasActiveFeatures(snap.Features) {
+		d.runner.ResetIdleCoreSessions(swarmID)
+	}
+	d.emitSwarmUpdated(swarmID)
+	return cp, true, nil
 }
 
 func (d *Daemon) requestHardwareTool(swarmID, requestedBy, toolName, purpose, command, pool string) (swarm.HardwareToolRequest, error) {

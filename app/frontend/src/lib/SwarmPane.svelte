@@ -117,22 +117,25 @@
     hostCtx?.onRunImproveCycle(repoPath, swarmId);
   }
 
-  // --- Available swarms (unified: persistent apex-swarmd + native agy) ---
+  // --- Available swarms (live only; scoped to the owning TUI's single swarm when rootThreadId is set) ---
 
   let availableSwarms = $derived.by((): NormalizedSwarmSnapshot[] => {
     const list: NormalizedSwarmSnapshot[] = [];
     for (const apex of Object.values(effectiveApexSwarms)) {
-      if (apex?.swarmId) {
-        list.push(normalizeApexSwarm(apex));
+      if (!apex?.swarmId || !apex.live) continue;
+      if (rootThreadId && apex.rootThreadId !== rootThreadId && apex.swarmId !== rootThreadId) {
+        continue;
       }
+      list.push(normalizeApexSwarm(apex));
     }
     for (const agy of Object.values(agySwarms)) {
-      if (agy?.exists) {
-        list.push(normalizeUnifiedSwarm(agy));
+      if (!agy?.exists || !agy.live) continue;
+      if (rootThreadId && agy.threadId !== rootThreadId) {
+        continue;
       }
+      list.push(normalizeUnifiedSwarm(agy));
     }
     list.sort((a, b) => {
-      if (a.live !== b.live) return a.live ? -1 : 1;
       const aTime = a.createdAt ? Date.parse(a.createdAt) : 0;
       const bTime = b.createdAt ? Date.parse(b.createdAt) : 0;
       if (aTime !== bTime && Number.isFinite(aTime) && Number.isFinite(bTime)) {
@@ -141,6 +144,10 @@
       if (a.kind !== b.kind) return a.kind === 'apex' ? -1 : 1;
       return b.postCount - a.postCount;
     });
+    // Enforce 1 swarm per TUI when scoped to a thread.
+    if (rootThreadId && list.length > 1) {
+      return [list[0]];
+    }
     return list;
   });
 
@@ -176,6 +183,8 @@
   let refreshing = $state(false);
   let reconnecting = $state(false);
   let concluding = $state(false);
+  let archiving = $state(false);
+  let archiveNotice = $state<string | null>(null);
   let confirmConclude = $state(false);
   let paneError = $state<string | null>(null);
   let paneZoom = $state(loadSwarmZoom());
@@ -360,18 +369,65 @@
     }
   }
 
+  async function handleArchiveCheckpoint(): Promise<void> {
+    const sw = activeSwarm;
+    if (!sw || sw.kind !== 'apex' || !sw.live || archiving) return;
+    archiving = true;
+    paneError = null;
+    archiveNotice = null;
+    try {
+      const cp = await client.archiveSwarmCheckpoint(sw.swarmId);
+      if (cp.id) {
+        archiveNotice = `Archived ${cp.archivedPosts} posts / ${cp.archivedFeatures} features to ${cp.archivePath}`;
+      } else {
+        archiveNotice = 'No completed history to archive yet.';
+      }
+      const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
+      if (updated) {
+        notifyApexSnapshot(updated);
+      }
+    } catch (err) {
+      paneError = formatError(err);
+    } finally {
+      archiving = false;
+    }
+  }
+
   async function handleConcludeSwarm(): Promise<void> {
     const sw = activeSwarm;
     if (!sw || sw.kind !== 'apex' || concluding) return;
     concluding = true;
     paneError = null;
     try {
-      await client.concludeSwarm(sw.swarmId, '');
+      const meta = await client.concludeSwarm(sw.swarmId, '');
       confirmConclude = false;
-      const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
-      if (updated) {
-        notifyApexSnapshot(updated);
-      }
+      const rawExisting = effectiveApexSwarms[sw.swarmId];
+      notifyApexSnapshot({
+        ...(rawExisting ?? {
+          swarmId: sw.swarmId,
+          title: sw.title,
+          backend: sw.backend,
+          rootThreadId: sw.threadId || undefined,
+          repoPaths: sw.repoPaths,
+          createdAt: sw.createdAt,
+          elastic: sw.elastic,
+          workingCount: 0,
+          waitingCount: 0,
+          stoppedCount: 0,
+          killedCount: 0,
+          postCount: sw.postCount,
+          members: [],
+          posts: [],
+          features: [],
+          mergeQueue: [],
+          pendingHitlCount: 0,
+          reflectionCount: sw.reflectionCount,
+        }),
+        live: false,
+        concludedAt: meta.concludedAt,
+        archivedAt: meta.archivedAt,
+        archivePath: meta.archivePath,
+      });
     } catch (err) {
       paneError = formatError(err);
     } finally {
@@ -1488,6 +1544,15 @@
           />
         {/if}
         {#if activeSwarm && isApex && activeSwarm.live}
+          <button
+            type="button"
+            class="hdr-btn"
+            disabled={archiving || concluding}
+            title="Archive completed waves and older board posts to prevent context leak"
+            onclick={() => void handleArchiveCheckpoint()}
+          >
+            {archiving ? 'Archiving…' : 'Archive History'}
+          </button>
           {#if confirmConclude}
             <button
               type="button"
@@ -1495,7 +1560,7 @@
               disabled={concluding}
               onclick={() => void handleConcludeSwarm()}
             >
-              {concluding ? 'Concluding…' : 'Confirm Conclude'}
+              {concluding ? 'Archiving & Closing…' : 'Confirm Conclude'}
             </button>
             <button
               type="button"
@@ -1509,7 +1574,7 @@
             <button
               type="button"
               class="hdr-btn"
-              title="Explicitly conclude this elastic persistent swarm"
+              title="Conclude this swarm, archive its conversation, and remove it from the UI"
               onclick={() => (confirmConclude = true)}
             >
               Conclude Swarm
@@ -1631,6 +1696,20 @@
           onclick={() => (activeView = 'graph')}
         >
           Graph
+        </button>
+      </div>
+    {/if}
+
+    {#if archiveNotice}
+      <div class="archive-notice" role="status">
+        <span class="truncate">{archiveNotice}</span>
+        <button
+          type="button"
+          class="hdr-btn"
+          aria-label="Dismiss archive notice"
+          onclick={() => (archiveNotice = null)}
+        >
+          ×
         </button>
       </div>
     {/if}
@@ -3667,6 +3746,19 @@
     padding: 6px 10px;
     border-radius: var(--radius-sm, 6px);
     background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    margin-bottom: 6px;
+  }
+
+  .archive-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ok);
+    padding: 6px 10px;
+    border-radius: var(--radius-sm, 6px);
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
     margin-bottom: 6px;
   }
 

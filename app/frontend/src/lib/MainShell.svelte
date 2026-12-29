@@ -77,6 +77,7 @@
     openTabInPane,
     openTabInPaneBackground,
     openThreadInPane,
+    pruneSwarmTabs,
     setActivePane,
     setSplitRatio,
     splitPane,
@@ -129,6 +130,7 @@
     type ThreadsState,
   } from './threads';
   import {
+    hasLiveSwarmForThread,
     nonHealthyQuotaAccounts,
     resolveSwarmTabWorkingCount,
     worstQuotaStatus,
@@ -510,6 +512,10 @@
     },
     onApexSwarmSnapshot(snap: ApexSwarmSnapshot) {
       if (!snap.swarmId) return;
+      if (!snap.live) {
+        removeConcludedApexSwarmFromUI(snap.swarmId, snap.rootThreadId);
+        return;
+      }
       apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
       if (snap.watchdog) {
         swarmWatchdog = snap.watchdog;
@@ -789,8 +795,45 @@
     }
   }
 
+  function removeConcludedApexSwarmFromUI(swarmId: string, rootThreadId?: string): void {
+    const existing = apexSwarmsById[swarmId];
+    const resolvedRoot = rootThreadId || existing?.rootThreadId || '';
+    if (swarmId in apexSwarmsById) {
+      const next = { ...apexSwarmsById };
+      delete next[swarmId];
+      apexSwarmsById = next;
+    }
+    autoOpenedSwarms.delete(`apex:${swarmId}`);
+    const idsToClose = new Set<string>([swarmId]);
+    if (resolvedRoot && !hasLiveSwarmForThread(resolvedRoot, apexSwarmsById, agySwarmsByThread)) {
+      idsToClose.add(resolvedRoot);
+    }
+    updateAllLayouts((l) =>
+      pruneSwarmTabs(l, (tab) => {
+        const tid = tab.rootThreadId || '';
+        return tid !== '' && idsToClose.has(tid);
+      }),
+    );
+  }
+
+  function removeConcludedAgySwarmFromUI(threadId: string, swarmKey?: string): void {
+    if (threadId in agySwarmsByThread) {
+      const next = { ...agySwarmsByThread };
+      delete next[threadId];
+      agySwarmsByThread = next;
+    }
+    if (swarmKey) {
+      autoOpenedSwarms.delete(swarmKey);
+    }
+    if (!hasLiveSwarmForThread(threadId, apexSwarmsById, agySwarmsByThread)) {
+      updateAllLayouts((l) =>
+        pruneSwarmTabs(l, (tab) => (tab.rootThreadId || '') === threadId),
+      );
+    }
+  }
+
   function ensureApexSwarmTabForDetected(snap: ApexSwarmSnapshot, onlyIfLive = false): void {
-    if (!snap.swarmId) return;
+    if (!snap.swarmId || !snap.live) return;
     const rootId = snap.rootThreadId || snap.swarmId;
     if (isPopout) {
       if (snap.rootThreadId !== popout?.initialThreadId) return;
@@ -861,13 +904,11 @@
           : '';
     const finalRootId = preferred || targetOwnerThreadId || activeScreenOwnerThreadId || '';
     const matchedApex = finalRootId
-      ? apexSwarmsById[finalRootId] ??
-        Object.values(apexSwarmsById).find((s) => s.rootThreadId === finalRootId)
-      : Object.values(apexSwarmsById).find((s) => s.live) ?? Object.values(apexSwarmsById)[0];
-    const label =
-      (finalRootId && agySwarmsByThread[finalRootId]?.title) ||
-      matchedApex?.title ||
-      'Swarm';
+      ? (apexSwarmsById[finalRootId]?.live ? apexSwarmsById[finalRootId] : undefined) ??
+        Object.values(apexSwarmsById).find((s) => s.live && s.rootThreadId === finalRootId)
+      : Object.values(apexSwarmsById).find((s) => s.live);
+    const matchedAgy = finalRootId && agySwarmsByThread[finalRootId]?.live ? agySwarmsByThread[finalRootId] : undefined;
+    const label = matchedAgy?.title || matchedApex?.title || 'Swarm';
     const tab = swarmTab(finalRootId, label);
     const targetPaneId =
       target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
@@ -1347,10 +1388,10 @@
       if (eqGroups.length > 0) {
         providerTiers = eqGroups;
       }
-      if (apexSwarmList.length > 0) {
-        const nextApex: Record<string, ApexSwarmSnapshot> = { ...apexSwarmsById };
+      {
+        const nextApex: Record<string, ApexSwarmSnapshot> = {};
         for (const snap of apexSwarmList) {
-          if (snap.swarmId) {
+          if (snap.swarmId && snap.live) {
             nextApex[snap.swarmId] = snap;
           }
         }
@@ -1462,13 +1503,18 @@
           }
         }
         for (const snap of Object.values(apexSwarmsById)) {
-          if (!snap.swarmId) continue;
-          if (!snap.live) {
-            autoOpenedSwarms.add(`apex:${snap.swarmId}`);
-          } else {
-            ensureApexSwarmTabForDetected(snap, true);
-          }
+          if (!snap.swarmId || !snap.live) continue;
+          ensureApexSwarmTabForDetected(snap, true);
         }
+        // Remove any persisted Swarm tab left over from a swarm that concluded while offline.
+        updateAllLayouts((l) =>
+          pruneSwarmTabs(l, (tab) => {
+            const tid = tab.rootThreadId || '';
+            if (!tid) return Object.values(apexSwarmsById).every((s) => !s.live) &&
+              Object.values(agySwarmsByThread).every((s) => !s.live);
+            return !hasLiveSwarmForThread(tid, apexSwarmsById, agySwarmsByThread);
+          }),
+        );
         lastSavedLayoutJson = serializeTabStrip(tabStrip);
         pendingLayoutJson = null;
         layoutHydrated = true;
@@ -1577,6 +1623,10 @@
     });
     const offSwarm = client.onAgySwarmChanged((snap) => {
       if (!snap.threadId) return;
+      if (!snap.exists || !snap.live) {
+        removeConcludedAgySwarmFromUI(snap.threadId, swarmDetectionKey(snap));
+        return;
+      }
       agySwarmsByThread = { ...agySwarmsByThread, [snap.threadId]: snap };
       if (layoutHydrated) {
         ensureSwarmTabForDetected(snap, false);
@@ -1584,6 +1634,10 @@
     });
     const offApexSwarm = client.onSwarmChanged((snap) => {
       if (!snap.swarmId) return;
+      if (!snap.live) {
+        removeConcludedApexSwarmFromUI(snap.swarmId, snap.rootThreadId);
+        return;
+      }
       apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
       if (snap.watchdog) {
         swarmWatchdog = snap.watchdog;

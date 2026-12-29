@@ -130,13 +130,19 @@ func TestStoreLifecycleAndElasticity(t *testing.T) {
 		t.Fatalf("SetPlan: %v", err)
 	}
 
-	// Explicit conclude preserves history & reflections.
+	// Explicit conclude archives the swarm out of active swarms while preserving history & reflections.
 	concluded, err := st.ConcludeSwarm(meta.SwarmID, "refl-swarm")
 	if err != nil {
 		t.Fatalf("ConcludeSwarm: %v", err)
 	}
-	if concluded.Live {
-		t.Fatal("expected concluded swarm to be non-live")
+	if concluded.Live || concluded.ArchivedAt == "" || concluded.ArchivePath == "" {
+		t.Fatalf("expected concluded swarm to be archived and non-live: %+v", concluded)
+	}
+	if _, err := os.Stat(st.SwarmDir(meta.SwarmID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected active swarm dir removed after conclude, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st.ArchiveDir(meta.SwarmID), "transcript.md")); err != nil {
+		t.Fatalf("expected transcript.md in archive dir: %v", err)
 	}
 	snap2, err := st.LoadSwarm(meta.SwarmID)
 	if err != nil {
@@ -146,9 +152,14 @@ func TestStoreLifecycleAndElasticity(t *testing.T) {
 		t.Fatalf("concluded snapshot lost data: %+v", snap2)
 	}
 
+	// Active listing no longer includes the concluded swarm; archived listing does.
 	list, err := st.ListSwarms()
-	if err != nil || len(list) != 1 || list[0].SwarmID != meta.SwarmID {
-		t.Fatalf("ListSwarms unexpected: len=%d err=%v", len(list), err)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("ListSwarms after conclude: len=%d err=%v (want 0)", len(list), err)
+	}
+	archived, err := st.ListArchivedSwarms()
+	if err != nil || len(archived) != 1 || archived[0].SwarmID != meta.SwarmID {
+		t.Fatalf("ListArchivedSwarms unexpected: len=%d err=%v", len(archived), err)
 	}
 }
 
@@ -679,5 +690,238 @@ func TestClientDaemonInfoRPCAndSSE(t *testing.T) {
 	}
 	if err := RemoveDaemonInfo(stateDir); err != nil {
 		t.Fatalf("second RemoveDaemonInfo should succeed: %v", err)
+	}
+}
+
+func TestOneSwarmPerTUIEnforcedAndReopenedAfterConclude(t *testing.T) {
+	stateDir := t.TempDir()
+	st := NewStore(stateDir)
+
+	first, err := st.CreateSwarm(CreateSwarmOpts{Title: "First Swarm", RootThreadID: "t-tui-1"})
+	if err != nil {
+		t.Fatalf("CreateSwarm first: %v", err)
+	}
+	if _, err := st.CreateSwarm(CreateSwarmOpts{Title: "Second Swarm", RootThreadID: "t-tui-1"}); !errors.Is(err, ErrThreadHasLiveSwarm) {
+		t.Fatalf("expected ErrThreadHasLiveSwarm for duplicate live swarm on same TUI, got %v", err)
+	}
+	// A different TUI thread is still allowed its own swarm.
+	other, err := st.CreateSwarm(CreateSwarmOpts{Title: "Other TUI Swarm", RootThreadID: "t-tui-2"})
+	if err != nil {
+		t.Fatalf("CreateSwarm other TUI: %v", err)
+	}
+	live, ok, err := st.LiveSwarmForThread("t-tui-1")
+	if err != nil || !ok || live.SwarmID != first.SwarmID {
+		t.Fatalf("LiveSwarmForThread(t-tui-1) = (%+v, %v, %v)", live, ok, err)
+	}
+
+	// Concluding the first swarm archives it and frees t-tui-1 to start a fresh swarm.
+	if _, err := st.ConcludeSwarm(first.SwarmID, ""); err != nil {
+		t.Fatalf("ConcludeSwarm: %v", err)
+	}
+	if _, ok, err := st.LiveSwarmForThread("t-tui-1"); err != nil || ok {
+		t.Fatalf("expected no live swarm after conclude, ok=%v err=%v", ok, err)
+	}
+	fresh, err := st.CreateSwarm(CreateSwarmOpts{Title: "Fresh Swarm", RootThreadID: "t-tui-1"})
+	if err != nil {
+		t.Fatalf("CreateSwarm after conclude: %v", err)
+	}
+	if fresh.SwarmID == first.SwarmID || fresh.SwarmID == other.SwarmID {
+		t.Fatalf("expected new distinct swarm id, got %s", fresh.SwarmID)
+	}
+}
+
+func TestConcludeSwarmWithLogsAndStaleMigration(t *testing.T) {
+	stateDir := t.TempDir()
+	st := NewStore(stateDir)
+
+	meta, err := st.CreateSwarm(CreateSwarmOpts{SwarmID: "sw-logs", Title: "Log Archive", RootThreadID: "t-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PostMessage(meta.SwarmID, "hitl", "Ship feature A", "requests"); err != nil {
+		t.Fatal(err)
+	}
+	logs := map[string][]json.RawMessage{
+		"swarm-orch": {
+			json.RawMessage(`{"kind":"message","summary":"Dispatched feat-001"}`),
+		},
+	}
+	concluded, err := st.ConcludeSwarmWithLogs(meta.SwarmID, "refl-1", logs)
+	if err != nil {
+		t.Fatalf("ConcludeSwarmWithLogs: %v", err)
+	}
+	logFile := filepath.Join(concluded.ArchivePath, "member_logs", "swarm-orch.jsonl")
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil || !strings.Contains(string(rawLog), "Dispatched feat-001") {
+		t.Fatalf("expected archived member log at %s: err=%v content=%q", logFile, err, string(rawLog))
+	}
+	transcript, err := os.ReadFile(filepath.Join(concluded.ArchivePath, "transcript.md"))
+	if err != nil || !strings.Contains(string(transcript), "Ship feature A") {
+		t.Fatalf("expected archived transcript.md to contain board message: err=%v", err)
+	}
+
+	// Simulate a legacy non-live swarm left in <stateDir>/swarms/ and verify ArchiveStaleConcluded migrates it.
+	legacy, err := st.CreateSwarm(CreateSwarmOpts{SwarmID: "sw-legacy", Title: "Legacy Dead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Live = false
+	if err := writeJSONAtomic(st.SwarmDir(legacy.SwarmID), fileSwarmJSON, legacy); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := st.ArchiveStaleConcluded()
+	if err != nil || len(migrated) != 1 || migrated[0].SwarmID != legacy.SwarmID {
+		t.Fatalf("ArchiveStaleConcluded = (%+v, %v)", migrated, err)
+	}
+	if _, err := os.Stat(st.SwarmDir(legacy.SwarmID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected legacy swarm removed from active dir, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st.ArchiveDir(legacy.SwarmID), "transcript.md")); err != nil {
+		t.Fatalf("expected legacy swarm archived with transcript.md: %v", err)
+	}
+}
+
+func TestArchiveCompletedWorkPreventsContextLeakAndKeepsMonotonicIDs(t *testing.T) {
+	stateDir := t.TempDir()
+	st := NewStore(stateDir)
+
+	meta, err := st.CreateSwarm(CreateSwarmOpts{SwarmID: "sw-cp", Title: "Long Running", RootThreadID: "t-cp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMember(meta.SwarmID, Member{Name: "swarm-orch", Role: RoleSwarmOrchestrator, State: MemberStateWaiting}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMember(meta.SwarmID, Member{Name: "merge-repo", Role: RoleMergeResolver, RepoPath: "/repo", State: MemberStateWaiting}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMember(meta.SwarmID, Member{Name: "w-old", Role: RoleSwarmWorker, FeatureID: "feat-001", State: MemberStateWorking}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RetireMember(meta.SwarmID, "w-old", "refl-w-old"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 2 features: complete feat-001 (with approved MR), leave feat-002 active.
+	f1, err := st.CreateFeature(meta.SwarmID, CreateFeatureOpts{Title: "Wave 1", Prompt: "build wave 1", RepoPath: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr1, err := st.SubmitMergeRequest(meta.SwarmID, SubmitMergeRequestOpts{
+		FeatureID:   f1.ID,
+		RepoPath:    "/repo",
+		Branch:      f1.Branch,
+		BaseBranch:  "main",
+		SubmittedBy: f1.OrchestratorName,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ResolveMergeRequest(meta.SwarmID, mr1.ID, "merge-repo", MergeStatusApproved, "green", "abc123"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CompleteFeature(meta.SwarmID, f1.ID, "done wave 1", "refl-f1"); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := st.CreateFeature(meta.SwarmID, CreateFeatureOpts{Title: "Wave 2", Prompt: "build wave 2", RepoPath: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue 2 HITL notices; deliver only the first.
+	h1, err := st.EnqueueHITL(meta.SwarmID, HITLMessage{From: "swarm-orch", Kind: HITLKindCompleted, FeatureID: f1.ID, Summary: "f1 done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AckHITL(meta.SwarmID, h1.Seq); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := st.EnqueueHITL(meta.SwarmID, HITLMessage{From: "swarm-orch", Kind: HITLKindUpdate, FeatureID: f2.ID, Summary: "f2 running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Post 10 messages.
+	for i := 1; i <= 10; i++ {
+		if _, err := st.PostMessage(meta.SwarmID, "swarm-orch", fmt.Sprintf("msg %d", i), "coord"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Below threshold without Force -> no-op.
+	if _, did, err := st.ArchiveCompletedWork(meta.SwarmID, ArchiveCheckpointOpts{MaxPosts: 80, RetainPosts: 3, MaxCompletedFeatures: 4}); err != nil || did {
+		t.Fatalf("expected no-op below threshold, did=%v err=%v", did, err)
+	}
+
+	// Trigger checkpoint archive with RetainPosts=3.
+	cp, did, err := st.ArchiveCompletedWork(meta.SwarmID, ArchiveCheckpointOpts{
+		MaxPosts:    10,
+		RetainPosts: 3,
+	})
+	if err != nil || !did {
+		t.Fatalf("ArchiveCompletedWork: did=%v err=%v", did, err)
+	}
+	if cp.ArchivedPosts != 9 || cp.ArchivedFeatures != 1 || cp.ArchivedMerges != 1 || cp.ArchivedHITL != 1 || cp.ArchivedMembers != 1 {
+		t.Fatalf("unexpected checkpoint counts: %+v", cp)
+	}
+	if cp.RetainedPosts != 4 || cp.LastSeq != 13 { // 3 retained + 1 pointer post at seq 13
+		t.Fatalf("unexpected retained/seq: %+v", cp)
+	}
+	if _, err := os.Stat(filepath.Join(cp.ArchivePath, "transcript.md")); err != nil {
+		t.Fatalf("expected checkpoint transcript.md: %v", err)
+	}
+
+	// Live snapshot should only retain active feat-002, core member swarm-orch, and 4 posts.
+	snap, err := st.LoadSwarm(meta.SwarmID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Features) != 1 || snap.Features[0].ID != f2.ID {
+		t.Fatalf("expected only active feat-002 retained, got %+v", snap.Features)
+	}
+	if len(snap.MergeQueue) != 0 {
+		t.Fatalf("expected resolved mr-001 archived, got %+v", snap.MergeQueue)
+	}
+	if len(snap.Members) != 2 {
+		t.Fatalf("expected retired non-core member pruned and 2 core members kept, got %+v", snap.Members)
+	}
+	if snap.ArchiveCount != 1 || snap.LastArchivedAt == "" {
+		t.Fatalf("expected ArchiveCount=1 and LastArchivedAt set, got %+v", snap)
+	}
+
+	// Monotonic IDs & seqs must continue cleanly without colliding with archived feat-001/mr-001/seq<=13/hitl<=2.
+	pNext, err := st.PostMessage(meta.SwarmID, "swarm-orch", "after checkpoint", "coord")
+	if err != nil || pNext.Post.Seq != 14 {
+		t.Fatalf("expected post seq 14, got %+v err=%v", pNext.Post, err)
+	}
+	fNext, err := st.CreateFeature(meta.SwarmID, CreateFeatureOpts{Title: "Wave 3", Prompt: "build wave 3", RepoPath: "/repo"})
+	if err != nil || fNext.ID != "feat-003" {
+		t.Fatalf("expected feat-003, got %+v err=%v", fNext, err)
+	}
+	mrNext, err := st.SubmitMergeRequest(meta.SwarmID, SubmitMergeRequestOpts{
+		FeatureID:   f2.ID,
+		RepoPath:    "/repo",
+		Branch:      f2.Branch,
+		BaseBranch:  "main",
+		SubmittedBy: f2.OrchestratorName,
+	})
+	if err != nil || mrNext.ID != "mr-002" {
+		t.Fatalf("expected mr-002, got %+v err=%v", mrNext, err)
+	}
+	hNext, err := st.EnqueueHITL(meta.SwarmID, HITLMessage{From: "swarm-orch", Kind: HITLKindUpdate, Summary: "h3"})
+	if err != nil || hNext.Seq != h2.Seq+1 {
+		t.Fatalf("expected hitl seq %d, got %+v err=%v", h2.Seq+1, hNext, err)
+	}
+
+	// Concluding a swarm that already has checkpoints must cleanly merge into swarms-archive/<swarmId>/.
+	concluded, err := st.ConcludeSwarm(meta.SwarmID, "")
+	if err != nil {
+		t.Fatalf("ConcludeSwarm after checkpoint: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(concluded.ArchivePath, "checkpoints", cp.ID, "transcript.md")); err != nil {
+		t.Fatalf("expected earlier checkpoint preserved under final archive: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(concluded.ArchivePath, "transcript.md")); err != nil {
+		t.Fatalf("expected final transcript.md under archive: %v", err)
 	}
 }

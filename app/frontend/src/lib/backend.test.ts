@@ -3075,6 +3075,8 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(SWARM_METHODS.daemonStatus).toBe('apex/app/internal/shell.SwarmService.DaemonStatus');
     expect(SWARM_METHODS.ensureDaemon).toBe('apex/app/internal/shell.SwarmService.EnsureDaemon');
     expect(SWARM_METHODS.listSwarms).toBe('apex/app/internal/shell.SwarmService.ListSwarms');
+    expect(SWARM_METHODS.listArchivedSwarms).toBe('apex/app/internal/shell.SwarmService.ListArchivedSwarms');
+    expect(SWARM_METHODS.archiveCheckpoint).toBe('apex/app/internal/shell.SwarmService.ArchiveCheckpoint');
     expect(SWARM_METHODS.getSwarm).toBe('apex/app/internal/shell.SwarmService.GetSwarm');
     expect(SWARM_METHODS.createSwarm).toBe('apex/app/internal/shell.SwarmService.CreateSwarm');
     expect(SWARM_METHODS.submitRequest).toBe('apex/app/internal/shell.SwarmService.SubmitRequest');
@@ -3208,9 +3210,31 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
       repoPaths: ['/repo/a'],
       createdAt: '2026-12-28T10:00:00Z',
       concludedAt: '2026-12-28T10:20:00Z',
+      archivedAt: '2026-12-28T10:20:00Z',
+      archivePath: '/state/swarms-archive/sw-cross-1',
       live: false,
       elastic: true,
       reflectionId: 'refl-1',
+    };
+    const archivedSnap = {
+      ...apexSnap,
+      live: false,
+      concludedAt: '2026-12-28T10:20:00Z',
+      archivedAt: '2026-12-28T10:20:00Z',
+      archivePath: '/state/swarms-archive/sw-cross-1',
+    };
+    const archiveCp = {
+      id: 'cp-1',
+      swarmId: 'sw-cross-1',
+      createdAt: '2026-12-28T10:15:00Z',
+      archivePath: '/state/swarms-archive/sw-cross-1/checkpoints/cp-1',
+      archivedPosts: 12,
+      archivedFeatures: 2,
+      archivedMerges: 2,
+      archivedHitl: 1,
+      archivedMembers: 3,
+      retainedPosts: 5,
+      lastSeq: 17,
     };
     const reflection = {
       id: '20261228-102000-0001',
@@ -3243,6 +3267,8 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(watchdog)
       .mockResolvedValueOnce([toolReq])
+      .mockResolvedValueOnce([archivedSnap])
+      .mockResolvedValueOnce(archiveCp)
       .mockResolvedValueOnce(concludedMeta)
       .mockResolvedValueOnce([reflection])
       .mockResolvedValueOnce(stats)
@@ -3269,8 +3295,17 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     await expect(client.ackSwarmHITL('sw-cross-1', 1)).resolves.toBeUndefined();
     await expect(client.getWatchdogStatus('/repo/a')).resolves.toMatchObject({ cpuCount: 10 });
     await expect(client.listSwarmToolRequests('sw-cross-1')).resolves.toHaveLength(1);
+    await expect(client.listArchivedApexSwarms()).resolves.toMatchObject([
+      { swarmId: 'sw-cross-1', live: false, archivePath: '/state/swarms-archive/sw-cross-1' },
+    ]);
+    await expect(client.archiveSwarmCheckpoint('sw-cross-1')).resolves.toMatchObject({
+      id: 'cp-1',
+      archivedPosts: 12,
+      archivedFeatures: 2,
+    });
     await expect(client.concludeSwarm('sw-cross-1', 'refl-1')).resolves.toMatchObject({
       live: false,
+      archivePath: '/state/swarms-archive/sw-cross-1',
       reflectionId: 'refl-1',
     });
     await expect(client.listReflections('/repo/a', 'pending', 'sw-cross-1')).resolves.toHaveLength(1);

@@ -10,6 +10,7 @@ import {
   clampRatio,
   closePane,
   closeTab,
+  pruneSwarmTabs,
   computeLeafRects,
   createInitialLayout,
   cycleTab,
@@ -1076,5 +1077,29 @@ describe('layout binary split-pane tree', () => {
     expect(saIds).toContain(br.id);
     expect(saIds).not.toContain(sa2.id);
     expect(saIds).not.toContain(sw1.id);
+  });
+
+  it('prunes concluded swarm tabs and collapses empty split panes cleanly', () => {
+    const sw1 = swarmTab('t1', 'Swarm 1');
+    const sw2 = swarmTab('t2', 'Swarm 2');
+
+    // Side-by-side split: Chat | Swarm -> pruning sw1 collapses the split back to Chat alone.
+    let split = createInitialLayout('t1');
+    split = splitPane(split, 'p1', 'horizontal', { tab: sw1 });
+    expect(listLeaves(split.root)).toHaveLength(2);
+
+    const collapsed = pruneSwarmTabs(split, (tab) => tab.rootThreadId === 't1');
+    assertTreeInvariants(collapsed);
+    expect(listLeaves(collapsed.root)).toHaveLength(1);
+    expect(listLeaves(collapsed.root)[0].tabs).toEqual(['t1']);
+    expect(collapsed.tabsById?.[sw1.id]).toBeUndefined();
+
+    // Shared pane with other tabs: pruning sw1 leaves t1 and unrelated sw2 intact.
+    let stacked = createInitialLayout('t1');
+    stacked = openTabInPane(stacked, 'p1', sw1);
+    stacked = openTabInPane(stacked, 'p1', sw2);
+    const pruned = pruneSwarmTabs(stacked, (tab) => tab.rootThreadId === 't1');
+    assertTreeInvariants(pruned);
+    expect(listLeaves(pruned.root)[0].tabs).toEqual(['t1', sw2.id]);
   });
 });

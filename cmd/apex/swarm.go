@@ -17,7 +17,7 @@ import (
 
 func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) {
 	if len(args) == 0 {
-		return 64, usageErr("swarm needs a verb: status, list, board, features, merges, watchdog, hitl, start, request or conclude")
+		return 64, usageErr("swarm needs a verb: status, list, board, features, merges, watchdog, hitl, start, request, archive or conclude")
 	}
 	sub, rest := args[0], args[1:]
 	if sub == "-h" || sub == "--help" {
@@ -30,10 +30,12 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 
 	var since, limit *int
 	var title, repoFlag, rootThread, reflection *string
-	var showAll *bool
+	var showAll, archivedFlag *bool
 
 	switch sub {
-	case "status", "list", "watchdog":
+	case "status", "watchdog":
+	case "list":
+		archivedFlag = fs.Bool("archived", false, "")
 	case "board":
 		since = fs.Int("since", 0, "")
 		limit = fs.Int("limit", 0, "")
@@ -45,6 +47,7 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		repoFlag = fs.String("repo", "", "")
 		rootThread = fs.String("root-thread", "", "")
 	case "request":
+	case "archive":
 	case "conclude":
 		reflection = fs.String("reflection", "", "")
 	default:
@@ -121,26 +124,43 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 			return 64, usageErr("swarm list takes no positional arguments")
 		}
 		var swarms []swarm.SwarmSnapshot
-		if client == nil || client.Call(ctx, "swarm.list", nil, &swarms) != nil {
-			swarms, err = st.ListSwarms()
-			if err != nil {
-				return 0, err
+		if archivedFlag != nil && *archivedFlag {
+			if client == nil || client.Call(ctx, "swarm.archived.list", nil, &swarms) != nil {
+				swarms, err = st.ListArchivedSwarms()
+				if err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			if client == nil || client.Call(ctx, "swarm.list", nil, &swarms) != nil {
+				swarms, err = st.ListSwarms()
+				if err != nil {
+					return 0, err
+				}
 			}
 		}
 		if *asJSON {
 			return 0, printJSON(stdout, swarms)
 		}
 		if len(swarms) == 0 {
-			fmt.Fprintln(stdout, "no swarms")
+			if archivedFlag != nil && *archivedFlag {
+				fmt.Fprintln(stdout, "no archived swarms")
+			} else {
+				fmt.Fprintln(stdout, "no swarms")
+			}
 			return 0, nil
 		}
 		for _, sw := range swarms {
-			liveStr := "concluded"
+			liveStr := "archived"
 			if sw.Live {
 				liveStr = "live"
 			}
-			fmt.Fprintf(stdout, "%s  %-9s  members=%d  posts=%d  %s\n",
-				sw.SwarmID, liveStr, len(sw.Members), sw.PostCount, sw.Title)
+			extra := ""
+			if !sw.Live && sw.ArchivePath != "" {
+				extra = "  [" + sw.ArchivePath + "]"
+			}
+			fmt.Fprintf(stdout, "%s  %-9s  members=%d  posts=%d  %s%s\n",
+				sw.SwarmID, liveStr, len(sw.Members), sw.PostCount, sw.Title, extra)
 		}
 		return 0, nil
 
@@ -320,6 +340,44 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		fmt.Fprintf(stdout, "%s (%s)\n", ft.ID, ft.Branch)
 		return 0, nil
 
+	case "archive":
+		if len(pos) != 1 {
+			return 64, usageErr("swarm archive requires <swarmId>")
+		}
+		swarmID := pos[0]
+		var cp swarm.ArchiveCheckpoint
+		archived := false
+		if client != nil {
+			var resp struct {
+				Archived   bool                    `json:"archived"`
+				Checkpoint swarm.ArchiveCheckpoint `json:"checkpoint"`
+			}
+			if cErr := client.Call(ctx, "swarm.archive.checkpoint", map[string]any{"swarmId": swarmID, "force": true}, &resp); cErr == nil {
+				cp = resp.Checkpoint
+				archived = resp.Archived
+			} else {
+				cp, archived, err = st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
+				if err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			cp, archived, err = st.ArchiveCompletedWork(swarmID, swarm.ArchiveCheckpointOpts{Force: true})
+			if err != nil {
+				return 0, err
+			}
+		}
+		if *asJSON {
+			return 0, printJSON(stdout, map[string]any{"archived": archived, "checkpoint": cp})
+		}
+		if !archived {
+			fmt.Fprintf(stdout, "nothing to archive for %s\n", swarmID)
+			return 0, nil
+		}
+		fmt.Fprintf(stdout, "archived %s -> %s (posts=%d features=%d merges=%d hitl=%d)\n",
+			swarmID, cp.ArchivePath, cp.ArchivedPosts, cp.ArchivedFeatures, cp.ArchivedMerges, cp.ArchivedHITL)
+		return 0, nil
+
 	case "conclude":
 		if len(pos) != 1 {
 			return 64, usageErr("swarm conclude requires <swarmId>")
@@ -336,7 +394,11 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if *asJSON {
 			return 0, printJSON(stdout, meta)
 		}
-		fmt.Fprintf(stdout, "concluded %s\n", meta.SwarmID)
+		if meta.ArchivePath != "" {
+			fmt.Fprintf(stdout, "concluded %s (archived to %s)\n", meta.SwarmID, meta.ArchivePath)
+		} else {
+			fmt.Fprintf(stdout, "concluded %s\n", meta.SwarmID)
+		}
 		return 0, nil
 	}
 	return 0, nil

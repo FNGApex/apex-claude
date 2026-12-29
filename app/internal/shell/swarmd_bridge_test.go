@@ -420,9 +420,18 @@ func TestSwarmServiceOfflineFallback(t *testing.T) {
 	if reqs, err := svc.ListToolRequests(meta.SwarmID); err != nil || reqs == nil {
 		t.Fatalf("offline ListToolRequests: %+v err=%v", reqs, err)
 	}
+	if cp, err := svc.ArchiveCheckpoint(meta.SwarmID); err != nil || cp.ArchivedHITL != 1 {
+		t.Fatalf("offline ArchiveCheckpoint: %+v err=%v", cp, err)
+	}
 	concluded, err := svc.ConcludeSwarm(meta.SwarmID, "ref-offline")
-	if err != nil || concluded.Live {
+	if err != nil || concluded.Live || concluded.ArchivePath == "" {
 		t.Fatalf("offline ConcludeSwarm: %+v err=%v", concluded, err)
+	}
+	if activeAfter, err := svc.ListSwarms(); err != nil || len(activeAfter) != 0 {
+		t.Fatalf("expected 0 active swarms after conclude, got %+v err=%v", activeAfter, err)
+	}
+	if archivedAfter, err := svc.ListArchivedSwarms(); err != nil || len(archivedAfter) != 1 || archivedAfter[0].SwarmID != meta.SwarmID {
+		t.Fatalf("expected 1 archived swarm after conclude, got %+v err=%v", archivedAfter, err)
 	}
 }
 

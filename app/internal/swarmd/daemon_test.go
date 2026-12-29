@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -916,8 +917,28 @@ func TestExplicitConcludeStopsSessionsPreservesHistory(t *testing.T) {
 	}, &meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.Live || meta.ConcludedAt == "" || meta.ReflectionID != reflEntry.ID {
+	if meta.Live || meta.ConcludedAt == "" || meta.ArchivedAt == "" || meta.ArchivePath == "" || meta.ReflectionID != reflEntry.ID {
 		t.Fatalf("unexpected concluded meta: %+v", meta)
+	}
+	if _, err := os.Stat(filepath.Join(meta.ArchivePath, "transcript.md")); err != nil {
+		t.Fatalf("expected archived transcript.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(meta.ArchivePath, "member_logs", "w-run.jsonl")); err != nil {
+		t.Fatalf("expected archived member log for w-run: %v", err)
+	}
+	var activeList []swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.list", nil, &activeList); err != nil {
+		t.Fatal(err)
+	}
+	if len(activeList) != 0 {
+		t.Fatalf("expected concluded swarm removed from swarm.list, got %d", len(activeList))
+	}
+	var archivedList []swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.archived.list", nil, &archivedList); err != nil {
+		t.Fatal(err)
+	}
+	if len(archivedList) != 1 || archivedList[0].SwarmID != snap.SwarmID {
+		t.Fatalf("expected concluded swarm in swarm.archived.list, got %+v", archivedList)
 	}
 
 	fs := ff.get("w-run")
@@ -1252,5 +1273,78 @@ func TestSwarmWaitMidTurnPreservesWorkingState(t *testing.T) {
 	afterTurn2 := d.lookupMember(snap.SwarmID, "w-busy")
 	if afterTurn2 == nil || afterTurn2.State != swarm.MemberStateWaiting || afterTurn2.WaitSince != 0 || afterTurn2.MentionsOnly || afterTurn2.LastReadSeq != 5 {
 		t.Fatalf("expected WaitSince=0, MentionsOnly=false, LastReadSeq=5 preserved after second turn, got %+v", afterTurn2)
+	}
+}
+
+func TestDaemonOneSwarmPerTUIAndCheckpointArchiveResetsIdleCore(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	var first swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":        "TUI Swarm 1",
+		"rootThreadId": "t-tui-99",
+	}, &first); err != nil {
+		t.Fatalf("swarm.create first: %v", err)
+	}
+
+	// Second concurrent swarm on the same TUI thread must be rejected.
+	var second swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":        "TUI Swarm 2",
+		"rootThreadId": "t-tui-99",
+	}, &second); err == nil {
+		t.Fatalf("expected second live swarm on t-tui-99 to fail, got %+v", second)
+	}
+
+	// Wake swarm-orch once so it has an active idle session, then wait for it to finish turning.
+	if err := d.Runner().WakeMember(first.SwarmID, "swarm-orch", "initial hello"); err != nil {
+		t.Fatalf("WakeMember swarm-orch: %v", err)
+	}
+	waitFor(t, 2*time.Second, "swarm-orch idle after turn", func() bool {
+		return ff.get("swarm-orch") != nil && !d.Runner().IsMemberBusy(first.SwarmID, "swarm-orch")
+	})
+	firstSession := ff.get("swarm-orch")
+
+	// Post 8 messages and trigger a forced checkpoint archive retaining 2.
+	for i := 1; i <= 8; i++ {
+		if err := client.Call(context.Background(), "swarm.post", map[string]any{
+			"swarmId": first.SwarmID,
+			"agent":   "hitl",
+			"text":    fmt.Sprintf("wave msg %d", i),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cpResp struct {
+		Archived   bool                    `json:"archived"`
+		Checkpoint swarm.ArchiveCheckpoint `json:"checkpoint"`
+	}
+	if err := client.Call(context.Background(), "swarm.archive.checkpoint", map[string]any{
+		"swarmId":     first.SwarmID,
+		"retainPosts": 2,
+		"force":       true,
+	}, &cpResp); err != nil {
+		t.Fatalf("swarm.archive.checkpoint: %v", err)
+	}
+	if !cpResp.Archived || cpResp.Checkpoint.ArchivedPosts != 6 || cpResp.Checkpoint.ArchivePath == "" {
+		t.Fatalf("unexpected checkpoint resp: %+v", cpResp)
+	}
+	// Idle core session should have been reset so the next wave starts with a fresh context.
+	if !firstSession.isClosed() {
+		t.Fatal("expected idle swarm-orch session to be reset after quiet wave checkpoint archive")
+	}
+
+	// Concluding the swarm frees t-tui-99 to start a new swarm.
+	if err := client.Call(context.Background(), "swarm.conclude", map[string]any{
+		"swarmId": first.SwarmID,
+	}, nil); err != nil {
+		t.Fatalf("swarm.conclude: %v", err)
+	}
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":        "TUI Swarm 2 Fresh",
+		"rootThreadId": "t-tui-99",
+	}, &second); err != nil {
+		t.Fatalf("expected swarm.create on t-tui-99 to succeed after concluding first: %v", err)
 	}
 }

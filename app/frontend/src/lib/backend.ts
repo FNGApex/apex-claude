@@ -155,6 +155,7 @@ import type {
   SpawnWorkerRequest,
   SubmitPromptResult,
   SubmitSwarmFeatureRequest,
+  SwarmArchiveCheckpoint,
   SwarmBoardPost,
   SwarmDaemonStatus,
   SwarmFeatureTask,
@@ -229,6 +230,7 @@ export const SWARM_METHODS = {
   daemonStatus: `${SWARM_SERVICE_FQN}.DaemonStatus`,
   ensureDaemon: `${SWARM_SERVICE_FQN}.EnsureDaemon`,
   listSwarms: `${SWARM_SERVICE_FQN}.ListSwarms`,
+  listArchivedSwarms: `${SWARM_SERVICE_FQN}.ListArchivedSwarms`,
   getSwarm: `${SWARM_SERVICE_FQN}.GetSwarm`,
   createSwarm: `${SWARM_SERVICE_FQN}.CreateSwarm`,
   submitRequest: `${SWARM_SERVICE_FQN}.SubmitRequest`,
@@ -238,6 +240,7 @@ export const SWARM_METHODS = {
   ackHITL: `${SWARM_SERVICE_FQN}.AckHITL`,
   getWatchdogStatus: `${SWARM_SERVICE_FQN}.GetWatchdogStatus`,
   listToolRequests: `${SWARM_SERVICE_FQN}.ListToolRequests`,
+  archiveCheckpoint: `${SWARM_SERVICE_FQN}.ArchiveCheckpoint`,
   concludeSwarm: `${SWARM_SERVICE_FQN}.ConcludeSwarm`,
   listReflections: `${SWARM_SERVICE_FQN}.ListReflections`,
   getReflectionStats: `${SWARM_SERVICE_FQN}.GetReflectionStats`,
@@ -883,6 +886,7 @@ export interface BackendClient {
   getSwarmDaemonStatus(): Promise<SwarmDaemonStatus>;
   ensureSwarmDaemon(): Promise<SwarmDaemonStatus>;
   listApexSwarms(): Promise<ApexSwarmSnapshot[]>;
+  listArchivedApexSwarms(): Promise<ApexSwarmSnapshot[]>;
   getApexSwarm(swarmId: string): Promise<ApexSwarmSnapshot>;
   createApexSwarm(req: CreateSwarmRequest): Promise<ApexSwarmSnapshot>;
   submitSwarmRequest(req: SubmitSwarmFeatureRequest): Promise<SwarmFeatureTask>;
@@ -897,6 +901,7 @@ export interface BackendClient {
   ackSwarmHITL(swarmId: string, upToSeq: number): Promise<void>;
   getWatchdogStatus(repoPath?: string): Promise<SwarmHardwareSnapshot>;
   listSwarmToolRequests(swarmId: string): Promise<SwarmHardwareToolRequest[]>;
+  archiveSwarmCheckpoint(swarmId: string): Promise<SwarmArchiveCheckpoint>;
   concludeSwarm(swarmId: string, reflectionId?: string): Promise<SwarmMeta>;
   listReflections(
     repoPath?: string,
@@ -2790,8 +2795,30 @@ export function normalizeSwarmMeta(raw: unknown): SwarmMeta {
   };
   if (typeof rec.rootThreadId === 'string' && rec.rootThreadId) out.rootThreadId = rec.rootThreadId;
   if (typeof rec.concludedAt === 'string' && rec.concludedAt) out.concludedAt = rec.concludedAt;
+  if (typeof rec.archivedAt === 'string' && rec.archivedAt) out.archivedAt = rec.archivedAt;
+  if (typeof rec.archivePath === 'string' && rec.archivePath) out.archivePath = rec.archivePath;
+  if (typeof rec.archiveCount === 'number' && rec.archiveCount > 0) out.archiveCount = Math.floor(rec.archiveCount);
+  if (typeof rec.lastArchivedAt === 'string' && rec.lastArchivedAt) out.lastArchivedAt = rec.lastArchivedAt;
   if (typeof rec.reflectionId === 'string' && rec.reflectionId) out.reflectionId = rec.reflectionId;
   return out;
+}
+
+export function normalizeSwarmArchiveCheckpoint(raw: unknown): SwarmArchiveCheckpoint {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  return {
+    id: asString(rec.id),
+    swarmId: asString(rec.swarmId),
+    createdAt: asString(rec.createdAt),
+    archivePath: asString(rec.archivePath),
+    archivedPosts: Math.max(0, Math.floor(asNumber(rec.archivedPosts, 0))),
+    archivedFeatures: Math.max(0, Math.floor(asNumber(rec.archivedFeatures, 0))),
+    archivedMerges: Math.max(0, Math.floor(asNumber(rec.archivedMerges, 0))),
+    archivedHitl: Math.max(0, Math.floor(asNumber(rec.archivedHitl, 0))),
+    archivedMembers: Math.max(0, Math.floor(asNumber(rec.archivedMembers, 0))),
+    retainedPosts: Math.max(0, Math.floor(asNumber(rec.retainedPosts, 0))),
+    lastSeq: Math.max(0, Math.floor(asNumber(rec.lastSeq, 0))),
+  };
 }
 
 export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
@@ -2840,6 +2867,21 @@ export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
   }
   if (typeof rec.createdAt === 'string' && rec.createdAt) {
     snap.createdAt = rec.createdAt;
+  }
+  if (typeof rec.concludedAt === 'string' && rec.concludedAt) {
+    snap.concludedAt = rec.concludedAt;
+  }
+  if (typeof rec.archivedAt === 'string' && rec.archivedAt) {
+    snap.archivedAt = rec.archivedAt;
+  }
+  if (typeof rec.archivePath === 'string' && rec.archivePath) {
+    snap.archivePath = rec.archivePath;
+  }
+  if (typeof rec.archiveCount === 'number' && rec.archiveCount > 0) {
+    snap.archiveCount = Math.floor(rec.archiveCount);
+  }
+  if (typeof rec.lastArchivedAt === 'string' && rec.lastArchivedAt) {
+    snap.lastArchivedAt = rec.lastArchivedAt;
   }
   const plan = normalizeAgySwarmPlan(rec.plan);
   if (plan) snap.plan = plan;
@@ -6225,6 +6267,11 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeApexSwarmSnapshotList(result);
     },
 
+    async listArchivedApexSwarms(): Promise<ApexSwarmSnapshot[]> {
+      const result = await adapter.callByName(SWARM_METHODS.listArchivedSwarms);
+      return normalizeApexSwarmSnapshotList(result);
+    },
+
     async getApexSwarm(swarmId: string): Promise<ApexSwarmSnapshot> {
       const result = await adapter.callByName(SWARM_METHODS.getSwarm, swarmId);
       return normalizeApexSwarmSnapshot(result);
@@ -6282,6 +6329,11 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
     async listSwarmToolRequests(swarmId: string): Promise<SwarmHardwareToolRequest[]> {
       const result = await adapter.callByName(SWARM_METHODS.listToolRequests, swarmId);
       return normalizeSwarmHardwareToolRequestList(result);
+    },
+
+    async archiveSwarmCheckpoint(swarmId: string): Promise<SwarmArchiveCheckpoint> {
+      const result = await adapter.callByName(SWARM_METHODS.archiveCheckpoint, swarmId);
+      return normalizeSwarmArchiveCheckpoint(result);
     },
 
     async concludeSwarm(swarmId: string, reflectionId = ''): Promise<SwarmMeta> {
@@ -6687,6 +6739,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             stateDir: '/tmp/apex-mock',
           } satisfies SwarmDaemonStatus;
         case SWARM_METHODS.listSwarms:
+        case SWARM_METHODS.listArchivedSwarms:
           return [] satisfies ApexSwarmSnapshot[];
         case SWARM_METHODS.getSwarm:
           return {
@@ -6787,6 +6840,20 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           } satisfies SwarmHardwareSnapshot;
         case SWARM_METHODS.listToolRequests:
           return [] satisfies SwarmHardwareToolRequest[];
+        case SWARM_METHODS.archiveCheckpoint:
+          return {
+            id: 'cp-mock-1',
+            swarmId: String(args[0] ?? 'sw-mock'),
+            createdAt: new Date().toISOString(),
+            archivePath: '/mock/swarms-archive/sw-mock/checkpoints/cp-mock-1',
+            archivedPosts: 0,
+            archivedFeatures: 0,
+            archivedMerges: 0,
+            archivedHitl: 0,
+            archivedMembers: 0,
+            retainedPosts: 0,
+            lastSeq: 0,
+          } satisfies SwarmArchiveCheckpoint;
         case SWARM_METHODS.concludeSwarm:
           return {
             version: 1,
@@ -6796,6 +6863,8 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             repoPaths: [],
             createdAt: new Date().toISOString(),
             concludedAt: new Date().toISOString(),
+            archivedAt: new Date().toISOString(),
+            archivePath: `/mock/swarms-archive/${String(args[0] ?? 'sw-mock')}`,
             live: false,
             elastic: true,
             reflectionId: String(args[1] ?? '') || undefined,

@@ -1861,29 +1861,35 @@
           return;
         }
         case 'swarm': {
+          const liveApexSwarm = effectiveApexSwarm?.live ? effectiveApexSwarm : null;
+          const liveAgySwarm = threadHarness === 'agy' && agySwarm?.exists && agySwarm.live ? agySwarm : null;
+
           if (isSwarmBoardCommand(cmd.goal)) {
-            if (effectiveApexSwarm) {
+            if (liveApexSwarm || liveAgySwarm) {
               onOpenSwarm?.(threadId);
               return;
             }
-            if (threadHarness === 'agy' && agySwarm?.exists) {
-              onOpenSwarm?.(threadId);
-              return;
-            }
-            const anyApex = Object.values(swarmQuotaCtx?.apexSwarms ?? {});
-            if (anyApex.length > 0) {
-              onOpenSwarm?.('');
-              return;
-            }
-            localNotice = 'No active swarm detected yet. Run /swarm <task> to start one.';
+            localNotice = 'No active swarm for this thread. Run /swarm <task> to start one.';
             return;
           }
 
           const intent = isCrossAcpSwarmIntent(
             cmd.goal,
             threadHarness,
-            Boolean(effectiveApexSwarm?.live),
+            Boolean(liveApexSwarm),
           );
+
+          // Enforce 1-swarm-per-TUI across native AGY and persistent cross-ACP swarms.
+          if (intent.useApex && liveAgySwarm && !liveApexSwarm) {
+            localError =
+              'This thread already has a live Antigravity swarm (1 swarm per TUI). Conclude it before starting a cross-ACP swarm.';
+            return;
+          }
+          if (!intent.useApex && liveApexSwarm) {
+            localError =
+              'This thread already has a live persistent swarm (1 swarm per TUI). Submit to it or conclude it first.';
+            return;
+          }
 
           if (!intent.useApex) {
             if (session.runState !== 'idle' && session.runState !== 'stopped' && session.runState !== 'error') {
@@ -1910,7 +1916,7 @@
           }
 
           if (!intent.cleanGoal) {
-            if (effectiveApexSwarm) {
+            if (liveApexSwarm) {
               onOpenSwarm?.(threadId);
             } else {
               localError = 'Usage: /swarm [--apex] <task>';
@@ -1922,7 +1928,7 @@
           try {
             const daemonSt = await client.ensureSwarmDaemon();
             swarmQuotaCtx?.onDaemonStatus(daemonSt);
-            let targetSwarm = effectiveApexSwarm?.live ? effectiveApexSwarm : null;
+            let targetSwarm = liveApexSwarm;
             if (!targetSwarm) {
               targetSwarm = await client.createApexSwarm({
                 title: intent.cleanGoal.slice(0, 64),

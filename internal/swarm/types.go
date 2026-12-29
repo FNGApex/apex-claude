@@ -163,17 +163,25 @@ func ValidHITLKind(kind string) bool {
 
 // SwarmMeta is the persisted metadata stored in swarm.json.
 type SwarmMeta struct {
-	Version      int      `json:"version"`
-	SwarmID      string   `json:"swarmId"`
-	Title        string   `json:"title"`
-	Backend      string   `json:"backend"`
-	RootThreadID string   `json:"rootThreadId,omitempty"`
-	RepoPaths    []string `json:"repoPaths"`
-	CreatedAt    string   `json:"createdAt"`
-	ConcludedAt  string   `json:"concludedAt,omitempty"`
-	Live         bool     `json:"live"`
-	Elastic      bool     `json:"elastic"`
-	ReflectionID string   `json:"reflectionId,omitempty"`
+	Version         int      `json:"version"`
+	SwarmID         string   `json:"swarmId"`
+	Title           string   `json:"title"`
+	Backend         string   `json:"backend"`
+	RootThreadID    string   `json:"rootThreadId,omitempty"`
+	RepoPaths       []string `json:"repoPaths"`
+	CreatedAt       string   `json:"createdAt"`
+	ConcludedAt     string   `json:"concludedAt,omitempty"`
+	ArchivedAt      string   `json:"archivedAt,omitempty"`
+	ArchivePath     string   `json:"archivePath,omitempty"`
+	ArchiveCount    int      `json:"archiveCount,omitempty"`
+	LastArchivedAt  string   `json:"lastArchivedAt,omitempty"`
+	LastArchivedSeq int      `json:"lastArchivedSeq,omitempty"`
+	LastHITLSeq     int      `json:"lastHitlSeq,omitempty"`
+	LastFeatureNum  int      `json:"lastFeatureNum,omitempty"`
+	LastMergeNum    int      `json:"lastMergeNum,omitempty"`
+	Live            bool     `json:"live"`
+	Elastic         bool     `json:"elastic"`
+	ReflectionID    string   `json:"reflectionId,omitempty"`
 }
 
 // SwarmSnapshot is the unified swarm snapshot mirroring AgySwarmSnapshot fields
@@ -185,6 +193,11 @@ type SwarmSnapshot struct {
 	RootThreadID     string            `json:"rootThreadId,omitempty"`
 	RepoPaths        []string          `json:"repoPaths"`
 	CreatedAt        string            `json:"createdAt,omitempty"`
+	ConcludedAt      string            `json:"concludedAt,omitempty"`
+	ArchivedAt       string            `json:"archivedAt,omitempty"`
+	ArchivePath      string            `json:"archivePath,omitempty"`
+	ArchiveCount     int               `json:"archiveCount,omitempty"`
+	LastArchivedAt   string            `json:"lastArchivedAt,omitempty"`
 	Live             bool              `json:"live"`
 	Elastic          bool              `json:"elastic"`
 	WorkingCount     int               `json:"workingCount"`
@@ -201,6 +214,29 @@ type SwarmSnapshot struct {
 	Watchdog         *HardwareSnapshot `json:"watchdog,omitempty"`
 	PendingHITLCount int               `json:"pendingHitlCount"`
 	ReflectionCount  int               `json:"reflectionCount"`
+}
+
+// ArchiveCheckpointOpts controls periodic/on-demand context-leak checkpoint archiving on a live swarm.
+type ArchiveCheckpointOpts struct {
+	MaxPosts             int  `json:"maxPosts,omitempty"`
+	RetainPosts          int  `json:"retainPosts,omitempty"`
+	MaxCompletedFeatures int  `json:"maxCompletedFeatures,omitempty"`
+	Force                bool `json:"force,omitempty"`
+}
+
+// ArchiveCheckpoint summarizes one mid-life conversation/wave archive written for a live swarm.
+type ArchiveCheckpoint struct {
+	ID               string `json:"id"`
+	SwarmID          string `json:"swarmId"`
+	CreatedAt        string `json:"createdAt"`
+	ArchivePath      string `json:"archivePath"`
+	ArchivedPosts    int    `json:"archivedPosts"`
+	ArchivedFeatures int    `json:"archivedFeatures"`
+	ArchivedMerges   int    `json:"archivedMerges"`
+	ArchivedHITL     int    `json:"archivedHitl"`
+	ArchivedMembers  int    `json:"archivedMembers"`
+	RetainedPosts    int    `json:"retainedPosts"`
+	LastSeq          int    `json:"lastSeq"`
 }
 
 // Member describes a single participant in a cross-ACP swarm.

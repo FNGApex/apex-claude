@@ -13,6 +13,7 @@ import {
   formatSwarmIndicatorStatus,
   formatSwarmMemberBadge,
   formatWorkingTabTitle,
+  hasLiveSwarmForThread,
   isApexSwarmSnapshot,
   isCrossAcpSwarmIntent,
   isSwarmBoardCommand,
@@ -610,8 +611,15 @@ describe('resolveThreadSwarm', () => {
       live: false,
       createdAt: '2026-12-28T08:00:00Z',
     });
+    // Concluded/non-live apex swarms are hidden by default so closed swarms disappear from UI.
     expect(
       resolveThreadSwarm('t-1', { a: stoppedOlder, b: stoppedNewer }, {}),
+    ).toBeNull();
+    expect(hasLiveSwarmForThread('t-1', { a: stoppedOlder, b: stoppedNewer }, {})).toBe(false);
+    expect(hasLiveSwarmForThread('t-1', { a: liveOlder }, {})).toBe(true);
+    // Opt-in liveOnlyApex: false still picks newest non-live snapshot for explicit historical lookups.
+    expect(
+      resolveThreadSwarm('t-1', { a: stoppedOlder, b: stoppedNewer }, {}, { liveOnlyApex: false }),
     ).toBe(stoppedNewer);
   });
 
