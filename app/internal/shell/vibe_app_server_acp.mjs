@@ -444,6 +444,26 @@ const PERMISSION_OPTIONS = {
   deny: { name: 'Reject', kind: 'reject_once' },
 };
 
+/**
+ * The options for an approval, in the order of PERMISSION_OPTIONS whatever order Vibe uses: ApexCode's auto-approve takes
+ * the first "allow_always", which must never be the permanent one, since that outlives the session.
+ */
+function permissionOptions(detail) {
+  const offered = new Set(detail.choices ?? []);
+  if (!offered.has('approve_for_session')) offered.delete('approve_permanently');
+  let outside = '';
+  if (detail.outsideDefaultScope) {
+    // Vibe accepts only a one-time approval here. Without the path the user could not tell what to approve.
+    offered.delete('approve_for_session');
+    offered.delete('approve_permanently');
+    if (!detail.resolvedPath?.trim()) offered.delete('approve');
+    outside = ` (outside the workspace: ${detail.resolvedPath})`;
+  }
+  return Object.entries(PERMISSION_OPTIONS)
+    .filter(([id]) => offered.has(id))
+    .map(([optionId, { name, kind }]) => ({ optionId, name: optionId === 'approve' ? name + outside : name, kind }));
+}
+
 class VibeSession {
   /** @param {AppServer} server */
   constructor(server, cwd) {
@@ -787,20 +807,16 @@ class VibeSession {
 
   async askPermission(callback) {
     const { detail } = callback;
-    const choices = (detail.choices ?? []).filter((c) => PERMISSION_OPTIONS[c]);
-    const name = (choice) => {
-      const outside = choice === 'approve' && detail.outsideDefaultScope ? ` (outside the workspace: ${detail.resolvedPath ?? ''})` : '';
-      return PERMISSION_OPTIONS[choice].name + outside;
-    };
+    const options = permissionOptions(detail);
     const entry = { id: detail.relatedEntryId || callback.callbackId, title: callback.title, detail: detail.effect, state: { status: 'pending' } };
     let decision = 'cancel_turn';
     try {
       const { outcome } = await callClient('session/request_permission', {
         sessionId: this.id,
         toolCall: { toolCallId: entry.id, ...toolCallFields(entry) },
-        options: choices.map((c) => ({ optionId: c, name: name(c), kind: PERMISSION_OPTIONS[c].kind })),
+        options,
       });
-      if (outcome?.outcome === 'selected' && choices.includes(outcome.optionId)) decision = outcome.optionId;
+      if (outcome?.outcome === 'selected' && options.some((o) => o.optionId === outcome.optionId)) decision = outcome.optionId;
     } catch {
       decision = 'deny';
     }

@@ -1,9 +1,10 @@
 // A stand-in for `vibe-app-server`, with the message shapes recorded from Vibe 3.2.9. The text of a prompt picks what
-// happens. $FAKE_VIBE_ACCOUNT is the answer to account/read. Every request is appended to $FAKE_VIBE_LOG as a JSON line.
+// happens. $FAKE_VIBE_ACCOUNT is the answer to account/read, and
+// $FAKE_VIBE_APPROVAL holds further fields for an approval request. Every request is appended to $FAKE_VIBE_LOG as a JSON line.
 import { appendFileSync } from 'node:fs';
 import readline from 'node:readline';
 
-const { FAKE_VIBE_LOG: logFile, FAKE_VIBE_PROTOCOL: protocol, FAKE_VIBE_TRUST: trust, FAKE_VIBE_ACCOUNT: account, MISTRAL_API_KEY: key } = process.env;
+const { FAKE_VIBE_LOG: logFile, FAKE_VIBE_PROTOCOL: protocol, FAKE_VIBE_TRUST: trust, FAKE_VIBE_ACCOUNT: account, FAKE_VIBE_APPROVAL: approval, MISTRAL_API_KEY: key } = process.env;
 const SID = '0e12963d-844e-813a-29c1-b979978a8fe1';
 const LEVELS = ['low', 'medium', 'high'];
 const model = (alias, requires = null) => ({ name: alias, alias, displayName: alias.toUpperCase(), thinking: 'high', thinkingLevels: LEVELS, requires });
@@ -43,7 +44,7 @@ async function run(text) {
     entry({ id: 'effect-1', type: 'effect', title: 'file_system.write_file', detail, state: { status: 'running', outputText: '' } });
     const decision = await new Promise((resolve) => {
       answers.set('cb-1', resolve);
-      send({ id: ++calls, method: 'callback/call', params: { callback: { callbackId: 'cb-1', sessionId: SID, title: 'Approve', detail: { kind: 'approval', effect: detail, relatedEntryId: 'effect-1', choices: ['approve', 'approve_for_session', 'deny', 'cancel_turn'] } } } });
+      send({ id: ++calls, method: 'callback/call', params: { callback: { callbackId: 'cb-1', sessionId: SID, title: 'Approve', detail: { kind: 'approval', effect: detail, relatedEntryId: 'effect-1', choices: ['approve', 'approve_for_session', 'deny', 'cancel_turn'], ...JSON.parse(approval ?? '{}') } } } });
     });
     if (decision === 'cancel_turn') return end('interrupted');
     const ok = decision.startsWith('approve');

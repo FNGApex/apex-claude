@@ -303,6 +303,50 @@ func TestVibeBridgeApprovals(t *testing.T) {
 	}
 }
 
+func TestVibeBridgeApprovalOptions(t *testing.T) {
+	const every = `"choices":["approve_permanently","deny","approve_for_session","cancel_turn","approve"]`
+	for name, tc := range map[string]struct {
+		approval, options, auto string
+		outside                 bool // the answer must confirm the outside path
+	}{
+		// Automatic approval must not make a grant that outlives the session.
+		"permanent listed first": {`{` + every + `}`, "approve approve_for_session approve_permanently deny", "approve_for_session", false},
+		"permanent only":         {`{"choices":["approve_permanently","approve","deny"]}`, "approve deny", "approve", false},
+		// Vibe refuses any lasting grant for a path outside the workspace.
+		"outside":              {`{` + every + `,"outsideDefaultScope":true,"resolvedPath":"/etc/x"}`, "approve deny", "approve", true},
+		"outside without path": {`{` + every + `,"outsideDefaultScope":true}`, "deny", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := startVibeBridge(t, "FAKE_VIBE_APPROVAL="+tc.approval)
+			b.h.decide = firstNonEmpty(tc.auto, "deny")
+			sess := b.open(t)
+			if _, err := b.prompt(sess.SessionID, "write"); err != nil {
+				t.Fatal(err)
+			}
+			b.h.mu.Lock()
+			opts := b.h.asked[0].Options
+			b.h.mu.Unlock()
+			var ids []string
+			for _, o := range opts {
+				ids = append(ids, o.OptionID)
+				if wantPath := tc.outside && o.OptionID == "approve"; strings.Contains(o.Name, "/etc/x") != wantPath {
+					t.Errorf("option %s is named %q", o.OptionID, o.Name)
+				}
+			}
+			if got := strings.Join(ids, " "); got != tc.options {
+				t.Errorf("options = %q, want %q", got, tc.options)
+			}
+			if auto, _ := pickAllowOption(opts); auto != tc.auto {
+				t.Errorf("auto-approve picks %q, want %q", auto, tc.auto)
+			}
+			decision := b.requests(t, "callback/result")[0]["result"].(map[string]any)["output"].(map[string]any)["decision"].(map[string]any)
+			if decision["type"] != b.h.decide || (decision["allowOutsideDefaultScope"] == true) != tc.outside {
+				t.Errorf("decision = %v", decision)
+			}
+		})
+	}
+}
+
 func TestVibeBridgeSteersTheRunningTurn(t *testing.T) {
 	b := startVibeBridge(t)
 	sess := b.open(t)
