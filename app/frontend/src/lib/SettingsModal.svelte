@@ -6605,8 +6605,10 @@
       overflow-y: auto;
     }
 
+    /* The list can fill the visible area, so the wheel must carry on past its end. */
     .modal-body-flush :global(.vault-rail) {
       flex-shrink: 0;
+      overscroll-behavior: auto;
     }
 
     .modal-body-flush :global(.vault-detail) {
