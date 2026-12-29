@@ -1244,7 +1244,7 @@ func TestRemoveAccountDoesNotFollowLinks(t *testing.T) {
 
 // A command from the environment does not make a session of apex-swarmd lose its account.
 func TestAccountLaunchWithCommandOverride(t *testing.T) {
-	m := NewHarnessManager(t.TempDir(), nil)
+	m := newLoginRig(t, "ok").m // removing a claude account runs its logout command
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
