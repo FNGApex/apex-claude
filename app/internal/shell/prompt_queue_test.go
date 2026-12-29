@@ -485,24 +485,24 @@ func TestPromptQueue_NativeSteerInjectsImmediatelyDuringActiveTool(t *testing.T)
 		return th.Snapshot().ActiveToolCount == 1
 	})
 
-	// Submit TWO steer prompts while tool is active -> BOTH inject immediately via _session/steering
-	// without waiting in promptQueue for tool_call_update: completed!
+	// Submit TWO steer prompts while tool is active -> BOTH stay queued so they remain editable/removable
+	// via RemoveQueuedPrompt, then drain and inject as a single batch at the post-tool completion boundary.
 	res1, err := th.SubmitPrompt("first steer", nil, PromptDeliveryHard)
-	if err != nil || res1.Delivery != "steering" || res1.QueueID != "" {
-		t.Fatalf("steer #1 = (%+v, %v), want immediate native steering with empty QueueID", res1, err)
+	if err != nil || res1.Delivery != "steering" || res1.QueueID == "" {
+		t.Fatalf("steer #1 = (%+v, %v), want queued steering with non-empty QueueID during active tool", res1, err)
 	}
 	res2, err := th.SubmitPrompt("second steer", nil, PromptDeliveryHard)
-	if err != nil || res2.Delivery != "steering" || res2.QueueID != "" {
-		t.Fatalf("steer #2 = (%+v, %v), want immediate native steering with empty QueueID", res2, err)
+	if err != nil || res2.Delivery != "steering" || res2.QueueID == "" {
+		t.Fatalf("steer #2 = (%+v, %v), want queued steering with non-empty QueueID during active tool", res2, err)
 	}
 
-	if snap := th.Snapshot(); len(snap.QueuedPrompts) != 0 {
-		t.Fatalf("expected 0 queued prompts during immediate native steer, got %+v", snap.QueuedPrompts)
+	if snap := th.Snapshot(); len(snap.QueuedPrompts) != 2 || snap.QueuedPrompts[0].ID != res1.QueueID || snap.QueuedPrompts[1].ID != res2.QueueID {
+		t.Fatalf("expected 2 queued steer prompts while tool is active, got %+v", snap.QueuedPrompts)
 	}
 
-	waitQueueCond(t, 5*time.Second, "mid-tool native steer injected", func() bool {
+	waitQueueCond(t, 5*time.Second, "post-tool batched native steer injected", func() bool {
 		s := th.Snapshot()
-		return s.State == StateIdle && historyHasText(s, "mid-tool-steer:first steer + second steer")
+		return s.State == StateIdle && len(s.QueuedPrompts) == 0 && historyHasText(s, "post-tool-native-steer:first steer + second steer")
 	})
 
 	final := th.Snapshot()
@@ -550,17 +550,17 @@ func TestPromptQueue_AgyConcurrentPromptSteerDuringActiveTool(t *testing.T) {
 			})
 
 			res, err := th.SubmitPrompt("pivot mid tool", nil, PromptDeliveryHard)
-			if err != nil || res.Delivery != "steering" || res.QueueID != "" {
-				t.Fatalf("agy steer = (%+v, %v), want immediate concurrent prompt steering", res, err)
+			if err != nil || res.Delivery != "steering" || res.QueueID == "" {
+				t.Fatalf("agy steer = (%+v, %v), want queued steering with non-empty QueueID during active tool", res, err)
 			}
-			// Must stay running while tool is still executing (never prematurely idle!).
-			if snap := th.Snapshot(); snap.State != StateRunning || len(snap.QueuedPrompts) != 0 {
-				t.Fatalf("expected StateRunning with 0 queued prompts, got state=%s queued=%+v", snap.State, snap.QueuedPrompts)
+			// Must stay running with the steer queued while the tool is executing so it remains editable/removable.
+			if snap := th.Snapshot(); snap.State != StateRunning || len(snap.QueuedPrompts) != 1 || snap.QueuedPrompts[0].ID != res.QueueID {
+				t.Fatalf("expected StateRunning with 1 queued steer, got state=%s queued=%+v", snap.State, snap.QueuedPrompts)
 			}
 
 			waitQueueCond(t, 5*time.Second, "agy steered turn completed", func() bool {
 				s := th.Snapshot()
-				return s.State == StateIdle && historyHasText(s, "mid-tool-steer:pivot mid tool")
+				return s.State == StateIdle && len(s.QueuedPrompts) == 0 && historyHasText(s, "post-tool-native-steer:pivot mid tool")
 			})
 
 			final := th.Snapshot()
@@ -797,35 +797,44 @@ func TestPromptQueue_SteerReadReceiptFiresAfterActiveTool(t *testing.T) {
 		return th.Snapshot().ActiveToolCount == 1
 	})
 
-	if _, err := th.SubmitPrompt("steer receipt check", nil, PromptDeliveryHard); err != nil {
-		t.Fatalf("steer submit: %v", err)
+	res, err := th.SubmitPrompt("steer receipt check", nil, PromptDeliveryHard)
+	if err != nil || res.Delivery != "steering" || res.QueueID == "" {
+		t.Fatalf("steer submit = (%+v, %v), want queued steering with non-empty QueueID", res, err)
 	}
 
-	// While the tool is still active, EvUserMessage must carry Delivery=hard and NO EvSteerRead yet.
+	// While the tool is still active, steer must remain queued (no EvUserMessage or EvSteerRead yet).
 	mid := th.Snapshot()
-	var steerSeq int64
+	if len(mid.QueuedPrompts) != 1 || mid.QueuedPrompts[0].ID != res.QueueID {
+		t.Fatalf("expected steer queued while tool is active, got %+v", mid.QueuedPrompts)
+	}
 	for _, ev := range mid.Events {
+		if ev.Kind == EvUserMessage && ev.Text == "steer receipt check" {
+			t.Fatalf("steer EvUserMessage emitted prematurely while tool was still active: %+v", ev)
+		}
+		if ev.Kind == EvSteerRead {
+			t.Fatalf("EvSteerRead fired prematurely while tool was still active: %+v", ev)
+		}
+	}
+
+	// Once tool finishes, steer flushes at the post-tool boundary and EvSteerRead fires targeting steerSeq.
+	waitQueueCond(t, 5*time.Second, "steer read receipt emitted", func() bool {
+		s := th.Snapshot()
+		return s.State == StateIdle && len(s.QueuedPrompts) == 0 && historyHasText(s, "post-tool-native-steer:steer receipt check")
+	})
+
+	final := th.Snapshot()
+	var steerSeq int64
+	for _, ev := range final.Events {
 		if ev.Kind == EvUserMessage && ev.Text == "steer receipt check" {
 			if ev.Delivery != PromptDeliveryHard {
 				t.Fatalf("steer EvUserMessage delivery = %q, want %q", ev.Delivery, PromptDeliveryHard)
 			}
 			steerSeq = ev.Seq
 		}
-		if ev.Kind == EvSteerRead && ev.TargetSeq == steerSeq && steerSeq > 0 {
-			t.Fatalf("EvSteerRead fired prematurely while tool was still active: %+v", ev)
-		}
 	}
 	if steerSeq == 0 {
-		t.Fatalf("expected steer EvUserMessage in mid snapshot, got %+v", mid.Events)
+		t.Fatalf("expected steer EvUserMessage in final snapshot, got %+v", final.Events)
 	}
-
-	// Once tool finishes and the agent emits its response, EvSteerRead must fire targeting steerSeq.
-	waitQueueCond(t, 5*time.Second, "steer read receipt emitted", func() bool {
-		s := th.Snapshot()
-		return s.State == StateIdle && historyHasText(s, "mid-tool-steer:steer receipt check")
-	})
-
-	final := th.Snapshot()
 	readCount := 0
 	for _, ev := range final.Events {
 		if ev.Kind == EvSteerRead && ev.TargetSeq == steerSeq {
@@ -884,5 +893,129 @@ func TestPromptQueue_SteerReadReceiptNotEmittedWhenCancelled(t *testing.T) {
 		if ev.Kind == EvSteerRead {
 			t.Fatalf("cancelled turn must not emit EvSteerRead; got %+v", ev)
 		}
+	}
+}
+
+func TestPromptQueue_SteerEditableAndRemovableDuringActiveTool(t *testing.T) {
+	cases := []struct {
+		name    string
+		harness string
+		env     []string
+	}{
+		{
+			name:    "native-steer",
+			harness: "claude",
+			env:     []string{"APEXCODE_QUEUE_TEST_AGENT=1", "APEXCODE_QUEUE_TEST_NATIVE_STEER=1"},
+		},
+		{
+			name:    "agy-ack",
+			harness: "agy",
+			env:     []string{"APEXCODE_QUEUE_TEST_AGENT=1", "APEXCODE_QUEUE_TEST_AGY_STEER=ack"},
+		},
+		{
+			name:    "agy-block",
+			harness: "agy",
+			env:     []string{"APEXCODE_QUEUE_TEST_AGENT=1", "APEXCODE_QUEUE_TEST_AGY_STEER=block"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			origWindow := promptSteerAckWindow
+			promptSteerAckWindow = 60 * time.Millisecond
+			t.Cleanup(func() { promptSteerAckWindow = origWindow })
+
+			em := &fakeEmitter{}
+			th := newThread(em, t.TempDir())
+			th.lookup = func(string) (acp.AgentConfig, error) {
+				return acp.AgentConfig{
+					ID:      tc.harness,
+					Name:    "SteerEditTest",
+					Command: exe,
+					Args:    []string{"-test.run=^TestHelperQueueAgent$"},
+					Env:     tc.env,
+				}, nil
+			}
+			th.branch = func(string) string { return "" }
+			if _, err := th.Start(StartSessionRequest{Harness: tc.harness}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { th.Stop() })
+
+			if _, err := th.SubmitPrompt("slow-tool", nil, PromptDeliverySoft); err != nil {
+				t.Fatalf("start slow-tool: %v", err)
+			}
+			waitQueueCond(t, 2*time.Second, "slow-tool active", func() bool {
+				return th.Snapshot().ActiveToolCount == 1
+			})
+
+			resOrig, err := th.SubmitPrompt("original unedited steer", nil, PromptDeliveryHard)
+			if err != nil || resOrig.Delivery != "steering" || resOrig.QueueID == "" {
+				t.Fatalf("original steer = (%+v, %v), want queued steering with QueueID", resOrig, err)
+			}
+			snap := th.Snapshot()
+			if len(snap.QueuedPrompts) != 1 || snap.QueuedPrompts[0].ID != resOrig.QueueID || snap.QueuedPrompts[0].Text != "original unedited steer" {
+				t.Fatalf("expected original steer in QueuedPrompts, got %+v", snap.QueuedPrompts)
+			}
+
+			removed, err := th.RemoveQueuedPrompt(resOrig.QueueID)
+			if err != nil || removed.ID != resOrig.QueueID || removed.Text != "original unedited steer" {
+				t.Fatalf("RemoveQueuedPrompt = (%+v, %v)", removed, err)
+			}
+			if snap := th.Snapshot(); len(snap.QueuedPrompts) != 0 {
+				t.Fatalf("expected empty QueuedPrompts after removal, got %+v", snap.QueuedPrompts)
+			}
+
+			resEdit, err := th.SubmitPrompt("edited final steer", nil, PromptDeliveryHard)
+			if err != nil || resEdit.Delivery != "steering" || resEdit.QueueID == "" || resEdit.QueueID == resOrig.QueueID {
+				t.Fatalf("edited steer = (%+v, %v), want queued steering with new QueueID", resEdit, err)
+			}
+			if snap := th.Snapshot(); len(snap.QueuedPrompts) != 1 || snap.QueuedPrompts[0].ID != resEdit.QueueID || snap.QueuedPrompts[0].Text != "edited final steer" {
+				t.Fatalf("expected edited steer in QueuedPrompts, got %+v", snap.QueuedPrompts)
+			}
+
+			waitQueueCond(t, 5*time.Second, "edited steer delivered at post-tool boundary", func() bool {
+				s := th.Snapshot()
+				return s.State == StateIdle && len(s.QueuedPrompts) == 0 && historyHasText(s, "post-tool-native-steer:edited final steer")
+			})
+
+			final := th.Snapshot()
+			if historyHasText(final, "original unedited steer") {
+				t.Fatalf("removed unedited steer leaked into agent output; events=%+v", final.Events)
+			}
+			if historyHasText(final, "tool-aborted") || historyHasText(final, "steered-after-tool") {
+				t.Fatalf("steer must NOT cancel active tool; events=%+v", final.Events)
+			}
+			editedMsgCount := 0
+			var editedSeq int64
+			for _, ev := range final.Events {
+				if strings.Contains(ev.Text, "original unedited steer") || strings.Contains(ev.Message, "original unedited steer") {
+					t.Fatalf("removed unedited steer leaked into event stream: %+v", ev)
+				}
+				if ev.Kind == EvUserMessage && ev.Text == "edited final steer" {
+					editedMsgCount++
+					editedSeq = ev.Seq
+					if ev.Delivery != PromptDeliveryHard {
+						t.Fatalf("edited steer EvUserMessage delivery = %q, want %q", ev.Delivery, PromptDeliveryHard)
+					}
+				}
+			}
+			if editedMsgCount != 1 {
+				t.Fatalf("expected exactly 1 EvUserMessage for edited steer, got %d (events=%+v)", editedMsgCount, final.Events)
+			}
+			readCount := 0
+			for _, ev := range final.Events {
+				if ev.Kind == EvSteerRead && ev.TargetSeq == editedSeq {
+					readCount++
+				}
+			}
+			if readCount != 1 {
+				t.Fatalf("expected exactly 1 EvSteerRead for edited steer seq %d, got %d", editedSeq, readCount)
+			}
+		})
 	}
 }

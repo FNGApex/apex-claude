@@ -6,8 +6,10 @@ package scripts_test
 // also runs sh on Windows, best effort.
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,14 @@ import (
 	"testing"
 	"time"
 )
+
+func init() {
+	if os.Getenv("APEX_TEST_SLEEPER") == "1" {
+		fmt.Println("ready")
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
+}
 
 type runner struct {
 	name string
@@ -145,18 +155,29 @@ func write(t *testing.T, path, content string) {
 	must(t, os.WriteFile(path, []byte(content), 0o644))
 }
 
+func (f *fx) appDir() string { return filepath.Join(f.home, "Applications") }
+
 func (f *fx) env() []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(k) {
-		case "HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR", "XDG_CONFIG_HOME":
+		case "HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR", "XDG_CONFIG_HOME", "APEX_DEFAULT_APP_DIR":
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "HOME="+f.home, "USERPROFILE="+f.home)
+	env = append(env, "HOME="+f.home, "USERPROFILE="+f.home, "APEX_DEFAULT_APP_DIR="+f.appDir())
 	return append(env, f.extraEnv...)
+}
+
+func hasFlag(args []string, flag string) bool {
+	for _, a := range args {
+		if a == flag || strings.HasPrefix(a, flag+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 // psCommand builds the -Command text that runs a script with sh-style flags turned into
@@ -212,9 +233,19 @@ func (f *fx) script(name string, stdin string, args ...string) (int, string) {
 }
 
 func (f *fx) install(args ...string) (int, string) {
-	return f.script("install", "", append(args, "--bin", f.fakeBin)...)
+	a := append([]string(nil), args...)
+	if !f.r.ps && !hasFlag(a, "--app-dir") {
+		a = append(a, "--app-dir", f.appDir())
+	}
+	return f.script("install", "", append(a, "--bin", f.fakeBin)...)
 }
-func (f *fx) uninstall(args ...string) (int, string) { return f.script("uninstall", "", args...) }
+func (f *fx) uninstall(args ...string) (int, string) {
+	a := append([]string(nil), args...)
+	if !f.r.ps && !hasFlag(a, "--app-dir") {
+		a = append(a, "--app-dir", f.appDir())
+	}
+	return f.script("uninstall", "", a...)
+}
 
 func (f *fx) expect(code int, out string, want int) {
 	f.t.Helper()
@@ -636,6 +667,181 @@ func TestWithAppAppleSiliconChecks(t *testing.T) {
 			t.Fatalf("uninstall left marked %s behind", unmarked)
 		}
 	})
+}
+
+func TestUninstallAndWithAppNoNeverTouchDefaultAppDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh installer test")
+	}
+	sh := runner{name: "sh", exe: "/bin/sh"}
+	f := newFx(t, sh)
+
+	// Plant a marked ApexCode.app in the default app directory (isolated to f.appDir() via APEX_DEFAULT_APP_DIR).
+	defaultApp := filepath.Join(f.appDir(), "ApexCode.app")
+	write(t, filepath.Join(defaultApp, "Contents", "Info.plist"), "<plist/>")
+	write(t, filepath.Join(defaultApp, "Contents", "Resources", ".apex-installed"), "")
+
+	// Plain install without --app-dir or --with-app leaves defaultApp untouched.
+	code, out := f.script("install", "", "--yes", "--bin", f.fakeBin)
+	f.expect(code, out, 0)
+	if !exists(defaultApp) {
+		t.Fatalf("plain install removed marked app in default app dir %s", defaultApp)
+	}
+
+	// install --with-app=no without --app-dir and with no manifest app entry leaves defaultApp untouched.
+	code, out = f.script("install", "", "--yes", "--with-app=no", "--bin", f.fakeBin)
+	f.expect(code, out, 0)
+	if !exists(defaultApp) {
+		t.Fatalf("install --with-app=no without --app-dir removed default app %s", defaultApp)
+	}
+
+	// uninstall without --app-dir and with no manifest app entry removes no app.
+	code, out = f.script("uninstall", "")
+	f.expect(code, out, 0)
+	if !exists(defaultApp) {
+		t.Fatalf("uninstall without manifest entry or --app-dir removed default app %s", defaultApp)
+	}
+
+	// uninstall with a manifest app entry removes ONLY the recorded app, leaving defaultApp untouched.
+	recordedApp := filepath.Join(f.home, "RecordedApps", "ApexCode.app")
+	write(t, filepath.Join(recordedApp, "Contents", "Info.plist"), "<plist/>")
+	write(t, filepath.Join(recordedApp, "Contents", "Resources", ".apex-installed"), "")
+	write(t, f.manifest(), "version\t2\nintegration\tt3\nbin\t"+f.defaultBin()+"\nconfig\t"+f.claude+"\napp\t"+recordedApp+"\n")
+
+	code, out = f.script("uninstall", "")
+	f.expect(code, out, 0)
+	if exists(recordedApp) {
+		t.Fatalf("uninstall left manifest-recorded app %s behind", recordedApp)
+	}
+	if !exists(defaultApp) {
+		t.Fatalf("uninstall with manifest app removed unrelated default app %s", defaultApp)
+	}
+
+	// Explicit --app-dir removes the targeted marked app.
+	code, out = f.script("uninstall", "", "--app-dir", f.appDir())
+	f.expect(code, out, 0)
+	if exists(defaultApp) {
+		t.Fatalf("uninstall with explicit --app-dir left marked app %s behind", defaultApp)
+	}
+}
+
+func startReadySleeper(t *testing.T, binPath string) func() {
+	t.Helper()
+	cmd := exec.Command(binPath)
+	cmd.Env = append(os.Environ(), "APEX_TEST_SLEEPER=1")
+	stdout, err := cmd.StdoutPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+	t.Cleanup(stop)
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "ready" {
+		stop()
+		t.Fatalf("sleeper %s did not signal ready: line=%q err=%v", binPath, line, err)
+	}
+	return stop
+}
+
+func TestRefusesRemovingOrReplacingRunningApp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh installer test")
+	}
+	sh := runner{name: "sh", exe: "/bin/sh"}
+
+	// Copy the current test binary so ps sees the bundle's real executable path without needing go on PATH.
+	selfExe, err := os.Executable()
+	must(t, err)
+	sleeperBytes, err := os.ReadFile(selfExe)
+	must(t, err)
+
+	cases := []struct {
+		name    string
+		relExec string
+	}{
+		{
+			name:    "main-executable",
+			relExec: filepath.Join("Contents", "MacOS", "apexcode"),
+		},
+		{
+			name:    "helper-with-spaces",
+			relExec: filepath.Join("Contents", "Frameworks", "ApexCode Helper (GPU).app", "Contents", "MacOS", "ApexCode Helper (GPU)"),
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFx(t, sh)
+			write(t, filepath.Join(f.repo, "app", "go.mod"), "module apex/app\n")
+			toolDir := t.TempDir()
+			for _, tool := range []string{"go", "npm", "codesign"} {
+				p := filepath.Join(toolDir, tool)
+				write(t, p, "#!/bin/sh\nexit 0\n")
+				must(t, os.Chmod(p, 0o755))
+			}
+			f.extraEnv = []string{
+				"PATH=" + toolDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"APEX_UNAME_S=Darwin",
+				"APEX_UNAME_M=arm64",
+			}
+
+			// First perform a normal install so bin and manifest exist.
+			code, out := f.install("--yes")
+			f.expect(code, out, 0)
+
+			appBundle := filepath.Join(f.appDir(), "ApexCode.app")
+			write(t, filepath.Join(appBundle, "Contents", "Info.plist"), "<plist/>")
+			write(t, filepath.Join(appBundle, "Contents", "Resources", ".apex-installed"), "")
+			execPath := filepath.Join(appBundle, tc.relExec)
+			must(t, os.MkdirAll(filepath.Dir(execPath), 0o755))
+			must(t, os.WriteFile(execPath, sleeperBytes, 0o755))
+
+			stop := startReadySleeper(t, execPath)
+
+			// 1. uninstall --app-dir refuses before removing anything.
+			code, out = f.uninstall("--app-dir", f.appDir())
+			f.expect(code, out, 1)
+			if !strings.Contains(out, "currently running") {
+				t.Fatalf("expected running-app error, got:\n%s", out)
+			}
+			if !exists(appBundle) || !exists(f.defaultBin()) || !exists(f.manifest()) {
+				t.Fatalf("refused uninstall deleted files")
+			}
+
+			// 2. install --with-app=no --app-dir refuses.
+			code, out = f.install("--yes", "--with-app=no", "--app-dir", f.appDir())
+			f.expect(code, out, 1)
+			if !strings.Contains(out, "currently running") {
+				t.Fatalf("expected running-app error for --with-app=no, got:\n%s", out)
+			}
+			if !exists(appBundle) {
+				t.Fatalf("install --with-app=no removed running bundle")
+			}
+
+			// 3. install --with-app --check --app-dir refuses in preflight.
+			code, out = f.install("--yes", "--check", "--with-app", "--app-dir", f.appDir())
+			f.expect(code, out, 1)
+			if !strings.Contains(out, "currently running") {
+				t.Fatalf("expected running-app error for --with-app, got:\n%s", out)
+			}
+
+			// 4. After the process exits, uninstall removes the marked bundle cleanly.
+			stop()
+			code, out = f.uninstall("--app-dir", f.appDir())
+			f.expect(code, out, 0)
+			if exists(appBundle) {
+				t.Fatalf("uninstall failed to remove stopped bundle %s", appBundle)
+			}
+		})
+	}
 }
 
 func psRunners(t *testing.T) []runner {

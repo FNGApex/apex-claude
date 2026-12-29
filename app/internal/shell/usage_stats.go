@@ -98,8 +98,8 @@ type UsageTimePoint struct {
 	ByHarness        map[string]int64 `json:"byHarness,omitempty"`
 }
 
-// UsageSnapshot is the complete usage dashboard payload returned by UsageService.GetUsageSnapshot.
-type UsageSnapshot struct {
+// UsageStatsSnapshot is the complete usage dashboard payload returned by UsageStatsService.GetUsageSnapshot.
+type UsageStatsSnapshot struct {
 	WindowDays            int                          `json:"windowDays"`
 	Granularity           string                       `json:"granularity"` // hour | day
 	GeneratedAt           string                       `json:"generatedAt"`
@@ -116,9 +116,9 @@ type UsageSnapshot struct {
 	Budgets               map[string]UsageBudgetConfig `json:"budgets"`
 }
 
-// UsageService aggregates token, turn, cost, and quota metrics across live and persisted ACP threads,
+// UsageStatsService aggregates token, turn, cost, and quota metrics across live and persisted ACP threads,
 // and manages per-harness budget limits persisted in <stateDir>/usage-budgets.json.
-type UsageService struct {
+type UsageStatsService struct {
 	stateDir string
 	sessions *SessionManager
 	store    *StateStore
@@ -130,13 +130,13 @@ type UsageService struct {
 	lastWindowDays int
 }
 
-// NewUsageService constructs a UsageService backed by stateDir, live SessionManager, and optional StateStore.
-func NewUsageService(stateDir string, sessions *SessionManager, store *StateStore) *UsageService {
+// NewUsageStatsService constructs a UsageStatsService backed by stateDir, live SessionManager, and optional StateStore.
+func NewUsageStatsService(stateDir string, sessions *SessionManager, store *StateStore) *UsageStatsService {
 	dir := strings.TrimSpace(stateDir)
 	if dir == "" && store != nil {
 		dir = strings.TrimSpace(store.Dir())
 	}
-	return &UsageService{
+	return &UsageStatsService{
 		stateDir:       dir,
 		sessions:       sessions,
 		store:          store,
@@ -146,28 +146,28 @@ func NewUsageService(stateDir string, sessions *SessionManager, store *StateStor
 }
 
 // ServiceShutdown satisfies the shell service shutdown convention.
-func (s *UsageService) ServiceShutdown() error { return nil }
+func (s *UsageStatsService) ServiceShutdown() error { return nil }
 
 // GetUsageBudgets returns the effective per-harness budget map (defaults merged with persisted overrides).
-func (s *UsageService) GetUsageBudgets() map[string]UsageBudgetConfig {
+func (s *UsageStatsService) GetUsageBudgets() map[string]UsageBudgetConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
 	return mergeWithDefaultBudgets(s.budgets)
 }
 
-// SetUsageBudget updates and persists a harness's token quota and returns a fresh UsageSnapshot.
-func (s *UsageService) SetUsageBudget(harnessID string, limitTokens int64, period string) (UsageSnapshot, error) {
+// SetUsageBudget updates and persists a harness's token quota and returns a fresh UsageStatsSnapshot.
+func (s *UsageStatsService) SetUsageBudget(harnessID string, limitTokens int64, period string) (UsageStatsSnapshot, error) {
 	id := normalizeHarnessKey(harnessID)
 	if id == "" {
-		return UsageSnapshot{}, ErrInvalidUsageHarness
+		return UsageStatsSnapshot{}, ErrInvalidUsageHarness
 	}
 	if limitTokens <= 0 {
-		return UsageSnapshot{}, ErrInvalidUsageLimit
+		return UsageStatsSnapshot{}, ErrInvalidUsageLimit
 	}
 	normPeriod, err := normalizeUsagePeriod(period)
 	if err != nil {
-		return UsageSnapshot{}, err
+		return UsageStatsSnapshot{}, err
 	}
 
 	s.mu.Lock()
@@ -186,13 +186,13 @@ func (s *UsageService) SetUsageBudget(harnessID string, limitTokens int64, perio
 	s.mu.Unlock()
 
 	if saveErr != nil {
-		return UsageSnapshot{}, saveErr
+		return UsageStatsSnapshot{}, saveErr
 	}
 	return s.GetUsageSnapshot(win), nil
 }
 
 // GetUsageSnapshot aggregates real token, turn, and cost usage over the requested time window (1, 7, or 30 days).
-func (s *UsageService) GetUsageSnapshot(windowDays int) UsageSnapshot {
+func (s *UsageStatsService) GetUsageSnapshot(windowDays int) UsageStatsSnapshot {
 	win := normalizeWindowDays(windowDays)
 	now := s.now().UTC()
 
@@ -496,7 +496,7 @@ func (s *UsageService) GetUsageSnapshot(windowDays int) UsageSnapshot {
 	}
 	slices.SortFunc(providerKeys, compareHarnessOrder)
 
-	snap := UsageSnapshot{
+	snap := UsageStatsSnapshot{
 		WindowDays:    win,
 		Granularity:   granularity,
 		GeneratedAt:   now.Format(time.RFC3339),
@@ -594,7 +594,7 @@ type usageThreadRecord struct {
 	events       []SessionEvent
 }
 
-func (s *UsageService) collectThreadRecords() []usageThreadRecord {
+func (s *UsageStatsService) collectThreadRecords() []usageThreadRecord {
 	seen := make(map[string]bool)
 	var records []usageThreadRecord
 	transcriptsDir := ""
@@ -702,7 +702,7 @@ func mergeDeduplicatedEvents(groups ...[]SessionEvent) []SessionEvent {
 	return out
 }
 
-func (s *UsageService) ensureLoadedLocked() {
+func (s *UsageStatsService) ensureLoadedLocked() {
 	if s.loaded {
 		return
 	}
@@ -735,7 +735,7 @@ func (s *UsageService) ensureLoadedLocked() {
 	}
 }
 
-func (s *UsageService) saveBudgetsLocked() error {
+func (s *UsageStatsService) saveBudgetsLocked() error {
 	if s.stateDir == "" {
 		return nil
 	}

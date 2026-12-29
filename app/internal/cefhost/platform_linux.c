@@ -131,3 +131,24 @@ char* cefhost_platform_pick_folder(const char* title) {
     char* kdialog_args[] = {"kdialog", "--getexistingdirectory", ".", "--title", (char*)t, NULL};
     return run_picker_cmd(kdialog_args);
 }
+
+char* cefhost_platform_inspect_window(void* native_window_handle, void* embedded_browser_handle) {
+    (void)native_window_handle;
+    (void)embedded_browser_handle;
+    return NULL;
+}
+
+char* cefhost_platform_dispatch_test_input(void* parent_window_handle,
+                                           void* embedded_browser_handle,
+                                           const char* kind,
+                                           int x,
+                                           int y,
+                                           const char* text) {
+    (void)parent_window_handle;
+    (void)embedded_browser_handle;
+    (void)kind;
+    (void)x;
+    (void)y;
+    (void)text;
+    return NULL;
+}

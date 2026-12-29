@@ -53,6 +53,7 @@ var (
 	pFocusEmbeddedTab    *syscall.Proc
 	pToggleDevTools      *syscall.Proc
 	pSendDevToolsMessage *syscall.Proc
+	pInspectOverlay      *syscall.Proc
 	pIsBlockedShellURL   *syscall.Proc
 )
 
@@ -100,6 +101,8 @@ type cCefhostCallbacks struct {
 	onTabClosed          uintptr
 	onBeforeResourceLoad uintptr
 	onLog                uintptr
+	onLoadError          uintptr
+	onRenderProcessTerm  uintptr
 }
 
 func loadDLLPath(path string) (syscall.Handle, error) {
@@ -230,6 +233,9 @@ func ensureBridge() error {
 			}
 			*s.dst = p
 		}
+		if p, err := dll.FindProc("cefhost_inspect_overlay"); err == nil {
+			pInspectOverlay = p
+		}
 
 		winCallbacksRef = cCefhostCallbacks{
 			onStarted:            syscall.NewCallback(cbOnStarted),
@@ -240,6 +246,8 @@ func ensureBridge() error {
 			onTabClosed:          syscall.NewCallback(cbOnTabClosed),
 			onBeforeResourceLoad: syscall.NewCallback(cbOnBeforeResourceLoad),
 			onLog:                syscall.NewCallback(cbOnLog),
+			onLoadError:          syscall.NewCallback(cbOnLoadError),
+			onRenderProcessTerm:  syscall.NewCallback(cbOnRenderProcessTerminated),
 		}
 		_, _, _ = pSetCallbacks.Call(uintptr(unsafe.Pointer(&winCallbacksRef)))
 		bridgeDLL = dll
@@ -715,6 +723,30 @@ func (h *Host) SendDevToolsMessage(tabID string, rawJSON []byte) error {
 	return nil
 }
 
+// InspectOverlay returns a JSON snapshot of the CEF overlay controller and hosting shell window.
+func (h *Host) InspectOverlay(tabID string) (string, error) {
+	if err := ensureBridge(); err != nil {
+		return "", err
+	}
+	if pInspectOverlay == nil {
+		return "", fmt.Errorf("cefhost_inspect_overlay unavailable in bridge DLL")
+	}
+	cTab := cStringBytes(tabID)
+	r1, _, _ := pInspectOverlay.Call(cStrPtr(cTab))
+	runtime.KeepAlive(cTab)
+	if r1 == 0 {
+		return "", fmt.Errorf("failed to inspect overlay for tab %q", tabID)
+	}
+	res := goStringFromPtr(r1)
+	_, _, _ = pFree.Call(r1)
+	return res, nil
+}
+
+// TestNativeInput is not implemented on Windows bridge yet.
+func (h *Host) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (string, error) {
+	return "", fmt.Errorf("cefhost_test_native_input unavailable on windows")
+}
+
 func cbOnStarted() uintptr {
 	cb := currentCallbacks()
 	if cb.OnStarted != nil {
@@ -800,5 +832,28 @@ func cbOnLog(msg uintptr) uintptr {
 		return 0
 	}
 	log.Printf("apexcode: %s", text)
+	return 0
+}
+
+func cbOnLoadError(tabID, errorCode, errorText, failedURL uintptr) uintptr {
+	id := goStringFromPtr(tabID)
+	code := int(int32(errorCode))
+	errStr := goStringFromPtr(errorText)
+	urlStr := goStringFromPtr(failedURL)
+	cb := currentCallbacks()
+	if cb.OnLoadError != nil {
+		go cb.OnLoadError(id, code, errStr, urlStr)
+	}
+	return 0
+}
+
+func cbOnRenderProcessTerminated(tabID, status, reason uintptr) uintptr {
+	id := goStringFromPtr(tabID)
+	st := int(int32(status))
+	r := goStringFromPtr(reason)
+	cb := currentCallbacks()
+	if cb.OnRenderProcessTerminated != nil {
+		go cb.OnRenderProcessTerminated(id, st, r)
+	}
 	return 0
 }

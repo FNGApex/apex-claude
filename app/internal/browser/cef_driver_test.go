@@ -31,13 +31,17 @@ type mockCEFBackend struct {
 	failCreate    error
 
 	// Simulated DOM state for zero-leak tests.
-	currentURL     string
-	securityOrigin string
-	title          string
-	isolatedCtxID  int64
-	filledSecrets  map[uint64]string
-	lastEvalWorld  int64
-	lastEvalExpr   string
+	currentURL        string
+	securityOrigin    string
+	title             string
+	isolatedCtxID     int64
+	filledSecrets     map[uint64]string
+	lastEvalWorld     int64
+	lastEvalExpr      string
+	navigateErrorText string
+	navigateStatus    int
+	focusAndRectResp  map[string]any
+	forceCDPError     map[string]*cdpError
 }
 
 type mockCreatedTab struct {
@@ -141,13 +145,33 @@ func (m *mockCEFBackend) SendDevToolsMessage(tabID string, rawJSON []byte) error
 	isoID := m.isolatedCtxID
 	failRects := m.failRectsEval
 	badRects := m.badRectsJSON
+	navErrText := m.navigateErrorText
+	navStatus := m.navigateStatus
+	focusRect := m.focusAndRectResp
+	var forcedErr *cdpError
+	if m.forceCDPError != nil {
+		forcedErr = m.forceCDPError[cmd.Method]
+	}
 	m.mu.Unlock()
 
 	paramsMap, _ := cmd.Params.(map[string]any)
 	resp := map[string]any{"id": cmd.ID}
 
+	if forcedErr != nil {
+		resp["error"] = forcedErr
+		if cb != nil {
+			out, _ := json.Marshal(resp)
+			go cb(tabID, out)
+		}
+		return nil
+	}
+
 	switch cmd.Method {
 	case "Page.navigate":
+		if navErrText != "" {
+			resp["result"] = map[string]any{"frameId": "main-frame-1", "errorText": navErrText}
+			break
+		}
 		if u, ok := paramsMap["url"].(string); ok {
 			orig, opaque := ExtractOrigin(u)
 			if opaque {
@@ -158,6 +182,29 @@ func (m *mockCEFBackend) SendDevToolsMessage(tabID string, rawJSON []byte) error
 			m.securityOrigin = orig
 			m.title = "Mock Page"
 			m.mu.Unlock()
+			if navStatus > 0 && cb != nil {
+				// Emit a subframe Document response first with status 200 to verify filtering.
+				subEvt, _ := json.Marshal(map[string]any{
+					"method": "Network.responseReceived",
+					"params": map[string]any{
+						"requestId": "sub-req",
+						"frameId":   "sub-frame-9",
+						"type":      "Document",
+						"response":  map[string]any{"url": "https://cdn.example.com/ad", "status": 200},
+					},
+				})
+				cb(tabID, subEvt)
+				mainEvt, _ := json.Marshal(map[string]any{
+					"method": "Network.responseReceived",
+					"params": map[string]any{
+						"requestId": "main-req",
+						"frameId":   "main-frame-1",
+						"type":      "Document",
+						"response":  map[string]any{"url": u, "status": navStatus},
+					},
+				})
+				cb(tabID, mainEvt)
+			}
 		}
 		resp["result"] = map[string]any{"frameId": "main-frame-1"}
 
@@ -190,6 +237,8 @@ func (m *mockCEFBackend) SendDevToolsMessage(tabID string, rawJSON []byte) error
 			resp["result"] = map[string]any{"result": map[string]any{"type": "string", "value": "complete"}}
 		case expr == "document.title || ''":
 			resp["result"] = map[string]any{"result": map[string]any{"type": "string", "value": title}}
+		case strings.Contains(expr, "focusAndRect("):
+			resp["result"] = map[string]any{"result": map[string]any{"type": "object", "value": focusRect}}
 		case strings.Contains(expr, "hasTurnstile"):
 			snap := RawDOMSnapshot{
 				Title:          title,
@@ -712,5 +761,178 @@ func TestPendingCDPResponseTabIsolation(t *testing.T) {
 	case <-ch:
 	case <-time.After(1 * time.Second):
 		t.Fatal("expected legitimate tab-A CDP response to resolve")
+	}
+}
+
+func TestChromiumCEFDriverLoadErrorCrashStatusAndClickDrift(t *testing.T) {
+	be := newMockCEFBackend()
+	drv, err := NewChromiumCEFDriver(CEFDriverConfig{Backend: be})
+	if err != nil {
+		t.Fatalf("NewChromiumCEFDriver: %v", err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+	tab, err := drv.CreateTab(ctx, TabOptions{TabID: "tab-diag"})
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	waitEvent := func(kind string) EngineEvent {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-drv.Events():
+				if ev.Kind == kind {
+					return ev
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q event", kind)
+			}
+		}
+	}
+
+	// 1) OnLoadError -> emits load_error event.
+	be.mu.Lock()
+	onLoadErr := be.cb.OnLoadError
+	onCrash := be.cb.OnRenderProcessTerminated
+	be.mu.Unlock()
+	onLoadErr("tab-diag", -105, "ERR_NAME_NOT_RESOLVED", "https://bad.invalid/")
+	ev := waitEvent("load_error")
+	if ev.TabID != "tab-diag" || ev.Status != -105 || ev.Reason != "ERR_NAME_NOT_RESOLVED" || ev.URL != "https://bad.invalid/" {
+		t.Fatalf("unexpected load_error event: %+v", ev)
+	}
+
+	// 2) OnRenderProcessTerminated -> emits crash event.
+	onCrash("tab-diag", 2, "crashed (code 11)")
+	cev := waitEvent("crash")
+	if cev.TabID != "tab-diag" || cev.Status != 2 || cev.Reason != "crashed (code 11)" {
+		t.Fatalf("unexpected crash event: %+v", cev)
+	}
+
+	// 3) HTTP 404 tracking from main-frame Document response (ignoring subframe 200).
+	be.mu.Lock()
+	be.navigateStatus = 404
+	be.mu.Unlock()
+	nav, err := drv.Navigate(ctx, tab, NavGoto, "https://example.com/missing", WaitDOMContentLoaded)
+	if err != nil {
+		t.Fatalf("Navigate 404: %v", err)
+	}
+	if nav.Status != 404 {
+		t.Fatalf("expected HTTP status 404, got %d", nav.Status)
+	}
+	httpErr := waitEvent("load_error")
+	if httpErr.Status != 404 || httpErr.Reason != "HTTP 404" {
+		t.Fatalf("unexpected HTTP load_error event: %+v", httpErr)
+	}
+
+	// 4) Navigate errorText classification: ERR_BLOCKED_BY_CLIENT wraps ErrBlockedURL; network error does not.
+	be.mu.Lock()
+	be.navigateErrorText = "net::ERR_BLOCKED_BY_CLIENT"
+	be.mu.Unlock()
+	if _, err := drv.Navigate(ctx, tab, NavGoto, "https://example.com/blocked", WaitCommit); err == nil || !strings.Contains(err.Error(), ErrBlockedURL.Error()) {
+		t.Fatalf("expected ErrBlockedURL for ERR_BLOCKED_BY_CLIENT, got %v", err)
+	}
+	be.mu.Lock()
+	be.navigateErrorText = "net::ERR_CONNECTION_REFUSED"
+	be.mu.Unlock()
+	if _, err := drv.Navigate(ctx, tab, NavGoto, "https://example.com/refused", WaitCommit); err == nil || strings.Contains(err.Error(), ErrBlockedURL.Error()) {
+		t.Fatalf("expected non-ErrBlockedURL load error for ERR_CONNECTION_REFUSED, got %v", err)
+	}
+	netErr := waitEvent("load_error")
+	if netErr.Reason != "net::ERR_CONNECTION_REFUSED" {
+		t.Fatalf("unexpected netErr event: %+v", netErr)
+	}
+
+	// 5) cdp_error event emitted when CDP returns an error object.
+	be.mu.Lock()
+	be.navigateErrorText = ""
+	be.forceCDPError = map[string]*cdpError{
+		"Accessibility.getFullAXTree": {Code: -32000, Message: "ax tree unavailable"},
+	}
+	be.mu.Unlock()
+	_, _ = drv.CaptureDOMAndAX(ctx, tab, SnapshotOpts{})
+	cdpEv := waitEvent("cdp_error")
+	if cdpEv.Reason != "cdp_-32000" || !strings.Contains(cdpEv.Text, "ax tree unavailable") {
+		t.Fatalf("unexpected cdp_error event: %+v", cdpEv)
+	}
+	be.mu.Lock()
+	be.forceCDPError = nil
+	be.mu.Unlock()
+
+	// 6) Post-scroll click coordinate resolution uses focusAndRect instead of stale ev.X/ev.Y.
+	be.mu.Lock()
+	be.focusAndRectResp = map[string]any{"x": float64(312), "y": float64(488), "width": float64(120), "height": float64(36)}
+	be.mu.Unlock()
+	if err := drv.DispatchInput(ctx, tab, TrustedInputEvent{Kind: "click", X: 10, Y: 900, Button: "left", NodeID: 42}); err != nil {
+		t.Fatalf("DispatchInput click with NodeID: %v", err)
+	}
+	mouseCmd, ok := be.lastCommand("Input.dispatchMouseEvent")
+	if !ok {
+		t.Fatal("expected Input.dispatchMouseEvent")
+	}
+	mp := mouseCmd.cmd.Params.(map[string]any)
+	if mp["x"] != float64(312) || mp["y"] != float64(488) {
+		t.Fatalf("expected post-scroll coords (312, 488), got (%v, %v)", mp["x"], mp["y"])
+	}
+}
+
+func TestCEFDriverSetNativeWindowVisibleRequiresSyncedBounds(t *testing.T) {
+	be := newMockCEFBackend()
+	drv, err := NewChromiumCEFDriver(CEFDriverConfig{Backend: be})
+	if err != nil {
+		t.Fatalf("NewChromiumCEFDriver: %v", err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+	tab, err := drv.CreateTab(ctx, TabOptions{TabID: "tab-bounds-guard"})
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	// Focusing before any non-zero slot bounds have been synced MUST be a safe no-op
+	// so we never reveal an unbounded 1280x800 overlay over the shell TUI.
+	if err := drv.SetNativeWindowVisible(ctx, tab, true); err != nil {
+		t.Fatalf("SetNativeWindowVisible(true) before sync: %v", err)
+	}
+	if len(be.focusedTabs) != 0 {
+		t.Fatalf("expected 0 FocusEmbeddedTab calls before bounds sync, got %+v", be.focusedTabs)
+	}
+
+	// Zero-size hidden sync must NOT mark bounds as synced.
+	if err := drv.SyncEmbeddedBounds(tab, "main", EmbeddedBounds{X: 0, Y: 0, Width: 0, Height: 0, Visible: false}); err != nil {
+		t.Fatalf("SyncEmbeddedBounds(0x0 hidden): %v", err)
+	}
+	if err := drv.SetNativeWindowVisible(ctx, tab, true); err != nil {
+		t.Fatalf("SetNativeWindowVisible(true) after 0x0 sync: %v", err)
+	}
+	if len(be.focusedTabs) != 0 {
+		t.Fatalf("expected 0 FocusEmbeddedTab calls after 0x0 sync, got %+v", be.focusedTabs)
+	}
+
+	// Real slot bounds sync marks the tab ready and allows focus.
+	slot := EmbeddedBounds{X: 240, Y: 122, Width: 1040, Height: 652, Visible: true}
+	if err := drv.SyncEmbeddedBounds(tab, "main", slot); err != nil {
+		t.Fatalf("SyncEmbeddedBounds(slot): %v", err)
+	}
+	if err := drv.SetNativeWindowVisible(ctx, tab, true); err != nil {
+		t.Fatalf("SetNativeWindowVisible(true) after slot sync: %v", err)
+	}
+	if len(be.focusedTabs) != 1 || be.focusedTabs[0] != "tab-bounds-guard" {
+		t.Fatalf("expected 1 FocusEmbeddedTab call after slot sync, got %+v", be.focusedTabs)
+	}
+
+	// Hiding with 0x0 (e.g. Cmd+K suppression) must preserve last valid non-zero slot rect.
+	if err := drv.SyncEmbeddedBounds(tab, "main", EmbeddedBounds{X: 0, Y: 0, Width: 0, Height: 0, Visible: false}); err != nil {
+		t.Fatalf("SyncEmbeddedBounds(hide 0x0): %v", err)
+	}
+	if err := drv.SetNativeWindowVisible(ctx, tab, false); err != nil {
+		t.Fatalf("SetNativeWindowVisible(false): %v", err)
+	}
+	last := be.boundsLog[len(be.boundsLog)-1]
+	if last.bounds.Visible || last.bounds.X != slot.X || last.bounds.Y != slot.Y || last.bounds.Width != slot.Width || last.bounds.Height != slot.Height {
+		t.Fatalf("expected hidden bounds preserving last valid slot %+v, got %+v", slot, last.bounds)
 	}
 }

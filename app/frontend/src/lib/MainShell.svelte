@@ -17,7 +17,6 @@
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
   import SecretPromptModal from './SecretPromptModal.svelte';
   import UsageModal from './UsageModal.svelte';
-  import type { UsageSnapshot } from './types';
   import PRStatusBadge from './PRStatusBadge.svelte';
   import type { PRLinkView, SecretRequestView } from './parity';
   import {
@@ -32,63 +31,69 @@
   import {
     addWorkspaceTab,
     closeActiveInTabStrip,
+    closeTabInScreen,
     closeWorkspaceTab,
     createInitialTabStrip,
     cycleWorkspaceTab,
     deserializeTabStrip,
     findTabWithThread,
+    focusOrOpenThreadScreen,
     getActiveWorkspaceTab,
+    getScreenOwner,
+    isScreenEmpty,
+    openSubagentAsOwnScreen,
+    pruneThreadFromTabStrip,
     selectWorkspaceTab,
     serializeTabStrip,
     updateActiveTabLayout,
     updateAllTabLayouts,
     type TabStripState,
+    type WorkspaceTab,
   } from './tabs';
   import { resolveLayoutShortcut } from './commands';
   import { clearThreadDraft } from './drafts';
-  import {
-    applyRedockEvent,
-    detachedWindowByThreadId,
-    pruneDetachedFromLayout,
-  } from './detached';
+  import { detachedWindowByThreadId } from './detached';
   import {
     activateTab,
     browserTab,
     browserTabId,
     closePane,
     closeTab,
-    dropThreadOnPane,
     filesTab,
     findPaneContainingTab,
     focusDirection,
     focusOrOpenTab,
-    focusOrOpenThread,
     getActiveTab,
     getActiveThreadId,
+    getLayoutOwner,
     getVisibleThreadIds,
     boardTab,
     htmlPreviewTab,
     leasesTab,
     ledgerTab,
+    listLayoutTabs,
     listLeaves,
-    openFileInRightPane,
+    moveTabToPane,
     openTabInPane,
     openTabInPaneBackground,
     openThreadInPane,
-    pruneThread,
     setActivePane,
     setSplitRatio,
     splitPane,
+    splitTabFromPane,
     subagentTab,
     swarmTab,
     swapActiveWithNext,
     swapPanes,
     toggleZoom,
+    uniqueBrowserTab,
     workerDiffTab,
     type DropZone,
     type LayoutState,
     type LeafNode,
+    type ScreenOwner,
     type SplitDirection,
+    type SubagentPaneTab,
   } from './layout';
   import PaneTree from './PaneTree.svelte';
   import ProjectOnboardingModal from './ProjectOnboardingModal.svelte';
@@ -98,11 +103,11 @@
   import {
     applyUIPrefsToDocument,
     clampFontSize,
+    clampLeftSidebarWidth,
     DEFAULT_FONT_SIZE,
+    DEFAULT_LEFT_SIDEBAR_WIDTH,
     DEFAULT_UI_SCALE,
-    defaultSidebarPlacement,
     defaultUIPrefs,
-    normalizeSidebarPlacement,
     normalizeUIPrefsValue,
     stepUIScale,
   } from './prefs';
@@ -123,24 +128,35 @@
     type SessionEventBatcher,
     type ThreadsState,
   } from './threads';
+  import {
+    nonHealthyQuotaAccounts,
+    resolveSwarmTabWorkingCount,
+    worstQuotaStatus,
+  } from './swarm';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
     AgySwarmSnapshot,
     ApexChangedEvent,
+    ApexSwarmSnapshot,
     BrowserHostContext,
     BrowserTabInfo,
     CreateThreadRequest,
     EnvironmentStatus,
+    ProviderTier,
+    ThreadsUsagePrefs,
     ModelRepositorySnapshot,
     OnboardProjectResult,
     QuickLaunchOptions,
     SessionEvent,
     SessionSnapshot,
-    SidebarSectionId,
-    SidebarSide,
+    SwarmDaemonStatus,
+    SwarmHardwareSnapshot,
+    SwarmQuotaHostContext,
     UIPrefs,
     UIState,
+    UsageSnapshot,
+    UsageStatsSnapshot,
     VaultEntryRequest,
     VoiceStatus,
     WindowInfo,
@@ -160,10 +176,10 @@
   let currentWindowId = $derived(popout?.windowId ?? 'main');
 
   // Native CEF browser overlay suppression: true whenever ANY modal backdrop, context menu,
-  // command palette, floating select/command dropdown, sidebar hover-peek overlay, split-pane
+  // command palette, floating select/command dropdown, sidebar resize drag, split-pane
   // drag, thread drag-and-drop, or hidden document could overlap or obscure a pane.
   const BROWSER_OVERLAY_SELECTOR =
-    '.backdrop, [aria-modal="true"], .ctx-menu, .sidebar-shell.peeking, .split.dragging, .apex-select-menu, .cmd-menu, .ws-dropdown-menu, .slash-menu, .vault-popover';
+    '.backdrop, [aria-modal="true"], .ctx-menu, .sidebar-shell.resizing, .split.dragging, .apex-select-menu, .cmd-menu, .ws-dropdown-menu, .slash-menu, .vault-popover';
   let contextMenuOpen = $state(false);
   let domOverlayOpen = $state(false);
   let dragOverlayActive = $state(false);
@@ -177,7 +193,6 @@
 
   let workspaces = $state<Workspace[]>([]);
   let activeWorkspaceId = $state('');
-  let workspaceError = $state<string | null>(null);
   let envStatusByWorkspace = $state<Record<string, EnvironmentStatus>>({});
   let filesTabPrefs = $state<
     Record<string, { workspaceId?: string; initialScope?: 'host' | 'guest' }>
@@ -186,10 +201,26 @@
   let modelRepo = $state<ModelRepositorySnapshot | null>(null);
   let windows = $state<WindowInfo[]>([]);
   let agySwarmsByThread = $state<Record<string, AgySwarmSnapshot>>({});
+  let apexSwarmsById = $state<Record<string, ApexSwarmSnapshot>>({});
+  let swarmDaemonStatus = $state<SwarmDaemonStatus | null>(null);
+  let swarmWatchdog = $state<SwarmHardwareSnapshot | null>(null);
+  let usageSnapshot = $state<UsageSnapshot | null>(null);
+  let providerTiers = $state<ProviderTier[]>([]);
+  let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(usageSnapshot));
+  let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
   let threads = $state<ThreadsState>(createInitialThreadsState());
   let tabStrip = $state<TabStripState>(createInitialTabStrip());
   let activeWorkspaceTab = $derived(getActiveWorkspaceTab(tabStrip));
   let layout = $derived(activeWorkspaceTab.layout);
+  let activeScreenOwner = $derived<ScreenOwner | null>(getScreenOwner(activeWorkspaceTab));
+  let activeScreenTabs = $derived(listLayoutTabs(layout));
+  let activeScreenOwnerThreadId = $derived(
+    activeScreenOwner?.kind === 'thread'
+      ? activeScreenOwner.threadId
+      : activeScreenOwner?.kind === 'subagent'
+        ? activeScreenOwner.parentThreadId
+        : null,
+  );
 
   let isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   let isLinux = typeof navigator !== 'undefined' && /Linux/i.test(navigator.platform || navigator.userAgent);
@@ -201,7 +232,6 @@
   let globalError = $state<string | null>(null);
   let apexRevision = $state(0);
   let lastApexEvent = $state<ApexChangedEvent | null>(null);
-  let focusRefreshTick = $state(0);
 
   // Persistence state
   let uiPrefs = $state<UIPrefs>(defaultUIPrefs());
@@ -220,26 +250,27 @@
   let projectModalWorkspace = $derived(
     workspaces.find((w) => w.id === projectModalWorkspaceId) ?? null,
   );
+  let usageModalOpen = $state(false);
+  let usageStatsSnapshot = $state<UsageStatsSnapshot | null>(null);
+  let usageLoading = $state(false);
+  let usageWindowDays = $state(7);
+
   let browserOverlaySuppressed = $derived(
     paletteOpen ||
       projectModalOpen ||
       fallbackSettingsOpen ||
+      usageModalOpen ||
       contextMenuOpen ||
       domOverlayOpen ||
       dragOverlayActive ||
       documentHidden,
   );
 
-  let usageModalOpen = $state(false);
-  let usageSnapshot = $state<UsageSnapshot | null>(null);
-  let usageLoading = $state(false);
-  let usageWindowDays = $state(7);
-
-  async function refreshUsage(days = usageWindowDays): Promise<void> {
+  async function refreshUsageStats(days = usageWindowDays): Promise<void> {
     usageWindowDays = days;
     usageLoading = true;
     try {
-      usageSnapshot = await client.getUsageSnapshot(days);
+      usageStatsSnapshot = await client.getUsageStatsSnapshot(days);
     } catch {
       // Keep last snapshot visible if RPC fails transiently.
     } finally {
@@ -249,7 +280,7 @@
 
   function openUsageModal(): void {
     usageModalOpen = true;
-    void refreshUsage(usageWindowDays);
+    void refreshUsageStats(usageWindowDays);
   }
 
   async function handleSaveUsageBudget(
@@ -259,7 +290,7 @@
   ): Promise<void> {
     usageLoading = true;
     try {
-      usageSnapshot = await client.setUsageBudget(harnessId, limitTokens, period);
+      usageStatsSnapshot = await client.setUsageBudget(harnessId, limitTokens, period);
     } finally {
       usageLoading = false;
     }
@@ -310,50 +341,6 @@
       return;
     }
     handleManageProject(ws, 'environment');
-  }
-
-  async function handleStartEnvironment(ws: Workspace): Promise<void> {
-    globalError = null;
-    try {
-      const status = await client.startEnvironment(ws.id);
-      envStatusByWorkspace = { ...envStatusByWorkspace, [ws.id]: status };
-    } catch (err) {
-      globalError = formatError(err);
-    }
-  }
-
-  async function handleStopEnvironment(ws: Workspace): Promise<void> {
-    globalError = null;
-    try {
-      const status = await client.stopEnvironment(ws.id, false);
-      envStatusByWorkspace = { ...envStatusByWorkspace, [ws.id]: status };
-    } catch (err) {
-      const msg = formatError(err);
-      if (/active thread/i.test(msg)) {
-        globalError = null;
-        handleManageProject(ws, 'environment', true);
-      } else {
-        globalError = msg;
-      }
-    }
-  }
-
-  async function handleAttachEnvironment(ws: Workspace): Promise<void> {
-    globalError = null;
-    try {
-      await client.attachEnvironmentShell(ws.id);
-    } catch (err) {
-      globalError = formatError(err);
-    }
-  }
-
-  function handleBrowseGuestFiles(ws: Workspace): void {
-    const tab = filesTab(ws.roots[0] || '', `Files: ${ws.name} (guest)`);
-    filesTabPrefs = {
-      ...filesTabPrefs,
-      [tab.id]: { workspaceId: ws.id, initialScope: 'guest' },
-    };
-    updateLayout((l) => openTabInPane(l, l.activePaneId, tab));
   }
 
   async function handleCompleteOnboarding(
@@ -445,7 +432,101 @@
     },
   });
 
-  // Track floating overlays (context menu, modals, sidebar hover-peek, split-pane drag,
+  async function handleRunImproveCycle(repoPath?: string, swarmId?: string): Promise<void> {
+    globalError = null;
+    const targetRepo =
+      (repoPath ?? '').trim() ||
+      activeThread?.session.cwd ||
+      activeThread?.info.cwd ||
+      activeWorkspace?.repos[0]?.path ||
+      activeWorkspace?.roots[0] ||
+      '';
+    try {
+      const [stats, digest] = await Promise.all([
+        client.getReflectionStats(targetRepo).catch(() => null),
+        client.getReflectionDigest(targetRepo, 'pending', swarmId ?? ''),
+      ]);
+      if (
+        (stats && stats.pending === 0) ||
+        !digest.trim() ||
+        digest.includes('_No matching reflections._')
+      ) {
+        globalError = 'No pending sign-off reflections found for an improvement cycle.';
+        return;
+      }
+      const prompt = [
+        '/improve-cycle',
+        '',
+        'Run an Improvement Cycle over the pending sign-off reflections below. Analyze patterns, audit repo tooling/skills/configs for inconsistencies, implement improvements, and mark processed reflections consumed.',
+        '',
+        digest.trim(),
+      ].join('\n');
+
+      if (activeThreadId && activeThreadId in threads.byId) {
+        await client.submitPrompt(activeThreadId, prompt, [], 'soft');
+        handleFocusThread(activeThreadId);
+        return;
+      }
+      const wsId = activeWorkspaceId || workspaces[0]?.id || '';
+      if (!wsId) {
+        globalError = 'Open or select a workspace thread to run an Improvement Cycle.';
+        return;
+      }
+      const harness = uiPrefs.defaultHarness || agents[0]?.id || 'claude';
+      const resolvedModel = defaultModelForHarness(harness, uiPrefs.acpPrefs, modelRepo);
+      const resolvedEffort = defaultEffortForHarness(
+        harness,
+        uiPrefs.acpPrefs,
+        resolvedModel,
+        modelRepo,
+      );
+      await handleQuickLaunchInPane(layout.activePaneId, {
+        harness,
+        workspaceId: wsId,
+        model: resolvedModel || undefined,
+        effort: resolvedEffort || undefined,
+        initialPrompt: prompt,
+      });
+    } catch (err) {
+      globalError = formatError(err);
+    }
+  }
+
+  setContext<SwarmQuotaHostContext>('apexcode:swarm-quota-context', {
+    get apexSwarms() {
+      return apexSwarmsById;
+    },
+    get daemonStatus() {
+      return swarmDaemonStatus;
+    },
+    get watchdog() {
+      return swarmWatchdog;
+    },
+    get usageSnapshot() {
+      return usageSnapshot;
+    },
+    get providerTiers() {
+      return providerTiers;
+    },
+    onApexSwarmSnapshot(snap: ApexSwarmSnapshot) {
+      if (!snap.swarmId) return;
+      apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
+      if (snap.watchdog) {
+        swarmWatchdog = snap.watchdog;
+      }
+    },
+    onDaemonStatus(status: SwarmDaemonStatus) {
+      swarmDaemonStatus = status;
+    },
+    onOpenSettingsModels() {
+      handleOpenSettingsTab('models');
+    },
+    onRunImproveCycle(repoPath?: string, swarmId?: string) {
+      void handleRunImproveCycle(repoPath, swarmId);
+    },
+  });
+
+  // Track floating overlays (context menu, modals, sidebar resize drag, split-pane drag,
   // thread drag-and-drop, and page visibility) so native CEF browser views hide immediately
   // whenever any shell overlay could paint over a pane.
   $effect(() => {
@@ -500,7 +581,7 @@
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class'],
+        attributeFilter: ['class', 'aria-modal'],
       });
     }
 
@@ -567,8 +648,68 @@
     };
   }
 
+  function resolveOwnerScreenId(preferredThreadId?: string): string | null {
+    if (preferredThreadId) {
+      const host = findTabWithThread(tabStrip, preferredThreadId);
+      if (host) return host.id;
+    }
+    if (getScreenOwner(activeWorkspaceTab) !== null) {
+      return activeWorkspaceTab.id;
+    }
+    const firstOwned = tabStrip.tabs.find((t) => getScreenOwner(t) !== null);
+    return firstOwned ? firstOwned.id : null;
+  }
+
+  function resolveOwnerRootPath(screenTab: WorkspaceTab): string {
+    const owner = getScreenOwner(screenTab);
+    const ownerThreadId =
+      owner?.kind === 'thread'
+        ? owner.threadId
+        : owner?.kind === 'subagent'
+          ? owner.parentThreadId
+          : '';
+    const ownerThread = ownerThreadId ? threads.byId[ownerThreadId] : undefined;
+    return (
+      ownerThread?.session.cwd ||
+      ownerThread?.info.cwd ||
+      workspaces.find((w) => w.id === ownerThread?.info.workspaceId)?.roots[0] ||
+      activeWorkspace?.repos[0]?.path ||
+      activeWorkspace?.roots[0] ||
+      ''
+    );
+  }
+
+  function ensureTargetOwnedScreen(
+    preferredThreadId?: string,
+    kindLabel = 'this window',
+  ): { screenId: string; paneId: string; rootPath: string } | null {
+    const screenId = resolveOwnerScreenId(preferredThreadId);
+    if (!screenId) {
+      globalError = `Start or select a thread before opening ${kindLabel}.`;
+      return null;
+    }
+    const targetScreen = tabStrip.tabs.find((t) => t.id === screenId);
+    if (!targetScreen) {
+      globalError = `Start or select a thread before opening ${kindLabel}.`;
+      return null;
+    }
+    if (screenId !== tabStrip.activeTabId) {
+      tabStrip = selectWorkspaceTab(tabStrip, screenId);
+    }
+    return {
+      screenId,
+      paneId: targetScreen.layout.activePaneId,
+      rootPath: resolveOwnerRootPath(targetScreen),
+    };
+  }
+
   function handleOpenFilesInPane(paneId: string, rootPath: string): void {
-    updateLayout((l) => openTabInPane(l, paneId, filesTab(rootPath)));
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const target = ensureTargetOwnedScreen(undefined, 'File Browser');
+    if (!target) return;
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
+    updateLayout((l) => openTabInPane(l, targetPaneId, filesTab(rootPath || target.rootPath)));
   }
 
   function handleOpenFileLink(
@@ -579,10 +720,14 @@
   ): void {
     const cleanPath = filePath.trim();
     if (!cleanPath) return;
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const target = ensureTargetOwnedScreen(undefined, 'File Browser');
+    if (!target) return;
     const { dir, baseName } = splitFilePath(cleanPath);
-    const fallbackRoot = activeWorkspace?.repos[0]?.path ?? activeWorkspace?.roots[0] ?? '';
-    const tab = filesTab(dir || fallbackRoot, baseName, cleanPath, lineStart, lineEnd);
-    updateLayout((l) => openFileInRightPane(l, sourcePaneId, tab));
+    const tab = filesTab(dir || target.rootPath, baseName, cleanPath, lineStart, lineEnd);
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && sourcePaneId ? sourcePaneId : target.paneId;
+    updateLayout((l) => openTabInPane(l, targetPaneId, tab));
   }
 
   const autoOpenedSwarms = new Set<string>();
@@ -640,22 +785,98 @@
               : ws,
           ),
         };
-        return;
       }
     }
+  }
 
-    updateLayout((l) => openTabInPaneBackground(l, l.activePaneId, tab));
+  function ensureApexSwarmTabForDetected(snap: ApexSwarmSnapshot, onlyIfLive = false): void {
+    if (!snap.swarmId) return;
+    const rootId = snap.rootThreadId || snap.swarmId;
+    if (isPopout) {
+      if (snap.rootThreadId !== popout?.initialThreadId) return;
+    } else if (snap.rootThreadId && otherWindows(windows).some((w) => w.threadId === snap.rootThreadId)) {
+      return;
+    }
+    if (onlyIfLive && !snap.live) return;
+
+    const key = `apex:${snap.swarmId}`;
+    const label = snap.title || 'Swarm';
+    const tab = swarmTab(rootId, label);
+
+    const existsInAnyTab = tabStrip.tabs.some(
+      (ws) => findPaneContainingTab(ws.layout.root, tab.id) !== null,
+    );
+    if (existsInAnyTab) {
+      autoOpenedSwarms.add(key);
+      updateAllLayouts((l) => {
+        const existingMeta = l.tabsById?.[tab.id];
+        if (!existingMeta || existingMeta.kind !== 'swarm' || existingMeta.label === label) {
+          return l;
+        }
+        return {
+          ...l,
+          tabsById: {
+            ...(l.tabsById ?? {}),
+            [tab.id]: { ...existingMeta, label },
+          },
+        };
+      });
+      return;
+    }
+
+    if (autoOpenedSwarms.has(key)) return;
+    autoOpenedSwarms.add(key);
+
+    if (snap.rootThreadId) {
+      const hostWsTab = findTabWithThread(tabStrip, snap.rootThreadId);
+      if (hostWsTab) {
+        const hostPane = findPaneContainingTab(hostWsTab.layout.root, snap.rootThreadId);
+        if (hostPane) {
+          tabStrip = {
+            ...tabStrip,
+            tabs: tabStrip.tabs.map((ws) =>
+              ws.id === hostWsTab.id
+                ? { ...ws, layout: openTabInPaneBackground(ws.layout, hostPane.id, tab) }
+                : ws,
+            ),
+          };
+        }
+      }
+    }
   }
 
   function handleOpenSwarm(paneId?: string, rootThreadId?: string): void {
-    const label = (rootThreadId && agySwarmsByThread[rootThreadId]?.title) || 'Swarm';
-    const tab = swarmTab(rootThreadId ?? '', label);
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const preferred =
+      rootThreadId || (activeScreenOwner?.kind === 'thread' ? activeScreenOwner.threadId : '');
+    const target = ensureTargetOwnedScreen(preferred || undefined, 'Swarm');
+    if (!target) return;
+    const targetScreen = tabStrip.tabs.find((t) => t.id === target.screenId);
+    const targetOwner = targetScreen ? getScreenOwner(targetScreen) : null;
+    const targetOwnerThreadId =
+      targetOwner?.kind === 'thread'
+        ? targetOwner.threadId
+        : targetOwner?.kind === 'subagent'
+          ? targetOwner.parentThreadId
+          : '';
+    const finalRootId = preferred || targetOwnerThreadId || activeScreenOwnerThreadId || '';
+    const matchedApex = finalRootId
+      ? apexSwarmsById[finalRootId] ??
+        Object.values(apexSwarmsById).find((s) => s.rootThreadId === finalRootId)
+      : Object.values(apexSwarmsById).find((s) => s.live) ?? Object.values(apexSwarmsById)[0];
+    const label =
+      (finalRootId && agySwarmsByThread[finalRootId]?.title) ||
+      matchedApex?.title ||
+      'Swarm';
+    const tab = swarmTab(finalRootId, label);
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
     updateLayout((l) => {
       const existing = findPaneContainingTab(l.root, tab.id);
       if (existing) {
         return openTabInPane(l, existing.id, tab);
       }
-      return openTabInPane(l, paneId ?? l.activePaneId, tab);
+      return openTabInPane(l, targetPaneId, tab);
     });
   }
 
@@ -665,14 +886,34 @@
     label?: string,
   ): void {
     const tab = subagentTab(parentThreadId, subagentId, label || 'Subagent');
-    updateLayout((l) => {
-      const existing = findPaneContainingTab(l.root, tab.id);
-      if (existing) {
-        return openTabInPane(l, existing.id, tab);
-      }
-      const parentPane = findPaneContainingTab(l.root, parentThreadId);
-      return openTabInPane(l, parentPane?.id ?? l.activePaneId, tab);
-    });
+    const hostScreen = findTabWithThread(tabStrip, parentThreadId);
+    if (hostScreen) {
+      tabStrip = selectWorkspaceTab(tabStrip, hostScreen.id);
+      updateLayout((l) => {
+        const existing = findPaneContainingTab(l.root, tab.id);
+        if (existing) {
+          return openTabInPane(l, existing.id, tab);
+        }
+        const parentPane = findPaneContainingTab(l.root, parentThreadId);
+        return openTabInPane(l, parentPane?.id ?? l.activePaneId, tab);
+      });
+      return;
+    }
+    tabStrip = openSubagentAsOwnScreen(tabStrip, tab);
+  }
+
+  function handleOpenNativeSubagentInPane(
+    paneId: string,
+    parentThreadId: string,
+    subagentId: string,
+    label?: string,
+  ): void {
+    const tab = subagentTab(parentThreadId, subagentId, label || 'Subagent');
+    updateLayout((l) => openTabInPane(l, paneId, tab));
+  }
+
+  function handleOpenSubagentInOwnScreen(tab: SubagentPaneTab): void {
+    tabStrip = openSubagentAsOwnScreen(tabStrip, tab);
   }
 
   function handleOpenVault(): void {
@@ -681,16 +922,20 @@
 
   async function handleOpenBrowser(paneId?: string, url?: string): Promise<void> {
     globalError = null;
+    const prevActiveScreenId = tabStrip.activeTabId;
+    const target = ensureTargetOwnedScreen(undefined, 'Browser');
+    if (!target) return;
+    const targetPaneId =
+      target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
     try {
       const info = await client.openTab(url ?? '', 'ephemeral');
       const label = info.title || info.committedUrl || info.url || 'Browser';
-      const tab = browserTab(info.tabId, label);
       updateLayout((l) => {
-        const existing = findPaneContainingTab(l.root, tab.id);
-        if (existing) {
-          return openTabInPane(l, existing.id, tab);
-        }
-        return openTabInPane(l, paneId ?? l.activePaneId, tab);
+        const baseKey = browserTabId(info.tabId);
+        const tab = l.tabsById?.[baseKey]
+          ? uniqueBrowserTab(info.tabId, label)
+          : browserTab(info.tabId, label);
+        return openTabInPane(l, targetPaneId, tab);
       });
     } catch (err) {
       globalError = formatError(err);
@@ -725,6 +970,7 @@
   }
 
   function applyTabStripMutation(next: TabStripState): void {
+    if (next === tabStrip) return;
     const prevIds = collectBrowserTabIds(tabStrip);
     const nextIds = collectBrowserTabIds(next);
     tabStrip = next;
@@ -743,9 +989,91 @@
     tabStrip = updateAllTabLayouts(tabStrip, updater);
   }
 
+  type TabWorkState = 'waiting-permission' | 'working' | 'recovering' | 'error' | null;
+
+  function mergeTabWorkState(a: TabWorkState, b: TabWorkState): TabWorkState {
+    const rank = (s: TabWorkState): number => {
+      switch (s) {
+        case 'waiting-permission':
+          return 4;
+        case 'working':
+          return 3;
+        case 'recovering':
+          return 2;
+        case 'error':
+          return 1;
+        default:
+          return 0;
+      }
+    };
+    return rank(b) > rank(a) ? b : a;
+  }
+
+  function leafWorkState(tabLayout: LayoutState, leaf: LeafNode): TabWorkState {
+    let state: TabWorkState = null;
+    for (const tabId of leaf.tabs) {
+      const meta = tabLayout.tabsById?.[tabId];
+      if (!meta || meta.kind === 'thread') {
+        const tid = meta?.kind === 'thread' ? meta.threadId : tabId;
+        const rec = threads.byId[tid];
+        if (!rec) continue;
+        if (rec.session.recovering || rec.info.recovering) {
+          state = mergeTabWorkState(state, 'recovering');
+        } else if (rec.session.runState === 'waiting-permission') {
+          state = mergeTabWorkState(state, 'waiting-permission');
+        } else if (rec.session.runState === 'running' || rec.session.runState === 'starting') {
+          state = mergeTabWorkState(state, 'working');
+        } else if (rec.session.runState === 'error') {
+          state = mergeTabWorkState(state, 'error');
+        }
+      } else if (meta.kind === 'swarm') {
+        if (resolveSwarmTabWorkingCount(meta.rootThreadId, apexSwarmsById, agySwarmsByThread) > 0) {
+          state = mergeTabWorkState(state, 'working');
+        }
+      }
+    }
+    return state;
+  }
+
+  function tabWorkStateLabel(state: TabWorkState): string {
+    switch (state) {
+      case 'working':
+        return 'Working…';
+      case 'waiting-permission':
+        return 'Waiting for approval…';
+      case 'recovering':
+        return 'Recovering…';
+      case 'error':
+        return 'Error';
+      default:
+        return '';
+    }
+  }
+
+  function screenWorkState(wsTab: { layout: LayoutState }): TabWorkState {
+    let state: TabWorkState = null;
+    for (const leaf of listLeaves(wsTab.layout.root)) {
+      state = mergeTabWorkState(state, leafWorkState(wsTab.layout, leaf));
+    }
+    return state;
+  }
+
+  function handleUpdateUsageDisplay(next: ThreadsUsagePrefs): void {
+    handleUpdateUIPrefs({ ...uiPrefs, usageDisplay: next });
+  }
+
+  async function handleRefreshUsage(): Promise<void> {
+    try {
+      const snap = await client.refreshUsage();
+      usageSnapshot = snap;
+    } catch {
+      // Best-effort refresh; keep previous snapshot intact.
+    }
+  }
+
   function leafTabLabel(tabLayout: LayoutState, leaf: LeafNode): string {
     const activeId = leaf.activeTabId;
-    if (!activeId) return 'New Screen';
+    if (!activeId) return getLayoutOwner(tabLayout) ? 'Pick Window' : 'New Screen';
     const meta = tabLayout.tabsById?.[activeId];
     if (!meta || meta.kind === 'thread') {
       const tid = meta?.kind === 'thread' ? meta.threadId : activeId;
@@ -801,7 +1129,6 @@
   let activeWorkspace = $derived(
     workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null,
   );
-  let paneCount = $derived(listLeaves(layout.root).length);
 
   function getSuppressedUnreadIds(): Set<string> {
     const ids = getVisibleThreadIds(layout);
@@ -978,6 +1305,11 @@
         envStatuses,
         vcStatus,
         pendingReqs,
+        daemonSt,
+        apexSwarmList,
+        watchdogSnap,
+        usageSnap,
+        eqGroups,
       ] = await Promise.all([
         client.listWorkspaces(),
         client.listAgents().catch(() => [] as AgentInfo[]),
@@ -997,7 +1329,33 @@
         client.listEnvironmentStatuses().catch(() => [] as EnvironmentStatus[]),
         client.getVoiceStatus().catch(() => null),
         client.listPendingVaultRequests().catch(() => [] as VaultEntryRequest[]),
+        client.getSwarmDaemonStatus().catch(() => null),
+        client.listApexSwarms().catch(() => [] as ApexSwarmSnapshot[]),
+        client.getWatchdogStatus('').catch(() => null),
+        client.getUsageSnapshot().catch(() => null),
+        client.getProviderTiers().catch(() => [] as ProviderTier[]),
       ]);
+      if (daemonSt) {
+        swarmDaemonStatus = daemonSt;
+      }
+      if (watchdogSnap) {
+        swarmWatchdog = watchdogSnap;
+      }
+      if (usageSnap) {
+        usageSnapshot = usageSnap;
+      }
+      if (eqGroups.length > 0) {
+        providerTiers = eqGroups;
+      }
+      if (apexSwarmList.length > 0) {
+        const nextApex: Record<string, ApexSwarmSnapshot> = { ...apexSwarmsById };
+        for (const snap of apexSwarmList) {
+          if (snap.swarmId) {
+            nextApex[snap.swarmId] = snap;
+          }
+        }
+        apexSwarmsById = nextApex;
+      }
       if (vcStatus) {
         voiceStatus = vcStatus;
       }
@@ -1053,6 +1411,15 @@
             if (repo.path) validWorkspaceRoots.add(repo.path);
           }
         }
+        const pruneDetachedFromStrip = (strip: TabStripState): TabStripState => {
+          let next = strip;
+          for (const win of otherWindows(winList)) {
+            if (win.kind === 'detached' && win.threadId) {
+              next = pruneThreadFromTabStrip(next, win.threadId);
+            }
+          }
+          return next;
+        };
         if (isPopout) {
           const savedPopoutJson = popout?.windowId
             ? (uiState?.windowLayouts?.[popout.windowId] ?? '')
@@ -1061,28 +1428,28 @@
             deserializeTabStrip(savedPopoutJson, validThreadIds, validWorkspaceRoots) ??
             createInitialTabStrip();
           if (popout?.initialThreadId && !findTabWithThread(initial, popout.initialThreadId)) {
-            initial = updateActiveTabLayout(initial, (l) =>
-              focusOrOpenThread(l, popout.initialThreadId!),
-            );
+            initial = focusOrOpenThreadScreen(initial, popout.initialThreadId);
           }
-          tabStrip = updateAllTabLayouts(initial, (l) =>
-            pruneDetachedFromLayout(l, otherWindows(winList)),
-          );
+          tabStrip = pruneDetachedFromStrip(initial);
         } else {
           const restored = deserializeTabStrip(
             uiState?.layoutJson ?? '',
             validThreadIds,
             validWorkspaceRoots,
           );
-          tabStrip = updateAllTabLayouts(restored ?? createInitialTabStrip(), (l) =>
-            pruneDetachedFromLayout(l, otherWindows(winList)),
-          );
+          tabStrip = pruneDetachedFromStrip(restored ?? createInitialTabStrip());
         }
       } else {
+        let nextStrip = tabStrip;
         for (const droppedId of applied.droppedIds) {
-          updateAllLayouts((l) => pruneThread(l, droppedId));
+          nextStrip = pruneThreadFromTabStrip(nextStrip, droppedId);
         }
-        updateAllLayouts((l) => pruneDetachedFromLayout(l, otherWindows(winList)));
+        for (const win of otherWindows(winList)) {
+          if (win.kind === 'detached' && win.threadId) {
+            nextStrip = pruneThreadFromTabStrip(nextStrip, win.threadId);
+          }
+        }
+        applyTabStripMutation(nextStrip);
       }
 
       if (isInitialHydration) {
@@ -1092,6 +1459,14 @@
             autoOpenedSwarms.add(swarmDetectionKey(snap));
           } else {
             ensureSwarmTabForDetected(snap, true);
+          }
+        }
+        for (const snap of Object.values(apexSwarmsById)) {
+          if (!snap.swarmId) continue;
+          if (!snap.live) {
+            autoOpenedSwarms.add(`apex:${snap.swarmId}`);
+          } else {
+            ensureApexSwarmTabForDetected(snap, true);
           }
         }
         lastSavedLayoutJson = serializeTabStrip(tabStrip);
@@ -1128,9 +1503,11 @@
       eventBatcher.flush();
       const applied = applyThreadRoster(threads, roster);
       threads = applied.state;
+      let nextStrip = tabStrip;
       for (const droppedId of applied.droppedIds) {
-        updateAllLayouts((l) => pruneThread(l, droppedId));
+        nextStrip = pruneThreadFromTabStrip(nextStrip, droppedId);
       }
+      applyTabStripMutation(nextStrip);
     });
     const offWorkspaces = client.onWorkspacesChanged((wsList) => {
       workspaces = wsList;
@@ -1144,11 +1521,17 @@
     });
     const offWindows = client.onWindowsChanged((winList) => {
       windows = winList;
-      updateAllLayouts((l) => pruneDetachedFromLayout(l, otherWindows(winList)));
+      let nextStrip = tabStrip;
+      for (const win of otherWindows(winList)) {
+        if (win.kind === 'detached' && win.threadId) {
+          nextStrip = pruneThreadFromTabStrip(nextStrip, win.threadId);
+        }
+      }
+      applyTabStripMutation(nextStrip);
     });
     const offRedocked = client.onWindowRedocked((ev) => {
-      if (!isPopout) {
-        updateLayout((l) => applyRedockEvent(l, threads, ev));
+      if (!isPopout && ev.reason === 'redock' && ev.threadId && ev.threadId in threads.byId) {
+        tabStrip = focusOrOpenThreadScreen(tabStrip, ev.threadId);
       }
     });
     const offApex = client.onApexChanged((ev) => {
@@ -1161,15 +1544,22 @@
     });
     const offOpenFile = client.onOpenFile((ev) => {
       if (isPopout) return;
+      const screenId = resolveOwnerScreenId(ev.threadId);
+      if (!screenId) return;
+      if (screenId !== tabStrip.activeTabId) {
+        tabStrip = selectWorkspaceTab(tabStrip, screenId);
+      }
+      const targetScreen = tabStrip.tabs.find((t) => t.id === screenId);
+      const fallbackRoot = targetScreen ? resolveOwnerRootPath(targetScreen) : '';
       const derived = ev.filePath ? splitFilePath(ev.filePath) : null;
-      const rootPath = ev.rootPath || derived?.dir || '';
+      const rootPath = ev.rootPath || derived?.dir || fallbackRoot;
       const label = ev.title || derived?.baseName;
       const tab = filesTab(rootPath, label, ev.filePath, ev.lineStart, ev.lineEnd);
       updateLayout((l) => {
         const sourcePaneId =
           (ev.threadId && findPaneContainingTab(l.root, ev.threadId)?.id) || l.activePaneId;
-        if (ev.filePath || ev.mode === 'split') {
-          return openFileInRightPane(l, sourcePaneId, tab);
+        if (ev.mode === 'split') {
+          return splitPane(l, sourcePaneId, 'horizontal', { tab, place: 'second' });
         }
         return openTabInPane(l, sourcePaneId, tab);
       });
@@ -1192,27 +1582,62 @@
         ensureSwarmTabForDetected(snap, false);
       }
     });
+    const offApexSwarm = client.onSwarmChanged((snap) => {
+      if (!snap.swarmId) return;
+      apexSwarmsById = { ...apexSwarmsById, [snap.swarmId]: snap };
+      if (snap.watchdog) {
+        swarmWatchdog = snap.watchdog;
+      }
+      if (layoutHydrated) {
+        ensureApexSwarmTabForDetected(snap, false);
+      }
+    });
+    const offSwarmWatchdog = client.onSwarmWatchdog((wd) => {
+      swarmWatchdog = wd;
+    });
+    const offSwarmHITL = client.onSwarmHITL((msg) => {
+      if (!msg.swarmId) return;
+      const existing = apexSwarmsById[msg.swarmId];
+      if (existing) {
+        apexSwarmsById = {
+          ...apexSwarmsById,
+          [msg.swarmId]: {
+            ...existing,
+            pendingHitlCount: existing.pendingHitlCount + (msg.delivered ? 0 : 1),
+          },
+        };
+      }
+    });
+    const offUsage = client.onUsageChanged((snap) => {
+      usageSnapshot = snap;
+    });
     const offBrowserOpen = client.onBrowserOpen((ev) => {
       if (isPopout || !ev.tabId) return;
+      const screenId = resolveOwnerScreenId();
+      if (!screenId) return;
+      if (screenId !== tabStrip.activeTabId) {
+        tabStrip = selectWorkspaceTab(tabStrip, screenId);
+      }
       const label = ev.title || ev.url || 'Browser';
       const tab = browserTab(ev.tabId, label);
       updateLayout((l) => focusOrOpenTab(l, tab));
     });
     const offBrowserChanged = client.onBrowserChanged((browserTabs) => {
       if (browserTabs.length === 0) return;
-      const byPaneTabId = new Map<string, string>();
+      const labelByBrowserTabId = new Map<string, string>();
       for (const bt of browserTabs) {
         if (!bt.tabId) continue;
-        byPaneTabId.set(browserTabId(bt.tabId), bt.title || bt.committedUrl || bt.url || 'Browser');
+        labelByBrowserTabId.set(bt.tabId, bt.title || bt.committedUrl || bt.url || 'Browser');
       }
-      if (byPaneTabId.size === 0) return;
+      if (labelByBrowserTabId.size === 0) return;
       updateAllLayouts((l) => {
         if (!l.tabsById) return l;
         let changed = false;
         let nextTabsById: Record<string, import('./layout').PaneTab> | null = null;
-        for (const [paneTabKey, nextLabel] of byPaneTabId.entries()) {
-          const existing = l.tabsById[paneTabKey];
-          if (existing && existing.kind === 'browser' && existing.label !== nextLabel) {
+        for (const [paneTabKey, existing] of Object.entries(l.tabsById)) {
+          if (existing.kind !== 'browser') continue;
+          const nextLabel = labelByBrowserTabId.get(existing.tabId);
+          if (nextLabel && existing.label !== nextLabel) {
             if (!nextTabsById) nextTabsById = { ...l.tabsById };
             nextTabsById[paneTabKey] = { ...existing, label: nextLabel };
             changed = true;
@@ -1223,6 +1648,11 @@
     });
     const offBrowserHuman = client.onBrowserHumanRequired((ev) => {
       if (isPopout || !ev.tabId) return;
+      const screenId = resolveOwnerScreenId();
+      if (!screenId) return;
+      if (screenId !== tabStrip.activeTabId) {
+        tabStrip = selectWorkspaceTab(tabStrip, screenId);
+      }
       const tab = browserTab(ev.tabId, ev.url || 'Browser');
       updateLayout((l) => focusOrOpenTab(l, tab));
     });
@@ -1255,14 +1685,18 @@
     void client.listPRs('').then((links) => {
       allPRLinks = links;
     }).catch(() => {});
+    const offMainOpenPane = client.onMainOpenPane((req) => {
+      if (isPopout || !req.repoPath) return;
+      if (req.kind === 'ledger' && req.agent && typeof req.itemId === 'number') {
+        handleOpenLedger(req.repoPath, req.agent, req.itemId, req.mode ?? 'active', req.label);
+      } else if (req.kind === 'worker-diff' && req.workerId) {
+        handleOpenWorkerDiff(req.repoPath, req.workerId, req.mode ?? 'active', req.label);
+      }
+    });
 
-    const onWindowFocus = (): void => {
-      focusRefreshTick += 1;
-    };
     const onPageHide = (): void => {
       flushPendingLayoutSave();
     };
-    window.addEventListener('focus', onWindowFocus);
     window.addEventListener('beforeunload', onPageHide);
     window.addEventListener('pagehide', onPageHide);
 
@@ -1286,6 +1720,10 @@
       offHarnesses();
       offModels();
       offSwarm();
+      offApexSwarm();
+      offSwarmWatchdog();
+      offSwarmHITL();
+      offUsage();
       offBrowserOpen();
       offBrowserChanged();
       offBrowserHuman();
@@ -1294,7 +1732,7 @@
       offSecretRequests();
       offPRLinks();
       offHTMLPreview();
-      window.removeEventListener('focus', onWindowFocus);
+      offMainOpenPane();
       window.removeEventListener('beforeunload', onPageHide);
       window.removeEventListener('pagehide', onPageHide);
     };
@@ -1349,7 +1787,7 @@
   // --- Workspace handlers ---
 
   async function handleAddWorkspace(req: AddWorkspaceRequest): Promise<boolean> {
-    workspaceError = null;
+    globalError = null;
     try {
       const created = await client.addWorkspace(req);
       activeWorkspaceId = created.id;
@@ -1359,26 +1797,8 @@
       }
       return true;
     } catch (err) {
-      workspaceError = formatError(err);
+      globalError = formatError(err);
       return false;
-    }
-  }
-
-  async function handleRemoveWorkspace(id: string): Promise<void> {
-    workspaceError = null;
-    try {
-      await client.removeWorkspace(id);
-    } catch (err) {
-      workspaceError = formatError(err);
-    }
-  }
-
-  async function handlePinWorkspace(id: string, pinned: boolean): Promise<void> {
-    workspaceError = null;
-    try {
-      await client.pinWorkspace(id, pinned);
-    } catch (err) {
-      workspaceError = formatError(err);
     }
   }
 
@@ -1386,7 +1806,7 @@
 
   async function handleLaunchThread(
     req: CreateThreadRequest,
-    mode: 'active' | 'split',
+    _mode: 'active' | 'split',
   ): Promise<boolean> {
     globalError = null;
     try {
@@ -1400,15 +1820,7 @@
       };
       const info = await client.createThread(resolvedReq);
       threads = upsertThreadInfo(threads, info);
-      if (mode === 'split') {
-        updateLayout((l) =>
-          splitPane(l, l.activePaneId, 'horizontal', {
-            threadId: info.threadId,
-          }),
-        );
-      } else {
-        updateLayout((l) => openThreadInPane(l, l.activePaneId, info.threadId));
-      }
+      tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
       void ensureHydrated(info.threadId);
       return true;
     } catch (err) {
@@ -1442,13 +1854,27 @@
         accountId: opts.accountId,
         model: opts.model,
         effort: opts.effort,
-        ultracode: opts.ultracode,
       });
       if (opts.initialPrompt) {
         pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: opts.initialPrompt };
       }
       threads = upsertThreadInfo(threads, info);
-      updateLayout((l) => openThreadInPane(l, paneId, info.threadId));
+      if (isScreenEmpty(activeWorkspaceTab)) {
+        tabStrip = {
+          ...tabStrip,
+          tabs: tabStrip.tabs.map((t) =>
+            t.id === activeWorkspaceTab.id
+              ? {
+                  ...t,
+                  ownerThreadId: info.threadId,
+                  layout: openThreadInPane(t.layout, paneId, info.threadId),
+                }
+              : t,
+          ),
+        };
+      } else {
+        tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
+      }
       void ensureHydrated(info.threadId);
     } catch (err) {
       globalError = formatError(err);
@@ -1461,7 +1887,44 @@
       void handleFocusDetachedThread(threadId);
       return;
     }
-    updateLayout((l) => openThreadInPane(l, paneId, threadId));
+    if (!activeScreenOwner) {
+      tabStrip = {
+        ...tabStrip,
+        tabs: tabStrip.tabs.map((t) =>
+          t.id === activeWorkspaceTab.id
+            ? {
+                ...t,
+                ownerThreadId: threadId,
+                layout: openThreadInPane(t.layout, paneId, threadId),
+              }
+            : t,
+        ),
+      };
+    } else if (
+      activeScreenOwner.kind === 'thread' &&
+      (threadId === activeScreenOwner.threadId ||
+        threads.byId[threadId]?.info.parentThreadId === activeScreenOwner.threadId)
+    ) {
+      updateLayout((l) => openThreadInPane(l, paneId, threadId));
+    } else {
+      handleFocusThread(threadId);
+    }
+  }
+
+  function handleOpenChildThreadInPane(paneId: string, threadId: string): void {
+    if (detachedWindows.has(threadId)) {
+      void handleFocusDetachedThread(threadId);
+      return;
+    }
+    if (
+      activeScreenOwner?.kind === 'thread' &&
+      (threadId === activeScreenOwner.threadId ||
+        threads.byId[threadId]?.info.parentThreadId === activeScreenOwner.threadId)
+    ) {
+      updateLayout((l) => openThreadInPane(l, paneId, threadId));
+    } else {
+      handleFocusThread(threadId);
+    }
   }
 
   async function handleResumeThread(threadId: string): Promise<void> {
@@ -1486,7 +1949,7 @@
     globalError = null;
     try {
       await client.archiveThread(threadId);
-      updateAllLayouts((l) => pruneThread(l, threadId));
+      applyTabStripMutation(pruneThreadFromTabStrip(tabStrip, threadId));
     } catch (err) {
       globalError = formatError(err);
     }
@@ -1509,7 +1972,7 @@
       await client.closeThread(threadId);
       clearThreadDraft(threadId);
       threads = removeThread(threads, threadId);
-      updateAllLayouts((l) => pruneThread(l, threadId));
+      applyTabStripMutation(pruneThreadFromTabStrip(tabStrip, threadId));
     } catch (err) {
       globalError = formatError(err);
     }
@@ -1533,19 +1996,7 @@
       void handleFocusDetachedThread(threadId);
       return;
     }
-    const existingTab = findTabWithThread(tabStrip, threadId);
-    if (existingTab) {
-      tabStrip = selectWorkspaceTab(tabStrip, existingTab.id);
-    }
-    updateLayout((l) => focusOrOpenThread(l, threadId));
-  }
-
-  function handleSplitOpenThread(threadId: string): void {
-    if (detachedWindows.has(threadId)) {
-      void handleFocusDetachedThread(threadId);
-      return;
-    }
-    updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { threadId }));
+    tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
   }
 
   async function handleDetachThread(threadId: string): Promise<void> {
@@ -1555,7 +2006,7 @@
     try {
       await client.detachThread(threadId);
       // Prune only after DetachThread succeeds so a failed detach never drops the tab.
-      updateAllLayouts((l) => pruneThread(l, threadId));
+      applyTabStripMutation(pruneThreadFromTabStrip(tabStrip, threadId));
     } catch (err) {
       globalError = formatError(err);
     } finally {
@@ -1569,7 +2020,7 @@
     try {
       await client.redockThread(threadId);
       if (threadId in threads.byId) {
-        updateLayout((l) => focusOrOpenThread(l, threadId));
+        tabStrip = focusOrOpenThreadScreen(tabStrip, threadId);
       }
     } catch (err) {
       globalError = formatError(err);
@@ -1591,18 +2042,20 @@
   }
 
   function handleCloseTab(paneId: string, tabId: string): void {
-    const meta = layout.tabsById?.[tabId];
-    updateLayout((l) => closeTab(l, paneId, tabId));
-    if (meta?.kind === 'browser') {
-      void client.closeTab(meta.tabId).catch(() => {});
-    }
+    applyTabStripMutation(closeTabInScreen(tabStrip, activeWorkspaceTab.id, paneId, tabId));
   }
 
   function handleClosePane(paneId: string): void {
-    updateLayout((l) => closePane(l, paneId));
+    const nextLayout = closePane(layout, paneId);
+    if (activeScreenOwner !== null && getLayoutOwner(nextLayout) === null) {
+      applyTabStripMutation(closeWorkspaceTab(tabStrip, activeWorkspaceTab.id));
+    } else {
+      applyTabStripMutation(updateActiveTabLayout(tabStrip, () => nextLayout));
+    }
   }
 
   function handleSplitPane(paneId: string, direction: SplitDirection): void {
+    if (getScreenOwner(activeWorkspaceTab) === null) return;
     updateLayout((l) => splitPane(l, paneId, direction));
   }
 
@@ -1623,9 +2076,21 @@
     updateLayout((l) => toggleZoom(l, paneId));
   }
 
-  function handleDropThread(paneId: string, threadId: string, zone: DropZone): void {
-    if (detachedWindows.has(threadId)) return;
-    updateLayout((l) => dropThreadOnPane(l, paneId, threadId, zone));
+  function handleDropTab(
+    sourcePaneId: string,
+    tabId: string,
+    targetPaneId: string,
+    zone: DropZone,
+  ): void {
+    updateLayout((l) => moveTabToPane(l, sourcePaneId, tabId, targetPaneId, zone));
+  }
+
+  function handleSplitTab(paneId: string, tabId: string, direction: SplitDirection): void {
+    updateLayout((l) => splitTabFromPane(l, paneId, tabId, direction));
+  }
+
+  function handleMoveTabToPane(sourcePaneId: string, tabId: string, targetPaneId: string): void {
+    updateLayout((l) => moveTabToPane(l, sourcePaneId, tabId, targetPaneId, 'center'));
   }
 
   // --- Apex inspectable pane handlers (CP4) ---
@@ -1659,9 +2124,11 @@
     mode: 'active' | 'split',
     label?: string,
   ): void {
+    const target = ensureTargetOwnedScreen(undefined, 'Ledger');
+    if (!target) return;
     const tab = ledgerTab(repoRoot, agent, itemId, label);
     if (mode === 'split') {
-      updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { tab }));
+      updateLayout((l) => splitPane(l, target.paneId, 'horizontal', { tab }));
     } else {
       updateLayout((l) => focusOrOpenTab(l, tab));
     }
@@ -1673,9 +2140,11 @@
     mode: 'active' | 'split',
     label?: string,
   ): void {
+    const target = ensureTargetOwnedScreen(undefined, 'Worker Diff');
+    if (!target) return;
     const tab = workerDiffTab(repoRoot, workerId, label);
     if (mode === 'split') {
-      updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal', { tab }));
+      updateLayout((l) => splitPane(l, target.paneId, 'horizontal', { tab }));
     } else {
       updateLayout((l) => focusOrOpenTab(l, tab));
     }
@@ -1713,28 +2182,22 @@
     }
   }
 
-  let sidebarPlacement = $derived(
-    normalizeSidebarPlacement(uiPrefs.sidebarPlacement ?? defaultSidebarPlacement()),
-  );
-  let leftSidebarOpen = $derived(!uiPrefs.leftSidebarCollapsed);
-  let rightSidebarOpen = $derived(!uiPrefs.rightSidebarCollapsed);
+  let leftSidebarWidth = $state(DEFAULT_LEFT_SIDEBAR_WIDTH);
 
-  function handleToggleSidebar(side: SidebarSide): void {
-    if (side === 'left') {
-      handleUpdateUIPrefs({ ...uiPrefs, leftSidebarCollapsed: !uiPrefs.leftSidebarCollapsed });
-    } else {
-      handleUpdateUIPrefs({ ...uiPrefs, rightSidebarCollapsed: !uiPrefs.rightSidebarCollapsed });
-    }
+  $effect(() => {
+    leftSidebarWidth = clampLeftSidebarWidth(uiPrefs.leftSidebarWidth);
+  });
+
+  function handleResizeLeftSidebar(nextWidth: number): void {
+    leftSidebarWidth = clampLeftSidebarWidth(nextWidth);
   }
 
-  function handleMoveSidebarSection(section: SidebarSectionId, target: SidebarSide): void {
-    const nextPlacement = { ...sidebarPlacement, [section]: target };
-    handleUpdateUIPrefs({
-      ...uiPrefs,
-      sidebarPlacement: nextPlacement,
-      leftSidebarCollapsed: target === 'left' ? false : uiPrefs.leftSidebarCollapsed,
-      rightSidebarCollapsed: target === 'right' ? false : uiPrefs.rightSidebarCollapsed,
-    });
+  function handleCommitLeftSidebarWidth(nextWidth: number): void {
+    const clamped = clampLeftSidebarWidth(nextWidth);
+    leftSidebarWidth = clamped;
+    if (clampLeftSidebarWidth(uiPrefs.leftSidebarWidth) !== clamped) {
+      handleUpdateUIPrefs({ ...uiPrefs, leftSidebarWidth: clamped });
+    }
   }
 
   async function handleFocusWindow(id: string): Promise<void> {
@@ -1920,11 +2383,22 @@
       prefs: uiPrefs,
       windows: paletteWindows,
       tabs: paletteTabTargets.entries,
+      hasScreenOwner: activeScreenOwner !== null,
     }),
   );
 
   function mapPaletteSettingsTab(raw?: string): SettingsTab {
     const key = (raw ?? '').trim().toLowerCase();
+    if (
+      key === 'apex' ||
+      key === 'ledger' ||
+      key === 'workers' ||
+      key === 'skills' ||
+      key === 'workspaces'
+    ) {
+      return 'apex';
+    }
+    if (key === 'sidebars') return 'general';
     if (key === 'harnesses') return 'models';
     if (key === 'browser') return 'mcp';
     if ((SETTINGS_TABS as readonly string[]).includes(key)) {
@@ -2081,20 +2555,6 @@
       return;
     }
 
-    if (shortcut.kind === 'toggle_left_sidebar') {
-      if (isPopout) return;
-      event.preventDefault();
-      handleToggleSidebar('left');
-      return;
-    }
-
-    if (shortcut.kind === 'toggle_right_sidebar') {
-      if (isPopout) return;
-      event.preventDefault();
-      handleToggleSidebar('right');
-      return;
-    }
-
     if (shortcut.kind === 'zoom_in') {
       event.preventDefault();
       handleUpdateUIPrefs({ ...uiPrefs, uiScale: stepUIScale(uiPrefs.uiScale, 1) });
@@ -2137,6 +2597,7 @@
         updateLayout((l) => focusDirection(l, shortcut.direction));
         return;
       case 'split':
+        if (getScreenOwner(activeWorkspaceTab) === null) return;
         updateLayout((l) => splitPane(l, l.activePaneId, shortcut.direction));
         return;
       case 'toggle_zoom':
@@ -2194,7 +2655,9 @@
       {
         label: 'Split Pane Right',
         shortcut: `${mod}D`,
+        disabled: getScreenOwner(tab) === null,
         action: () => {
+          if (getScreenOwner(tab) === null) return;
           tabStrip = selectWorkspaceTab(tabStrip, tabId);
           updateLayout((l) => splitPane(l, l.activePaneId, 'horizontal'));
         },
@@ -2202,7 +2665,9 @@
       {
         label: 'Split Pane Down',
         shortcut: `⇧${mod}D`,
+        disabled: getScreenOwner(tab) === null,
         action: () => {
+          if (getScreenOwner(tab) === null) return;
           tabStrip = selectWorkspaceTab(tabStrip, tabId);
           updateLayout((l) => splitPane(l, l.activePaneId, 'vertical'));
         },
@@ -2263,17 +2728,6 @@
       },
       { kind: 'separator' },
       {
-        label: leftSidebarOpen ? 'Hide Left Sidebar' : 'Show Left Sidebar',
-        shortcut: `${mod}B`,
-        action: () => handleToggleSidebar('left'),
-      },
-      {
-        label: rightSidebarOpen ? 'Hide Right Sidebar' : 'Show Right Sidebar',
-        shortcut: `⇧${mod}B`,
-        action: () => handleToggleSidebar('right'),
-      },
-      { kind: 'separator' },
-      {
         label: 'Settings',
         shortcut: `${mod},`,
         action: () => {
@@ -2286,17 +2740,6 @@
   function handleStatuslineContextMenu(event: MouseEvent): void {
     const mod = isMac ? '⌘' : 'Ctrl+';
     openContextMenu(event, [
-      {
-        label: leftSidebarOpen ? 'Hide Left Sidebar' : 'Show Left Sidebar',
-        shortcut: `${mod}B`,
-        action: () => handleToggleSidebar('left'),
-      },
-      {
-        label: rightSidebarOpen ? 'Hide Right Sidebar' : 'Show Right Sidebar',
-        shortcut: `⇧${mod}B`,
-        action: () => handleToggleSidebar('right'),
-      },
-      { kind: 'separator' },
       {
         label: 'Zoom In',
         shortcut: `${mod}+`,
@@ -2347,15 +2790,18 @@
         {@const leaves = listLeaves(tab.layout.root)}
         {@const singleLeaf = leaves[0]}
         {@const singleLabel = singleLeaf ? leafTabLabel(tab.layout, singleLeaf) : 'New Screen'}
+        {@const tabWork = screenWorkState(tab)}
         <div
           class="ghostty-tab"
           class:selected={pageSelected}
           class:has-divider={showDivider}
+          class:working={tabWork === 'working'}
           data-slot="workspace-tab"
           data-state={pageSelected ? 'active' : 'inactive'}
           role="tab"
           aria-selected={pageSelected}
           tabindex={pageSelected ? 0 : -1}
+          title={tabWork ? tabWorkStateLabel(tabWork) : undefined}
           onclick={() => (tabStrip = selectWorkspaceTab(tabStrip, tab.id))}
           oncontextmenu={(e) => handleTabContextMenu(e, tab.id)}
           onkeydown={(e) => {
@@ -2391,6 +2837,7 @@
             <div class="ghostty-tab-splits">
               {#each leaves as leaf, leafIdx (leaf.id)}
                 {@const paneSelected = pageSelected && tab.layout.activePaneId === leaf.id}
+                {@const segWork = leafWorkState(tab.layout, leaf)}
                 {#if leafIdx > 0}
                   <span class="ghostty-split-sep" aria-hidden="true">/</span>
                 {/if}
@@ -2398,17 +2845,26 @@
                   type="button"
                   class="ghostty-split-seg"
                   class:pane-selected={paneSelected}
+                  title={segWork ? tabWorkStateLabel(segWork) : undefined}
                   onclick={(e) => {
                     e.stopPropagation();
                     handleSelectPagePane(tab.id, leaf.id);
                   }}
                 >
+                  {#if segWork}
+                    <span class="screen-state-dot state-{segWork}" aria-hidden="true"></span>
+                  {/if}
                   <span class="truncate">{leafTabLabel(tab.layout, leaf)}</span>
                 </button>
               {/each}
             </div>
           {:else}
-            <span class="ghostty-tab-label truncate">{singleLabel}</span>
+            <span class="ghostty-tab-label-wrap">
+              {#if tabWork}
+                <span class="screen-state-dot state-{tabWork}" aria-hidden="true"></span>
+              {/if}
+              <span class="ghostty-tab-label truncate">{singleLabel}</span>
+            </span>
           {/if}
 
           <span class="ghostty-tab-shortcut" aria-hidden="true">
@@ -2496,26 +2952,15 @@
     </div>
   </header>
 
-  <div
-    class="body"
-    class:has-left={!isPopout && leftSidebarOpen}
-    class:has-right={!isPopout && rightSidebarOpen}
-  >
+  <div class="body">
     {#if !isPopout}
     <Sidebar
-      side="left"
-      collapsed={!leftSidebarOpen}
-      placement={sidebarPlacement}
-      defaultHarness={uiPrefs.defaultHarness}
-      onToggleCollapse={() => handleToggleSidebar('left')}
-      onMoveSection={handleMoveSidebarSection}
-      onSpawnWindow={() => void handleSpawnExternalWindow()}
+      width={leftSidebarWidth}
+      onResizeWidth={handleResizeLeftSidebar}
+      onResizeWidthCommit={handleCommitLeftSidebarWidth}
       onOpenSettings={handleOpenSettings}
-      {client}
       {workspaces}
       {activeWorkspaceId}
-      {workspaceError}
-      {envStatusByWorkspace}
       {threads}
       {visibleThreadIds}
       {detachedWindows}
@@ -2523,35 +2968,22 @@
       activeTabId={activeTab?.id ?? null}
       agySwarms={agySwarmsByThread}
       {agents}
-      {windows}
-      {apexRevision}
-      {lastApexEvent}
-      {focusRefreshTick}
-      onSelectWorkspace={handleSelectWorkspace}
-      onAddWorkspace={handleAddWorkspace}
-      onRemoveWorkspace={handleRemoveWorkspace}
-      onPinWorkspace={handlePinWorkspace}
-      onDismissWorkspaceError={() => (workspaceError = null)}
-      onLaunchThread={handleLaunchThread}
+      {usageSnapshot}
+      usageDisplay={uiPrefs.usageDisplay}
+      onUpdateUsageDisplay={handleUpdateUsageDisplay}
+      onRefreshUsage={handleRefreshUsage}
+      onOpenUsageSettings={() => handleOpenSettingsTab('models')}
       onFocusThread={handleFocusThread}
       onOpenNativeSubagent={handleOpenNativeSubagent}
-      onSplitOpenThread={handleSplitOpenThread}
+      onOpenNativeSubagentInOwnScreen={(parentThreadId, subagentId, label) =>
+        handleOpenSubagentInOwnScreen(subagentTab(parentThreadId, subagentId, label || 'Subagent'))}
       onDetachThread={handleDetachThread}
       onRedockThread={handleRedockThread}
       onFocusDetachedThread={handleFocusDetachedThread}
       onArchiveThread={handleArchiveThread}
       onUnarchiveThread={handleUnarchiveThread}
       onCloseThread={handleCloseThread}
-      onFocusWindow={handleFocusWindow}
-      onCloseWindow={handleCloseWindow}
-      onOpenLedger={handleOpenLedger}
       onOpenWorkerDiff={handleOpenWorkerDiff}
-      onOpenOnboarding={handleOpenOnboarding}
-      onManageProject={handleManageProject}
-      onStartEnvironment={handleStartEnvironment}
-      onStopEnvironment={handleStopEnvironment}
-      onAttachEnvironment={handleAttachEnvironment}
-      onBrowseGuestFiles={handleBrowseGuestFiles}
     />
     {/if}
 
@@ -2577,6 +3009,9 @@
         <PaneTree
           node={layout.root}
           tabsById={layout.tabsById ?? {}}
+          screenId={activeWorkspaceTab.id}
+          screenOwner={activeScreenOwner}
+          screenTabs={activeScreenTabs}
           activePaneId={layout.activePaneId}
           hotkeysEnabled={!paletteOpen && !projectModalOpen && !fallbackSettingsOpen}
           zoomedPaneId={layout.zoomedPaneId}
@@ -2611,7 +3046,12 @@
           onResizeSplit={handleResizeSplit}
           onSwapPane={handleSwapPane}
           onToggleZoom={handleToggleZoom}
-          onDropThread={handleDropThread}
+          onDropTab={handleDropTab}
+          onSplitTab={handleSplitTab}
+          onMoveTabToPane={handleMoveTabToPane}
+          onOpenSubagentInOwnScreen={handleOpenSubagentInOwnScreen}
+          onOpenNativeSubagentInPane={handleOpenNativeSubagentInPane}
+          onOpenChildThreadInPane={handleOpenChildThreadInPane}
           onUpdateSession={handleUpdateSession}
           onResumeThread={handleResumeThread}
           onRestartThread={handleRestartThread}
@@ -2678,60 +3118,6 @@
         />
       {/if}
     </main>
-
-    {#if !isPopout}
-    <Sidebar
-      side="right"
-      collapsed={!rightSidebarOpen}
-      placement={sidebarPlacement}
-      defaultHarness={uiPrefs.defaultHarness}
-      onToggleCollapse={() => handleToggleSidebar('right')}
-      onMoveSection={handleMoveSidebarSection}
-      onSpawnWindow={() => void handleSpawnExternalWindow()}
-      onOpenSettings={handleOpenSettings}
-      {client}
-      {workspaces}
-      {activeWorkspaceId}
-      {workspaceError}
-      {envStatusByWorkspace}
-      {threads}
-      {visibleThreadIds}
-      {detachedWindows}
-      {activeThreadId}
-      activeTabId={activeTab?.id ?? null}
-      agySwarms={agySwarmsByThread}
-      {agents}
-      {windows}
-      {apexRevision}
-      {lastApexEvent}
-      {focusRefreshTick}
-      onSelectWorkspace={handleSelectWorkspace}
-      onAddWorkspace={handleAddWorkspace}
-      onRemoveWorkspace={handleRemoveWorkspace}
-      onPinWorkspace={handlePinWorkspace}
-      onDismissWorkspaceError={() => (workspaceError = null)}
-      onLaunchThread={handleLaunchThread}
-      onFocusThread={handleFocusThread}
-      onOpenNativeSubagent={handleOpenNativeSubagent}
-      onSplitOpenThread={handleSplitOpenThread}
-      onDetachThread={handleDetachThread}
-      onRedockThread={handleRedockThread}
-      onFocusDetachedThread={handleFocusDetachedThread}
-      onArchiveThread={handleArchiveThread}
-      onUnarchiveThread={handleUnarchiveThread}
-      onCloseThread={handleCloseThread}
-      onFocusWindow={handleFocusWindow}
-      onCloseWindow={handleCloseWindow}
-      onOpenLedger={handleOpenLedger}
-      onOpenWorkerDiff={handleOpenWorkerDiff}
-      onOpenOnboarding={handleOpenOnboarding}
-      onManageProject={handleManageProject}
-      onStartEnvironment={handleStartEnvironment}
-      onStopEnvironment={handleStopEnvironment}
-      onAttachEnvironment={handleAttachEnvironment}
-      onBrowseGuestFiles={handleBrowseGuestFiles}
-    />
-    {/if}
   </div>
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -2743,7 +3129,7 @@
           : activeThread.session.runState}
         <span class="status-dot state-dot-{threadStateKey}" aria-hidden="true"></span>
         <span class="status-harness">
-          <span class="status-mono">{harnessBadge(activeThread.session.harness || activeThread.info.harness, agents)}</span>{#if activeThread.session.model}<span class="status-sep" aria-hidden="true">·</span><span class="status-model">{activeThread.session.model}{#if activeThread.session.effort}{' '}({activeThread.session.effort}){/if}</span>{/if}{#if activeThread.session.ultracode && (activeThread.session.harness || activeThread.info.harness) === 'claude'}<span class="status-sep" aria-hidden="true">·</span><span class="status-tag">ultracode</span>{/if}
+          <span class="status-mono">{harnessBadge(activeThread.session.harness || activeThread.info.harness, agents)}</span>{#if activeThread.session.model}<span class="status-sep" aria-hidden="true">·</span><span class="status-model">{activeThread.session.model}{#if activeThread.session.effort}{' '}({activeThread.session.effort}){/if}</span>{/if}
         </span>
         {#if activeThread.session.branch}
           <span class="status-sep" aria-hidden="true">·</span>
@@ -2814,6 +3200,12 @@
         <span class="status-mono">worker {activeTab.workerId}</span>
         <span class="status-sep" aria-hidden="true">·</span>
         <span class="status-path truncate" title={activeTab.repoPath}>{activeTab.repoPath}</span>
+      {:else if activeTab?.kind === 'files'}
+        <span class="status-harness">Files</span>
+        <span class="status-sep" aria-hidden="true">·</span>
+        <span class="status-path truncate" title={activeTab.filePath || activeTab.rootPath}>
+          {activeTab.label || activeTab.rootPath}
+        </span>
       {:else if activeTab?.kind === 'swarm'}
         <span class="status-harness">Swarm</span>
       {:else if activeTab?.kind === 'subagent'}
@@ -2839,14 +3231,22 @@
       {/if}
     </div>
     <div class="status-right">
-      <span class="status-count">{paneCount} {paneCount === 1 ? 'pane' : 'panes'}</span>
-      <span class="status-sep" aria-hidden="true">·</span>
-      <span class="status-count">{threads.order.length} {threads.order.length === 1 ? 'thread' : 'threads'}</span>
-      <span class="status-sep" aria-hidden="true">·</span>
-      <span class="status-count">{windows.length} {windows.length === 1 ? 'window' : 'windows'}</span>
       {#if detachedWindows.size > 0}
-        <span class="status-sep" aria-hidden="true">·</span>
         <span class="status-detached status-count">↗ {detachedWindows.size} detached</span>
+      {/if}
+      {#if constrainedQuotaAccounts.length > 0 && worstQuota}
+        <button
+          type="button"
+          class="status-pill-btn"
+          class:warn={worstQuota === 'constrained'}
+          class:err={worstQuota === 'throttled' || worstQuota === 'cooldown'}
+          title={constrainedQuotaAccounts
+            .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
+            .join('\n')}
+          onclick={() => handleOpenSettingsTab('models')}
+        >
+          Quota: {worstQuota}
+        </button>
       {/if}
       {#if pendingVaultRequests.length > 0}
         <button
@@ -2884,7 +3284,6 @@
       >
         Ctrl+~
       </button>
-      <span class="status-count status-dim">{uiPrefs.fontSize}px</span>
     </div>
   </footer>
 </div>
@@ -2922,21 +3321,40 @@
     {agents}
     {workspaces}
     {activeWorkspaceId}
+    {usageSnapshot}
+    {providerTiers}
     tabRequest={fallbackSettingsTabRequest}
     onUpdatePrefs={handleUpdateUIPrefs}
+    onSelectWorkspace={handleSelectWorkspace}
+    onOpenLedger={(repoRoot, agent, itemId, mode, label) => {
+      fallbackSettingsOpen = false;
+      handleOpenLedger(repoRoot, agent, itemId, mode, label);
+    }}
+    onOpenWorkerDiff={(repoRoot, workerId, mode, label) => {
+      fallbackSettingsOpen = false;
+      handleOpenWorkerDiff(repoRoot, workerId, mode, label);
+    }}
+    onOpenOnboarding={() => {
+      fallbackSettingsOpen = false;
+      handleOpenOnboarding();
+    }}
+    onManageProject={(ws, tab) => {
+      fallbackSettingsOpen = false;
+      handleManageProject(ws, tab);
+    }}
     onClose={() => (fallbackSettingsOpen = false)}
   />
 {/if}
 
 <UsageModal
   open={usageModalOpen}
-  snapshot={usageSnapshot}
+  snapshot={usageStatsSnapshot}
   loading={usageLoading}
   windowDays={usageWindowDays}
   onClose={() => (usageModalOpen = false)}
-  onChangeWindow={(days) => void refreshUsage(days)}
+  onChangeWindow={(days) => void refreshUsageStats(days)}
   onSaveBudget={handleSaveUsageBudget}
-  onRefresh={() => void refreshUsage(usageWindowDays)}
+  onRefresh={() => void refreshUsageStats(usageWindowDays)}
 />
 
 <ContextMenu />
@@ -3050,6 +3468,43 @@
       inset 0 0 0 1px var(--border);
   }
 
+  .ghostty-tab.working {
+    color: var(--fg);
+  }
+
+  .ghostty-tab.working::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 8px;
+    right: 8px;
+    height: 2px;
+    border-radius: 999px;
+    background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 30%,
+      var(--accent) 50%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 70%,
+      transparent 100%
+    );
+    background-size: 36% 100%;
+    background-repeat: no-repeat;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 45%, transparent);
+    animation: screen-tab-bounce 1.2s ease-in-out infinite alternate;
+    pointer-events: none;
+  }
+
+  @keyframes screen-tab-bounce {
+    0% {
+      background-position: 0% 0;
+    }
+    100% {
+      background-position: 100% 0;
+    }
+  }
+
   .ghostty-tab.has-divider::after {
     content: '';
     position: absolute;
@@ -3061,8 +3516,17 @@
     pointer-events: none;
   }
 
-  .ghostty-tab-label {
+  .ghostty-tab-label-wrap {
     flex: 1 1 auto;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .ghostty-tab-label {
     min-width: 0;
     text-align: center;
     overflow: hidden;
@@ -3083,6 +3547,7 @@
   .ghostty-split-seg {
     display: inline-flex;
     align-items: center;
+    gap: 5px;
     flex: 0 1 auto;
     min-width: 0;
     padding: 1px 6px;
@@ -3098,6 +3563,51 @@
     transition:
       opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .screen-state-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .screen-state-dot.state-working {
+    background: var(--accent);
+  }
+
+  .screen-state-dot.state-waiting-permission,
+  .screen-state-dot.state-recovering {
+    background: var(--warn);
+    animation: screen-dot-pulse 1.4s ease-in-out infinite;
+  }
+
+  .screen-state-dot.state-error {
+    background: var(--err);
+  }
+
+  @keyframes screen-dot-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ghostty-tab.working::before {
+      animation: none;
+      background-size: 100% 100%;
+      background-position: 50% 0;
+      opacity: 0.8;
+    }
+
+    .screen-state-dot.state-waiting-permission,
+    .screen-state-dot.state-recovering {
+      animation: none;
+    }
   }
 
   .ghostty-split-seg.pane-selected {
@@ -3427,12 +3937,6 @@
     font-weight: 400;
   }
 
-  .status-tag {
-    color: var(--accent);
-    font-size: 10px;
-    font-weight: 500;
-  }
-
   .status-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
@@ -3459,10 +3963,6 @@
     font-size: 10.5px;
     color: var(--fg-muted);
     flex-shrink: 0;
-  }
-
-  .status-dim {
-    color: var(--fg-dim);
   }
 
   .status-empty {
@@ -3609,6 +4109,17 @@
   .status-pill-btn.warn:hover {
     background: color-mix(in srgb, var(--warn) 20%, transparent);
     color: var(--warn);
+  }
+
+  .status-pill-btn.err {
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    border-color: transparent;
+  }
+
+  .status-pill-btn.err:hover {
+    background: color-mix(in srgb, var(--err) 20%, transparent);
+    color: var(--err);
   }
 
   .status-kbd {

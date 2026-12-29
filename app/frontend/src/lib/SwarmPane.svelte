@@ -1,16 +1,58 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { getContext, tick } from 'svelte';
   import antigravityIcon from '../assets/icons/antigravity.svg';
+  import ApexLogo from './ApexLogo.svelte';
   import ApexSelect, { type ApexSelectOption } from './ApexSelect.svelte';
   import { formatError, type BackendClient } from './backend';
-  import { buildSwarmGraph, filterSwarmPosts } from './swarm';
+  import ChatMarkdown from './ChatMarkdown.svelte';
+  import {
+    SWARM_ZOOM_DEFAULT,
+    SWARM_ZOOM_MAX,
+    SWARM_ZOOM_MIN,
+    SWARM_ZOOM_STEP,
+    clampSwarmZoom,
+    filterSwarmPosts,
+    loadSwarmZoom,
+    normalizeApexSwarm,
+    normalizeUnifiedSwarm,
+    saveSwarmZoom,
+    stepSwarmZoom,
+    swarmHarnessBadge,
+    swarmRoleGroupTitle,
+    swarmRoleLabel,
+    swarmRoleTone,
+    type NormalizedSwarmMember,
+    type NormalizedSwarmSnapshot,
+    type UnifiedSwarmSnapshot,
+  } from './swarm';
+  import {
+    buildSwarmRadialGraph,
+    computeEdgeGeometry,
+    computeGraphHighlight,
+    detectCoreRole,
+    layoutSwarmRadialGraph,
+    type PositionedRadialNode,
+    type RadialGraphEdge,
+    type SwarmCoreRole,
+    type SwarmEdgeKind,
+    type SwarmRadialGraph,
+  } from './swarmGraph';
   import type { ThreadsState } from './threads';
   import type {
     AgySwarmLogEntry,
-    AgySwarmMember,
     AgySwarmMemberState,
-    AgySwarmPost,
     AgySwarmSnapshot,
+    ApexSwarmSnapshot,
+    SwarmBoardPost,
+    SwarmDaemonStatus,
+    SwarmFeatureTask,
+    SwarmHardwareSnapshot,
+    SwarmHardwareToolRequest,
+    SwarmHITLMessage,
+    SwarmMergeRequest,
+    SwarmQuotaHostContext,
+    SwarmReflectionStats,
+    UsageSnapshot,
   } from './types';
 
   type SwarmViewTab = 'overview' | 'board' | 'members' | 'graph';
@@ -20,9 +62,15 @@
     client: BackendClient;
     threads: ThreadsState;
     agySwarms?: Record<string, AgySwarmSnapshot>;
+    apexSwarms?: Record<string, ApexSwarmSnapshot>;
+    watchdog?: SwarmHardwareSnapshot | null;
+    usageSnapshot?: UsageSnapshot | null;
+    daemonStatus?: SwarmDaemonStatus | null;
     rootThreadId?: string;
     onOpenThreadInPane: (paneId: string, threadId: string) => void;
     onSwarmSnapshot?: (snap: AgySwarmSnapshot) => void;
+    onApexSwarmSnapshot?: (snap: ApexSwarmSnapshot) => void;
+    onRunImproveCycle?: (repoPath?: string, swarmId?: string) => void;
   }
 
   let {
@@ -30,15 +78,59 @@
     client,
     threads,
     agySwarms = {},
+    apexSwarms,
+    watchdog,
+    usageSnapshot,
+    daemonStatus,
     rootThreadId = '',
     onOpenThreadInPane,
     onSwarmSnapshot,
+    onApexSwarmSnapshot,
+    onRunImproveCycle,
   }: Props = $props();
 
-  // --- Available swarms & active selection ---
+  const hostCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
 
-  let availableSwarms = $derived.by((): AgySwarmSnapshot[] => {
-    const list = Object.values(agySwarms).filter((s) => s.exists);
+  let effectiveApexSwarms = $derived<Record<string, ApexSwarmSnapshot>>(
+    apexSwarms ?? hostCtx?.apexSwarms ?? {},
+  );
+  let effectiveDaemonStatus = $derived<SwarmDaemonStatus | null>(
+    daemonStatus !== undefined ? daemonStatus : (hostCtx?.daemonStatus ?? null),
+  );
+  let effectiveGlobalWatchdog = $derived<SwarmHardwareSnapshot | null>(
+    watchdog !== undefined ? watchdog : (hostCtx?.watchdog ?? null),
+  );
+  let effectiveUsageSnapshot = $derived<UsageSnapshot | null>(
+    usageSnapshot !== undefined ? usageSnapshot : (hostCtx?.usageSnapshot ?? null),
+  );
+
+  function notifyApexSnapshot(snap: ApexSwarmSnapshot): void {
+    onApexSwarmSnapshot?.(snap);
+    hostCtx?.onApexSwarmSnapshot(snap);
+  }
+
+  function triggerImproveCycle(repoPath?: string, swarmId?: string): void {
+    if (onRunImproveCycle) {
+      onRunImproveCycle(repoPath, swarmId);
+      return;
+    }
+    hostCtx?.onRunImproveCycle(repoPath, swarmId);
+  }
+
+  // --- Available swarms (unified: persistent apex-swarmd + native agy) ---
+
+  let availableSwarms = $derived.by((): NormalizedSwarmSnapshot[] => {
+    const list: NormalizedSwarmSnapshot[] = [];
+    for (const apex of Object.values(effectiveApexSwarms)) {
+      if (apex?.swarmId) {
+        list.push(normalizeApexSwarm(apex));
+      }
+    }
+    for (const agy of Object.values(agySwarms)) {
+      if (agy?.exists) {
+        list.push(normalizeUnifiedSwarm(agy));
+      }
+    }
     list.sort((a, b) => {
       if (a.live !== b.live) return a.live ? -1 : 1;
       const aTime = a.createdAt ? Date.parse(a.createdAt) : 0;
@@ -46,55 +138,120 @@
       if (aTime !== bTime && Number.isFinite(aTime) && Number.isFinite(bTime)) {
         return bTime - aTime;
       }
+      if (a.kind !== b.kind) return a.kind === 'apex' ? -1 : 1;
       return b.postCount - a.postCount;
     });
     return list;
   });
 
-  let selectedSwarmThreadId = $state('');
+  let swarmByKey = $derived.by(() => {
+    const map: Record<string, NormalizedSwarmSnapshot> = {};
+    for (const s of availableSwarms) {
+      map[s.key] = s;
+    }
+    return map;
+  });
+
+  function preferredKeyForRoot(root: string): string {
+    if (!root) return '';
+    if (effectiveApexSwarms[root]?.swarmId) {
+      return `apex:${root}`;
+    }
+    const apexForThread = Object.values(effectiveApexSwarms).find(
+      (s) => s.rootThreadId === root,
+    );
+    if (apexForThread) {
+      return `apex:${apexForThread.swarmId}`;
+    }
+    if (agySwarms[root]?.exists) {
+      return `agy:${root}`;
+    }
+    return '';
+  }
+
+  let selectedSwarmKey = $state('');
   let lastRootProp = $state('');
   let activeView = $state<SwarmViewTab>('board');
   let initializedViewFor = $state('');
   let refreshing = $state(false);
+  let reconnecting = $state(false);
+  let concluding = $state(false);
+  let confirmConclude = $state(false);
   let paneError = $state<string | null>(null);
+  let paneZoom = $state(loadSwarmZoom());
+
+  function setPaneZoom(next: number): void {
+    const clamped = clampSwarmZoom(next);
+    paneZoom = clamped;
+    saveSwarmZoom(clamped);
+  }
+
+  // Per-apex-swarm auxiliary data (HITL inbox + reflections stats + tool requests)
+  let hitlMessages = $state<SwarmHITLMessage[]>([]);
+  let expandedHitlSeqs = $state<Record<number, boolean>>({});
+  let hitlBusy = $state(false);
+  let reflectionStats = $state<SwarmReflectionStats | null>(null);
+  let localWatchdog = $state<SwarmHardwareSnapshot | null>(null);
+  let toolRequests = $state<SwarmHardwareToolRequest[]>([]);
 
   $effect(() => {
     if (rootThreadId !== lastRootProp) {
       lastRootProp = rootThreadId;
-      selectedSwarmThreadId = rootThreadId;
+      selectedSwarmKey = preferredKeyForRoot(rootThreadId);
     }
   });
 
   $effect(() => {
-    if (rootThreadId) {
-      selectedSwarmThreadId = rootThreadId;
+    if (selectedSwarmKey && swarmByKey[selectedSwarmKey]) {
       return;
     }
-    if (selectedSwarmThreadId && agySwarms[selectedSwarmThreadId]?.exists) {
+    const pref = preferredKeyForRoot(rootThreadId);
+    if (pref && swarmByKey[pref]) {
+      selectedSwarmKey = pref;
       return;
     }
-    selectedSwarmThreadId = availableSwarms[0]?.threadId ?? '';
+    selectedSwarmKey = availableSwarms[0]?.key ?? '';
   });
 
-  let activeSwarm = $derived<AgySwarmSnapshot | null>(
-    rootThreadId
-      ? (agySwarms[rootThreadId]?.exists ? agySwarms[rootThreadId] : null)
-      : selectedSwarmThreadId && agySwarms[selectedSwarmThreadId]?.exists
-        ? agySwarms[selectedSwarmThreadId]
-        : (availableSwarms[0] ?? null),
+  let activeSwarm = $derived<NormalizedSwarmSnapshot | null>(
+    (selectedSwarmKey && swarmByKey[selectedSwarmKey]) || availableSwarms[0] || null,
   );
 
-  // Choose default tab (Overview when plan exists, otherwise Board) once per swarm.
+  let activeRawSwarm = $derived.by((): UnifiedSwarmSnapshot | null => {
+    const sw = activeSwarm;
+    if (!sw) return null;
+    if (sw.kind === 'apex') {
+      return effectiveApexSwarms[sw.swarmId] ?? null;
+    }
+    return agySwarms[sw.threadId] ?? null;
+  });
+
+  let isApex = $derived(activeSwarm?.kind === 'apex');
+  let primaryRepoPath = $derived(activeSwarm?.repoPaths[0] ?? '');
+
+  let effectiveWatchdog = $derived<SwarmHardwareSnapshot | null>(
+    activeSwarm?.watchdog ?? localWatchdog ?? effectiveGlobalWatchdog ?? null,
+  );
+
+  function resolveApexOrchName(members: readonly NormalizedSwarmMember[]): string {
+    return members.find((m) => !m.killed && m.role === 'swarm-orchestrator')?.name || 'swarm-orch';
+  }
+
+  let apexOrchName = $derived(resolveApexOrchName(activeSwarm?.members ?? []));
+
+  // Choose default tab (Overview when plan exists or apex swarm, otherwise Board) once per swarm.
   $effect(() => {
     const snap = activeSwarm;
     if (!snap) {
       initializedViewFor = '';
       return;
     }
-    if (snap.threadId !== initializedViewFor) {
-      initializedViewFor = snap.threadId;
-      const hasPlan = Boolean(snap.plan?.goal || (snap.plan?.threads && snap.plan.threads.length > 0));
-      activeView = hasPlan ? 'overview' : 'board';
+    if (snap.key !== initializedViewFor) {
+      initializedViewFor = snap.key;
+      const hasOverviewContent =
+        snap.kind === 'apex' ||
+        Boolean(snap.plan?.goal || (snap.plan?.threads && snap.plan.threads.length > 0));
+      activeView = hasOverviewContent ? 'overview' : 'board';
       selectedPostSeq = null;
       inspectedMemberName = '';
       memberLogEntries = [];
@@ -102,27 +259,82 @@
       boardQuery = '';
       boardMember = '';
       boardChannel = '';
+      boardMemberFilterMode = 'authored';
+      expandedHitlSeqs = {};
+      confirmConclude = false;
       graphLive = true;
+      selectedGraphNode = '';
+      hoveredGraphNode = '';
+      graphZoom = 1;
+      graphPanX = 0;
+      graphPanY = 0;
+      showFinishedGraph = false;
+      steerTarget = snap.kind === 'apex' ? resolveApexOrchName(snap.members) : 'coordinator';
       replaySeq = snap.posts.reduce((m, p) => (p.seq > m ? p.seq : m), 0);
     }
   });
 
+  // Hydrate HITL inbox, reflection stats, watchdog telemetry, and tool requests for the active apex-swarmd swarm.
+  $effect(() => {
+    const sw = activeSwarm;
+    if (!sw || sw.kind !== 'apex') {
+      hitlMessages = [];
+      reflectionStats = null;
+      toolRequests = [];
+      return;
+    }
+    const sid = sw.swarmId;
+    const repo = sw.repoPaths[0] ?? '';
+    let cancelled = false;
+    void Promise.all([
+      client.listSwarmHITL(sid, false).catch(() => [] as SwarmHITLMessage[]),
+      client.getReflectionStats(repo).catch(() => null),
+      sw.watchdog ? Promise.resolve(sw.watchdog) : client.getWatchdogStatus(repo).catch(() => null),
+      client.listSwarmToolRequests(sid).catch(() => [] as SwarmHardwareToolRequest[]),
+    ]).then(([hitl, stats, wd, reqs]) => {
+      if (cancelled) return;
+      hitlMessages = hitl;
+      reflectionStats = stats;
+      if (wd) localWatchdog = wd;
+      toolRequests = reqs;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
   let swarmSelectOptions = $derived<ApexSelectOption[]>(
     availableSwarms.map((s) => ({
-      value: s.threadId,
+      value: s.key,
       label: s.title || s.swarmId || s.threadId,
-      detail: `${s.live ? 'LIVE · ' : ''}${s.workingCount}w · #${s.postCount}`,
+      detail: `${s.kind === 'apex' ? 'Cross-ACP' : 'AGY'} · ${s.live ? 'LIVE · ' : ''}${s.workingCount}w · #${s.postCount}`,
     })),
   );
 
   async function handleRefresh(): Promise<void> {
-    const tid = activeSwarm?.threadId;
-    if (!tid || refreshing) return;
+    const sw = activeSwarm;
+    if (!sw || refreshing) return;
     refreshing = true;
     paneError = null;
     try {
-      const snap = await client.getAgySwarm(tid);
-      onSwarmSnapshot?.(snap);
+      if (sw.kind === 'apex') {
+        const repo = sw.repoPaths[0] ?? '';
+        const [snap, hitl, stats, wd, reqs] = await Promise.all([
+          client.getApexSwarm(sw.swarmId),
+          client.listSwarmHITL(sw.swarmId, false).catch(() => [] as SwarmHITLMessage[]),
+          client.getReflectionStats(repo).catch(() => null),
+          client.getWatchdogStatus(repo).catch(() => null),
+          client.listSwarmToolRequests(sw.swarmId).catch(() => [] as SwarmHardwareToolRequest[]),
+        ]);
+        notifyApexSnapshot(snap);
+        hitlMessages = hitl;
+        if (stats) reflectionStats = stats;
+        if (wd) localWatchdog = wd;
+        toolRequests = reqs;
+      } else {
+        const snap = await client.getAgySwarm(sw.threadId);
+        onSwarmSnapshot?.(snap);
+      }
     } catch (err) {
       paneError = formatError(err);
     } finally {
@@ -130,25 +342,77 @@
     }
   }
 
+  async function handleReconnectDaemon(): Promise<void> {
+    if (reconnecting) return;
+    reconnecting = true;
+    paneError = null;
+    try {
+      const st = await client.ensureSwarmDaemon();
+      hostCtx?.onDaemonStatus(st);
+      const list = await client.listApexSwarms().catch(() => [] as ApexSwarmSnapshot[]);
+      for (const snap of list) {
+        notifyApexSnapshot(snap);
+      }
+    } catch (err) {
+      paneError = formatError(err);
+    } finally {
+      reconnecting = false;
+    }
+  }
+
+  async function handleConcludeSwarm(): Promise<void> {
+    const sw = activeSwarm;
+    if (!sw || sw.kind !== 'apex' || concluding) return;
+    concluding = true;
+    paneError = null;
+    try {
+      await client.concludeSwarm(sw.swarmId, '');
+      confirmConclude = false;
+      const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
+      if (updated) {
+        notifyApexSnapshot(updated);
+      }
+    } catch (err) {
+      paneError = formatError(err);
+    } finally {
+      concluding = false;
+    }
+  }
+
+  async function handleAckHITL(): Promise<void> {
+    const sw = activeSwarm;
+    if (!sw || sw.kind !== 'apex' || hitlBusy || hitlMessages.length === 0) return;
+    hitlBusy = true;
+    paneError = null;
+    try {
+      const maxSeq = hitlMessages.reduce((m, item) => (item.seq > m ? item.seq : m), 0);
+      await client.ackSwarmHITL(sw.swarmId, maxSeq);
+      hitlMessages = [];
+      expandedHitlSeqs = {};
+      const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
+      if (updated) notifyApexSnapshot(updated);
+    } catch (err) {
+      paneError = formatError(err);
+    } finally {
+      hitlBusy = false;
+    }
+  }
+
   // --- Shared member lookup helpers ---
 
   let membersByName = $derived.by(() => {
-    const map: Record<string, AgySwarmMember> = {};
+    const map: Record<string, NormalizedSwarmMember> = {};
     for (const m of activeSwarm?.members ?? []) {
       map[m.name] = m;
     }
     return map;
   });
 
-  function memberModel(m: AgySwarmMember): string {
-    return m.appliedModel || m.model || m.desiredModel || '';
-  }
-
-  function memberTask(m: AgySwarmMember): string {
+  function memberTask(m: NormalizedSwarmMember): string {
     return m.task || activeSwarm?.plan?.tasks?.[m.name] || '';
   }
 
-  function effectiveMemberState(m: AgySwarmMember): AgySwarmMemberState {
+  function effectiveMemberState(m: NormalizedSwarmMember): AgySwarmMemberState {
     return m.killed ? 'killed' : m.state;
   }
 
@@ -159,21 +423,50 @@
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
-  function firstLinePreview(text: string): string {
-    const line = text.replace(/\s+/g, ' ').trim();
-    return line.length > 110 ? `${line.slice(0, 109)}…` : line;
+  function featureStatusTone(status: string): string {
+    switch (status) {
+      case 'completed':
+      case 'merged':
+      case 'approved':
+        return 'ok';
+      case 'implementing':
+      case 'in_merge_review':
+      case 'reviewing':
+        return 'accent';
+      case 'rejected':
+      case 'failed':
+        return 'err';
+      default:
+        return 'muted';
+    }
+  }
+
+  function findMergeForFeature(feat: SwarmFeatureTask): SwarmMergeRequest | null {
+    const queue = activeSwarm?.mergeQueue ?? [];
+    if (feat.mergeRequestId) {
+      const byId = queue.find((mr) => mr.id === feat.mergeRequestId);
+      if (byId) return byId;
+    }
+    return queue.find((mr) => mr.featureId === feat.id) ?? null;
+  }
+
+  function shortRepoName(path: string): string {
+    if (!path) return '';
+    const clean = path.replace(/[\\/]+$/, '');
+    const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+    return idx >= 0 ? clean.slice(idx + 1) : clean;
   }
 
   // --- Tab 1: Overview ---
 
   let overviewGroups = $derived.by(() => {
     const snap = activeSwarm;
-    if (!snap) return [] as Array<{ id: string; title: string; goal: string; members: AgySwarmMember[] }>;
+    if (!snap) return [] as Array<{ id: string; title: string; goal: string; members: NormalizedSwarmMember[] }>;
     const planThreads = snap.plan?.threads;
     if (planThreads && planThreads.length > 0) {
       const assigned = new Set<string>();
       const groups = planThreads.map((pt) => {
-        const groupMembers: AgySwarmMember[] = [];
+        const groupMembers: NormalizedSwarmMember[] = [];
         for (const name of pt.tasks ?? []) {
           const m = membersByName[name];
           if (m) {
@@ -200,7 +493,7 @@
       return groups;
     }
 
-    const byRole = new Map<string, AgySwarmMember[]>();
+    const byRole = new Map<string, NormalizedSwarmMember[]>();
     for (const m of snap.members) {
       const role = m.role || (m.name === 'coordinator' ? 'coordinator' : 'worker');
       let list = byRole.get(role);
@@ -212,18 +505,69 @@
     }
     return [...byRole.entries()].map(([role, members]) => ({
       id: `role:${role}`,
-      title: role.charAt(0).toUpperCase() + role.slice(1),
+      title: swarmRoleGroupTitle(role),
       goal: '',
       members,
     }));
   });
 
-  // --- Tab 2: Board ---
+  let pendingReflectionCount = $derived(
+    reflectionStats ? reflectionStats.pending : (activeSwarm?.reflectionCount ?? 0),
+  );
+
+  function toggleHitlRow(seq: number): void {
+    expandedHitlSeqs = { ...expandedHitlSeqs, [seq]: !expandedHitlSeqs[seq] };
+  }
+
+  function hitlKindTone(kind: string): 'accent' | 'warn' | 'ok' {
+    const k = kind.trim().toLowerCase();
+    if (
+      k.includes('block') ||
+      k.includes('err') ||
+      k.includes('fail') ||
+      k.includes('escalat') ||
+      k.includes('throttl') ||
+      k.includes('conflict') ||
+      k.includes('reject') ||
+      k.includes('warn')
+    ) {
+      return 'warn';
+    }
+    if (
+      k.includes('done') ||
+      k.includes('complet') ||
+      k.includes('resolv') ||
+      k.includes('merg') ||
+      k.includes('approv')
+    ) {
+      return 'ok';
+    }
+    return 'accent';
+  }
+
+  // --- Tab 2: Board (Per-Agent Directory + Structured Entry Cards) ---
+
+  type BoardViewMode = 'by-agent' | 'timeline';
+  type BoardMemberFilterMode = 'authored' | 'mentions';
+
+  interface BoardAgentDirectoryEntry {
+    name: string;
+    role: string;
+    state: AgySwarmMemberState;
+    harness?: string;
+    model: string;
+    branch?: string;
+    postCount: number;
+    killed: boolean;
+    inMembers: boolean;
+  }
 
   let boardQuery = $state('');
   let boardMember = $state('');
   let boardChannel = $state('');
   let boardFollow = $state(true);
+  let boardViewMode = $state<BoardViewMode>('by-agent');
+  let boardMemberFilterMode = $state<BoardMemberFilterMode>('authored');
   let selectedPostSeq = $state<number | null>(null);
   let postsListEl = $state<HTMLDivElement | null>(null);
 
@@ -240,27 +584,168 @@
     ...boardChannels.map((c) => ({ value: c, label: `#${c}` })),
   ]);
 
-  let filteredPosts = $derived(
+  function boardAgentSortRank(name: string, role: string): number {
+    const kind: 'apex' | 'agy' = isApex ? 'apex' : 'agy';
+    const core = detectCoreRole(name, role, kind);
+    switch (core) {
+      case 'hitl':
+        return 0;
+      case 'swarm-orchestrator':
+      case 'coordinator':
+        return 1;
+      case 'hardware-watchdog':
+        return 2;
+      case 'merge-resolver':
+        return 3;
+    }
+    const lowerRole = (role || '').trim().toLowerCase();
+    if (lowerRole === 'feature-orchestrator') return 4;
+    if (lowerRole === 'swarm-worker' || lowerRole === 'worker') return 5;
+    return 6;
+  }
+
+  // Filter by query + channel first (for directory counts).
+  let searchChannelPosts = $derived(
     filterSwarmPosts(activeSwarm?.posts ?? [], {
       query: boardQuery,
-      member: boardMember,
       channel: boardChannel,
     }),
   );
 
-  let selectedPost = $derived.by((): AgySwarmPost | null => {
-    if (filteredPosts.length === 0) return null;
-    if (selectedPostSeq !== null) {
-      const found = filteredPosts.find((p) => p.seq === selectedPostSeq);
-      if (found) return found;
+  // Logical union of members and any post author not present in members.
+  let boardAgentDirectory = $derived.by<BoardAgentDirectoryEntry[]>(() => {
+    const sw = activeSwarm;
+    if (!sw) return [];
+    const kind: 'apex' | 'agy' = sw.kind === 'apex' ? 'apex' : 'agy';
+    const counts = new Map<string, number>();
+    for (const p of searchChannelPosts) {
+      if (!p.agent) continue;
+      counts.set(p.agent, (counts.get(p.agent) ?? 0) + 1);
     }
-    return filteredPosts[filteredPosts.length - 1];
+
+    const map = new Map<string, BoardAgentDirectoryEntry>();
+    for (const m of sw.members) {
+      if (!m.name) continue;
+      map.set(m.name, {
+        name: m.name,
+        role: m.role || '',
+        state: effectiveMemberState(m),
+        harness: m.harness,
+        model: m.model,
+        branch: m.branch,
+        postCount: counts.get(m.name) ?? 0,
+        killed: Boolean(m.killed),
+        inMembers: true,
+      });
+    }
+
+    for (const p of sw.posts) {
+      if (!p.agent || map.has(p.agent)) continue;
+      const inferredRole = detectCoreRole(p.agent, undefined, kind) ?? '';
+      map.set(p.agent, {
+        name: p.agent,
+        role: inferredRole,
+        state: inferredRole === 'hitl' ? 'waiting' : 'stopped',
+        harness: undefined,
+        model: '',
+        branch: undefined,
+        postCount: counts.get(p.agent) ?? 0,
+        killed: false,
+        inMembers: false,
+      });
+    }
+
+    return [...map.values()].sort((a, b) => {
+      const rankDiff = boardAgentSortRank(a.name, a.role) - boardAgentSortRank(b.name, b.role);
+      if (rankDiff !== 0) return rankDiff;
+      if (b.postCount !== a.postCount) return b.postCount - a.postCount;
+      return a.name.localeCompare(b.name);
+    });
+  });
+
+  let boardAgentByName = $derived.by(() => {
+    const map: Record<string, BoardAgentDirectoryEntry> = {};
+    for (const entry of boardAgentDirectory) {
+      map[entry.name] = entry;
+    }
+    return map;
+  });
+
+  let selectedBoardAgent = $derived<BoardAgentDirectoryEntry | null>(
+    boardMember ? (boardAgentByName[boardMember] ?? null) : null,
+  );
+
+  let filteredPosts = $derived.by<SwarmBoardPost[]>(() => {
+    if (!boardMember) {
+      return [...searchChannelPosts].sort((a, b) => a.seq - b.seq);
+    }
+    if (boardMemberFilterMode === 'authored') {
+      const clean = boardMember.trim().replace(/^@+/, '');
+      return searchChannelPosts
+        .filter((p) => p.agent.trim().replace(/^@+/, '') === clean)
+        .sort((a, b) => a.seq - b.seq);
+    }
+    return filterSwarmPosts(activeSwarm?.posts ?? [], {
+      query: boardQuery,
+      member: boardMember,
+      channel: boardChannel,
+    }).sort((a, b) => a.seq - b.seq);
+  });
+
+  let boardGroupsByAgent = $derived.by(() => {
+    const groupsMap = new Map<string, SwarmBoardPost[]>();
+    for (const post of filteredPosts) {
+      const author = post.agent || 'unknown';
+      let bucket = groupsMap.get(author);
+      if (!bucket) {
+        bucket = [];
+        groupsMap.set(author, bucket);
+      }
+      bucket.push(post);
+    }
+    const entries: Array<{
+      name: string;
+      agent: BoardAgentDirectoryEntry;
+      posts: SwarmBoardPost[];
+    }> = [];
+    for (const [name, posts] of groupsMap.entries()) {
+      const agent = boardAgentByName[name] ?? {
+        name,
+        role: '',
+        state: 'stopped' as AgySwarmMemberState,
+        model: '',
+        postCount: posts.length,
+        killed: false,
+        inMembers: false,
+      };
+      entries.push({ name, agent, posts });
+    }
+    entries.sort((a, b) => {
+      const rankDiff =
+        boardAgentSortRank(a.name, a.agent.role) - boardAgentSortRank(b.name, b.agent.role);
+      if (rankDiff !== 0) return rankDiff;
+      if (b.posts.length !== a.posts.length) return b.posts.length - a.posts.length;
+      return a.name.localeCompare(b.name);
+    });
+    return entries;
   });
 
   let lastBoardPostCount = $state(0);
+  let lastBoardView: SwarmViewTab = 'board';
   $effect(() => {
     const count = filteredPosts.length;
-    if (boardFollow && count > 0 && count !== lastBoardPostCount && activeView === 'board') {
+    const view = activeView;
+    const mode = boardViewMode;
+    const member = boardMember;
+    const enteredBoard = view === 'board' && lastBoardView !== 'board';
+    lastBoardView = view;
+    if (
+      boardFollow &&
+      count > 0 &&
+      view === 'board' &&
+      (mode === 'timeline' || member !== '') &&
+      (count !== lastBoardPostCount || enteredBoard)
+    ) {
       lastBoardPostCount = count;
       selectedPostSeq = filteredPosts[count - 1].seq;
       void tick().then(() => {
@@ -273,7 +758,7 @@
     }
   });
 
-  // Steer Swarm bar
+  // Steer / Request Swarm bar
   let steerTarget = $state('coordinator');
   let steerText = $state('');
   let steering = $state(false);
@@ -281,8 +766,24 @@
   let steerInputEl = $state<HTMLInputElement | null>(null);
 
   let steerTargetOptions = $derived.by<ApexSelectOption[]>(() => {
+    const sw = activeSwarm;
+    if (!sw) return [];
+    if (sw.kind === 'apex') {
+      const orchName = apexOrchName;
+      const opts: ApexSelectOption[] = [
+        { value: '__feature__', label: '+ Feature Request' },
+        { value: orchName, label: `@${orchName}` },
+        { value: 'all', label: '@all' },
+      ];
+      for (const m of sw.members) {
+        if (!m.killed && m.name !== orchName) {
+          opts.push({ value: m.name, label: `@${m.name}` });
+        }
+      }
+      return opts;
+    }
     const opts: ApexSelectOption[] = [{ value: 'coordinator', label: 'Coordinator' }];
-    for (const m of activeSwarm?.members ?? []) {
+    for (const m of sw.members) {
       if (!m.killed && m.name !== 'coordinator') {
         opts.push({ value: m.name, label: `@${m.name}` });
       }
@@ -292,15 +793,32 @@
 
   async function handleSteer(event: Event): Promise<void> {
     event.preventDefault();
-    const tid = activeSwarm?.threadId;
+    const sw = activeSwarm;
     const trimmed = steerText.trim();
-    if (!tid || !trimmed || steering) return;
+    if (!sw || !trimmed || steering) return;
     steering = true;
     steerError = null;
     try {
-      const payload = steerTarget === 'coordinator' ? trimmed : `@${steerTarget} ${trimmed}`;
-      await client.sendPrompt(tid, payload);
-      steerText = '';
+      if (sw.kind === 'apex') {
+        if (steerTarget === '__feature__') {
+          await client.submitSwarmRequest({
+            swarmId: sw.swarmId,
+            prompt: trimmed,
+            repoPath: sw.repoPaths[0] ?? '',
+          });
+        } else {
+          const hasMention = trimmed.startsWith('@');
+          const body = hasMention ? trimmed : `@${steerTarget} ${trimmed}`;
+          await client.postSwarmBoard(sw.swarmId, 'hitl', body, boardChannel || 'general');
+        }
+        steerText = '';
+        const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
+        if (updated) notifyApexSnapshot(updated);
+      } else {
+        const payload = steerTarget === 'coordinator' ? trimmed : `@${steerTarget} ${trimmed}`;
+        await client.sendPrompt(sw.threadId, payload);
+        steerText = '';
+      }
     } catch (err) {
       steerError = formatError(err);
     } finally {
@@ -310,12 +828,18 @@
 
   function focusSteerFor(target: string): void {
     activeView = 'board';
-    steerTarget = target && target !== 'coordinator' ? target : 'coordinator';
+    if (isApex) {
+      steerTarget = target || apexOrchName;
+    } else {
+      steerTarget = target && target !== 'coordinator' ? target : 'coordinator';
+    }
     void tick().then(() => steerInputEl?.focus());
   }
 
   function filterBoardFor(memberName: string): void {
-    boardMember = memberName;
+    const clean = memberName.trim().replace(/^@+/, '');
+    boardMember = clean;
+    boardMemberFilterMode = 'authored';
     activeView = 'board';
   }
 
@@ -333,13 +857,23 @@
     const list = activeSwarm?.members ?? [];
     if (!q) return list;
     return list.filter((m) =>
-      [m.name, m.role, memberModel(m), memberTask(m), m.workspaceMode ?? '']
+      [
+        m.name,
+        m.role,
+        m.harness ?? '',
+        m.model,
+        m.tier ?? '',
+        m.branch ?? '',
+        memberTask(m),
+        m.workspaceMode ?? '',
+      ]
         .join(' ')
         .toLowerCase()
         .includes(q),
     );
   });
 
+  // AGY grouping (preserved 100%)
   let coordinatorMembers = $derived(
     filteredMembers.filter((m) => !m.killed && (m.role === 'coordinator' || m.name === 'coordinator')),
   );
@@ -363,9 +897,45 @@
   );
   let killedMembers = $derived(filteredMembers.filter((m) => m.killed));
 
+  // Cross-ACP role grouping
+  const APEX_ROLE_ORDER = [
+    'swarm-orchestrator',
+    'feature-orchestrator',
+    'merge-resolver',
+    'hardware-watchdog',
+    'swarm-worker',
+    'hitl',
+  ] as const;
+
+  let apexRoleGroups = $derived.by(() => {
+    const active = filteredMembers.filter((m) => !m.killed);
+    const map = new Map<string, NormalizedSwarmMember[]>();
+    for (const m of active) {
+      const roleKey = (m.role || 'swarm-worker').toLowerCase();
+      let bucket = map.get(roleKey);
+      if (!bucket) {
+        bucket = [];
+        map.set(roleKey, bucket);
+      }
+      bucket.push(m);
+    }
+    const groups: Array<{ role: string; title: string; members: NormalizedSwarmMember[] }> = [];
+    for (const r of APEX_ROLE_ORDER) {
+      const list = map.get(r);
+      if (list && list.length > 0) {
+        groups.push({ role: r, title: swarmRoleGroupTitle(r), members: list });
+        map.delete(r);
+      }
+    }
+    for (const [r, list] of map.entries()) {
+      groups.push({ role: r, title: swarmRoleGroupTitle(r), members: list });
+    }
+    return groups;
+  });
+
   async function inspectMemberLog(memberName: string): Promise<void> {
-    const tid = activeSwarm?.threadId;
-    if (!tid) return;
+    const sw = activeSwarm;
+    if (!sw) return;
     if (inspectedMemberName === memberName && !memberLogError && memberLogEntries.length > 0) {
       inspectedMemberName = '';
       memberLogEntries = [];
@@ -376,7 +946,10 @@
     memberLogError = null;
     memberLogEntries = [];
     try {
-      const entries = await client.getAgySwarmMemberLog(tid, memberName);
+      const entries =
+        sw.kind === 'apex'
+          ? await client.getSwarmMemberLog(sw.swarmId, memberName)
+          : await client.getAgySwarmMemberLog(sw.threadId, memberName);
       if (inspectedMemberName === memberName) {
         memberLogEntries = entries;
       }
@@ -391,10 +964,44 @@
     }
   }
 
-  // --- Tab 4: @mention Graph + Replay ---
+  // --- Tab 4: Expanding Radial Interaction-Tree Graph + Replay ---
+
+  const EMPTY_RADIAL_GRAPH: SwarmRadialGraph = {
+    kind: 'agy',
+    nodes: [],
+    edges: [],
+    maxSeq: 0,
+    hubNames: [],
+    maxDepth: 0,
+    hiddenKilledCount: 0,
+    hiddenFinishedFeatureCount: 0,
+  };
+
+  const GRAPH_ZOOM_MIN = 0.5;
+  const GRAPH_ZOOM_MAX = 2.5;
 
   let graphLive = $state(true);
   let replaySeq = $state(0);
+  let showFinishedGraph = $state(false);
+  let graphZoom = $state(1);
+  let graphPanX = $state(0);
+  let graphPanY = $state(0);
+  let hoveredGraphNode = $state('');
+  let selectedGraphNode = $state('');
+  let graphCanvasEl = $state<HTMLDivElement | null>(null);
+  let draggingGraph = $state(false);
+  let pointerDownGraph = false;
+  let activeGraphPointerId: number | null = null;
+  let didDragGraph = false;
+  let dragResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragStartPanX = 0;
+  let dragStartPanY = 0;
+
+  let graphMarkerPrefix = $derived(
+    `swarm-arrow-${paneId.replace(/[^a-zA-Z0-9_-]/g, '') || 'default'}`,
+  );
 
   let fullMaxSeq = $derived.by(() => {
     let max = 0;
@@ -412,88 +1019,355 @@
     }
   });
 
-  let graph = $derived.by(() => {
-    if (!activeSwarm) {
-      return { nodes: [], edges: [], maxSeq: 0 };
+  let hasKilledNodes = $derived(
+    (activeSwarm?.members ?? []).some((m) => m.killed),
+  );
+
+  let hasFinishedFeatures = $derived(
+    (activeSwarm?.features ?? []).some((f) => f.status === 'completed'),
+  );
+
+  let graph = $derived.by<SwarmRadialGraph>(() => {
+    if (!activeRawSwarm) {
+      return EMPTY_RADIAL_GRAPH;
     }
-    return buildSwarmGraph(activeSwarm, graphLive ? undefined : replaySeq);
+    return buildSwarmRadialGraph(activeRawSwarm, {
+      maxSeq: graphLive ? undefined : replaySeq,
+      showFinished: showFinishedGraph,
+      toolRequests,
+    });
   });
 
-  interface PositionedNode {
-    name: string;
-    role: string;
-    state: AgySwarmMemberState;
-    model: string;
-    postCount: number;
-    mentionCount: number;
-    x: number;
-    y: number;
+  let hiddenGraphCount = $derived(
+    graph.hiddenFinishedFeatureCount + graph.hiddenKilledCount,
+  );
+
+  let finishedToggleTitle = $derived.by(() => {
+    if (showFinishedGraph) {
+      return 'Hide completed features and retired members';
+    }
+    const parts: string[] = [];
+    if (graph.hiddenFinishedFeatureCount > 0) {
+      parts.push(
+        `${graph.hiddenFinishedFeatureCount} finished ${graph.hiddenFinishedFeatureCount === 1 ? 'feature' : 'features'}`,
+      );
+    }
+    if (graph.hiddenKilledCount > 0) {
+      parts.push(
+        `${graph.hiddenKilledCount} retired ${graph.hiddenKilledCount === 1 ? 'member' : 'members'}`,
+      );
+    }
+    if (parts.length > 0) {
+      return `Showing active graph only — hidden: ${parts.join(', ')}`;
+    }
+    return 'Show completed features and retired members';
+  });
+
+  $effect(() => {
+    if (selectedGraphNode && !graph.nodes.some((n) => n.name === selectedGraphNode)) {
+      selectedGraphNode = '';
+    }
+  });
+
+  let layout = $derived(layoutSwarmRadialGraph(graph));
+
+  let activeFocus = $derived(hoveredGraphNode || selectedGraphNode);
+  let highlight = $derived(computeGraphHighlight(graph, activeFocus));
+
+  let selectedGraphNodeObj = $derived<PositionedRadialNode | null>(
+    selectedGraphNode ? (layout.nodeMap[selectedGraphNode] ?? null) : null,
+  );
+
+  let edgePairSet = $derived.by(() => {
+    const set = new Set<string>();
+    for (const e of graph.edges) {
+      set.add(`${e.from}\u0000${e.to}`);
+    }
+    return set;
+  });
+
+  function getGraphViewportMetrics(svg: SVGSVGElement) {
+    const vb = layout.viewBox;
+    const rect = svg.getBoundingClientRect();
+    const scale = Math.min(rect.width / vb.width, rect.height / vb.height) || 1;
+    const contentW = vb.width * scale;
+    const contentH = vb.height * scale;
+    const offsetX = rect.left + (rect.width - contentW) / 2;
+    const offsetY = rect.top + (rect.height - contentH) / 2;
+    return { scale, offsetX, offsetY, vb };
   }
 
-  const GRAPH_W = 760;
-  const GRAPH_H = 440;
-  const CENTER_X = GRAPH_W / 2;
-  const CENTER_Y = GRAPH_H / 2;
+  function adjustGraphZoom(delta: number): void {
+    const oldZoom = graphZoom;
+    const nextZoom = Math.min(
+      GRAPH_ZOOM_MAX,
+      Math.max(GRAPH_ZOOM_MIN, Number((oldZoom + delta).toFixed(2))),
+    );
+    if (nextZoom === oldZoom) return;
+    const ratio = nextZoom / oldZoom;
+    graphPanX = Number((graphPanX * ratio).toFixed(2));
+    graphPanY = Number((graphPanY * ratio).toFixed(2));
+    graphZoom = nextZoom;
+  }
 
-  let positionedNodes = $derived.by<PositionedNode[]>(() => {
-    const nodes = graph.nodes;
-    if (nodes.length === 0) return [];
-    if (nodes.length === 1) {
-      return [{ ...nodes[0], x: CENTER_X, y: CENTER_Y }];
-    }
-    const coord = nodes.find((n) => n.name === 'coordinator' || n.role === 'coordinator');
-    const others = nodes.filter((n) => n !== coord);
-    const out: PositionedNode[] = [];
-    if (coord) {
-      out.push({ ...coord, x: CENTER_X, y: CENTER_Y });
-    }
-    const rx = Math.min(275, Math.max(170, others.length * 42));
-    const ry = Math.min(155, Math.max(115, others.length * 24));
-    others.forEach((n, idx) => {
-      const angle = (2 * Math.PI * idx) / others.length - Math.PI / 2;
-      out.push({
-        ...n,
-        x: CENTER_X + rx * Math.cos(angle),
-        y: CENTER_Y + ry * Math.sin(angle),
-      });
-    });
-    return out;
-  });
+  function fitGraphView(): void {
+    graphZoom = 1;
+    graphPanX = 0;
+    graphPanY = 0;
+  }
 
-  let nodePosMap = $derived.by(() => {
-    const map: Record<string, PositionedNode> = {};
-    for (const n of positionedNodes) {
-      map[n.name] = n;
-    }
-    return map;
-  });
+  function graphWheelZoom(node: HTMLElement) {
+    function onWheel(e: WheelEvent): void {
+      const svg = node.querySelector('svg.swarm-graph-svg') as SVGSVGElement | null;
+      if (!svg) return;
+      e.preventDefault();
 
-  function edgePath(from: PositionedNode, to: PositionedNode): {
-    d: string;
-    labelX: number;
-    labelY: number;
-  } {
-    const dx = to.x - from.x;
-    const dy = to.y - from.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const ux = dx / dist;
-    const uy = dy / dist;
-    const pad = 26;
-    const x1 = from.x + ux * pad;
-    const y1 = from.y + uy * pad;
-    const x2 = to.x - ux * pad;
-    const y2 = to.y - uy * pad;
-    // Slight perpendicular offset so bidirectional arrows stay separated.
-    const curve = Math.min(28, dist * 0.14);
-    const cx = (x1 + x2) / 2 - uy * curve;
-    const cy = (y1 + y2) / 2 + ux * curve;
-    const labelX = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
-    const labelY = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
+      const m = getGraphViewportMetrics(svg);
+      const isPinchOrCtrl = e.ctrlKey || e.metaKey;
+
+      // Two-finger trackpad horizontal/diagonal swipe pans smoothly.
+      if (!isPinchOrCtrl && Math.abs(e.deltaX) > 0) {
+        graphPanX -= e.deltaX / m.scale;
+        graphPanY -= e.deltaY / m.scale;
+        return;
+      }
+
+      const oldZoom = graphZoom;
+      const sensitivity = isPinchOrCtrl ? 0.008 : e.deltaMode === 0 ? 0.0035 : 0.08;
+      const maxDelta = e.deltaMode === 0 ? 60 : 3;
+      const clampedDelta = Math.max(-maxDelta, Math.min(maxDelta, e.deltaY));
+      const factor = Math.exp(-clampedDelta * sensitivity);
+      const nextZoom = Math.min(
+        GRAPH_ZOOM_MAX,
+        Math.max(GRAPH_ZOOM_MIN, Math.round(oldZoom * factor * 100) / 100),
+      );
+      if (nextZoom === oldZoom) return;
+
+      // Keep the SVG world point under the cursor anchored while zooming.
+      const cursorSvgX = m.vb.x + (e.clientX - m.offsetX) / m.scale;
+      const cursorSvgY = m.vb.y + (e.clientY - m.offsetY) / m.scale;
+      const worldX = (cursorSvgX - graphPanX) / oldZoom;
+      const worldY = (cursorSvgY - graphPanY) / oldZoom;
+
+      graphZoom = nextZoom;
+      graphPanX = cursorSvgX - worldX * nextZoom;
+      graphPanY = cursorSvgY - worldY * nextZoom;
+    }
+
+    node.addEventListener('wheel', onWheel, { passive: false });
     return {
-      d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
-      labelX,
-      labelY,
+      destroy() {
+        node.removeEventListener('wheel', onWheel);
+      },
     };
+  }
+
+  function clearDragResetTimer(): void {
+    if (dragResetTimer !== null) {
+      clearTimeout(dragResetTimer);
+      dragResetTimer = null;
+    }
+  }
+
+  function handleGraphPointerDown(e: PointerEvent): void {
+    const el = graphCanvasEl;
+    if (!el || e.button !== 0) return;
+    const target = e.target as Element | null;
+    if (target?.closest('button, input, a, select, [role="listbox"]')) return;
+
+    clearDragResetTimer();
+    pointerDownGraph = true;
+    activeGraphPointerId = e.pointerId;
+    draggingGraph = false;
+    didDragGraph = false;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragStartPanX = graphPanX;
+    dragStartPanY = graphPanY;
+  }
+
+  function handleGraphPointerMove(e: PointerEvent): void {
+    const el = graphCanvasEl;
+    if (
+      !pointerDownGraph ||
+      !el ||
+      (activeGraphPointerId !== null && e.pointerId !== activeGraphPointerId)
+    ) {
+      return;
+    }
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
+    if (!didDragGraph) {
+      if (Math.hypot(dx, dy) <= 4) return;
+      didDragGraph = true;
+      draggingGraph = true;
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable.
+      }
+    }
+    const svg = el.querySelector('svg.swarm-graph-svg') as SVGSVGElement | null;
+    const scale = svg ? getGraphViewportMetrics(svg).scale : paneZoom || 1;
+    graphPanX = dragStartPanX + dx / scale;
+    graphPanY = dragStartPanY + dy / scale;
+  }
+
+  function handleGraphPointerUp(e: PointerEvent): void {
+    const el = graphCanvasEl;
+    if (activeGraphPointerId !== null && e.pointerId !== activeGraphPointerId) return;
+    const wasDragging = didDragGraph;
+    if (draggingGraph && el) {
+      try {
+        if (el.hasPointerCapture(e.pointerId)) {
+          el.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore if pointer capture release fails.
+      }
+    }
+    pointerDownGraph = false;
+    activeGraphPointerId = null;
+    draggingGraph = false;
+    if (wasDragging) {
+      clearDragResetTimer();
+      dragResetTimer = setTimeout(() => {
+        didDragGraph = false;
+        dragResetTimer = null;
+      }, 0);
+    }
+  }
+
+  function handleGraphPointerCancel(e: PointerEvent): void {
+    handleGraphPointerUp(e);
+    clearDragResetTimer();
+    didDragGraph = false;
+  }
+
+  function consumeGraphDragClick(): boolean {
+    if (!didDragGraph) return false;
+    clearDragResetTimer();
+    didDragGraph = false;
+    return true;
+  }
+
+  function coreRoleMonogram(role?: SwarmCoreRole): string {
+    switch (role) {
+      case 'hitl':
+        return 'HITL';
+      case 'swarm-orchestrator':
+        return 'ORCH';
+      case 'hardware-watchdog':
+        return 'WD';
+      case 'merge-resolver':
+        return 'MRG';
+      case 'coordinator':
+        return 'COORD';
+      default:
+        return 'HUB';
+    }
+  }
+
+  function coreNodeStroke(node: PositionedRadialNode): string {
+    switch (node.coreRole) {
+      case 'hitl':
+        return 'var(--ok)';
+      case 'swarm-orchestrator':
+      case 'coordinator':
+        return 'var(--accent)';
+      case 'hardware-watchdog':
+        return 'var(--warn)';
+      case 'merge-resolver':
+        return 'var(--ok)';
+      default:
+        return stateDotColor(node.state);
+    }
+  }
+
+  function edgeStrokeColor(kind: SwarmEdgeKind, highlighted: boolean): string {
+    switch (kind) {
+      case 'mention':
+        return 'var(--accent)';
+      case 'delegation':
+        return highlighted ? 'var(--accent)' : 'var(--fg-dim)';
+      case 'merge-submit':
+      case 'merge-verdict':
+        return 'var(--ok)';
+      case 'watchdog':
+        return 'var(--warn)';
+    }
+  }
+
+  function edgeStrokeDash(kind: SwarmEdgeKind): string | undefined {
+    switch (kind) {
+      case 'mention':
+      case 'merge-submit':
+        return undefined;
+      case 'delegation':
+        return '5 4';
+      case 'merge-verdict':
+        return '2.5 3.5';
+      case 'watchdog':
+        return '6 3';
+    }
+  }
+
+  function edgeMarkerUrl(kind: SwarmEdgeKind, highlighted: boolean): string {
+    if (kind === 'delegation' && highlighted) {
+      return `url(#${graphMarkerPrefix}-delegation-hi)`;
+    }
+    return `url(#${graphMarkerPrefix}-${kind})`;
+  }
+
+  function edgeStrokeWidth(edge: RadialGraphEdge, highlighted: boolean): number {
+    if (edge.kind === 'mention') {
+      const base = Math.min(4, 1.3 + Math.max(1, edge.mentionCount) * 0.55);
+      return highlighted ? Math.min(4.6, base + 0.5) : base;
+    }
+    if (edge.kind === 'delegation') return highlighted ? 1.85 : 1.25;
+    if (edge.kind === 'watchdog') return highlighted ? 2.2 : 1.5;
+    return highlighted ? 2.4 : 1.6;
+  }
+
+  function edgeOpacity(edge: RadialGraphEdge, highlighted: boolean): number {
+    if (activeFocus) {
+      return highlighted ? 0.95 : 0.14;
+    }
+    switch (edge.kind) {
+      case 'mention':
+        return 0.68;
+      case 'delegation':
+        return 0.4;
+      case 'merge-submit':
+      case 'merge-verdict':
+        return 0.72;
+      case 'watchdog':
+        return 0.68;
+    }
+  }
+
+  function truncateSvgLabel(text: string, maxLen: number): string {
+    const clean = text.trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, maxLen - 1)}…`;
+  }
+
+  function nodeSubLabel(node: PositionedRadialNode): string {
+    const badge = swarmHarnessBadge(node.harness);
+    const model = node.model.trim();
+    if (badge && model) {
+      return truncateSvgLabel(`${badge} ${model}`, 20);
+    }
+    if (model) return truncateSvgLabel(model, 18);
+    if (badge) return badge;
+    return '';
+  }
+
+  function nodeGeometryOpacity(node: PositionedRadialNode): number {
+    if (activeFocus && !highlight.nodes.has(node.name)) {
+      return 0.22;
+    }
+    return node.killed ? 0.42 : 1;
   }
 
   function stateDotColor(state: AgySwarmMemberState): string {
@@ -510,33 +1384,83 @@
   }
 
   let activeThreadTitle = $derived(
-    activeSwarm ? (threads.byId[activeSwarm.threadId]?.info.title ?? activeSwarm.threadId) : '',
+    activeSwarm?.threadId
+      ? (threads.byId[activeSwarm.threadId]?.info.title ?? activeSwarm.threadId)
+      : '',
   );
+
+  let canOpenChatThread = $derived(
+    Boolean(activeSwarm?.threadId && activeSwarm.threadId in threads.byId),
+  );
+
+  let constrainedProviderCount = $derived.by(() => {
+    const accs = effectiveUsageSnapshot?.accounts ?? [];
+    return accs.filter(
+      (a) => a.status === 'constrained' || a.status === 'throttled' || a.status === 'cooldown',
+    ).length;
+  });
 </script>
 
-<div class="swarm-pane" data-slot="swarm-pane" aria-label="Antigravity Swarm Board">
+<div
+  class="swarm-pane"
+  data-slot="swarm-pane"
+  aria-label={isApex ? 'Apex Persistent Swarm Board' : 'Antigravity Swarm Board'}
+>
   <header class="swarm-header" data-slot="swarm-header">
     <div class="header-row">
       <div class="header-left">
         <span class="brand-badge" aria-hidden="true">
-          <img
-            src={antigravityIcon}
-            alt=""
-            class="brand-icon"
-            width="14"
-            height="14"
-            draggable="false"
-          />
+          {#if isApex}
+            <ApexLogo variant="mark" accentCore={true} size={13} />
+          {:else}
+            <img
+              src={antigravityIcon}
+              alt=""
+              class="brand-icon"
+              width="14"
+              height="14"
+              draggable="false"
+            />
+          {/if}
         </span>
         <span class="header-title truncate">
-          {activeSwarm ? (activeSwarm.title || 'Antigravity Swarm') : 'Antigravity Swarm'}
+          {activeSwarm ? activeSwarm.title : 'Swarm Board'}
         </span>
-        {#if activeSwarm?.live}
+
+        {#if activeSwarm && isApex}
+          {#if effectiveDaemonStatus === null || effectiveDaemonStatus.running}
+            <span class="daemon-pill ok" title={effectiveDaemonStatus?.url || 'apex-swarmd connected'}>
+              Persistent
+            </span>
+          {:else}
+            <span class="daemon-pill err" title={effectiveDaemonStatus.error || 'apex-swarmd disconnected'}>
+              Disconnected
+            </span>
+            <button
+              type="button"
+              class="hdr-btn"
+              disabled={reconnecting}
+              onclick={() => void handleReconnectDaemon()}
+            >
+              {reconnecting ? 'Reconnecting…' : 'Reconnect'}
+            </button>
+          {/if}
+
+          {#if activeSwarm.live}
+            <span class="live-pill">
+              <span class="live-dot" aria-hidden="true"></span>
+              {activeSwarm.elastic ? 'Elastic · Live' : 'Live'}
+            </span>
+          {:else}
+            <span class="state-pill state-stopped">Concluded</span>
+          {/if}
+        {:else if activeSwarm?.live}
           <span class="live-pill">
             <span class="live-dot" aria-hidden="true"></span>
             Live
           </span>
         {/if}
+
         {#if activeSwarm}
           <span class="counter-group">
             <span class="counter">{activeSwarm.postCount} posts</span>
@@ -544,28 +1468,97 @@
             <span class="counter">{activeSwarm.workingCount} working</span>
             <span class="counter-sep" aria-hidden="true">·</span>
             <span class="counter">{activeSwarm.waitingCount} waiting</span>
+            {#if constrainedProviderCount > 0}
+              <span class="counter-sep" aria-hidden="true">·</span>
+              <span class="quota-warn-chip" title="Quota-constrained provider accounts active">
+                {constrainedProviderCount} quota limit
+              </span>
+            {/if}
           </span>
         {/if}
       </div>
 
       <div class="header-actions">
-        {#if !rootThreadId && availableSwarms.length > 1}
+        {#if availableSwarms.length > 1}
           <ApexSelect
-            bind:value={selectedSwarmThreadId}
-            ariaLabel="Active Antigravity swarm"
+            bind:value={selectedSwarmKey}
+            ariaLabel="Active swarm"
             compact={true}
             options={swarmSelectOptions}
           />
         {/if}
-        {#if activeSwarm}
+        {#if activeSwarm && isApex && activeSwarm.live}
+          {#if confirmConclude}
+            <button
+              type="button"
+              class="hdr-btn danger"
+              disabled={concluding}
+              onclick={() => void handleConcludeSwarm()}
+            >
+              {concluding ? 'Concluding…' : 'Confirm Conclude'}
+            </button>
+            <button
+              type="button"
+              class="hdr-btn"
+              disabled={concluding}
+              onclick={() => (confirmConclude = false)}
+            >
+              Cancel
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="hdr-btn"
+              title="Explicitly conclude this elastic persistent swarm"
+              onclick={() => (confirmConclude = true)}
+            >
+              Conclude Swarm
+            </button>
+          {/if}
+        {/if}
+        {#if activeSwarm && canOpenChatThread}
           <button
             type="button"
             class="hdr-btn"
-            title={`Open coordinator thread: ${activeThreadTitle}`}
+            title={`Open parent thread: ${activeThreadTitle}`}
             onclick={() => onOpenThreadInPane(paneId, activeSwarm.threadId)}
           >
             Open Chat
           </button>
+        {/if}
+        {#if activeSwarm}
+          <div class="swarm-zoom-controls" role="group" aria-label="Swarm view zoom">
+            <button
+              type="button"
+              class="hdr-btn zoom-step-btn"
+              disabled={paneZoom <= SWARM_ZOOM_MIN}
+              aria-label="Zoom out swarm view"
+              title="Zoom out swarm view"
+              onclick={() => setPaneZoom(stepSwarmZoom(paneZoom, -SWARM_ZOOM_STEP))}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              class="hdr-btn zoom-pct-btn"
+              class:modified={paneZoom !== SWARM_ZOOM_DEFAULT}
+              title="Reset swarm view zoom to 100%"
+              aria-label="Reset swarm view zoom"
+              onclick={() => setPaneZoom(SWARM_ZOOM_DEFAULT)}
+            >
+              {Math.round(paneZoom * 100)}%
+            </button>
+            <button
+              type="button"
+              class="hdr-btn zoom-step-btn"
+              disabled={paneZoom >= SWARM_ZOOM_MAX}
+              aria-label="Zoom in swarm view"
+              title="Zoom in swarm view"
+              onclick={() => setPaneZoom(stepSwarmZoom(paneZoom, SWARM_ZOOM_STEP))}
+            >
+              +
+            </button>
+          </div>
           <button
             type="button"
             class="hdr-btn icon-btn"
@@ -652,17 +1645,31 @@
       <div class="empty-card">
         <div class="empty-title">No swarm detected</div>
         <p class="empty-copy">
-          No swarm detected on this thread yet. Run <code translate="no">/swarm &lt;task&gt;</code> in an
-          Antigravity thread to start one.
+          Run <code translate="no">/swarm &lt;task&gt;</code> in any Claude, Codex, or Antigravity thread
+          (or <code translate="no">/swarm --apex &lt;task&gt;</code> for a persistent cross-ACP swarm) to start one.
         </p>
+        {#if effectiveDaemonStatus && !effectiveDaemonStatus.running}
+          <div class="empty-actions">
+            <button
+              type="button"
+              class="hdr-btn"
+              disabled={reconnecting}
+              onclick={() => void handleReconnectDaemon()}
+            >
+              {reconnecting ? 'Starting apex-swarmd…' : 'Start Persistent Daemon'}
+            </button>
+          </div>
+        {/if}
       </div>
     </div>
-  {:else if activeView === 'overview'}
+  {:else}
+    <div class="swarm-zoom-body" style={`zoom: ${paneZoom};`}>
+    {#if activeView === 'overview'}
     <div class="tab-scroll overview-view" role="tabpanel" aria-label="Swarm Overview">
       <section class="goal-card">
-        <span class="goal-card-label">Goal</span>
+        <span class="goal-card-label">{isApex ? 'Persistent Cross-ACP Swarm' : 'Goal'}</span>
         <h2 class="goal-card-title">
-          {activeSwarm.plan?.goal?.title || activeSwarm.title || 'Antigravity Swarm'}
+          {activeSwarm.plan?.goal?.title || activeSwarm.title || 'Swarm'}
         </h2>
         <p class="goal-card-line">
           {activeSwarm.plan?.goal?.line ||
@@ -670,9 +1677,222 @@
         </p>
       </section>
 
+      {#if isApex}
+        {#if effectiveWatchdog}
+          <section class="watchdog-strip" class:throttled={effectiveWatchdog.throttled} aria-label="Hardware Watchdog telemetry">
+            <div class="watchdog-left">
+              <span class="role-pill tone-warn">Watchdog</span>
+              <span class="wd-metric" title={`Load 1m/5m/15m: ${effectiveWatchdog.load1.toFixed(2)} / ${effectiveWatchdog.load5.toFixed(2)} / ${effectiveWatchdog.load15.toFixed(2)}`}>
+                CPU {effectiveWatchdog.load1.toFixed(1)}/{effectiveWatchdog.cpuCount || '?'}c
+              </span>
+              <span class="counter-sep" aria-hidden="true">·</span>
+              <span class="wd-metric" title={`${effectiveWatchdog.ramFreeGb.toFixed(1)} GB free of ${effectiveWatchdog.ramTotalGb.toFixed(1)} GB`}>
+                RAM {Math.round(effectiveWatchdog.ramUsedPercent)}%
+              </span>
+              <span class="counter-sep" aria-hidden="true">·</span>
+              <span class="wd-metric" title={effectiveWatchdog.diskPath || 'Host disk'}>
+                Disk {effectiveWatchdog.diskFreeGb.toFixed(1)} GB free
+              </span>
+              <span class="counter-sep" aria-hidden="true">·</span>
+              <span class="wd-metric">
+                Leases {effectiveWatchdog.activeLeases}
+              </span>
+              <span class="counter-sep" aria-hidden="true">·</span>
+              <span class="wd-metric">
+                Checkouts {effectiveWatchdog.activeCheckouts}
+              </span>
+            </div>
+            {#if effectiveWatchdog.throttled}
+              <span
+                class="throttle-pill"
+                title={(effectiveWatchdog.reasons ?? []).join('; ') || 'Hardware backpressure active'}
+              >
+                Throttled{#if effectiveWatchdog.reasons?.length}: {effectiveWatchdog.reasons[0]}{/if}
+              </span>
+            {/if}
+          </section>
+        {/if}
+
+        <section class="reflections-strip" aria-label="Sign-off reflections">
+          <div class="reflections-left">
+            <span class="section-title">Reflections</span>
+            <span class="section-count">{pendingReflectionCount} pending</span>
+            {#if reflectionStats && reflectionStats.consumed > 0}
+              <span class="meta">{reflectionStats.consumed} consumed</span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="ctrl-btn"
+            onclick={() => triggerImproveCycle(primaryRepoPath, activeSwarm.swarmId)}
+          >
+            Run Improvement Cycle
+          </button>
+        </section>
+
+        {#if hitlMessages.length > 0 || activeSwarm.pendingHitlCount > 0}
+          <section class="overview-section">
+            <div class="section-head">
+              <span class="section-title">HITL Inbox</span>
+              <div class="section-head-actions">
+                <span class="section-count">{hitlMessages.length || activeSwarm.pendingHitlCount}</span>
+                {#if hitlMessages.length > 0}
+                  <button
+                    type="button"
+                    class="ctrl-btn"
+                    disabled={hitlBusy}
+                    onclick={() => void handleAckHITL()}
+                  >
+                    {hitlBusy ? 'Acknowledging…' : 'Acknowledge All'}
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <div class="hitl-list" role="list" aria-label="Pending HITL inbox messages">
+              {#each hitlMessages as msg (msg.seq)}
+                {@const isExpanded = Boolean(expandedHitlSeqs[msg.seq])}
+                {@const previewText = msg.summary || msg.body || ''}
+                {@const bodyText = msg.body || ''}
+                {@const showSummaryInBody = Boolean(msg.summary && bodyText.trim() && msg.summary.trim() !== bodyText.trim())}
+                <article class="hitl-row" class:expanded={isExpanded} role="listitem">
+                  <button
+                    type="button"
+                    class="hitl-row-head"
+                    aria-expanded={isExpanded}
+                    onclick={() => toggleHitlRow(msg.seq)}
+                  >
+                    <span class="seq-badge" translate="no">#{msg.seq}</span>
+                    <span class="role-pill tone-{hitlKindTone(msg.kind)}">{msg.kind.replace(/_/g, ' ')}</span>
+                    <span class="member-name" translate="no">@{msg.from}</span>
+                    {#if msg.featureId}
+                      <span class="ws-pill" translate="no">{msg.featureId}</span>
+                    {/if}
+                    {#if msg.createdAt}
+                      <span class="meta time-meta push-right">{formatShortTime(msg.createdAt)}</span>
+                    {/if}
+                    <span class="hitl-toggle-label" class:push-right={!msg.createdAt}>
+                      {isExpanded ? 'Show less' : 'Show more'}
+                      <svg
+                        class="toggle-chevron"
+                        class:expanded={isExpanded}
+                        viewBox="0 0 16 16"
+                        width="11"
+                        height="11"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="m6 4 4 4-4 4" />
+                      </svg>
+                    </span>
+                  </button>
+                  {#if !isExpanded && previewText}
+                    <div class="hitl-row-preview">{previewText}</div>
+                  {/if}
+                  {#if isExpanded}
+                    <div class="hitl-row-body">
+                      {#if showSummaryInBody}
+                        <div class="hitl-row-summary">{msg.summary}</div>
+                      {/if}
+                      <ChatMarkdown text={bodyText || msg.summary || ''} {client} />
+                    </div>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          </section>
+        {/if}
+
+        <section class="overview-section">
+          <div class="section-head">
+            <span class="section-title">Feature Combs</span>
+            <span class="section-count">{activeSwarm.features.length}</span>
+          </div>
+          {#if activeSwarm.features.length === 0}
+            <div class="empty-inline">No feature requests submitted yet. Use the Board bar or /swarm to submit one.</div>
+          {:else}
+            <div class="compact-list">
+              {#each activeSwarm.features as feat (feat.id)}
+                {@const mr = findMergeForFeature(feat)}
+                <article class="compact-row">
+                  <div class="compact-row-top">
+                    <span class="status-badge tone-{featureStatusTone(feat.status)}">
+                      {feat.status.replace(/_/g, ' ')}
+                    </span>
+                    <span class="group-title truncate">{feat.title || feat.id}</span>
+                    {#if feat.branch}
+                      <span class="branch-pill truncate" translate="no" title={feat.branch}>{feat.branch}</span>
+                    {/if}
+                    {#if feat.orchestratorName}
+                      <button
+                        type="button"
+                        class="member-link"
+                        translate="no"
+                        onclick={() => filterBoardFor(feat.orchestratorName!)}
+                      >
+                        @{feat.orchestratorName}
+                      </button>
+                    {/if}
+                    <span class="meta push-right">
+                      {(feat.workerNames?.length ?? 0)} {(feat.workerNames?.length ?? 0) === 1 ? 'worker' : 'workers'}
+                    </span>
+                    {#if mr}
+                      <span class="status-badge tone-{featureStatusTone(mr.status)}">
+                        MR: {mr.status}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if feat.summary || feat.prompt}
+                    <div class="compact-row-summary truncate" title={feat.summary || feat.prompt}>
+                      {feat.summary || feat.prompt}
+                    </div>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <section class="overview-section">
+          <div class="section-head">
+            <span class="section-title">Merge Queue</span>
+            <span class="section-count">{activeSwarm.mergeQueue.length}</span>
+          </div>
+          {#if activeSwarm.mergeQueue.length === 0}
+            <div class="empty-inline">Merge queue is empty.</div>
+          {:else}
+            <div class="compact-list">
+              {#each activeSwarm.mergeQueue as mr (mr.id)}
+                <article class="compact-row">
+                  <div class="compact-row-top">
+                    <span class="status-badge tone-{featureStatusTone(mr.status)}">{mr.status}</span>
+                    <span class="branch-pill truncate" translate="no">{mr.branch} → {mr.baseBranch || 'main'}</span>
+                    {#if mr.repoPath}
+                      <span class="ws-pill" title={mr.repoPath} translate="no">{shortRepoName(mr.repoPath)}</span>
+                    {/if}
+                    {#if mr.resolverName}
+                      <span class="meta" translate="no">@{mr.resolverName}</span>
+                    {/if}
+                    {#if mr.mergeCommit}
+                      <span class="seq-badge push-right" translate="no">{mr.mergeCommit.slice(0, 7)}</span>
+                    {/if}
+                  </div>
+                  {#if mr.verdictReason}
+                    <div class="compact-row-summary">{mr.verdictReason}</div>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      {/if}
+
       <section class="overview-section">
         <div class="section-head">
-          <span class="section-title">Work Groups</span>
+          <span class="section-title">{isApex ? 'Active Topology' : 'Work Groups'}</span>
           <span class="section-count">{overviewGroups.length}</span>
         </div>
         <div class="groups-grid">
@@ -688,8 +1908,8 @@
               <div class="group-members">
                 {#each group.members as m (m.name)}
                   {@const st = effectiveMemberState(m)}
-                  {@const mod = memberModel(m)}
                   {@const tsk = memberTask(m)}
+                  {@const hBadge = swarmHarnessBadge(m.harness)}
                   <div class="group-member-item">
                     <div class="group-member-row">
                       <span class="member-dot state-{st}" aria-hidden="true"></span>
@@ -701,9 +1921,18 @@
                       >
                         @{m.name}
                       </button>
+                      {#if isApex}
+                        <span class="role-pill tone-{swarmRoleTone(m.role)}">{swarmRoleLabel(m.role)}</span>
+                        {#if hBadge}
+                          <span class="harness-badge" translate="no">{hBadge}</span>
+                        {/if}
+                      {/if}
                       <span class="state-pill compact state-{st}">{st}</span>
-                      {#if mod}
-                        <span class="meta model-meta truncate" title={mod} translate="no">{mod}</span>
+                      {#if m.model}
+                        <span class="meta model-meta truncate" title={m.model} translate="no">{m.model}</span>
+                      {/if}
+                      {#if m.tier}
+                        <span class="ws-pill" translate="no">{m.tier}</span>
                       {/if}
                       {#if m.lastPostSeq}
                         <span class="seq-badge push-right" translate="no">#{m.lastPostSeq}</span>
@@ -788,6 +2017,26 @@
             options={channelSelectOptions}
           />
         {/if}
+        <div class="segmented-toggle" role="group" aria-label="Board layout mode">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={boardViewMode === 'by-agent'}
+            aria-pressed={boardViewMode === 'by-agent'}
+            onclick={() => (boardViewMode = 'by-agent')}
+          >
+            By Agent
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={boardViewMode === 'timeline'}
+            aria-pressed={boardViewMode === 'timeline'}
+            onclick={() => (boardViewMode = 'timeline')}
+          >
+            Timeline
+          </button>
+        </div>
         <button
           type="button"
           class="ctrl-btn pill-toggle"
@@ -800,110 +2049,246 @@
         </button>
       </div>
 
-      <div class="member-chips" role="group" aria-label="Filter posts by member">
-        <button
-          type="button"
-          class="chip"
-          class:selected={boardMember === ''}
-          onclick={() => (boardMember = '')}
+      {#snippet boardEntryCard(post: SwarmBoardPost)}
+        {@const isSel = selectedPostSeq === post.seq}
+        {@const agentMeta = boardAgentByName[post.agent]}
+        {@const memberRole = agentMeta?.role || membersByName[post.agent]?.role || ''}
+        <article
+          class="board-entry-card"
+          class:selected={isSel}
+          role="listitem"
         >
-          All
-        </button>
-        {#each activeSwarm.members as m (m.name)}
+          <header class="entry-card-head">
+            <span class="seq-badge" translate="no">#{post.seq}</span>
+            <button
+              type="button"
+              class="member-link"
+              translate="no"
+              title={`Filter board to @${post.agent}`}
+              onclick={() => {
+                boardMember = post.agent;
+                boardMemberFilterMode = 'authored';
+              }}
+            >
+              @{post.agent}
+            </button>
+            {#if isApex && memberRole}
+              <span class="role-pill tone-{swarmRoleTone(memberRole)}">{swarmRoleLabel(memberRole)}</span>
+            {/if}
+            {#if post.kind}
+              <span class="kind-pill muted">{post.kind.replace(/_/g, ' ')}</span>
+            {/if}
+            {#if post.channel}
+              <span class="ws-pill" translate="no">#{post.channel}</span>
+            {/if}
+            {#if post.time}
+              <span class="meta time-meta push-right">{formatShortTime(post.time)}</span>
+            {/if}
+            <button
+              type="button"
+              class="reply-btn"
+              class:push-right={!post.time}
+              title={`Reply to @${post.agent}`}
+              onclick={() => {
+                selectedPostSeq = post.seq;
+                focusSteerFor(post.agent);
+              }}
+            >
+              Reply
+            </button>
+          </header>
+          <div class="entry-card-body">
+            <ChatMarkdown text={post.text} {client} />
+          </div>
+          {#if post.mentions && post.mentions.length > 0}
+            <footer class="entry-card-foot">
+              {#each post.mentions as rawMention (rawMention)}
+                {@const cleanMention = rawMention.trim().replace(/^@+/, '')}
+                {#if cleanMention}
+                  <button
+                    type="button"
+                    class="mention-pill-btn"
+                    translate="no"
+                    onclick={() => filterBoardFor(cleanMention)}
+                  >
+                    @{cleanMention}
+                  </button>
+                {/if}
+              {/each}
+            </footer>
+          {/if}
+        </article>
+      {/snippet}
+
+      <div class="board-body">
+        <aside class="board-agent-rail" aria-label="Participating agents">
           <button
             type="button"
-            class="chip"
-            class:selected={boardMember === m.name}
-            onclick={() => (boardMember = boardMember === m.name ? '' : m.name)}
+            class="agent-rail-item"
+            class:selected={boardMember === ''}
+            onclick={() => (boardMember = '')}
           >
-            <span class="member-dot small state-{effectiveMemberState(m)}" aria-hidden="true"></span>
-            <span translate="no">@{m.name}</span>
+            <span class="agent-rail-left">
+              <span class="agent-rail-name">All</span>
+            </span>
+            <span class="agent-rail-count">{searchChannelPosts.length}</span>
           </button>
-        {/each}
-      </div>
-
-      <div class="board-split">
-        <div class="posts-list" bind:this={postsListEl} role="list" aria-label="Board posts">
-          {#if filteredPosts.length === 0}
-            <div class="empty-inline">No posts match the current filter.</div>
-          {:else}
-            {#each filteredPosts as post (post.seq)}
-              {@const isSel = selectedPost?.seq === post.seq}
-              <button
-                type="button"
-                class="post-row"
-                class:selected={isSel}
-                data-state={isSel ? 'selected' : 'idle'}
-                onclick={() => {
-                  selectedPostSeq = post.seq;
-                  boardFollow = false;
-                }}
-              >
-                <div class="post-row-top">
-                  <span class="seq-badge" translate="no">#{post.seq}</span>
-                  <span class="member-name truncate" translate="no">@{post.agent}</span>
-                  {#if post.kind === 'brief'}
-                    <span class="kind-pill">brief</span>
-                  {:else if post.kind}
-                    <span class="kind-pill muted">{post.kind}</span>
-                  {/if}
-                  {#if post.channel}
-                    <span class="meta" translate="no">#{post.channel}</span>
-                  {/if}
-                  {#if post.time}
-                    <span class="meta time-meta push-right">{formatShortTime(post.time)}</span>
-                  {/if}
-                </div>
-                <div class="post-row-preview truncate">{firstLinePreview(post.text)}</div>
-                {#if post.mentions && post.mentions.length > 0}
-                  <div class="mention-row">
-                    {#each post.mentions as mention (mention)}
-                      <span class="mention-tag" translate="no">@{mention.replace(/^@+/, '')}</span>
-                    {/each}
-                  </div>
-                {/if}
-              </button>
-            {/each}
-          {/if}
-        </div>
-
-        <div class="post-detail" aria-label="Selected message">
-          {#if selectedPost}
-            <div class="detail-head">
-              <div class="detail-head-left">
-                <span class="seq-badge" translate="no">#{selectedPost.seq}</span>
-                <span class="member-name" translate="no">@{selectedPost.agent}</span>
-                {#if selectedPost.kind}
-                  <span class="kind-pill" class:muted={selectedPost.kind !== 'brief'}>
-                    {selectedPost.kind}
+          {#each boardAgentDirectory as entry (entry.name)}
+            <button
+              type="button"
+              class="agent-rail-item"
+              class:selected={boardMember === entry.name}
+              title={`@${entry.name}${entry.role ? ` (${entry.role})` : ''} — ${entry.postCount} posts`}
+              onclick={() => {
+                if (boardMember === entry.name) {
+                  boardMember = '';
+                } else {
+                  boardMember = entry.name;
+                  boardMemberFilterMode = 'authored';
+                }
+              }}
+            >
+              <span class="agent-rail-left">
+                <span class="agent-rail-top">
+                  <span class="member-dot small state-{entry.state}" aria-hidden="true"></span>
+                  <span class="agent-rail-name truncate" translate="no">@{entry.name}</span>
+                </span>
+                {#if isApex && entry.role}
+                  <span class="agent-rail-role role-pill tone-{swarmRoleTone(entry.role)}">
+                    {swarmRoleLabel(entry.role)}
                   </span>
                 {/if}
-                {#if selectedPost.channel}
-                  <span class="meta" translate="no">#{selectedPost.channel}</span>
+              </span>
+              <span class="agent-rail-count">{entry.postCount}</span>
+            </button>
+          {/each}
+        </aside>
+
+        <div class="board-entries" bind:this={postsListEl} role="list" aria-label="Board messages">
+          {#if boardMember}
+            {@const agentInfo = selectedBoardAgent}
+            {@const hBadge = swarmHarnessBadge(agentInfo?.harness)}
+            <section class="board-agent-summary" aria-label={`Selected agent @${boardMember}`}>
+              <div class="agent-summary-top">
+                <span class="member-dot state-{agentInfo?.state ?? 'stopped'}" aria-hidden="true"></span>
+                <span class="member-name" translate="no">@{boardMember}</span>
+                {#if isApex && agentInfo?.role}
+                  <span class="role-pill tone-{swarmRoleTone(agentInfo.role)}">
+                    {swarmRoleLabel(agentInfo.role)}
+                  </span>
                 {/if}
-                {#if selectedPost.time}
-                  <span class="meta time-meta">{formatShortTime(selectedPost.time)}</span>
+                {#if hBadge}
+                  <span class="harness-badge" translate="no">{hBadge}</span>
                 {/if}
+                {#if agentInfo}
+                  <span class="state-pill compact state-{agentInfo.state}">{agentInfo.state}</span>
+                {/if}
+                {#if agentInfo?.model}
+                  <span class="meta model-meta truncate" title={agentInfo.model} translate="no">
+                    {agentInfo.model}
+                  </span>
+                {/if}
+                {#if agentInfo?.branch}
+                  <span class="branch-pill truncate" title={agentInfo.branch} translate="no">
+                    {agentInfo.branch}
+                  </span>
+                {/if}
+                <span class="section-count push-right">{filteredPosts.length}</span>
               </div>
-              <button
-                type="button"
-                class="ctrl-btn"
-                onclick={() => focusSteerFor(selectedPost.agent)}
-              >
-                Reply to @{selectedPost.agent}
-              </button>
-            </div>
-            {#if selectedPost.mentions && selectedPost.mentions.length > 0}
-              <div class="detail-mentions">
-                <span class="meta">Mentions</span>
-                {#each selectedPost.mentions as mention (mention)}
-                  <span class="mention-tag" translate="no">@{mention.replace(/^@+/, '')}</span>
-                {/each}
+              <div class="agent-summary-actions">
+                <div class="segmented-toggle" role="group" aria-label="Agent message filter">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={boardMemberFilterMode === 'authored'}
+                    aria-pressed={boardMemberFilterMode === 'authored'}
+                    onclick={() => (boardMemberFilterMode = 'authored')}
+                  >
+                    Authored
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={boardMemberFilterMode === 'mentions'}
+                    aria-pressed={boardMemberFilterMode === 'mentions'}
+                    onclick={() => (boardMemberFilterMode = 'mentions')}
+                  >
+                    With @mentions
+                  </button>
+                </div>
+                <div class="agent-summary-btns">
+                  {#if !agentInfo?.killed}
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      onclick={() => focusSteerFor(boardMember)}
+                    >
+                      Reply
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="ctrl-btn"
+                    onclick={() => {
+                      const target = boardMember;
+                      activeView = 'members';
+                      void inspectMemberLog(target);
+                    }}
+                  >
+                    Inspect Log
+                  </button>
+                  <button
+                    type="button"
+                    class="ctrl-btn"
+                    onclick={() => (boardMember = '')}
+                  >
+                    Show All
+                  </button>
+                </div>
               </div>
-            {/if}
-            <pre class="detail-body">{selectedPost.text}</pre>
+            </section>
+          {/if}
+
+          {#if filteredPosts.length === 0}
+            <div class="empty-inline">No messages match the current filter.</div>
+          {:else if !boardMember && boardViewMode === 'by-agent'}
+            {#each boardGroupsByAgent as group (group.name)}
+              {@const hBadge = swarmHarnessBadge(group.agent.harness)}
+              <section class="board-agent-section" aria-label={`Messages from @${group.name}`}>
+                <div class="board-agent-section-head">
+                  <span class="member-dot small state-{group.agent.state}" aria-hidden="true"></span>
+                  <span class="member-name" translate="no">@{group.name}</span>
+                  {#if isApex && group.agent.role}
+                    <span class="role-pill tone-{swarmRoleTone(group.agent.role)}">
+                      {swarmRoleLabel(group.agent.role)}
+                    </span>
+                  {/if}
+                  {#if hBadge}
+                    <span class="harness-badge" translate="no">{hBadge}</span>
+                  {/if}
+                  <span class="section-count">{group.posts.length}</span>
+                  <button
+                    type="button"
+                    class="ctrl-btn compact-ctrl push-right"
+                    onclick={() => {
+                      boardMember = group.name;
+                      boardMemberFilterMode = 'authored';
+                    }}
+                  >
+                    Focus
+                  </button>
+                </div>
+                <div class="board-agent-section-cards">
+                  {#each group.posts as post (post.seq)}
+                    {@render boardEntryCard(post)}
+                  {/each}
+                </div>
+              </section>
+            {/each}
           {:else}
-            <div class="empty-inline">Select a post to inspect the full message.</div>
+            {#each filteredPosts as post (post.seq)}
+              {@render boardEntryCard(post)}
+            {/each}
           {/if}
         </div>
       </div>
@@ -924,13 +2309,17 @@
           class="steer-input"
           bind:value={steerText}
           disabled={steering}
-          placeholder={steerTarget === 'coordinator'
-            ? 'Send guidance to swarm coordinator…'
-            : `Message @${steerTarget} via coordinator…`}
+          placeholder={isApex
+            ? steerTarget === '__feature__'
+              ? 'Submit a new parallel feature request to apex-swarmd…'
+              : `Post directly to board for @${steerTarget}…`
+            : steerTarget === 'coordinator'
+              ? 'Send guidance to swarm coordinator…'
+              : `Message @${steerTarget} via coordinator…`}
           aria-label="Steer swarm message"
         />
         <button type="submit" class="launch-btn" disabled={steering || !steerText.trim()}>
-          {steering ? 'Sending…' : 'Send'}
+          {steering ? 'Sending…' : isApex && steerTarget === '__feature__' ? 'Submit' : 'Send'}
         </button>
       </form>
       {#if steerError}
@@ -952,7 +2341,7 @@
             spellcheck="false"
             class="ctrl-input"
             bind:value={memberQuery}
-            placeholder="Search members, model, role, task…"
+            placeholder="Search members, model, role, branch, task…"
             aria-label="Search swarm members"
           />
         </div>
@@ -960,19 +2349,32 @@
 
       <div class="members-split">
         <div class="members-list">
-          {#snippet memberRow(m: AgySwarmMember)}
+          {#snippet memberRow(m: NormalizedSwarmMember)}
             {@const st = effectiveMemberState(m)}
-            {@const mod = memberModel(m)}
             {@const tsk = memberTask(m)}
+            {@const hBadge = swarmHarnessBadge(m.harness)}
             <article class="member-card" class:selected={inspectedMemberName === m.name}>
               <div class="member-card-top">
                 <span class="member-dot state-{st}" aria-hidden="true"></span>
                 <span class="member-name" translate="no">@{m.name}</span>
-                <span class="state-pill state-{st}" data-state={st}>{st}</span>
-                {#if mod}
-                  <span class="meta model-meta truncate" title={mod} translate="no">{mod}</span>
+                {#if isApex}
+                  <span class="role-pill tone-{swarmRoleTone(m.role)}">{swarmRoleLabel(m.role)}</span>
+                  {#if hBadge}
+                    <span class="harness-badge" translate="no">{hBadge}</span>
+                  {/if}
                 {/if}
-                {#if m.workspaceMode}
+                <span class="state-pill state-{st}" data-state={st}>{st}</span>
+                {#if m.model}
+                  <span class="meta model-meta truncate" title={m.model} translate="no">{m.model}</span>
+                {/if}
+                {#if m.tier}
+                  <span class="ws-pill" translate="no">{m.tier}</span>
+                {/if}
+                {#if m.branch}
+                  <span class="branch-pill truncate" title={m.worktreePath || m.branch} translate="no">
+                    {m.branch}
+                  </span>
+                {:else if m.workspaceMode}
                   <span class="ws-pill">{m.workspaceMode}</span>
                 {/if}
                 <span class="meta seq-meta push-right" translate="no">
@@ -982,6 +2384,9 @@
               </div>
               {#if tsk}
                 <div class="member-task">{tsk}</div>
+              {/if}
+              {#if isApex && m.worktreePath}
+                <div class="member-wt truncate" title={m.worktreePath} translate="no">{m.worktreePath}</div>
               {/if}
               <div class="member-actions">
                 <button
@@ -1004,34 +2409,46 @@
             </article>
           {/snippet}
 
-          {#if coordinatorMembers.length > 0}
-            <section class="member-group">
-              <div class="section-head">
-                <span class="section-title">Coordinator</span>
-                <span class="section-count">{coordinatorMembers.length}</span>
-              </div>
-              {#each coordinatorMembers as m (m.name)}{@render memberRow(m)}{/each}
-            </section>
-          {/if}
+          {#if isApex}
+            {#each apexRoleGroups as group (group.role)}
+              <section class="member-group">
+                <div class="section-head">
+                  <span class="section-title">{group.title}</span>
+                  <span class="section-count">{group.members.length}</span>
+                </div>
+                {#each group.members as m (m.name)}{@render memberRow(m)}{/each}
+              </section>
+            {/each}
+          {:else}
+            {#if coordinatorMembers.length > 0}
+              <section class="member-group">
+                <div class="section-head">
+                  <span class="section-title">Coordinator</span>
+                  <span class="section-count">{coordinatorMembers.length}</span>
+                </div>
+                {#each coordinatorMembers as m (m.name)}{@render memberRow(m)}{/each}
+              </section>
+            {/if}
 
-          {#if workingMembers.length > 0}
-            <section class="member-group">
-              <div class="section-head">
-                <span class="section-title">Active</span>
-                <span class="section-count">{workingMembers.length}</span>
-              </div>
-              {#each workingMembers as m (m.name)}{@render memberRow(m)}{/each}
-            </section>
-          {/if}
+            {#if workingMembers.length > 0}
+              <section class="member-group">
+                <div class="section-head">
+                  <span class="section-title">Active</span>
+                  <span class="section-count">{workingMembers.length}</span>
+                </div>
+                {#each workingMembers as m (m.name)}{@render memberRow(m)}{/each}
+              </section>
+            {/if}
 
-          {#if standingByMembers.length > 0}
-            <section class="member-group">
-              <div class="section-head">
-                <span class="section-title">Standing By</span>
-                <span class="section-count">{standingByMembers.length}</span>
-              </div>
-              {#each standingByMembers as m (m.name)}{@render memberRow(m)}{/each}
-            </section>
+            {#if standingByMembers.length > 0}
+              <section class="member-group">
+                <div class="section-head">
+                  <span class="section-title">Standing By</span>
+                  <span class="section-count">{standingByMembers.length}</span>
+                </div>
+                {#each standingByMembers as m (m.name)}{@render memberRow(m)}{/each}
+              </section>
+            {/if}
           {/if}
 
           {#if killedMembers.length > 0}
@@ -1134,7 +2551,18 @@
       </div>
     </div>
   {:else}
-    <div class="graph-view" role="tabpanel" aria-label="Mention Graph and Replay">
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="graph-view"
+      role="tabpanel"
+      tabindex="-1"
+      aria-label="Radial Interaction Tree Graph and Replay"
+      onkeydown={(e) => {
+        if (e.key === 'Escape' && selectedGraphNode) {
+          selectedGraphNode = '';
+        }
+      }}
+    >
       <div class="replay-bar">
         <button
           type="button"
@@ -1193,21 +2621,88 @@
         <span class="replay-readout" translate="no">
           {graphLive ? `Live (#${fullMaxSeq})` : `#${replaySeq} / #${fullMaxSeq}`}
         </span>
+        {#if graph.hiddenFinishedFeatureCount > 0 || graph.hiddenKilledCount > 0 || hasFinishedFeatures || hasKilledNodes}
+          <button
+            type="button"
+            class="ctrl-btn"
+            class:selected={showFinishedGraph}
+            aria-pressed={showFinishedGraph}
+            title={finishedToggleTitle}
+            onclick={() => (showFinishedGraph = !showFinishedGraph)}
+          >
+            {#if showFinishedGraph}
+              Hide finished
+            {:else}
+              Show finished{hiddenGraphCount > 0 ? ` (${hiddenGraphCount})` : ''}
+            {/if}
+          </button>
+        {/if}
+        <div class="zoom-controls" role="group" aria-label="Graph zoom controls">
+          <button
+            type="button"
+            class="ctrl-btn step-btn"
+            disabled={graphZoom <= GRAPH_ZOOM_MIN}
+            aria-label="Zoom out"
+            title="Zoom out"
+            onclick={() => adjustGraphZoom(-0.2)}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            class="ctrl-btn zoom-fit-btn"
+            class:selected={graphZoom === 1 && graphPanX === 0 && graphPanY === 0}
+            title={`Reset zoom and pan to Fit (${Math.round(graphZoom * 100)}%)`}
+            onclick={fitGraphView}
+          >
+            Fit
+          </button>
+          <button
+            type="button"
+            class="ctrl-btn step-btn"
+            disabled={graphZoom >= GRAPH_ZOOM_MAX}
+            aria-label="Zoom in"
+            title="Zoom in"
+            onclick={() => adjustGraphZoom(0.2)}
+          >
+            +
+          </button>
+          <span class="zoom-readout" translate="no">{Math.round(graphZoom * 100)}%</span>
+        </div>
       </div>
 
-      <div class="graph-canvas-wrap">
-        {#if positionedNodes.length === 0}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="graph-canvas-wrap can-pan"
+        class:dragging={draggingGraph}
+        bind:this={graphCanvasEl}
+        use:graphWheelZoom
+        onpointerdown={handleGraphPointerDown}
+        onpointermove={handleGraphPointerMove}
+        onpointerup={handleGraphPointerUp}
+        onpointercancel={handleGraphPointerCancel}
+        onclick={(e) => {
+          if (consumeGraphDragClick()) return;
+          const t = e.target as Element | null;
+          if (t === e.currentTarget || t?.classList?.contains('swarm-graph-svg')) {
+            selectedGraphNode = '';
+          }
+        }}
+      >
+        {#if layout.nodes.length === 0}
           <div class="empty-inline">No members or posts to graph yet.</div>
         {:else}
           <svg
             class="swarm-graph-svg"
-            viewBox={`0 0 ${GRAPH_W} ${GRAPH_H}`}
+            viewBox={`${layout.viewBox.x} ${layout.viewBox.y} ${layout.viewBox.width} ${layout.viewBox.height}`}
+            preserveAspectRatio="xMidYMid meet"
             role="img"
-            aria-label="Directed mention communication graph"
+            aria-label="Expanding radial interaction-tree swarm graph"
           >
             <defs>
               <marker
-                id="swarm-arrow"
+                id={`${graphMarkerPrefix}-mention`}
                 viewBox="0 0 10 10"
                 refX="8"
                 refY="5"
@@ -1217,85 +2712,455 @@
               >
                 <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--accent)" />
               </marker>
+              <marker
+                id={`${graphMarkerPrefix}-delegation`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="5.5"
+                markerHeight="5.5"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--fg-dim)" />
+              </marker>
+              <marker
+                id={`${graphMarkerPrefix}-delegation-hi`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="5.5"
+                markerHeight="5.5"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--accent)" />
+              </marker>
+              <marker
+                id={`${graphMarkerPrefix}-merge-submit`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--ok)" />
+              </marker>
+              <marker
+                id={`${graphMarkerPrefix}-merge-verdict`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--ok)" />
+              </marker>
+              <marker
+                id={`${graphMarkerPrefix}-watchdog`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="var(--warn)" />
+              </marker>
             </defs>
 
-            {#each graph.edges as edge (`${edge.from}->${edge.to}`)}
-              {@const fromNode = nodePosMap[edge.from]}
-              {@const toNode = nodePosMap[edge.to]}
-              {#if fromNode && toNode}
-                {@const geom = edgePath(fromNode, toNode)}
-                <g class="graph-edge">
-                  <path
-                    d={geom.d}
-                    fill="none"
+            <!-- Concentric Ring Guides & Camera Transform -->
+            <g
+              class="graph-camera"
+              transform={`translate(${graphPanX.toFixed(2)}, ${graphPanY.toFixed(2)}) scale(${graphZoom.toFixed(3)})`}
+            >
+            <g class="graph-rings" aria-hidden="true">
+              {#each layout.rings as ring (ring.depth)}
+                {#if ring.depth === 0}
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r={ring.radius}
+                    fill="var(--accent-subtle)"
+                    fill-opacity="0.7"
                     stroke="var(--accent)"
-                    stroke-opacity="0.55"
-                    stroke-width={Math.min(4, 1.2 + edge.count * 0.7)}
-                    marker-end="url(#swarm-arrow)"
-                  />
-                  <rect
-                    x={geom.labelX - 11}
-                    y={geom.labelY - 8.5}
-                    width="22"
-                    height="17"
-                    rx="8.5"
-                    fill="var(--bg-elevated)"
-                    stroke="var(--border)"
-                    stroke-width="1"
+                    stroke-opacity="0.34"
+                    stroke-width="1.25"
+                    stroke-dasharray="5 5"
                   />
                   <text
-                    x={geom.labelX}
-                    y={geom.labelY + 3.5}
+                    x="0"
+                    y={-ring.radius - 7}
                     text-anchor="middle"
-                    fill="var(--fg)"
-                    font-size="10"
+                    fill="var(--accent)"
+                    fill-opacity="0.75"
+                    font-size="9"
+                    font-weight="700"
+                    letter-spacing="0.08em"
                     font-family="var(--font-mono)"
                   >
-                    {edge.count}
+                    {ring.label.toUpperCase()}
                   </text>
-                </g>
-              {/if}
-            {/each}
+                {:else}
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r={ring.radius}
+                    fill="none"
+                    stroke="var(--border)"
+                    stroke-opacity="0.85"
+                    stroke-width="1"
+                    stroke-dasharray="3 6"
+                  />
+                  <text
+                    x="0"
+                    y={-ring.radius - 6}
+                    text-anchor="middle"
+                    fill="var(--fg-dim)"
+                    font-size="9"
+                    font-weight="600"
+                    letter-spacing="0.08em"
+                    font-family="var(--font-mono)"
+                  >
+                    {ring.label.toUpperCase()}
+                  </text>
+                {/if}
+              {/each}
+            </g>
 
-            {#each positionedNodes as node (node.name)}
-              {@const isCoord = node.name === 'coordinator' || node.role === 'coordinator'}
-              <g class="graph-node" transform={`translate(${node.x.toFixed(1)}, ${node.y.toFixed(1)})`}>
-                <circle
-                  r={isCoord ? 25 : 20}
-                  fill="var(--bg-elevated)"
-                  stroke={stateDotColor(node.state)}
-                  stroke-width={isCoord ? 2.25 : 1.75}
-                />
-                <circle
-                  cx={isCoord ? 17 : 14}
-                  cy={isCoord ? -17 : -14}
-                  r="4"
-                  fill={stateDotColor(node.state)}
-                />
-                <text
-                  y="3.5"
-                  text-anchor="middle"
-                  fill="var(--fg)"
-                  font-size="10"
-                  font-weight="600"
-                  font-family="var(--font-mono)"
+            <!-- Directed Curved Edges -->
+            <g class="graph-edges">
+              {#each layout.edges as edge (`${edge.from}->${edge.to}`)}
+                {@const fromNode = layout.nodeMap[edge.from]}
+                {@const toNode = layout.nodeMap[edge.to]}
+                {#if fromNode && toNode}
+                  {@const edgeKey = `${edge.from}\u0000${edge.to}`}
+                  {@const isHi = activeFocus !== '' && highlight.edges.has(edgeKey)}
+                  {@const bidirectional = edgePairSet.has(`${edge.to}\u0000${edge.from}`)}
+                  {@const geom = computeEdgeGeometry(fromNode, toNode, bidirectional)}
+                  {@const dash = edgeStrokeDash(edge.kind)}
+                  <g class="graph-edge" style={`opacity: ${edgeOpacity(edge, isHi)};`}>
+                    <path
+                      d={geom.d}
+                      fill="none"
+                      stroke={edgeStrokeColor(edge.kind, isHi)}
+                      stroke-width={edgeStrokeWidth(edge, isHi)}
+                      stroke-dasharray={dash}
+                      marker-end={edgeMarkerUrl(edge.kind, isHi)}
+                    />
+                    {#if edge.mentionCount > 0}
+                      <rect
+                        x={geom.labelX - 10.5}
+                        y={geom.labelY - 8}
+                        width="21"
+                        height="16"
+                        rx="8"
+                        fill="var(--bg-elevated)"
+                        stroke={isHi ? 'var(--accent)' : 'var(--border)'}
+                        stroke-width="1"
+                      />
+                      <text
+                        x={geom.labelX}
+                        y={geom.labelY + 3.2}
+                        text-anchor="middle"
+                        fill="var(--fg)"
+                        font-size="9.5"
+                        font-weight="600"
+                        font-family="var(--font-mono)"
+                      >
+                        {edge.mentionCount}
+                      </text>
+                    {/if}
+                  </g>
+                {/if}
+              {/each}
+            </g>
+
+            <!-- Radial Nodes -->
+            <g class="graph-nodes">
+              {#each layout.nodes as node (node.name)}
+                {@const isSelected = selectedGraphNode === node.name}
+                {@const isPathNode = activeFocus !== '' && highlight.pathNodes.has(node.name)}
+                {@const subLabel = nodeSubLabel(node)}
+                {@const ringStroke = node.isCore ? coreNodeStroke(node) : stateDotColor(node.state)}
+                <g
+                  class="graph-node"
+                  class:core={node.isCore}
+                  class:killed={node.killed}
+                  class:selected={isSelected}
+                  transform={`translate(${node.x.toFixed(1)}, ${node.y.toFixed(1)})`}
+                  style={`opacity: ${nodeGeometryOpacity(node)};`}
+                  tabindex="0"
+                  role="button"
+                  aria-label={`@${node.name} (${node.role}, ${node.state}, ${node.postCount} posts)`}
+                  onmouseenter={() => (hoveredGraphNode = node.name)}
+                  onmouseleave={() => {
+                    if (hoveredGraphNode === node.name) hoveredGraphNode = '';
+                  }}
+                  onfocus={() => (hoveredGraphNode = node.name)}
+                  onblur={() => {
+                    if (hoveredGraphNode === node.name) hoveredGraphNode = '';
+                  }}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if (consumeGraphDragClick()) return;
+                    selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
+                    }
+                  }}
                 >
-                  {node.postCount}p
-                </text>
-                <text
-                  y={isCoord ? 40 : 35}
-                  text-anchor="middle"
-                  fill="var(--fg)"
-                  font-size="11.5"
-                  font-weight={isCoord ? '600' : '500'}
-                >
-                  @{node.name}
-                </text>
-              </g>
-            {/each}
+                  {#if isSelected || isPathNode}
+                    <circle
+                      r={node.isCore ? 34 : 27}
+                      fill="none"
+                      stroke="var(--accent)"
+                      stroke-opacity={isSelected ? '0.85' : '0.45'}
+                      stroke-width={isSelected ? 2 : 1.3}
+                    />
+                  {/if}
+
+                  {#if node.isCore}
+                    <circle
+                      r="30.5"
+                      fill="none"
+                      stroke={ringStroke}
+                      stroke-opacity="0.35"
+                      stroke-width="1.2"
+                    />
+                    <circle
+                      r="26"
+                      fill="var(--bg-surface)"
+                      stroke={ringStroke}
+                      stroke-width="2.25"
+                    />
+                    <circle cx="19" cy="-19" r="4.5" fill={stateDotColor(node.state)} stroke="var(--bg)" stroke-width="1.2" />
+                    <text
+                      y="3.5"
+                      text-anchor="middle"
+                      fill={ringStroke}
+                      font-size="9.5"
+                      font-weight="700"
+                      letter-spacing="0.04em"
+                      font-family="var(--font-mono)"
+                    >
+                      {coreRoleMonogram(node.coreRole)}
+                    </text>
+                    {#if node.postCount > 0}
+                      {@const pBadgeW = Math.max(22, String(node.postCount).length * 6 + 14)}
+                      <rect
+                        x={21 - pBadgeW / 2}
+                        y="11"
+                        width={pBadgeW}
+                        height="13.5"
+                        rx="6.75"
+                        fill="var(--bg-elevated)"
+                        stroke="var(--border-strong)"
+                        stroke-width="0.9"
+                      />
+                      <text
+                        x="21"
+                        y="20.5"
+                        text-anchor="middle"
+                        fill="var(--fg)"
+                        font-size="8.5"
+                        font-weight="600"
+                        font-family="var(--font-mono)"
+                      >
+                        {node.postCount}p
+                      </text>
+                    {/if}
+                    {#if node.coreRole === 'hardware-watchdog' && node.throttled}
+                      <rect
+                        x="-32"
+                        y="-44"
+                        width="64"
+                        height="14.5"
+                        rx="7.25"
+                        fill="var(--warn-soft)"
+                        stroke="var(--warn)"
+                        stroke-width="1"
+                      />
+                      <text
+                        y="-33.8"
+                        text-anchor="middle"
+                        fill="var(--warn)"
+                        font-size="8"
+                        font-weight="700"
+                        letter-spacing="0.04em"
+                        font-family="var(--font-mono)"
+                      >
+                        THROTTLED
+                      </text>
+                    {/if}
+                    <text
+                      y="41.5"
+                      text-anchor="middle"
+                      fill="var(--fg)"
+                      font-size="11.5"
+                      font-weight="600"
+                    >
+                      @{truncateSvgLabel(node.name, 20)}
+                    </text>
+                    {#if subLabel}
+                      <text
+                        y="53.5"
+                        text-anchor="middle"
+                        fill="var(--fg-dim)"
+                        font-size="9"
+                        font-family="var(--font-mono)"
+                      >
+                        {subLabel}
+                      </text>
+                    {/if}
+                  {:else}
+                    {#if node.state === 'working' && !node.killed}
+                      <circle
+                        class="node-pulse-ring"
+                        r="24.5"
+                        fill="none"
+                        stroke="var(--ok)"
+                        stroke-width="1.5"
+                      />
+                    {/if}
+                    <circle
+                      r="20"
+                      fill="var(--bg-elevated)"
+                      stroke={ringStroke}
+                      stroke-width="1.8"
+                      stroke-dasharray={node.killed || node.state === 'stopped' ? '4 3' : undefined}
+                    />
+                    <circle cx="14.5" cy="-14.5" r="3.8" fill={stateDotColor(node.state)} stroke="var(--bg)" stroke-width="1" />
+                    <text
+                      y="3.5"
+                      text-anchor="middle"
+                      fill="var(--fg)"
+                      font-size="9.5"
+                      font-weight="600"
+                      font-family="var(--font-mono)"
+                    >
+                      {node.postCount}p
+                    </text>
+                    <text
+                      y="34"
+                      text-anchor="middle"
+                      fill="var(--fg)"
+                      font-size="11"
+                      font-weight="500"
+                    >
+                      @{truncateSvgLabel(node.name, 18)}
+                    </text>
+                    {#if subLabel}
+                      <text
+                        y="45.5"
+                        text-anchor="middle"
+                        fill="var(--fg-dim)"
+                        font-size="8.5"
+                        font-family="var(--font-mono)"
+                      >
+                        {subLabel}
+                      </text>
+                    {/if}
+                  {/if}
+                </g>
+              {/each}
+            </g>
+            </g>
           </svg>
         {/if}
       </div>
+
+      {#if selectedGraphNodeObj}
+        {@const node = selectedGraphNodeObj}
+        {@const hBadge = swarmHarnessBadge(node.harness)}
+        <aside class="graph-inspector" aria-label={`Node inspector for @${node.name}`}>
+          <div class="inspector-top">
+            <span class="member-dot state-{node.state}" aria-hidden="true"></span>
+            <span class="member-name" translate="no">@{node.name}</span>
+            <span class="role-pill tone-{swarmRoleTone(node.role)}">{swarmRoleLabel(node.role)}</span>
+            {#if hBadge}
+              <span class="harness-badge" translate="no">{hBadge}</span>
+            {/if}
+            <span class="state-pill compact state-{node.state}">{node.state}</span>
+            {#if node.coreRole === 'hardware-watchdog' && node.throttled}
+              <span class="throttle-pill">THROTTLED</span>
+            {/if}
+            <button
+              type="button"
+              class="ctrl-btn compact-ctrl push-right"
+              onclick={() => (selectedGraphNode = '')}
+            >
+              Close
+            </button>
+          </div>
+
+          <div class="inspector-meta">
+            <span class="meta-chip" translate="no">depth {node.depth}</span>
+            {#if node.parentName}
+              <span class="meta-chip" translate="no">parent @{node.parentName}</span>
+            {/if}
+            {#if node.firstSeenSeq > 0}
+              <span class="meta-chip" translate="no">first #{node.firstSeenSeq}</span>
+            {/if}
+            <span class="meta-chip" translate="no">{node.postCount} posts</span>
+            <span class="meta-chip" translate="no">{node.mentionCount} mentions</span>
+            {#if node.model}
+              <span class="meta-chip" translate="no">{node.model}</span>
+            {/if}
+            {#if node.tier}
+              <span class="meta-chip" translate="no">{node.tier}</span>
+            {/if}
+            {#if node.branch}
+              <span class="branch-pill truncate" title={node.branch} translate="no">{node.branch}</span>
+            {/if}
+            {#if node.watchdogSummary}
+              <span class="meta-chip warn-text" translate="no">{node.watchdogSummary}</span>
+            {/if}
+          </div>
+
+          <div class="inspector-actions">
+            <button
+              type="button"
+              class="ctrl-btn"
+              onclick={() => {
+                activeView = 'members';
+                void inspectMemberLog(node.name);
+              }}
+            >
+              Inspect Log
+            </button>
+            <button type="button" class="ctrl-btn" onclick={() => filterBoardFor(node.name)}>
+              Filter Board
+            </button>
+            {#if !node.killed}
+              <button type="button" class="ctrl-btn" onclick={() => focusSteerFor(node.name)}>
+                @Message
+              </button>
+            {/if}
+          </div>
+        </aside>
+      {/if}
+
+      <footer class="graph-legend" aria-label="Graph legend">
+        <div class="legend-group">
+          <span class="legend-item"><span class="legend-line mention"></span>@mention</span>
+          <span class="legend-item"><span class="legend-line delegation"></span>delegation</span>
+          <span class="legend-item"><span class="legend-line merge"></span>merge</span>
+          <span class="legend-item"><span class="legend-line watchdog"></span>watchdog</span>
+        </div>
+        <div class="legend-group">
+          <span class="legend-item"><span class="member-dot small state-working"></span>working</span>
+          <span class="legend-item"><span class="member-dot small state-waiting"></span>waiting</span>
+          <span class="legend-item"><span class="member-dot small state-stopped"></span>stopped</span>
+          <span class="legend-item"><span class="member-dot small state-killed"></span>retired</span>
+        </div>
+      </footer>
+    </div>
+    {/if}
     </div>
   {/if}
 </div>
@@ -1377,6 +3242,37 @@
     min-width: 0;
   }
 
+  .daemon-pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill, 999px);
+    flex-shrink: 0;
+  }
+
+  .daemon-pill.ok {
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .daemon-pill.err {
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  .quota-warn-chip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--warn);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+    padding: 1px 7px;
+    border-radius: var(--radius-pill, 999px);
+    flex-shrink: 0;
+  }
+
   .live-pill {
     display: inline-flex;
     align-items: center;
@@ -1450,6 +3346,12 @@
       color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
+  .hdr-btn.danger {
+    color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
   .hdr-btn.icon-btn {
     width: 28px;
     height: 28px;
@@ -1458,10 +3360,61 @@
     border-color: transparent;
   }
 
+  .swarm-zoom-body {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .swarm-zoom-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .hdr-btn.zoom-step-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .hdr-btn.zoom-pct-btn {
+    height: 24px;
+    min-width: 40px;
+    padding: 0 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hdr-btn.zoom-pct-btn.modified {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .hdr-btn.zoom-pct-btn.modified:hover:not(:disabled) {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
   .hdr-btn:hover:not(:disabled) {
     color: var(--fg);
     background: var(--bg-hover);
     border-color: var(--border);
+  }
+
+  .hdr-btn.danger:hover:not(:disabled) {
+    color: var(--err);
+    background: color-mix(in srgb, var(--err) 20%, transparent);
+    border-color: var(--err);
   }
 
   .hdr-btn:disabled {
@@ -1568,6 +3521,11 @@
     width: 28px;
     height: 28px;
     padding: 0;
+  }
+
+  .ctrl-btn.compact-ctrl {
+    padding: 2px 8px;
+    font-size: 11px;
   }
 
   .ctrl-btn:hover:not(:disabled) {
@@ -1690,11 +3648,15 @@
   .view-tab:focus-visible,
   .ctrl-btn:focus-visible,
   .launch-btn:focus-visible,
-  .chip:focus-visible,
-  .post-row:focus-visible,
+  .seg-btn:focus-visible,
+  .agent-rail-item:focus-visible,
+  .mention-pill-btn:focus-visible,
+  .hitl-row-head:focus-visible,
+  .reply-btn:focus-visible,
   .member-link:focus-visible,
   .section-toggle:focus-visible,
-  .replay-slider:focus-visible {
+  .replay-slider:focus-visible,
+  .graph-node:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -1px;
   }
@@ -1754,8 +3716,14 @@
     border-radius: var(--radius-xs, 4px);
   }
 
+  .empty-actions {
+    margin-top: 14px;
+    display: flex;
+    justify-content: center;
+  }
+
   .empty-inline {
-    padding: 20px 16px;
+    padding: 16px 14px;
     font-size: 12.5px;
     color: var(--fg-dim);
     text-align: center;
@@ -1771,15 +3739,14 @@
     padding: 16px 18px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 16px;
   }
 
   .goal-card {
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     border-radius: var(--radius-lg, 12px);
     background: var(--bg-elevated);
-    padding: 16px 18px;
-    box-shadow: var(--shadow-sm, 0 2px 8px rgba(0, 0, 0, 0.2));
+    padding: 14px 16px;
   }
 
   .goal-card-label {
@@ -1791,12 +3758,12 @@
     background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
     padding: 2px 8px;
     border-radius: var(--radius-pill, 999px);
-    margin-bottom: 8px;
+    margin-bottom: 6px;
   }
 
   .goal-card-title {
-    margin: 0 0 6px;
-    font-size: 16px;
+    margin: 0 0 4px;
+    font-size: 15.5px;
     font-weight: 600;
     color: var(--fg);
     text-wrap: balance;
@@ -1804,10 +3771,54 @@
 
   .goal-card-line {
     margin: 0;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--fg-muted);
-    line-height: 1.55;
+    line-height: 1.5;
     text-wrap: pretty;
+  }
+
+  /* Hardware Watchdog & Reflections Compact Hairline Strips */
+  .watchdog-strip,
+  .reflections-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-md, 8px);
+    background: var(--bg-elevated);
+  }
+
+  .watchdog-strip.throttled {
+    border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+    background: color-mix(in srgb, var(--warn) 6%, var(--bg-elevated));
+  }
+
+  .watchdog-left,
+  .reflections-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .wd-metric {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .throttle-pill {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--warn);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 14%, transparent));
+    padding: 2px 8px;
+    border-radius: var(--radius-pill, 999px);
   }
 
   .overview-section {
@@ -1828,6 +3839,12 @@
     background: transparent;
     width: 100%;
     text-align: left;
+  }
+
+  .section-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .section-toggle {
@@ -1864,6 +3881,210 @@
     padding: 1px 7px;
     border-radius: var(--radius-pill, 999px);
     font-variant-numeric: tabular-nums;
+  }
+
+  .compact-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .hitl-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .hitl-row {
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-md, 8px);
+    background: var(--bg-elevated);
+    overflow: hidden;
+    min-width: 0;
+    transition: border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .hitl-row.expanded {
+    border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+  }
+
+  .hitl-row-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    padding: 8px 11px;
+    background: transparent;
+    border: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .hitl-row-head:hover {
+    background: var(--bg-hover);
+  }
+
+  .hitl-toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--fg-dim);
+    flex-shrink: 0;
+  }
+
+  .hitl-row-head:hover .hitl-toggle-label,
+  .hitl-row.expanded .hitl-toggle-label {
+    color: var(--accent);
+  }
+
+  .hitl-row-preview {
+    padding: 0 11px 9px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--fg-muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .hitl-row-body {
+    margin: 0 10px 10px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm, 6px);
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .hitl-row-summary {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg);
+    line-height: 1.45;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .compact-row {
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-md, 8px);
+    background: var(--bg-elevated);
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .compact-row-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .compact-row-summary {
+    font-size: 12px;
+    color: var(--fg-muted);
+    line-height: 1.45;
+  }
+
+  .status-badge {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill, 999px);
+    text-transform: lowercase;
+    flex-shrink: 0;
+  }
+
+  .status-badge.tone-ok {
+    color: var(--ok);
+    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
+  }
+
+  .status-badge.tone-accent {
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .status-badge.tone-err {
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  .status-badge.tone-muted {
+    color: var(--fg-muted);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+  }
+
+  .role-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill, 999px);
+    flex-shrink: 0;
+  }
+
+  .role-pill.tone-accent {
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .role-pill.tone-ok {
+    color: var(--ok);
+    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
+  }
+
+  .role-pill.tone-warn {
+    color: var(--warn);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+  }
+
+  .role-pill.tone-muted {
+    color: var(--fg-muted);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+  }
+
+  .harness-badge {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    flex-shrink: 0;
+  }
+
+  .branch-pill {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    padding: 0 6px;
+    border-radius: var(--radius-xs, 4px);
+    max-width: 200px;
+  }
+
+  .member-wt {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-dim);
   }
 
   .groups-grid {
@@ -1926,6 +4147,7 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    flex-wrap: wrap;
   }
 
   .group-member-task {
@@ -2039,37 +4261,89 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
     padding: 8px 14px;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     background: var(--bg-elevated);
     flex-shrink: 0;
   }
 
-  .member-chips {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
-    overflow-x: auto;
-    overscroll-behavior: contain;
-    flex-shrink: 0;
-  }
-
-  .chip {
+  .segmented-toggle {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 3px 10px;
-    font-size: 11.5px;
-    font-weight: 500;
-    border-radius: var(--radius-pill, 999px);
-    background: var(--bg-elevated);
-    color: var(--fg-muted);
+    padding: 2px;
+    border-radius: var(--radius-sm, 6px);
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    flex-shrink: 0;
+    gap: 1px;
+  }
+
+  .seg-btn {
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    border: none;
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: var(--fg-muted);
     cursor: pointer;
     flex-shrink: 0;
+    touch-action: manipulation;
+    transition:
+      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .seg-btn:hover {
+    color: var(--fg);
+  }
+
+  .seg-btn.active {
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .board-body {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .board-agent-rail {
+    width: 214px;
+    min-width: 176px;
+    max-width: 240px;
+    flex-shrink: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px;
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border-right: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .agent-rail-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm, 6px);
+    background: transparent;
+    color: var(--fg-muted);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    min-width: 0;
     touch-action: manipulation;
     transition:
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
@@ -2077,77 +4351,234 @@
       color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .chip:hover {
+  .agent-rail-item:hover {
     color: var(--fg);
     background: var(--bg-hover);
   }
 
-  .chip.selected {
+  .agent-rail-item.selected {
     color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
     background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    font-weight: 600;
   }
 
-  .board-split {
-    flex: 1;
-    min-height: 0;
-    min-width: 0;
-    display: grid;
-    grid-template-columns: minmax(250px, 40%) minmax(0, 1fr);
-    overflow: hidden;
-  }
-
-  .posts-list {
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    border-right: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+  .agent-rail-left {
     display: flex;
     flex-direction: column;
-    padding: 6px;
-    gap: 4px;
+    align-items: flex-start;
+    gap: 2px;
     min-width: 0;
+    flex: 1 1 auto;
   }
 
-  .post-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 9px 11px;
-    border-radius: var(--radius-md, 8px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--fg);
-    text-align: left;
-    cursor: pointer;
-    min-width: 0;
-    touch-action: manipulation;
-    transition:
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .post-row:hover {
-    background: var(--bg-hover);
-  }
-
-  .post-row.selected {
-    background: var(--bg-surface, var(--bg-elevated));
-    border-color: color-mix(in srgb, var(--accent) 32%, var(--border-subtle, var(--border)));
-    box-shadow: var(--shadow-sm, 0 2px 8px rgba(0, 0, 0, 0.2));
-  }
-
-  .post-row-top {
+  .agent-rail-top {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
+    width: 100%;
   }
 
-  .post-row-preview {
+  .agent-rail-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    min-width: 0;
+  }
+
+  .agent-rail-role {
+    font-size: 9px;
+    padding: 0 5px;
+    margin-left: 12px;
+  }
+
+  .agent-rail-count {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--fg-dim);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    padding: 0 6px;
+    border-radius: var(--radius-pill, 999px);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .agent-rail-item.selected .agent-rail-count {
+    color: var(--accent);
+    background: var(--accent-subtle);
+  }
+
+  .board-entries {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .board-agent-summary {
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-md, 8px);
+    background: var(--bg-elevated);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .agent-summary-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .agent-summary-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .agent-summary-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .board-agent-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .board-agent-section-head {
+    position: sticky;
+    top: -12px;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    margin: 0 -2px;
+    background: color-mix(in srgb, var(--bg-elevated) 92%, var(--bg));
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-sm, 6px);
+  }
+
+  .board-agent-section-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-left: 8px;
+    border-left: 2px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    min-width: 0;
+  }
+
+  .board-entry-card {
+    width: 100%;
+    min-width: 0;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-md, 8px);
+    background: var(--bg-elevated);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    transition: border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .board-entry-card:hover {
+    border-color: var(--border);
+  }
+
+  .board-entry-card.selected {
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    background: color-mix(in srgb, var(--accent) 4%, var(--bg-elevated));
+  }
+
+  .entry-card-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .entry-card-body {
+    min-width: 0;
     font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--fg);
+  }
+
+  .entry-card-foot {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+
+  .mention-pill-btn {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill, 999px);
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border: 1px solid transparent;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .mention-pill-btn:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+
+  .reply-btn {
+    padding: 1px 7px;
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.45;
+    border-radius: var(--radius-pill, 999px);
+    background: color-mix(in srgb, var(--bg-elevated) 70%, transparent);
     color: var(--fg-muted);
-    line-height: 1.4;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    cursor: pointer;
+    flex-shrink: 0;
+    touch-action: manipulation;
+    transition:
+      opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .board-entry-card:not(.selected):not(:hover):not(:focus-within) .reply-btn {
+    opacity: 0.65;
+  }
+
+  .reply-btn:hover {
+    opacity: 1;
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
   }
 
   .mention-row {
@@ -2158,28 +4589,13 @@
     margin-top: 2px;
   }
 
-  .mention-tag,
   .tool-tag {
     font-family: var(--font-mono);
     font-size: 10.5px;
     padding: 1px 7px;
     border-radius: var(--radius-pill, 999px);
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-  }
-
-  .tool-tag {
     color: var(--fg-muted);
     background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
-  }
-
-  .post-detail {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    min-width: 0;
-    overflow: hidden;
-    background: var(--bg);
   }
 
   .detail-head {
@@ -2200,32 +4616,6 @@
     gap: 7px;
     min-width: 0;
     flex-wrap: wrap;
-  }
-
-  .detail-mentions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    padding: 7px 14px;
-    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
-    flex-shrink: 0;
-  }
-
-  .detail-body {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    margin: 0;
-    padding: 16px 18px;
-    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif);
-    font-size: 13px;
-    line-height: 1.62;
-    white-space: pre-wrap;
-    word-break: break-word;
-    color: var(--fg);
   }
 
   .steer-bar {
@@ -2361,11 +4751,12 @@
     overscroll-behavior: contain;
   }
 
-  /* Graph View */
+  /* Radial Graph View */
   .replay-bar {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
     padding: 8px 14px;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     background: var(--bg-elevated);
@@ -2373,8 +4764,8 @@
   }
 
   .replay-slider {
-    flex: 1;
-    min-width: 120px;
+    flex: 1 1 140px;
+    min-width: 110px;
     accent-color: var(--accent);
   }
 
@@ -2383,9 +4774,30 @@
     font-size: 11.5px;
     color: var(--fg-muted);
     font-variant-numeric: tabular-nums;
-    min-width: 88px;
+    min-width: 78px;
     text-align: right;
     flex-shrink: 0;
+  }
+
+  .zoom-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .zoom-fit-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .zoom-readout {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-dim);
+    min-width: 36px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .graph-canvas-wrap {
@@ -2393,11 +4805,9 @@
     min-height: 0;
     min-width: 0;
     display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-    overflow: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
+    touch-action: none;
     background-image: radial-gradient(
       color-mix(in srgb, var(--fg-dim) 22%, transparent) 1px,
       transparent 1px
@@ -2405,11 +4815,165 @@
     background-size: 20px 20px;
   }
 
+  .graph-canvas-wrap.can-pan {
+    cursor: grab;
+  }
+
+  .graph-canvas-wrap.dragging {
+    cursor: grabbing;
+    user-select: none;
+  }
+
+  .graph-canvas-wrap.dragging .graph-node {
+    cursor: grabbing;
+  }
+
+  .graph-canvas-wrap > .empty-inline {
+    margin: auto;
+  }
+
   .swarm-graph-svg {
+    display: block;
     width: 100%;
     height: 100%;
-    max-width: 860px;
-    max-height: 520px;
+    overflow: hidden;
+  }
+
+  .graph-edge {
+    transition: opacity var(--dur-med, 180ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .graph-node {
+    cursor: pointer;
+    transition:
+      transform var(--dur-med, 180ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity var(--dur-med, 180ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .graph-node:focus-visible {
+    outline: none;
+  }
+
+  .node-pulse-ring {
+    transform-origin: 0 0;
+    animation: swarm-node-pulse 2.1s var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)) infinite;
+  }
+
+  @keyframes swarm-node-pulse {
+    0% {
+      opacity: 0.72;
+      stroke-width: 1.8;
+    }
+    70% {
+      opacity: 0.14;
+      stroke-width: 3.4;
+    }
+    100% {
+      opacity: 0.72;
+      stroke-width: 1.8;
+    }
+  }
+
+  .graph-inspector {
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: var(--bg-elevated);
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .inspector-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .inspector-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .meta-chip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    padding: 1px 7px;
+    border-radius: var(--radius-xs, 4px);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .meta-chip.warn-text {
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+  }
+
+  .inspector-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .graph-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 6px 14px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    flex-shrink: 0;
+  }
+
+  .legend-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--fg-dim);
+  }
+
+  .legend-line {
+    display: inline-block;
+    width: 16px;
+    height: 0;
+    border-top: 2px solid var(--accent);
+  }
+
+  .legend-line.mention {
+    border-top-color: var(--accent);
+  }
+
+  .legend-line.delegation {
+    border-top-style: dashed;
+    border-top-color: var(--fg-dim);
+  }
+
+  .legend-line.merge {
+    border-top-color: var(--ok);
+  }
+
+  .legend-line.watchdog {
+    border-top-style: dashed;
+    border-top-color: var(--warn);
   }
 
   /* Shared Micro-Elements */
@@ -2537,13 +5101,35 @@
   }
 
   @media (max-width: 760px) {
-    .board-split {
-      grid-template-columns: 1fr;
-      grid-template-rows: 45% 55%;
+    .board-body {
+      flex-direction: column;
     }
-    .posts-list {
+    .board-agent-rail {
+      width: 100%;
+      max-width: none;
+      min-width: 0;
+      flex-direction: row;
+      overflow-x: auto;
+      overflow-y: hidden;
       border-right: none;
       border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+      padding: 6px 10px;
+      gap: 6px;
+    }
+    .agent-rail-item {
+      width: auto;
+      flex-shrink: 0;
+      padding: 4px 8px;
+    }
+    .agent-rail-left {
+      flex-direction: row;
+      align-items: center;
+    }
+    .agent-rail-role {
+      display: none;
+    }
+    .board-agent-section-head {
+      top: -12px;
     }
     .members-split {
       flex-direction: column;
@@ -2558,7 +5144,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .live-dot,
-    .btn-icon.spinning {
+    .btn-icon.spinning,
+    .node-pulse-ring {
       animation: none;
     }
 
@@ -2570,9 +5157,16 @@
     .launch-btn,
     .toggle-chevron,
     .shot-card,
-    .chip,
-    .post-row,
-    .member-card {
+    .seg-btn,
+    .agent-rail-item,
+    .board-entry-card,
+    .mention-pill-btn,
+    .hitl-row,
+    .hitl-row-head,
+    .reply-btn,
+    .member-card,
+    .graph-edge,
+    .graph-node {
       transition: none;
     }
   }

@@ -1,3 +1,4 @@
+import { parseLegacyA2AEnvelope, parseSwarmSystemBlock } from './messages';
 import { isCollapsibleBlock, type DisplayBlock } from './stream';
 
 export const VIRTUAL_ROW_GAP = 6;
@@ -100,11 +101,26 @@ export function estimateBlockHeight(block: DisplayBlock, lineHeight = 20): numbe
         raw = 34 + inner;
       }
       break;
-    case 'user':
-      raw = 14 + estimateWrappedLines(block.text, 78) * lineHeight + VIRTUAL_ROW_GAP;
+    case 'user': {
+      const legacyA2A = parseLegacyA2AEnvelope(block.text, block.timestamp);
+      if (legacyA2A) {
+        const summaryExtra =
+          legacyA2A.summary && legacyA2A.body && legacyA2A.summary.trim() !== legacyA2A.body.trim()
+            ? lineHeight + 5
+            : 0;
+        raw =
+          46 +
+          summaryExtra +
+          estimateWrappedLines(legacyA2A.body || legacyA2A.summary, 64) * lineHeight +
+          VIRTUAL_ROW_GAP;
+      } else {
+        const steerExtra = block.delivery === 'hard' ? 16 : 0;
+        raw = 26 + steerExtra + estimateWrappedLines(block.text, 64) * lineHeight + VIRTUAL_ROW_GAP;
+      }
       break;
+    }
     case 'assistant':
-      raw = 10 + estimateWrappedLines(block.text, 78) * lineHeight + VIRTUAL_ROW_GAP;
+      raw = 28 + estimateWrappedLines(block.text, 64) * lineHeight + VIRTUAL_ROW_GAP;
       break;
     case 'thought':
       raw = block.collapsed
@@ -135,16 +151,38 @@ export function estimateBlockHeight(block: DisplayBlock, lineHeight = 20): numbe
           VIRTUAL_ROW_GAP;
       break;
     case 'a2a_message':
-      raw = block.collapsed
-        ? 28 + VIRTUAL_ROW_GAP
-        : 38 + estimateWrappedLines(block.body, 78) * lineHeight + VIRTUAL_ROW_GAP;
+      if (block.collapsed) {
+        const hasPreview = Boolean(
+          block.body.trim() && block.body.trim() !== block.summary.trim(),
+        );
+        raw = (hasPreview ? 58 : 42) + VIRTUAL_ROW_GAP;
+      } else {
+        raw =
+          48 +
+          estimateWrappedLines(block.body || block.summary, 64) * lineHeight +
+          VIRTUAL_ROW_GAP;
+      }
       break;
     case 'plan':
       raw = 28 + Math.max(1, block.entries.length) * lineHeight + VIRTUAL_ROW_GAP;
       break;
-    case 'system':
-      raw = 8 + estimateWrappedLines(block.message, 90) * 18 + VIRTUAL_ROW_GAP;
+    case 'system': {
+      const swarmMsg = parseSwarmSystemBlock(block);
+      if (swarmMsg) {
+        const summaryExtra =
+          swarmMsg.summary && swarmMsg.body && swarmMsg.summary.trim() !== swarmMsg.body.trim()
+            ? lineHeight + 5
+            : 0;
+        raw =
+          46 +
+          summaryExtra +
+          estimateWrappedLines(swarmMsg.body || swarmMsg.summary, 64) * lineHeight +
+          VIRTUAL_ROW_GAP;
+      } else {
+        raw = 8 + estimateWrappedLines(block.message, 68) * 18 + VIRTUAL_ROW_GAP;
+      }
       break;
+    }
   }
   return clamp(Math.round(raw), MIN_ESTIMATE_PX, MAX_ESTIMATE_PX);
 }

@@ -51,7 +51,7 @@
     byHarness?: Record<string, number>;
   }
 
-  export interface UsageSnapshot {
+  export interface UsageStatsSnapshot {
     windowDays: number;
     granularity: 'hour' | 'day' | string;
     generatedAt: string;
@@ -72,7 +72,7 @@
 <script lang="ts">
   interface Props {
     open: boolean;
-    snapshot: UsageSnapshot | null;
+    snapshot: UsageStatsSnapshot | null;
     loading: boolean;
     windowDays: number;
     onClose: () => void;

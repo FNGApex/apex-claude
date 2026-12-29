@@ -30,7 +30,7 @@ EOF
 }
 usage_err() { echo "error: $*" >&2; echo "run scripts/install.sh --help" >&2; exit 64; }
 
-INTEGRATION= PREFIX= CONFIG_DIR= APP= APP_DIR= BIN=
+INTEGRATION= PREFIX= CONFIG_DIR= APP= APP_DIR= APP_DIR_SET=0 BIN=
 CHECK=0 MODE=
 while [ $# -gt 0 ]; do
   case $1 in
@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
         --integration | --harness) INTEGRATION=$2 ;;
         --prefix) PREFIX=$2 ;;
         --config-dir) CONFIG_DIR=$2 ;;
-        --app-dir) APP_DIR=$2 ;;
+        --app-dir) APP_DIR=$2; APP_DIR_SET=1 ;;
         --bin) BIN=$2 ;;
       esac
       shift
@@ -59,12 +59,16 @@ done
 
 apex_resolve_env
 PREFIX=${PREFIX:-$HOME/.local/bin}
-APP_DIR=${APP_DIR:-/Applications}
+DEFAULT_APP_DIR=${APEX_DEFAULT_APP_DIR:-/Applications}
+APP_DIR=${APP_DIR:-$DEFAULT_APP_DIR}
 APP_DEST=$APP_DIR/ApexCode.app
+INSTALLED_APP=$(mf_get app)
+EXPLICIT_APP=
+[ "$APP_DIR_SET" = 0 ] || EXPLICIT_APP=$APP_DEST
 HOST_OS=${APEX_UNAME_S:-$(uname -s 2>/dev/null)}
 HOST_ARCH=${APEX_UNAME_M:-$(uname -m 2>/dev/null)}
 [ -n "$(conf_skills t3)" ] && [ -n "$(conf_skills apexcode)" ] || die 1 "$APEX_CONF must list both t3 and apexcode skill sets"
-[ -z "$INTEGRATION" ] || INTEGRATION=$(normalize_integration "$INTEGRATION")
+if [ -n "$INTEGRATION" ]; then INTEGRATION=$(normalize_integration "$INTEGRATION") || exit $?; fi
 
 ask() { printf '%s' "$1"; IFS= read -r REPLY || REPLY=; }
 
@@ -79,7 +83,7 @@ pick_integration() {
     1) INTEGRATION=t3 ;;
     2) INTEGRATION=apexcode ;;
     3) INTEGRATION=both ;;
-    *) INTEGRATION=$(normalize_integration "$REPLY") ;;
+    *) INTEGRATION=$(normalize_integration "$REPLY") || exit $? ;;
   esac
 }
 
@@ -108,7 +112,11 @@ if [ "$PROMPT" = 1 ]; then
 $TARGETS
 EOF
   echo "  apex:        $BIN_DEST"
-  [ -z "$APP" ] || echo "  apexcode app: $APP ($APP_DEST)"
+  if [ "$APP" = yes ]; then
+    echo "  apexcode app: yes ($APP_DEST)"
+  elif [ "$APP" = no ]; then
+    echo "  apexcode app: no (${INSTALLED_APP:-${EXPLICIT_APP:-none}})"
+  fi
   ask "Proceed? [Y/n] "
   case $REPLY in n | N | no | NO | No) echo "aborted; nothing written"; exit 1 ;; esac
 fi
@@ -144,6 +152,15 @@ if [ "$APP" = yes ]; then
   if [ -e "$APP_DEST" ] && ! app_marked "$APP_DEST"; then
     die 1 "$APP_DEST exists and was not installed by apex; move it first"
   fi
+  check_app_not_running "$APP_DEST"
+  if [ -n "$INSTALLED_APP" ] && [ "$INSTALLED_APP" != "$APP_DEST" ] && [ -d "$INSTALLED_APP" ] && app_marked "$INSTALLED_APP"; then
+    check_app_not_running "$INSTALLED_APP"
+  fi
+elif [ "$APP" = no ]; then
+  for p in "$INSTALLED_APP" "$EXPLICIT_APP"; do
+    [ -n "$p" ] || continue
+    if [ -d "$p" ] && app_marked "$p"; then check_app_not_running "$p"; fi
+  done
 fi
 if [ "$CHECK" = 1 ]; then echo "[ok] preflight passed; nothing written"; exit 0; fi
 
@@ -174,7 +191,6 @@ done <<EOF
 $TARGETS
 EOF
 
-INSTALLED_APP=$(mf_get app)
 if [ "$APP" = yes ]; then
   mkdir -p "$APP_DIR" || die 1 "cannot create $APP_DIR"
   (cd "$REPO/app/frontend" && if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build) || die 1 "ApexCode frontend build failed"
@@ -194,11 +210,12 @@ if [ "$APP" = yes ]; then
     codesign --force --deep --sign - "$APP_STAGE/ApexCode.app" && \
     codesign --verify --deep --strict "$APP_STAGE/ApexCode.app" || { rm -rf "$APP_STAGE"; die 1 "codesign failed for ApexCode.app"; }
   if [ -n "$INSTALLED_APP" ] && [ "$INSTALLED_APP" != "$APP_DEST" ]; then remove_app "$INSTALLED_APP"; fi
+  check_app_not_running "$APP_DEST"
   rm -rf "$APP_DEST" && mv "$APP_STAGE/ApexCode.app" "$APP_DEST" || { rm -rf "$APP_STAGE"; die 1 "cannot install ApexCode.app to $APP_DEST"; }
   rm -rf "$APP_STAGE"
   INSTALLED_APP=$APP_DEST
 elif [ "$APP" = no ]; then
-  remove_app "$INSTALLED_APP" "$APP_DEST"
+  remove_app "$INSTALLED_APP" "$EXPLICIT_APP"
   INSTALLED_APP=
 fi
 

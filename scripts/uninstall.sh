@@ -29,9 +29,16 @@ MANIFEST=${XDG_CONFIG_HOME:-$HOME/.config}/apex/manifest
 [ -n "$CONFIG_DIR" ] || CONFIG_DIR=$(mf_get config)
 apex_resolve_env
 PREFIX=${PREFIX:-$HOME/.local/bin}
-APP_DIR=${APP_DIR:-/Applications}
 OLD_BIN=$(mf_get bin)
 OLD_APP=$(mf_get app)
+EXPLICIT_APP=
+[ -z "$APP_DIR" ] || EXPLICIT_APP=$APP_DIR/ApexCode.app
+
+# Refuse before removing anything if a marked target bundle is still running.
+for p in "$OLD_APP" "$EXPLICIT_APP"; do
+  [ -n "$p" ] || continue
+  if [ -d "$p" ] && app_marked "$p"; then check_app_not_running "$p"; fi
+done
 
 while IFS= read -r d; do [ -z "$d" ] || remove_marked "$d"; done <<EOF
 $(mf_rows | cut -f2)
@@ -40,7 +47,7 @@ EOF
 
 [ -z "$OLD_BIN" ] || rm -f "$OLD_BIN"
 rm -f "$PREFIX/apex" "$PREFIX/apex.exe"
-remove_app "$OLD_APP" "$APP_DIR/ApexCode.app"
+remove_app "$OLD_APP" "$EXPLICIT_APP"
 rm -f "$MANIFEST"
 rmdir "$(dirname "$MANIFEST")" 2>/dev/null
 STORE_DIR=${APEX_STORE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/apex/store}

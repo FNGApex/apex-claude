@@ -21,7 +21,7 @@ ApexCode stores persistent app state under `<stateDir>` (`~/Library/Application 
 | File | Purpose |
 |---|---|
 | `workspaces.json` | Registered workspaces, root directories, pinned state, and `activeWorkspaceId`. |
-| `ui_state.json` | Main window **Screens**/**Panes**/**Subtabs** (`layout`), per-window popout layouts (`windowLayouts`), and `prefs` (theme, font size, UI scale, sidebars, per-ACP defaults). |
+| `ui_state.json` | Main window **Screens**/**Panes**/**Subtabs** (`layout`), per-window popout layouts (`windowLayouts`), and `prefs` (theme, font size, UI scale, left sidebar width, per-ACP defaults). |
 | `windows.json` | Saved main window bounds (`mainBounds`), per-screen detached bounds, and open secondary/detached windows restored on restart (the singleton **Settings** window is never persisted). |
 | `threads.json` + `transcripts/` | Active/archived thread metadata and bounded event transcripts for `session/load` resume. |
 | `mcp_servers.json` | Global MCP server definitions (`stdio`, `http`, `sse`) injected into every ACP session. |
@@ -31,6 +31,8 @@ ApexCode stores persistent app state under `<stateDir>` (`~/Library/Application 
 | `vault_audit.jsonl` | Bounded audit log of vault accesses (metadata only; never stores secret values). |
 | `env_known_hosts` + `tmp-env/` | Isolated SSH `known_hosts` (`0600`) and ephemeral zero-wiped credential temp dir for WSL/Tart/VM environments. |
 | `models.json` | Discovered per-harness and per-account model catalogs and enabled toggles. |
+| `usage_limits.json` | Persisted cross-provider usage limits, OAuth/window utilization, cooldowns, and soft budgets (`0600`). |
+| `swarmd.json` + `swarms/` | Persistent `apex-swarmd` daemon discovery (`0600`) and elastic cross-ACP swarm state/boards/HITL inboxes. |
 | `APEXCODE_GUIDE.md` | This guide, auto-installed on startup for direct file reading. |
 
 ---
@@ -46,14 +48,12 @@ Inspect live settings with `get_app_state` and update any subset with `configure
 | `uiScale` | `0.75`–`2.5` (float) | Native WebView zoom factor (e.g. `1.0` = 100%, `1.25` = 125%). |
 | `showSystemLogs` | `true` / `false` | Show or hide internal system notices in chat scrollback. |
 | `defaultHarness` | `agy`, `claude`, `codex` | Default ACP harness for new launcher tabs. |
-| `leftSidebarCollapsed` | `true` / `false` | `false` = pinned open; `true` = auto-collapse hover-peek. |
-| `rightSidebarCollapsed` | `true` / `false` | `false` = pinned open; `true` = auto-collapse hover-peek. |
+| `leftSidebarWidth` | `180`–`480` (integer px, default `240`) | Width of the persistent drag-resizable left thread-selection sidebar. |
 | `defaultProjectsDir` | absolute path or `""` | Default parent directory for cloning or creating projects during onboarding (**Settings → General**). |
 | `defaultOffloadRoot` | absolute path or `""` | Default root directory used to suggest per-project offloaded Apex state locations (**Settings → General**). |
-| `sidebarPlacement` | `{ workspaces, threads, apex, windows }` → `"left"` \| `"right"` | Moves sidebar sections between left and right rails. |
 | `acpPrefs` | Map of harnessId → `{ defaultModel, defaultEffort, showThoughts, autoExpandTools }` | Merged per harness; omitted harnesses stay unchanged. |
 
-In the UI, **Settings** opens in its own dedicated singleton native window (never as a pane subtab) and has a command bar (`/` outside inputs) with autocomplete supporting `/tab`, `/theme`, `/scale`, `/font`, `/harness`, `/discover`, `/refresh`, `/install`, and `/close`.
+In the UI, the left sidebar is persistent, drag-resizable, and dedicated to project-grouped **Thread Selection** (with **New Thread** handled in new panes). **Settings** opens in its own dedicated singleton native window (never as a pane subtab), hosts the merged **Apex** tab (Ledger, Workers, Skills & Workspace management; Ledger items and Worker Diffs open back in the main window via `OpenMainPane`), and has a command bar (`/` outside inputs) with autocomplete supporting `/tab`, `/theme`, `/scale`, `/font`, `/harness`, `/discover`, `/refresh`, `/install`, and `/close`.
 
 ### Screens, Panes & Subtabs
 
@@ -175,11 +175,14 @@ Never ask the user to paste API keys, passwords, or 2FA seeds into chat. Direct 
 
 | Tool | Role | Reporting |
 |---|---|---|
-| `launch_thread` | Independent top-level peer thread on any harness/account/model/effort/ultracode/workspace/skills | Peer-to-peer via `send_message` (no auto-report). Pass `accountId` (id or label from `get_app_state`) to choose account & its models. |
+| `launch_thread` | Independent top-level peer thread on any harness/account/model/effort/workspace/skills | Peer-to-peer via `send_message` (no auto-report). Pass `accountId` (id or label from `get_app_state`) to choose account & its models. |
 | `spawn_subagent` | Cross-ACP child subagent on **any** harness/account nested under caller | Auto-reports completion back to caller. Pass `accountId` (id or label) + `model` from `get_app_state.models.accounts`. |
 | `spawn_internal_subagent` | Same-harness child subagent locked to caller's harness (optional `accountId` / `model`) | Auto-reports completion back to caller. |
 | `list_sessions` / `send_message` | Discover active threads and message peers/children directly | Direct A2A delivery (self-messaging blocked). |
 | `delegate_worker` / `worker_status` | Git-worktree-isolated Apex workers (requires `.apex/workers/`) | Auto-reports with branch/ahead/dirty status. |
+| `swarm_start` / `swarm_request` / `swarm_status` / `swarm_post` / `swarm_read` / `swarm_conclude` | Persistent cross-ACP swarms hosted by TUI-agnostic `apex-swarmd` (5-tier worktree topology + Hardware Watchdog + sequential Merge Resolver) | Survives TUI disconnects; elastic lifecycle buffers HITL updates until reconnect. Native AGY `/swarm` remains supported alongside it. |
+| `quota_status` / `quota_select` | Per-ACP 5-hour & weekly usage limits and same-provider capability tier selection (Claude `security` = `fable`, zero cross-provider pooling) | Quota-aware account selection within the requested provider. |
+| `reflection_list` / `reflection_digest` | Tucked-away sign-off self-reflections (`<state>/reflections/`) | Used by `/improve` Improvement Cycles to audit tooling and inconsistencies. |
 
 ---
 
@@ -191,9 +194,8 @@ Never ask the user to paste API keys, passwords, or 2FA seeds into chat. Direct 
 - `Cmd/Ctrl + D` / `Shift+D` — Split pane right / down
 - `Shift + Tab` — Cycle split panes in order
 - `Ctrl + Tab` / `Ctrl + Shift + Tab` — Next / previous Screen
-- `Cmd/Ctrl + [` — Pin/unpin left sidebar (`Cmd/Ctrl + B` also works)
-- `Cmd/Ctrl + ]` — Pin/unpin right sidebar (`Cmd/Ctrl + Shift + B` also works)
-- `Cmd/Ctrl + K` or `Cmd/Ctrl + ,` — Open dedicated Settings window
+- `Cmd/Ctrl + ,` — Open dedicated Settings window (incl. Apex)
+- `Ctrl + ~` / `Cmd/Ctrl + K` — Open Quick Jump Console
 - `Cmd/Ctrl + Shift + O` — Pop out / re-dock active thread
 - `Cmd/Ctrl + =` / `-` / `0` — UI scale in / out / reset
-- `Cmd + Space` (macOS) / `Ctrl + Space` (other platforms) — Push-to-talk voice recording (plain Spacebar never triggers voice recording)
+- `Ctrl + Space` / `Ctrl + Shift + Space` — Push-to-talk voice recording (plain Spacebar never triggers voice recording)

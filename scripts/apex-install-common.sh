@@ -90,9 +90,63 @@ remove_marked() {
 
 app_marked() { [ -f "$1/Contents/Resources/$APEX_MARK" ]; }
 
-remove_app() {
-  for p in "$1" "$2"; do
+# Returns 0 if any process is executing from inside the given .app bundle (including helper apps).
+app_running() {
+  bundle=${1%/}
+  [ -n "$bundle" ] && [ -d "$bundle" ] || return 1
+  real=$(cd "$bundle" 2>/dev/null && pwd -P) || real=$bundle
+  real=${real%/}
+  p1=$bundle/Contents/
+  p2=$real/Contents/
+  ps_bin=ps
+  command -v ps >/dev/null 2>&1 || ps_bin=/bin/ps
+  if "$ps_bin" -axo pid=,comm= 2>/dev/null | awk -v self="$$" -v p1="$p1" -v p2="$p2" '
+    {
+      line = $0
+      sub(/^[[:space:]]*/, "", line)
+      pid = line
+      sub(/[[:space:]].*$/, "", pid)
+      if (pid == self) next
+      sub(/^[0-9]+[[:space:]]+/, "", line)
+      if (substr(line, 1, length(p1)) == p1 || substr(line, 1, length(p2)) == p2) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  '; then
+    return 0
+  fi
+  if [ -d /proc ]; then
+    for exe_link in /proc/[0-9]*/exe; do
+      [ -L "$exe_link" ] || continue
+      exe_pid=${exe_link#/proc/}
+      exe_pid=${exe_pid%/exe}
+      [ "$exe_pid" != "$$" ] || continue
+      exe_path=$(readlink "$exe_link" 2>/dev/null) || continue
+      case $exe_path in
+        "$p1"* | "$p2"*) return 0 ;;
+      esac
+    done
+  fi
+  return 1
+}
+
+check_app_not_running() {
+  for p in "$@"; do
     [ -n "$p" ] || continue
-    if [ -d "$p" ] && app_marked "$p"; then rm -rf "$p" || die 1 "cannot remove $p"; fi
+    if [ -d "$p" ] && app_running "$p"; then
+      die 1 "$p is currently running; quit it before removing or replacing it"
+    fi
+  done
+}
+
+remove_app() {
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    if [ -d "$p" ] && app_marked "$p"; then
+      check_app_not_running "$p"
+      rm -rf "$p" || die 1 "cannot remove $p"
+    fi
   done
 }

@@ -197,6 +197,14 @@ describe('buildPaletteItems & filterPaletteItems', () => {
     expect(filterPaletteItems(items, 'settings')[0]?.item.action).toEqual({
       kind: 'open-settings',
     });
+    expect(filterPaletteItems(items, 'settings apex')[0]?.item.action).toEqual({
+      kind: 'open-settings',
+      tab: 'apex',
+    });
+    expect(filterPaletteItems(items, 'worktrees')[0]?.item.action).toEqual({
+      kind: 'open-settings',
+      tab: 'apex',
+    });
     expect(filterPaletteItems(items, 'settings voice')[0]?.item.action).toEqual({
       kind: 'open-settings',
       tab: 'voice',
@@ -223,6 +231,20 @@ describe('buildPaletteItems & filterPaletteItems', () => {
     expect(filterPaletteItems(items, 'onboarding')[0]?.item.action).toEqual({
       kind: 'open-onboarding',
     });
+  });
+
+  it('omits Files and Browser actions when the active screen has no owner', () => {
+    const defaultItems = buildPaletteItems(makeContext());
+    expect(defaultItems.some((i) => i.action.kind === 'open-files')).toBe(true);
+    expect(defaultItems.some((i) => i.action.kind === 'open-browser')).toBe(true);
+
+    const ownedItems = buildPaletteItems({ ...makeContext(), hasScreenOwner: true });
+    expect(ownedItems.some((i) => i.action.kind === 'open-files')).toBe(true);
+    expect(ownedItems.some((i) => i.action.kind === 'open-browser')).toBe(true);
+
+    const unownedItems = buildPaletteItems({ ...makeContext(), hasScreenOwner: false });
+    expect(unownedItems.some((i) => i.action.kind === 'open-files')).toBe(false);
+    expect(unownedItems.some((i) => i.action.kind === 'open-browser')).toBe(false);
   });
 });
 

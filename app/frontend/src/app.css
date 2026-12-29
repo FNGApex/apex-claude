@@ -628,6 +628,37 @@ textarea::placeholder {
   box-shadow: var(--ring);
 }
 
+/* Keep the In-TUI chat view free of distracting glowing focus outlines/rings
+   while preserving full keyboard focus indicators in Settings, modals, palette, and sidebar. */
+[data-slot='chat-canvas']
+  :where(
+    button,
+    a,
+    [role='tab'],
+    [role='option'],
+    [role='menuitem'],
+    [tabindex]
+  ):focus-visible,
+:root[data-tui-focus='keyboard']
+  [data-slot='chat-canvas']
+  :where(
+    button,
+    a,
+    [role='tab'],
+    [role='option'],
+    [role='menuitem'],
+    [tabindex]
+  ):focus {
+  outline: none;
+  box-shadow: none;
+}
+
+[data-slot='chat-canvas']
+  :where(input:not([type='checkbox']):not([type='radio']), select, textarea):focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 /* Minimalistic modern scrollbars for Chromium/CEF (omit scrollbar-width so WebKit styles apply). */
 ::-webkit-scrollbar {
   width: 6px;

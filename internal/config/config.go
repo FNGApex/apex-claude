@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"os"
 	"path"
@@ -57,6 +58,9 @@ const (
 	HelperModeAuto     = "auto"
 	HelperModeRequired = "required"
 	HelperModeOff      = "off"
+
+	OrchestrationDirect = "direct"
+	OrchestrationSwarm  = "swarm"
 )
 
 var (
@@ -109,16 +113,40 @@ type Config struct {
 	Defaults    DefaultsConfig    `json:"defaults,omitempty"`
 	Environment EnvironmentConfig `json:"environment,omitempty"`
 	Worktrees   *WorktreesConfig  `json:"worktrees,omitempty"`
-	Leases      *LeasesConfig     `json:"leases,omitempty"`
-	Checks      *ChecksConfig     `json:"checks,omitempty"`
-	Doctor      *DoctorConfig     `json:"doctor,omitempty"`
-	Toolbox     *ToolboxConfig    `json:"toolbox,omitempty"`
+	Leases        *LeasesConfig        `json:"leases,omitempty"`
+	Checks        *ChecksConfig        `json:"checks,omitempty"`
+	Doctor        *DoctorConfig        `json:"doctor,omitempty"`
+	Toolbox       *ToolboxConfig       `json:"toolbox,omitempty"`
+	Orchestration *OrchestrationConfig `json:"orchestration,omitempty"`
 }
 
 // ToolboxConfig configures a project's connection and optional version pin to the Central Toolbox store.
 type ToolboxConfig struct {
 	Path string `json:"path,omitempty"`
 	Pin  string `json:"pin,omitempty"`
+}
+
+// OrchestrationConfig configures opt-in Swarm Mode orchestration defaults for the repository.
+type OrchestrationConfig struct {
+	Mode                 string              `json:"mode,omitempty"` // "" | "direct" | "swarm" (default "direct")
+	MaxParallelFeatures  int                 `json:"maxParallelFeatures,omitempty"`
+	MaxWorkersPerFeature int                 `json:"maxWorkersPerFeature,omitempty"`
+	Watchdog             *WatchdogConfig     `json:"watchdog,omitempty"`
+	QuotaRouting         *QuotaRoutingConfig `json:"quotaRouting,omitempty"`
+}
+
+// WatchdogConfig overrides hardware resource gating thresholds for Swarm Mode's deterministic watchdog.
+type WatchdogConfig struct {
+	MinFreeDiskGB float64 `json:"minFreeDiskGb,omitempty"`
+	MaxRAMPercent float64 `json:"maxRamPercent,omitempty"`
+	MaxLoadPerCPU float64 `json:"maxLoadPerCpu,omitempty"`
+}
+
+// QuotaRoutingConfig configures per-provider quota awareness and account selection for Swarm Mode.
+type QuotaRoutingConfig struct {
+	Enabled         *bool  `json:"enabled,omitempty"`
+	PreferHarness   string `json:"preferHarness,omitempty"`
+	FailoverEnabled *bool  `json:"failoverEnabled,omitempty"`
 }
 
 // WorktreesConfig holds repo-specific worktree safety, audit/reap, concurrency, and sparse-checkout settings.
@@ -310,6 +338,16 @@ func ValidSandboxNetwork(n string) bool {
 func ValidHelperMode(m string) bool {
 	switch m {
 	case "", HelperModeAuto, HelperModeRequired, HelperModeOff:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidOrchestrationMode reports whether m is empty or a supported orchestration mode.
+func ValidOrchestrationMode(m string) bool {
+	switch m {
+	case "", OrchestrationDirect, OrchestrationSwarm:
 		return true
 	default:
 		return false
@@ -817,6 +855,47 @@ func (c *Config) Validate() error {
 	if c.Doctor != nil {
 		if err := validateDoctorConfig(c.Doctor); err != nil {
 			return err
+		}
+	}
+	if c.Orchestration != nil {
+		if err := validateOrchestrationConfig(c.Orchestration); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateOrchestrationConfig(o *OrchestrationConfig) error {
+	if !ValidOrchestrationMode(o.Mode) {
+		return fmt.Errorf("%w: invalid orchestration.mode %q (want %q or %q)", exit.Corrupt, o.Mode, OrchestrationDirect, OrchestrationSwarm)
+	}
+	if o.MaxParallelFeatures < 0 || o.MaxParallelFeatures > 16 {
+		return fmt.Errorf("%w: orchestration.maxParallelFeatures must be 0..16", exit.Corrupt)
+	}
+	if o.MaxWorkersPerFeature < 0 || o.MaxWorkersPerFeature > 16 {
+		return fmt.Errorf("%w: orchestration.maxWorkersPerFeature must be 0..16", exit.Corrupt)
+	}
+	if o.Watchdog != nil {
+		w := o.Watchdog
+		if math.IsNaN(w.MinFreeDiskGB) || math.IsInf(w.MinFreeDiskGB, 0) || w.MinFreeDiskGB < 0 {
+			return fmt.Errorf("%w: orchestration.watchdog.minFreeDiskGb must be >= 0", exit.Corrupt)
+		}
+		if math.IsNaN(w.MaxRAMPercent) || math.IsInf(w.MaxRAMPercent, 0) || w.MaxRAMPercent < 0 || w.MaxRAMPercent > 100 {
+			return fmt.Errorf("%w: orchestration.watchdog.maxRamPercent must be 0..100", exit.Corrupt)
+		}
+		if math.IsNaN(w.MaxLoadPerCPU) || math.IsInf(w.MaxLoadPerCPU, 0) || w.MaxLoadPerCPU < 0 {
+			return fmt.Errorf("%w: orchestration.watchdog.maxLoadPerCpu must be >= 0", exit.Corrupt)
+		}
+	}
+	if o.QuotaRouting != nil && o.QuotaRouting.PreferHarness != "" {
+		h := o.QuotaRouting.PreferHarness
+		if err := checkSingleLine("orchestration.quotaRouting.preferHarness", h); err != nil {
+			return err
+		}
+		switch h {
+		case "claude", "agy", "codex":
+		default:
+			return fmt.Errorf("%w: invalid orchestration.quotaRouting.preferHarness %q (want claude, agy, or codex)", exit.Corrupt, h)
 		}
 	}
 	return nil

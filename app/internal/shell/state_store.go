@@ -40,6 +40,10 @@ const (
 	DefaultUIScale = 1.0
 	MinUIScale     = 0.75
 	MaxUIScale     = 2.5
+
+	DefaultLeftSidebarWidth = 240
+	MinLeftSidebarWidth     = 180
+	MaxLeftSidebarWidth     = 480
 )
 
 // ValidThemes returns the ordered list of supported UI themes.
@@ -80,6 +84,7 @@ var (
 	ErrInvalidTheme              = errors.New("invalid theme: must be dark-tui, midnight-black, high-contrast, tokyo-night, gruvbox-dark, nord, catppuccin-mocha, light-tui, or solarized-light")
 	ErrInvalidFontSize           = errors.New("invalid fontSize: must be between 11 and 18")
 	ErrInvalidUIScale            = errors.New("invalid uiScale: must be between 0.75 and 2.5")
+	ErrInvalidLeftSidebarWidth   = errors.New("invalid leftSidebarWidth: must be between 180 and 480")
 	ErrInvalidDefaultProjectsDir = errors.New("invalid defaultProjectsDir: must be empty or an absolute path without control chars and not a filesystem root")
 	ErrInvalidDefaultOffloadRoot = errors.New("invalid defaultOffloadRoot: must be empty or an absolute path without control chars and not a filesystem root")
 	ErrInvalidLayoutJSON         = errors.New("invalid layoutJson: must be empty or a valid JSON object")
@@ -135,13 +140,12 @@ func normalizeSidebarPlacement(p SidebarPlacement) SidebarPlacement {
 	}
 }
 
-// ACPUIPrefs holds per-ACP harness TUI defaults (model, effort, ultracode, mid-run Enter behavior, and display toggles).
+// ACPUIPrefs holds per-ACP harness TUI defaults (model, effort, mid-run Enter behavior, and display toggles).
 type ACPUIPrefs struct {
 	DefaultModel    string `json:"defaultModel,omitempty"`
 	DefaultEffort   string `json:"defaultEffort,omitempty"`
 	ShowThoughts    *bool  `json:"showThoughts,omitempty"`
 	AutoExpandTools bool   `json:"autoExpandTools,omitempty"`
-	Ultracode       bool   `json:"ultracode,omitempty"`
 	MidRunDelivery  string `json:"midRunDelivery,omitempty"` // "queue" | "steer"
 }
 
@@ -170,18 +174,62 @@ func normalizeACPPrefs(raw map[string]ACPUIPrefs) map[string]ACPUIPrefs {
 			DefaultModel:    strings.TrimSpace(v.DefaultModel),
 			DefaultEffort:   NormalizeEffort(v.DefaultEffort),
 			AutoExpandTools: v.AutoExpandTools,
-			Ultracode:       v.Ultracode,
 			MidRunDelivery:  normalizeMidRunDelivery(v.MidRunDelivery),
 		}
 		if v.ShowThoughts != nil {
 			b := *v.ShowThoughts
 			entry.ShowThoughts = &b
 		}
-		if entry.DefaultModel != "" || entry.DefaultEffort != "" || entry.ShowThoughts != nil || entry.AutoExpandTools || entry.Ultracode || entry.MidRunDelivery != "" {
+		if entry.DefaultModel != "" || entry.DefaultEffort != "" || entry.ShowThoughts != nil || entry.AutoExpandTools || entry.MidRunDelivery != "" {
 			out[id] = entry
 		}
 	}
 	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ThreadsUsagePrefs configures the compact per-ACP 5h/weekly usage widget in the bottom-right of the Threads box.
+type ThreadsUsagePrefs struct {
+	Enabled    *bool    `json:"enabled,omitempty"`
+	Show5h     *bool    `json:"show5h,omitempty"`
+	ShowWeekly *bool    `json:"showWeekly,omitempty"`
+	Harnesses  []string `json:"harnesses,omitempty"`
+}
+
+func normalizeThreadsUsagePrefs(raw *ThreadsUsagePrefs) *ThreadsUsagePrefs {
+	if raw == nil {
+		return nil
+	}
+	out := &ThreadsUsagePrefs{}
+	if raw.Enabled != nil {
+		b := *raw.Enabled
+		out.Enabled = &b
+	}
+	if raw.Show5h != nil {
+		b := *raw.Show5h
+		out.Show5h = &b
+	}
+	if raw.ShowWeekly != nil {
+		b := *raw.ShowWeekly
+		out.ShowWeekly = &b
+	}
+	if len(raw.Harnesses) > 0 {
+		seen := make(map[string]bool, len(raw.Harnesses))
+		for _, h := range raw.Harnesses {
+			id := strings.ToLower(strings.TrimSpace(h))
+			if id == "" || seen[id] {
+				continue
+			}
+			switch id {
+			case "agy", "claude", "codex":
+				seen[id] = true
+				out.Harnesses = append(out.Harnesses, id)
+			}
+		}
+	}
+	if out.Enabled == nil && out.Show5h == nil && out.ShowWeekly == nil && len(out.Harnesses) == 0 {
 		return nil
 	}
 	return out
@@ -194,10 +242,12 @@ type UIPrefs struct {
 	UIScale               float64               `json:"uiScale,omitempty"`
 	ShowSystemLogs        bool                  `json:"showSystemLogs,omitempty"`
 	DefaultHarness        string                `json:"defaultHarness,omitempty"`
+	LeftSidebarWidth      int                   `json:"leftSidebarWidth,omitempty"`
 	LeftSidebarCollapsed  bool                  `json:"leftSidebarCollapsed,omitempty"`
 	RightSidebarCollapsed bool                  `json:"rightSidebarCollapsed,omitempty"`
 	SidebarPlacement      SidebarPlacement      `json:"sidebarPlacement,omitempty"`
 	ACPPrefs              map[string]ACPUIPrefs `json:"acpPrefs,omitempty"`
+	UsageDisplay          *ThreadsUsagePrefs    `json:"usageDisplay,omitempty"`
 	DefaultProjectsDir    string                `json:"defaultProjectsDir,omitempty"`
 	DefaultOffloadRoot    string                `json:"defaultOffloadRoot,omitempty"`
 }
@@ -208,6 +258,7 @@ func DefaultUIPrefs() UIPrefs {
 		Theme:            ThemeDarkTUI,
 		FontSize:         DefaultFontSize,
 		UIScale:          DefaultUIScale,
+		LeftSidebarWidth: DefaultLeftSidebarWidth,
 		SidebarPlacement: DefaultSidebarPlacement(),
 	}
 }
@@ -243,6 +294,9 @@ func ValidateUIPrefs(p UIPrefs) error {
 	if p.UIScale != 0 && (math.IsNaN(p.UIScale) || math.IsInf(p.UIScale, 0) || p.UIScale < MinUIScale || p.UIScale > MaxUIScale) {
 		return fmt.Errorf("%w: %v", ErrInvalidUIScale, p.UIScale)
 	}
+	if p.LeftSidebarWidth != 0 && (p.LeftSidebarWidth < MinLeftSidebarWidth || p.LeftSidebarWidth > MaxLeftSidebarWidth) {
+		return fmt.Errorf("%w: %d", ErrInvalidLeftSidebarWidth, p.LeftSidebarWidth)
+	}
 	if _, ok := normalizeOptionalDirPref(p.DefaultProjectsDir); !ok {
 		return fmt.Errorf("%w: %q", ErrInvalidDefaultProjectsDir, p.DefaultProjectsDir)
 	}
@@ -265,10 +319,14 @@ func normalizeUIPrefs(p UIPrefs) UIPrefs {
 	}
 	out.ShowSystemLogs = p.ShowSystemLogs
 	out.DefaultHarness = strings.TrimSpace(p.DefaultHarness)
+	if p.LeftSidebarWidth >= MinLeftSidebarWidth && p.LeftSidebarWidth <= MaxLeftSidebarWidth {
+		out.LeftSidebarWidth = p.LeftSidebarWidth
+	}
 	out.LeftSidebarCollapsed = p.LeftSidebarCollapsed
 	out.RightSidebarCollapsed = p.RightSidebarCollapsed
 	out.SidebarPlacement = normalizeSidebarPlacement(p.SidebarPlacement)
 	out.ACPPrefs = normalizeACPPrefs(p.ACPPrefs)
+	out.UsageDisplay = normalizeThreadsUsagePrefs(p.UsageDisplay)
 	if dir, ok := normalizeOptionalDirPref(p.DefaultProjectsDir); ok {
 		out.DefaultProjectsDir = dir
 	}
@@ -348,7 +406,6 @@ type persistedThread struct {
 	Model          string      `json:"model,omitempty"`
 	RequestedModel string      `json:"requestedModel,omitempty"`
 	Effort         string      `json:"effort,omitempty"`
-	Ultracode      bool        `json:"ultracode,omitempty"`
 	Archived       bool        `json:"archived,omitempty"`
 	ArchivedAt     string      `json:"archivedAt,omitempty"`
 	ParentThreadID string      `json:"parentThreadId,omitempty"`

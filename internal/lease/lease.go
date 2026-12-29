@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"apex/internal/config"
@@ -749,9 +750,16 @@ func (m *Manager) Run(opts RunOpts) (int, error) {
 	beatInterval := time.Duration(math.Min(10.0, math.Max(0.5, ttlSec/3.0)) * float64(time.Second))
 	stopBeat := make(chan struct{})
 	beatDone := make(chan struct{})
-	errOut := opts.Stderr
-	if errOut == nil {
-		errOut = os.Stderr
+	var errOut io.Writer = os.Stderr
+	childStderr := opts.Stderr
+	if opts.Stderr != nil {
+		if _, isFile := opts.Stderr.(*os.File); isFile {
+			errOut = opts.Stderr
+		} else {
+			sw := &syncWriter{w: opts.Stderr}
+			errOut = sw
+			childStderr = sw
+		}
 	}
 	go func() {
 		defer close(beatDone)
@@ -801,7 +809,7 @@ func (m *Manager) Run(opts RunOpts) (int, error) {
 	cmd.Env = m.buildChildEnv(os.Environ())
 	cmd.Stdin = opts.Stdin
 	cmd.Stdout = opts.Stdout
-	cmd.Stderr = opts.Stderr
+	cmd.Stderr = childStderr
 	configureChildCommand(cmd, priority)
 
 	if err := cmd.Start(); err != nil {
@@ -848,6 +856,17 @@ func (m *Manager) Run(opts RunOpts) (int, error) {
 		return ee.ExitCode(), nil
 	}
 	return 1, waitErr
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 func (m *Manager) buildChildEnv(base []string) []string {

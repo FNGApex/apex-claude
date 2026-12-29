@@ -392,3 +392,44 @@ func TestStateStoreDirectoryPrefsValidationAndNormalization(t *testing.T) {
 		t.Fatalf("expected invalid persisted dir prefs cleared, got %+v", cp)
 	}
 }
+
+func TestStateStoreLeftSidebarWidthValidationAndRoundTrip(t *testing.T) {
+	base := t.TempDir()
+	s := newStateStore(base, t.Logf)
+	t.Cleanup(s.Close)
+
+	if got := s.UIState("").Prefs.LeftSidebarWidth; got != DefaultLeftSidebarWidth {
+		t.Fatalf("default LeftSidebarWidth = %d, want %d", got, DefaultLeftSidebarWidth)
+	}
+
+	for _, bad := range []int{-10, 50, MinLeftSidebarWidth - 1, MaxLeftSidebarWidth + 1} {
+		if err := s.SaveUIPrefs(UIPrefs{Theme: ThemeDarkTUI, FontSize: 13, LeftSidebarWidth: bad}); !errors.Is(err, ErrInvalidLeftSidebarWidth) {
+			t.Fatalf("LeftSidebarWidth=%d: expected ErrInvalidLeftSidebarWidth, got %v", bad, err)
+		}
+	}
+
+	if err := s.SaveUIPrefs(UIPrefs{Theme: ThemeDarkTUI, FontSize: 13, LeftSidebarWidth: 320}); err != nil {
+		t.Fatalf("SaveUIPrefs valid LeftSidebarWidth failed: %v", err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded := newStateStore(base, t.Logf)
+	t.Cleanup(reloaded.Close)
+	if got := reloaded.UIState("").Prefs.LeftSidebarWidth; got != 320 {
+		t.Fatalf("reloaded LeftSidebarWidth = %d, want 320", got)
+	}
+
+	// Out-of-range persisted width falls back to DefaultLeftSidebarWidth on load.
+	corruptDir := t.TempDir()
+	raw := `{"version":1,"prefs":{"theme":"dark-tui","fontSize":13,"leftSidebarWidth":9999}}`
+	if err := os.WriteFile(filepath.Join(corruptDir, "ui_state.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sCorrupt := newStateStore(corruptDir, t.Logf)
+	t.Cleanup(sCorrupt.Close)
+	if got := sCorrupt.UIState("").Prefs.LeftSidebarWidth; got != DefaultLeftSidebarWidth {
+		t.Fatalf("corrupt LeftSidebarWidth = %d, want default %d", got, DefaultLeftSidebarWidth)
+	}
+}

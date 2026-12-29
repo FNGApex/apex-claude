@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"apex/app/internal/acp"
-	"apex/app/internal/acp/acptest"
 )
 
 func TestMergeConfigOptionModels(t *testing.T) {
@@ -68,250 +67,28 @@ func TestManagedHarnessPackagesUseAgentClientProtocolScope(t *testing.T) {
 	}
 }
 
-func TestSyncFromConfigOptionsAndMergeIgnoresUltracode(t *testing.T) {
-	opts := []acp.ConfigOption{
-		{
-			ID:           "model",
-			Category:     "model",
-			Type:         "select",
-			CurrentValue: "claude-opus-4",
-			Options: []acp.ConfigOptionValue{
-				{Value: "claude-opus-4", Name: "Opus 4"},
-			},
-		},
-		{
-			ID:           "ultracode",
-			Category:     "ultracode",
-			Type:         "select",
-			CurrentValue: "on",
-			Options: []acp.ConfigOptionValue{
-				{Value: "off", Name: "Off"},
-				{Value: "on", Name: "On"},
-			},
-		},
+func TestLegacyUltracodeJSONBackwardCompatibility(t *testing.T) {
+	// Legacy ui_state.json and threads.json files containing "ultracode": true must still decode cleanly.
+	rawPrefs := `{"theme":"dark","fontSize":13,"acpPrefs":{"claude":{"defaultModel":"claude-opus-4","ultracode":true}}}`
+	var prefs UIPrefs
+	if err := json.Unmarshal([]byte(rawPrefs), &prefs); err != nil {
+		t.Fatalf("unmarshal legacy UIPrefs with ultracode: %v", err)
 	}
-	merged := mergeConfigOptionModels(nil, opts)
-	if merged == nil || len(merged.AvailableModels) != 1 || merged.AvailableModels[0].ModelID != "claude-opus-4" {
-		t.Fatalf("unexpected merged models: %+v", merged)
+	if prefs.ACPPrefs["claude"].DefaultModel != "claude-opus-4" {
+		t.Fatalf("legacy UIPrefs defaultModel = %q, want claude-opus-4", prefs.ACPPrefs["claude"].DefaultModel)
 	}
 
-	th, _ := newTestThread(t)
-	for _, tc := range []struct {
-		val  string
-		want bool
-	}{
-		{"on", true},
-		{"ON", true},
-		{"true", true},
-		{"1", true},
-		{"off", false},
-		{"false", false},
-		{"0", false},
-	} {
-		th.mu.Lock()
-		th.configOptions = []ConfigOption{{ID: "ultracode", Category: "ultracode", Type: "select", CurrentValue: tc.val}}
-		th.syncFromConfigOptionsLocked()
-		got := th.ultracode
-		th.mu.Unlock()
-		if got != tc.want {
-			t.Fatalf("syncFromConfigOptionsLocked(%q): ultracode = %v, want %v", tc.val, got, tc.want)
-		}
-	}
-}
-
-func TestSetUltracodeLiveAndStopped(t *testing.T) {
-	dir := t.TempDir()
-	wsDir := t.TempDir()
-	log := &eventLog{}
-	ws := NewWorkspaceRegistry(log)
-	entry, err := ws.Add(AddWorkspaceRequest{Name: "Test", Roots: []string{wsDir}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := NewStateStore(dir)
-	mgr := NewSessionManager(log, ws)
-	mgr.lookup = func(id string) (acp.AgentConfig, error) {
-		switch id {
-		case "claude":
-			return acp.AgentConfig{
-				ID:      "claude",
-				Name:    "Claude",
-				Command: acptest.Command(),
-				Args:    acptest.Args(),
-				Env:     []string{"APEX_TEST_CUSTOM_AGENT=1", "APEX_TEST_CUSTOM_ULTRACODE=1", "GORACE=atexit_sleep_ms=0"},
-			}, nil
-		case "codex":
-			return acp.AgentConfig{
-				ID:      "codex",
-				Name:    "Codex",
-				Command: acptest.Command(),
-				Args:    acptest.Args(),
-				Env:     []string{"APEX_TEST_CUSTOM_AGENT=1", "GORACE=atexit_sleep_ms=0"},
-			}, nil
-		default:
-			return acp.AgentConfig{}, acp.ErrUnknownAgent
-		}
-	}
-	mgr.branch = func(string) string { return "main" }
-	mgr.AttachStore(store)
-	t.Cleanup(mgr.Shutdown)
-
-	// Claude thread starts with Ultracode=true even though fake agent defaults to "off".
-	claudeInfo, err := mgr.CreateThread(CreateThreadRequest{
-		WorkspaceID: entry.ID,
-		Harness:     "claude",
-		Ultracode:   true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	claudeThread, err := mgr.get(claudeInfo.ThreadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snap := waitState(t, claudeThread, StateIdle)
-	if !snap.Ultracode {
-		t.Fatalf("expected initial snapshot Ultracode=true, got false")
-	}
-	var ucVal string
-	for _, o := range snap.ConfigOptions {
-		if o.ID == "ultracode" {
-			ucVal = o.CurrentValue
-		}
-	}
-	if ucVal != "on" {
-		t.Fatalf("initial ultracode configOption = %q, want on", ucVal)
-	}
-	if err := claudeThread.SendPrompt("init"); err != nil {
-		t.Fatal(err)
-	}
-	snap = waitState(t, claudeThread, StateIdle)
-	rpcSeq, _ := lastTurnPayload(t, snap)
-	if len(rpcSeq) == 0 || rpcSeq[0] != "set_config_option:ultracode=on" {
-		t.Fatalf("expected initial finish() to sync ultracode=on, got rpcSeq=%v", rpcSeq)
-	}
-
-	// Toggle OFF live.
-	if err := mgr.SetUltracode(claudeInfo.ThreadID, false); err != nil {
-		t.Fatalf("SetUltracode(false): %v", err)
-	}
-	snap = claudeThread.Snapshot()
-	if snap.Ultracode {
-		t.Fatalf("snapshot Ultracode = true after SetUltracode(false)")
-	}
-	if !hasThreadInfoUltracode(mgr.Roster(), claudeInfo.ThreadID, false) {
-		t.Fatalf("roster ThreadInfo.Ultracode = true after SetUltracode(false)")
-	}
-	evs := log.all()
-	var sawOffState, sawOffNotice bool
-	for _, ev := range evs {
-		if ev.ThreadID != claudeInfo.ThreadID {
-			continue
-		}
-		if ev.Kind == EvSystem && ev.Message == "ultracode: off" {
-			sawOffNotice = true
-		}
-		if ev.Kind == EvState && !ev.Ultracode && ev.State == StateIdle {
-			sawOffState = true
-		}
-	}
-	if !sawOffNotice || !sawOffState {
-		t.Fatalf("expected ultracode off notice & state event (notice=%v state=%v)", sawOffNotice, sawOffState)
-	}
-
-	// Toggle ON live and verify RPC reached agent.
-	if err := mgr.SetUltracode(claudeInfo.ThreadID, true); err != nil {
-		t.Fatalf("SetUltracode(true): %v", err)
-	}
-	if err := claudeThread.SendPrompt("after-on"); err != nil {
-		t.Fatal(err)
-	}
-	snap = waitState(t, claudeThread, StateIdle)
-	rpcSeq, _ = lastTurnPayload(t, snap)
-	wantTail := []string{"set_config_option:ultracode=on", "set_config_option:ultracode=off", "set_config_option:ultracode=on"}
-	if strings.Join(rpcSeq, ",") != strings.Join(wantTail, ",") {
-		t.Fatalf("rpcSeq = %v, want %v", rpcSeq, wantTail)
-	}
-
-	// Verify persistence on threads.json and reload.
-	if err := store.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "threads.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rawThreads := `{"version":1,"nextId":2,"threads":[{"threadId":"t1","title":"Claude","workspaceId":"w1","harness":"claude","cwd":"/repo","ultracode":true,"createdAt":"2026-12-01T00:00:00Z","lastSeq":1}]}`
 	var tf threadsFile
-	if err := json.Unmarshal(raw, &tf); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal([]byte(rawThreads), &tf); err != nil {
+		t.Fatalf("unmarshal legacy threads.json with ultracode: %v", err)
 	}
-	var found bool
-	for _, pt := range tf.Threads {
-		if pt.ThreadID == claudeInfo.ThreadID {
-			found = true
-			if !pt.Ultracode {
-				t.Fatalf("persisted threads.json Ultracode = false, want true")
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("thread %s missing from threads.json", claudeInfo.ThreadID)
-	}
-
-	// Stop thread and toggle OFF while stopped.
-	if err := mgr.StopThread(claudeInfo.ThreadID); err != nil {
-		t.Fatal(err)
-	}
-	waitState(t, claudeThread, StateStopped)
-	if err := mgr.SetUltracode(claudeInfo.ThreadID, false); err != nil {
-		t.Fatalf("SetUltracode(false) on stopped thread: %v", err)
-	}
-	if snap := claudeThread.Snapshot(); snap.Ultracode {
-		t.Fatalf("stopped snapshot Ultracode = true, want false")
-	}
-	if !hasThreadInfoUltracode(mgr.Roster(), claudeInfo.ThreadID, false) {
-		t.Fatalf("stopped roster ThreadInfo.Ultracode = true, want false")
-	}
-
-	// Also verify reload restores persisted true/false flag.
-	if err := store.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	mgr2 := NewSessionManager(&eventLog{}, ws)
-	mgr2.branch = func(string) string { return "main" }
-	mgr2.AttachStore(NewStateStore(dir))
-	if !hasThreadInfoUltracode(mgr2.Roster(), claudeInfo.ThreadID, false) {
-		t.Fatalf("reloaded ThreadInfo.Ultracode = true, want false")
-	}
-
-	// Non-Claude thread must return an error.
-	codexInfo, err := mgr.CreateThread(CreateThreadRequest{
-		WorkspaceID: entry.ID,
-		Harness:     "codex",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	codexThread, err := mgr.get(codexInfo.ThreadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitState(t, codexThread, StateIdle)
-	if err := mgr.SetUltracode(codexInfo.ThreadID, true); err == nil {
-		t.Fatalf("expected error from SetUltracode on non-Claude thread, got nil")
+	if len(tf.Threads) != 1 || tf.Threads[0].ThreadID != "t1" {
+		t.Fatalf("unexpected decoded legacy threads: %+v", tf.Threads)
 	}
 }
 
-func hasThreadInfoUltracode(roster ThreadRoster, id string, want bool) bool {
-	for _, ti := range roster.Threads {
-		if ti.ThreadID == id {
-			return ti.Ultracode == want
-		}
-	}
-	return false
-}
-
-func TestClaudeSDKACPBridgeConfigOptionsAndUltracode(t *testing.T) {
+func TestClaudeSDKACPBridgeConfigOptions(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not installed")
@@ -371,7 +148,6 @@ export function query({ prompt, options }) {
 		ID:      "claude",
 		Command: nodePath,
 		Args:    []string{bridgePath},
-		Env:     []string{"APEXCODE_CLAUDE_ULTRACODE=1"},
 	}, tmp, handler)
 	if err != nil {
 		t.Fatal(err)
@@ -386,12 +162,11 @@ export function query({ prompt, options }) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sess.ConfigOptions) != 4 {
-		t.Fatalf("session/new configOptions len = %d, want 4 (%+v)", len(sess.ConfigOptions), sess.ConfigOptions)
+	if len(sess.ConfigOptions) != 3 {
+		t.Fatalf("session/new configOptions len = %d, want 3 (%+v)", len(sess.ConfigOptions), sess.ConfigOptions)
 	}
-	ucOpt := findConfigOption(sess.ConfigOptions, "ultracode")
-	if ucOpt == nil || ucOpt.CurrentValue != "on" {
-		t.Fatalf("initial ultracode option = %+v, want on", ucOpt)
+	if ucOpt := findConfigOption(sess.ConfigOptions, "ultracode"); ucOpt != nil {
+		t.Fatalf("unexpected ultracode configOption still present: %+v", ucOpt)
 	}
 
 	// session/set_model updates model.
@@ -410,7 +185,7 @@ export function query({ prompt, options }) {
 		t.Fatalf("thought_level = %+v, want high", e)
 	}
 
-	// Prompt with ultracode=on.
+	// Prompt passes model and effort without any ultracode settings.
 	handler.reset()
 	if _, err := client.Prompt(ctx, sess.SessionID, []acp.ContentBlock{acp.TextBlock("hi")}); err != nil {
 		t.Fatal(err)
@@ -424,31 +199,8 @@ export function query({ prompt, options }) {
 	if err := json.Unmarshal([]byte(text1), &got1); err != nil {
 		t.Fatalf("unmarshal prompt 1 output %q: %v", text1, err)
 	}
-	if got1.Model != "claude-opus-4-5" || got1.Effort != "high" || got1.Settings["ultracode"] != true {
+	if got1.Model != "claude-opus-4-5" || got1.Effort != "high" || got1.Settings != nil {
 		t.Fatalf("prompt 1 options = %+v", got1)
-	}
-
-	// Turn ultracode OFF explicitly -> must pass settings.ultracode=false.
-	opts, err = client.SetConfigOption(ctx, sess.SessionID, "ultracode", "off")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uc := findConfigOption(opts, "ultracode"); uc == nil || uc.CurrentValue != "off" {
-		t.Fatalf("ultracode after off = %+v", uc)
-	}
-	handler.reset()
-	if _, err := client.Prompt(ctx, sess.SessionID, []acp.ContentBlock{acp.TextBlock("bye")}); err != nil {
-		t.Fatal(err)
-	}
-	var got2 struct {
-		Settings map[string]any `json:"settings"`
-	}
-	text2 := handler.text()
-	if err := json.Unmarshal([]byte(text2), &got2); err != nil {
-		t.Fatalf("unmarshal prompt 2 output %q: %v", text2, err)
-	}
-	if got2.Settings == nil || got2.Settings["ultracode"] != false {
-		t.Fatalf("prompt 2 settings = %+v, want ultracode:false", got2.Settings)
 	}
 
 	// session/load returns configOptions too.
@@ -456,8 +208,8 @@ export function query({ prompt, options }) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded.ConfigOptions) != 4 {
-		t.Fatalf("session/load configOptions len = %d, want 4 (%+v)", len(loaded.ConfigOptions), loaded.ConfigOptions)
+	if len(loaded.ConfigOptions) != 3 {
+		t.Fatalf("session/load configOptions len = %d, want 3 (%+v)", len(loaded.ConfigOptions), loaded.ConfigOptions)
 	}
 }
 

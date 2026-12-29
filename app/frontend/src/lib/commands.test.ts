@@ -4,6 +4,8 @@ import {
   isQuickConsoleShortcut,
   parseSlashCommand,
   permissionOptionHotkey,
+  pickQueuedPromptForUpArrow,
+  resolveComposerUpArrowAction,
   resolveDetachedShortcut,
   resolveLayoutShortcut,
   resolvePermissionKey,
@@ -34,11 +36,19 @@ describe('parseSlashCommand', () => {
     expect(parseSlashCommand(' /ARCHIVE ')).toEqual({ kind: 'archive' });
     expect(parseSlashCommand('/cancel')).toEqual({ kind: 'cancel' });
     expect(parseSlashCommand('/clear')).toEqual({ kind: 'clear' });
-    expect(parseSlashCommand('/ultracode')).toEqual({ kind: 'ultracode', value: '' });
-    expect(parseSlashCommand('/ultracode on')).toEqual({ kind: 'ultracode', value: 'on' });
-    expect(parseSlashCommand('/ultracode off')).toEqual({ kind: 'ultracode', value: 'off' });
+    expect(parseSlashCommand('/ultracode')).toEqual({
+      kind: 'unknown',
+      name: '/ultracode',
+      raw: '/ultracode',
+    });
     expect(parseSlashCommand('/swarm')).toEqual({ kind: 'swarm', goal: '' });
     expect(parseSlashCommand('/swarm fix auth')).toEqual({ kind: 'swarm', goal: 'fix auth' });
+    expect(parseSlashCommand('/improve')).toEqual({ kind: 'improve' });
+    expect(parseSlashCommand('  /IMPROVE  ')).toEqual({ kind: 'improve' });
+    expect(parseSlashCommand('/improve swarm=sw-1')).toEqual({
+      kind: 'improve',
+      filter: 'swarm=sw-1',
+    });
     expect(parseSlashCommand('/vault')).toEqual({ kind: 'vault' });
     expect(parseSlashCommand('  /VAULT  ')).toEqual({ kind: 'vault' });
     expect(parseSlashCommand('/env')).toEqual({ kind: 'env' });
@@ -52,6 +62,7 @@ describe('parseSlashCommand', () => {
       url: 'https://example.com/login',
     });
     expect(parseSlashCommand('/help')).toEqual({ kind: 'help' });
+    expect(HELP_TEXT).toContain('/improve');
     expect(HELP_TEXT).toContain('/vault');
     expect(HELP_TEXT).toContain('/env');
     expect(HELP_TEXT).toContain('/onboard');
@@ -59,6 +70,7 @@ describe('parseSlashCommand', () => {
     expect(HELP_TEXT).toContain('Ctrl+~');
     expect(HELP_TEXT).toContain('Ctrl+Space');
     expect(HELP_TEXT).not.toContain('Hold Spacebar');
+    expect(HELP_TEXT).not.toContain('/ultracode');
     expect(HELP_TEXT).toContain('new screen');
   });
 
@@ -197,12 +209,10 @@ describe('resolveLayoutShortcut', () => {
     ).toEqual({
       kind: 'toggle_zoom',
     });
-    expect(resolveLayoutShortcut({ ...base, metaKey: true, key: ']' })).toEqual({
-      kind: 'toggle_right_sidebar',
-    });
-    expect(resolveLayoutShortcut({ ...base, ctrlKey: true, key: '[' })).toEqual({
-      kind: 'toggle_left_sidebar',
-    });
+    expect(resolveLayoutShortcut({ ...base, metaKey: true, key: ']' })).toBeNull();
+    expect(resolveLayoutShortcut({ ...base, ctrlKey: true, key: '[' })).toBeNull();
+    expect(resolveLayoutShortcut({ ...base, metaKey: true, key: 'b' })).toBeNull();
+    expect(resolveLayoutShortcut({ ...base, metaKey: true, shiftKey: true, key: 'B' })).toBeNull();
     expect(resolveLayoutShortcut({ ...base, ctrlKey: true, key: 'Tab' })).toEqual({
       kind: 'cycle_tab',
       delta: 1,
@@ -344,5 +354,194 @@ describe('resolveDetachedShortcut', () => {
       resolveDetachedShortcut({ ...base, metaKey: true, shiftKey: true, altKey: true, key: 'W' }),
     ).toBeNull();
     expect(resolveDetachedShortcut({ ...base, shiftKey: true, key: 'W' })).toBeNull();
+  });
+});
+
+describe('pickQueuedPromptForUpArrow', () => {
+  it('prefers the most recent waiting steer prompt ahead of trailing soft items', () => {
+    expect(pickQueuedPromptForUpArrow([])).toBeNull();
+    expect(
+      pickQueuedPromptForUpArrow([
+        { id: 'q1', text: 'steer one', mode: 'hard' },
+        { id: 'q2', text: 'steer two', mode: 'hard' },
+        { id: 'q3', text: 'soft tail', mode: 'soft' },
+      ])?.id,
+    ).toBe('q2');
+  });
+
+  it('falls back to the most recent queued prompt when no steer item is waiting', () => {
+    expect(
+      pickQueuedPromptForUpArrow([
+        { id: 'q1', text: 'soft one', mode: 'soft' },
+        { id: 'q2', text: 'soft two', mode: 'soft' },
+      ])?.id,
+    ).toBe('q2');
+  });
+});
+
+describe('resolveComposerUpArrowAction', () => {
+  const base = {
+    promptText: '',
+    pulledQueuedText: null,
+    shellMode: false,
+    hasSelectedSkills: false,
+    queueBusy: false,
+    atTop: true,
+  };
+
+  it('drains hard steers before soft queued prompts and falls through to history once empty', () => {
+    let queued = [
+      { id: 's1', text: 'soft one', mode: 'soft' as const },
+      { id: 'h1', text: 'steer one', mode: 'hard' as const },
+      { id: 's2', text: 'soft two', mode: 'soft' as const },
+    ];
+
+    const step1 = resolveComposerUpArrowAction({ ...base, queuedPrompts: queued });
+    expect(step1).toEqual({ kind: 'edit_queued', queueId: 'h1' });
+    queued = queued.filter((q) => q.id !== 'h1');
+
+    const step2 = resolveComposerUpArrowAction({
+      ...base,
+      queuedPrompts: queued,
+      promptText: 'steer one',
+      pulledQueuedText: 'steer one',
+      atTop: false,
+    });
+    expect(step2).toEqual({ kind: 'edit_queued', queueId: 's2' });
+    queued = queued.filter((q) => q.id !== 's2');
+
+    const step3 = resolveComposerUpArrowAction({
+      ...base,
+      queuedPrompts: queued,
+      promptText: 'soft two\nsteer one',
+      pulledQueuedText: 'soft two\nsteer one',
+      atTop: false,
+    });
+    expect(step3).toEqual({ kind: 'edit_queued', queueId: 's1' });
+    queued = queued.filter((q) => q.id !== 's1');
+
+    // Once queue is empty, caret in multiline unedited pulled text navigates up first,
+    // then scrolls history when atTop.
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'soft one\nsoft two\nsteer one',
+        pulledQueuedText: 'soft one\nsoft two\nsteer one',
+        atTop: false,
+      }),
+    ).toEqual({ kind: 'none' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'soft one\nsoft two\nsteer one',
+        pulledQueuedText: 'soft one\nsoft two\nsteer one',
+        atTop: true,
+      }),
+    ).toEqual({ kind: 'history' });
+  });
+
+  it('returns wait_queue when queueBusy is true with waiting items instead of scrolling history', () => {
+    const queued = [{ id: 'q1', text: 'queued msg', mode: 'soft' as const }];
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        queueBusy: true,
+      }),
+    ).toEqual({ kind: 'wait_queue' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'queued msg',
+        pulledQueuedText: 'queued msg',
+        queueBusy: true,
+        atTop: false,
+      }),
+    ).toEqual({ kind: 'wait_queue' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'my edit',
+        queueBusy: true,
+        atTop: true,
+      }),
+    ).toEqual({ kind: 'wait_queue' });
+    // Caret in middle of multiline edited draft keeps normal caret movement.
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'line 1\nline 2',
+        queueBusy: true,
+        atTop: false,
+      }),
+    ).toEqual({ kind: 'none' });
+  });
+
+  it('never clobbers an edited draft or selected skills while queue has waiting items', () => {
+    const queued = [{ id: 'q1', text: 'queued msg', mode: 'soft' as const }];
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'edited text',
+        pulledQueuedText: 'queued msg',
+      }),
+    ).toEqual({ kind: 'none' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: '',
+        hasSelectedSkills: true,
+      }),
+    ).toEqual({ kind: 'none' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        promptText: 'queued msg',
+        pulledQueuedText: 'queued msg',
+        hasSelectedSkills: true,
+      }),
+    ).toEqual({ kind: 'none' });
+  });
+
+  it('uses history normally in shell mode or when the queue is empty', () => {
+    const queued = [{ id: 'q1', text: 'queued msg', mode: 'hard' as const }];
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        shellMode: true,
+        atTop: true,
+      }),
+    ).toEqual({ kind: 'history' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: queued,
+        shellMode: true,
+        atTop: false,
+      }),
+    ).toEqual({ kind: 'none' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: [],
+        atTop: true,
+      }),
+    ).toEqual({ kind: 'history' });
+    expect(
+      resolveComposerUpArrowAction({
+        ...base,
+        queuedPrompts: [],
+        atTop: false,
+      }),
+    ).toEqual({ kind: 'none' });
   });
 });

@@ -97,6 +97,7 @@ export interface PaletteContext {
   prefs: UIPrefs;
   windows?: PaletteWindowEntry[];
   tabs?: PaletteTabEntry[];
+  hasScreenOwner?: boolean;
 }
 
 export interface FuzzyMatchResult {
@@ -126,6 +127,12 @@ const SETTINGS_SUBTABS: ReadonlyArray<{
     label: 'Settings: General',
     subtitle: 'Appearance, default harness, theme & font scale',
     keywords: 'settings general appearance theme font scale default harness preferences',
+  },
+  {
+    tab: 'apex',
+    label: 'Settings: Apex',
+    subtitle: 'Ledger items, worktrees, skills & workspaces',
+    keywords: 'settings apex ledger workers worktrees skills workspaces projects',
   },
   {
     tab: 'voice',
@@ -342,8 +349,8 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     category: 'nav',
     badge: 'SET',
     title: 'Settings',
-    subtitle: 'Open Settings window (General, Voice, Vault, Harnesses, Models, MCP, Browser)',
-    keywords: 'open settings preferences config options window',
+    subtitle: 'Open Settings window (General, Apex, Voice, Vault, Harnesses, Models, MCP, Browser)',
+    keywords: 'open settings preferences config options window apex',
     action: { kind: 'open-settings' },
   });
   items.push({
@@ -391,15 +398,26 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     keywords: 'new window open external secondary spawn window',
     action: { kind: 'new-window' },
   });
-  items.push({
-    id: 'nav:files',
-    category: 'nav',
-    badge: 'FILES',
-    title: 'Files',
-    subtitle: 'Open File Browser subtab in active pane',
-    keywords: 'files file browser explorer directory folder open files subtab',
-    action: { kind: 'open-files' },
-  });
+  if (ctx.hasScreenOwner !== false) {
+    items.push({
+      id: 'nav:files',
+      category: 'nav',
+      badge: 'FILES',
+      title: 'Files',
+      subtitle: 'Open File Browser subtab in active pane',
+      keywords: 'files file browser explorer directory folder open files subtab',
+      action: { kind: 'open-files' },
+    });
+    items.push({
+      id: 'nav:browser',
+      category: 'nav',
+      badge: 'WEB',
+      title: 'Browser',
+      subtitle: 'Open built-in Browser subtab in active pane',
+      keywords: 'browser web url open browser subtab',
+      action: { kind: 'open-browser' },
+    });
+  }
   items.push({
     id: 'nav:board',
     category: 'ledger',
@@ -417,15 +435,6 @@ export function buildPaletteItems(ctx: PaletteContext): PaletteItem[] {
     subtitle: 'Inspect hardware RAM/VRAM lease pools and run 6-gate worktree audit/reap',
     keywords: 'lease hardware gpu ram vram pool pause reaper worktree audit cleanup 6-gate',
     action: { kind: 'open-leases' },
-  });
-  items.push({
-    id: 'nav:browser',
-    category: 'nav',
-    badge: 'WEB',
-    title: 'Browser',
-    subtitle: 'Open built-in Browser subtab in active pane',
-    keywords: 'browser web url open browser subtab',
-    action: { kind: 'open-browser' },
   });
   items.push({
     id: 'nav:vault',

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { getContext, tick, untrack } from 'svelte';
   import ApexLogo from './ApexLogo.svelte';
   import { isApexAgentSkill } from './apex';
   import { formatError, harnessBadge, type BackendClient } from './backend';
@@ -8,6 +8,8 @@
   import {
     HELP_TEXT,
     parseSlashCommand,
+    pickQueuedPromptForUpArrow,
+    resolveComposerUpArrowAction,
     resolvePermissionKey,
     resolvePromptSubmitDelivery,
     shouldSubmitPrompt,
@@ -19,6 +21,7 @@
     getPromptHistory,
     getThreadDraft,
     pushPromptHistory,
+    removePromptHistoryEntry,
     setThreadDraft,
     stepPromptHistory,
     type PromptHistoryCursor,
@@ -32,7 +35,14 @@
   import ChatMarkdown from './ChatMarkdown.svelte';
   import HighlightedCode from './HighlightedCode.svelte';
   import HighlightedText from './HighlightedText.svelte';
+  import MessageBubble from './MessageBubble.svelte';
   import { parseMessageSegments, type MessageSegment } from './markdown';
+  import {
+    formatMessageTimestamp,
+    parseA2AMessageBlock,
+    parseLegacyA2AEnvelope,
+    parseSwarmSystemBlock,
+  } from './messages';
   import PermissionPrompt from './PermissionPrompt.svelte';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
   import {
@@ -61,15 +71,29 @@
     type SessionState,
   } from './stream';
   import type { ThreadRecord } from './threads';
-  import { buildAgySwarmCommand, isSwarmBoardCommand, latestPostSnippet } from './swarm';
+  import {
+    elementSwallowsKeybinds,
+    isInsideCollapsibleOrStreamBlock,
+    shouldAutoFocusComposer,
+  } from './tuiNav';
+  import {
+    buildAgySwarmCommand,
+    isCrossAcpSwarmIntent,
+    isSwarmBoardCommand,
+    nonHealthyQuotaAccounts,
+    worstQuotaStatus,
+  } from './swarm';
   import type {
     AgentInfo,
     AgySwarmSnapshot,
+    ApexSwarmSnapshot,
     EnvironmentStatus,
     FileMatch,
     PermissionResponse,
     PromptDeliveryMode,
     SkillSummary,
+    SwarmQuotaHostContext,
+    UsageSnapshot,
     VaultEntryRequest,
     VoiceStatus,
   } from './types';
@@ -89,6 +113,8 @@
     threadId: string;
     thread: ThreadRecord;
     agySwarm?: AgySwarmSnapshot | null;
+    apexSwarm?: ApexSwarmSnapshot | null;
+    usageSnapshot?: UsageSnapshot | null;
     envStatus?: EnvironmentStatus | null;
     workspaceEnvTarget?: string;
     workspaceEnvSummary?: string;
@@ -123,6 +149,8 @@
     threadId,
     thread,
     agySwarm = null,
+    apexSwarm = null,
+    usageSnapshot,
     envStatus = null,
     workspaceEnvTarget = '',
     workspaceEnvSummary = '',
@@ -154,11 +182,13 @@
 
   const voiceShortcutLabel = 'Ctrl+Space';
   const voiceAltShortcutLabel = 'Ctrl+Shift+Space';
+  const swarmQuotaCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
 
   const initialDraft = getThreadDraft(untrack(() => threadId));
   let promptText = $state(initialDraft.text);
   let shellMode = $state(false);
   let historyCursor = $state<PromptHistoryCursor>({ index: null, draft: '' });
+  let pulledQueuedText = $state<string | null>(null);
   let loadingHistory = $state(false);
   let actionBusy = $state(false);
   let respondingPermissionId = $state<string | null>(null);
@@ -207,6 +237,7 @@
   function insertVoiceTranscript(text: string, meta?: VoiceTranscriptDeliveryMeta): void {
     const clean = text.trim();
     if (!clean) return;
+    pulledQueuedText = null;
     if (promptEl && typeof promptEl.selectionStart === 'number' && promptText.length > 0) {
       const start = promptEl.selectionStart;
       const end = promptEl.selectionEnd ?? start;
@@ -284,8 +315,8 @@
     { cmd: '/mode', usage: '/mode <id>', description: 'Switch ACP permission/operation mode', source: 'builtin' },
     { cmd: '/model', usage: '/model <id>', description: 'Switch active ACP model', source: 'builtin' },
     { cmd: '/effort', usage: '/effort <level>', description: 'Switch reasoning/thinking effort level', source: 'builtin' },
-    { cmd: '/ultracode', usage: '/ultracode [on|off]', description: 'Toggle Claude Ultracode mode', source: 'builtin' },
-    { cmd: '/swarm', usage: '/swarm [task | board]', description: 'Antigravity /swarm (start swarm or open board)', source: 'builtin' },
+    { cmd: '/swarm', usage: '/swarm [task | --apex task | board]', description: 'Start persistent cross-ACP or AGY swarm, or open board', source: 'builtin' },
+    { cmd: '/improve', usage: '/improve [filter]', description: 'Run sign-off reflection Improvement Cycle', source: 'builtin' },
     { cmd: '/rename', usage: '/rename <title>', description: 'Rename thread & window title', source: 'builtin' },
     { cmd: '/resume', description: 'Resume ACP session preserving scrollback', source: 'builtin', submitImmediately: true },
     { cmd: '/restart', description: 'Start a fresh ACP session', source: 'builtin', submitImmediately: true },
@@ -456,6 +487,7 @@
       if (agentMatch) {
         addAgentSkill(agentMatch.name);
         promptText = '';
+        pulledQueuedText = null;
         slashMenuDismissed = false;
         void tick().then(() => {
           resizePrompt();
@@ -478,6 +510,7 @@
       return;
     }
     promptText = `${item.cmd} `;
+    pulledQueuedText = null;
     slashMenuDismissed = true;
     void tick().then(() => {
       resizePrompt();
@@ -773,6 +806,7 @@
     } else {
       promptText = `${promptText}${promptText.endsWith(' ') || promptText.length === 0 ? '' : ' '}@${item.path} `;
     }
+    pulledQueuedText = null;
     if (!attachedFiles.includes(item.path)) {
       attachedFiles = [...attachedFiles, item.path];
     }
@@ -827,9 +861,6 @@
     session.activeToolCount > 0 && session.queuedPrompts.some((q) => q.mode === 'hard'),
   );
   let queueBusy = $state(false);
-  let canRestart = $derived(
-    !session.recovering && (session.runState === 'stopped' || session.runState === 'error'),
-  );
   let displayStateLabel = $derived.by(() => {
     if (session.recovering) {
       return session.runState === 'starting' ? 'Reconnecting' : 'Recovering';
@@ -870,42 +901,58 @@
   let effectiveSandboxMode = $derived(thread.info.sandboxMode || '');
   let effectiveSandboxBackend = $derived(thread.info.sandboxBackend || '');
   let sandboxBadgeLabel = $derived(formatSandboxBadge(effectiveSandboxMode));
-  let swarmActiveCount = $derived(
-    threadHarness === 'agy' && agySwarm?.exists ? agySwarm.workingCount : 0,
-  );
-  let swarmLatest = $derived(
-    threadHarness === 'agy' && agySwarm?.exists ? latestPostSnippet(agySwarm) : null,
-  );
-  let dismissedSwarmPostCount = $state<number | null>(null);
-  let dismissedSwarmThreadId = $state('');
-  let showSwarmStatusRow = $derived(
-    threadHarness === 'agy' &&
-      Boolean(agySwarm?.exists) &&
-      (dismissedSwarmThreadId !== threadId ||
-        dismissedSwarmPostCount === null ||
-        (agySwarm?.postCount ?? 0) > dismissedSwarmPostCount),
-  );
-  $effect(() => {
-    if (
-      dismissedSwarmThreadId === threadId &&
-      dismissedSwarmPostCount !== null &&
-      agySwarm?.exists &&
-      agySwarm.postCount > dismissedSwarmPostCount
-    ) {
-      dismissedSwarmPostCount = null;
-    }
+  let effectiveApexSwarm = $derived.by((): ApexSwarmSnapshot | null => {
+    if (apexSwarm?.swarmId) return apexSwarm;
+    const all = Object.values(swarmQuotaCtx?.apexSwarms ?? {});
+    const matching = all.filter((s) => s.rootThreadId === threadId);
+    if (matching.length === 0) return null;
+    matching.sort((a, b) => {
+      if (a.live !== b.live) return a.live ? -1 : 1;
+      const aT = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const bT = b.createdAt ? Date.parse(b.createdAt) : 0;
+      return bT - aT;
+    });
+    return matching[0];
   });
+  let effectiveUsageSnapshot = $derived<UsageSnapshot | null>(
+    usageSnapshot !== undefined ? usageSnapshot : (swarmQuotaCtx?.usageSnapshot ?? null),
+  );
+  let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(effectiveUsageSnapshot));
+  let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
+
+  let activeDisplaySwarm = $derived<ApexSwarmSnapshot | AgySwarmSnapshot | null>(
+    effectiveApexSwarm ?? (threadHarness === 'agy' && agySwarm?.exists ? agySwarm : null),
+  );
+  let swarmActiveCount = $derived(activeDisplaySwarm ? activeDisplaySwarm.workingCount : 0);
 
   // Explicit user collapse/expand overrides for condensed tool_group blocks (`true` = collapsed).
   let groupCollapsedOverrides = $state<Record<string, boolean>>({});
 
   let filteredBlocks = $derived(
     session.blocks.filter((b) => {
-      if (!showSystemLogs && b.kind === 'system' && b.level !== 'error') return false;
+      if (!showSystemLogs && b.kind === 'system' && b.level !== 'error' && !parseSwarmSystemBlock(b)) {
+        return false;
+      }
       if (!showThoughts && b.kind === 'thought') return false;
       return true;
     }),
   );
+
+  function blockSpeakerKey(block: DisplayBlock): string {
+    if (block.kind === 'user') {
+      const legacy = parseLegacyA2AEnvelope(block.text, block.timestamp);
+      return legacy ? `a2a:${legacy.direction}:${legacy.from}` : 'user';
+    }
+    if (block.kind === 'a2a_message') {
+      const parsed = parseA2AMessageBlock(block);
+      return `a2a:${parsed.direction}:${parsed.from}`;
+    }
+    if (block.kind === 'system') {
+      const swarmMsg = parseSwarmSystemBlock(block);
+      return swarmMsg ? `swarm:${swarmMsg.direction}:${swarmMsg.from}` : 'system';
+    }
+    return 'assistant';
+  }
 
   let displayBlocks = $derived(
     groupToolBlocks(filteredBlocks, groupCollapsedOverrides, !autoExpandTools),
@@ -935,36 +982,16 @@
     }
   });
 
-  // Live ACP config controls (used by /mode, /model, /effort, /ultracode commands & picker)
+  // Live ACP config controls (used by /mode, /model, /effort commands & picker)
   let configBusy = $state(false);
   let selectConfigOptions = $derived(
     (session.configOptions ?? []).filter(
       (o) =>
         (o.options?.length ?? 0) > 0 &&
-        o.id.toLowerCase() !== 'ultracode' &&
-        o.category?.toLowerCase() !== 'ultracode' &&
         o.id.toLowerCase() !== 'mode' &&
         o.category?.toLowerCase() !== 'mode',
     ),
   );
-
-  async function handleToggleUltracode(nextValue?: boolean): Promise<void> {
-    if (configBusy) return;
-    if (threadHarness !== 'claude') {
-      localNotice = 'Ultracode is only supported on Claude Code sessions.';
-      return;
-    }
-    const next = nextValue ?? !Boolean(session.ultracode);
-    configBusy = true;
-    localError = null;
-    try {
-      await client.setUltracode(threadId, next);
-    } catch (err) {
-      localError = formatError(err);
-    } finally {
-      configBusy = false;
-    }
-  }
 
   async function handleSelectConfigOption(configId: string, value: string): Promise<void> {
     if (!value || configBusy) return;
@@ -1055,6 +1082,7 @@
       shellMode = false;
       loadingHistory = false;
       historyCursor = { index: null, draft: '' };
+      pulledQueuedText = null;
       localError = null;
       pinnedToBottom = true;
       searchOpen = false;
@@ -1089,6 +1117,13 @@
           composerElement: promptEl ?? null,
           composerValue: promptText,
         }),
+        beforeStart: async () => {
+          if (typeof client.checkVoiceCaptureReady !== 'function') return;
+          const check = await client.checkVoiceCaptureReady();
+          if (!check.ready) {
+            throw new Error(check.error || 'ApexCode was moved or deleted. Please restart it.');
+          }
+        },
         transcribe: async (req) => {
           const res = await client.transcribeAudio({
             audioBase64: req.audioBase64,
@@ -1138,6 +1173,160 @@
   // Prune stale height measurements whenever blocks are evicted or cleared.
   $effect(() => {
     pruneMeasuredHeights(measuredHeights, displayBlocks);
+  });
+
+  // ── Composer auto-focus triggers (strictly in-window DOM focus) ───────────
+  const STREAM_CLICK_IGNORE_SELECTOR =
+    'a, button, input, textarea, select, summary, label, [role="button"], [role="link"], [role="dialog"], [role="menu"], [role="listbox"], [role="combobox"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [data-swallows-keys="true"], [data-slot="collapsible-trigger"], [data-slot="collapsible-block"]';
+
+  let cancelScheduledAutoFocus: (() => void) | null = null;
+  let prevFocused = false;
+  let prevAutoFocusThreadId = '';
+
+  function focusPromptPreventScroll(): void {
+    if (!promptEl) return;
+    try {
+      promptEl.focus({ preventScroll: true });
+    } catch {
+      promptEl.focus();
+    }
+  }
+
+  function canAutoFocusComposer(overrides?: { focusedBlockId?: string | null }): boolean {
+    if (!promptEl || activeCmdPicker || searchOpen) return false;
+    const focusedBlockId =
+      overrides && 'focusedBlockId' in overrides
+        ? (overrides.focusedBlockId ?? null)
+        : session.focusedBlockId;
+    return shouldAutoFocusComposer({
+      focused,
+      hasPendingPermission: Boolean(activePermission),
+      hasPendingVaultRequest: Boolean(activeVaultRequest),
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+      promptEl,
+      focusedBlockId,
+    });
+  }
+
+  function focusComposerIfAllowed(): void {
+    if (!canAutoFocusComposer()) return;
+    if (typeof document !== 'undefined' && document.activeElement === promptEl) return;
+    focusPromptPreventScroll();
+  }
+
+  function scheduleComposerAutoFocus(): () => void {
+    cancelScheduledAutoFocus?.();
+    let cancelled = false;
+    let rafId: number | null = null;
+    const cancel = (): void => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (cancelScheduledAutoFocus === cancel) {
+        cancelScheduledAutoFocus = null;
+      }
+    };
+    cancelScheduledAutoFocus = cancel;
+    void tick().then(() => {
+      if (cancelled) return;
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          if (cancelled) return;
+          if (cancelScheduledAutoFocus === cancel) {
+            cancelScheduledAutoFocus = null;
+          }
+          untrack(() => focusComposerIfAllowed());
+        });
+      } else {
+        if (cancelScheduledAutoFocus === cancel) {
+          cancelScheduledAutoFocus = null;
+        }
+        untrack(() => focusComposerIfAllowed());
+      }
+    });
+    return cancel;
+  }
+
+  // Auto-focus when tabbing back into this pane or switching threads while focused.
+  $effect(() => {
+    const isFocused = focused;
+    const tid = threadId;
+    const justFocused = isFocused && !prevFocused;
+    const threadSwitchedWhileFocused =
+      isFocused && prevAutoFocusThreadId !== '' && tid !== prevAutoFocusThreadId;
+    prevFocused = isFocused;
+    prevAutoFocusThreadId = tid;
+    if (!justFocused && !threadSwitchedWhileFocused) {
+      return;
+    }
+    return untrack(() => scheduleComposerAutoFocus());
+  });
+
+  // Auto-focus when returning to the window or un-hiding the document while focused.
+  $effect(() => {
+    if (!focused || typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    const onWindowFocus = (): void => {
+      untrack(() => scheduleComposerAutoFocus());
+    };
+    const onVisibilityChange = (): void => {
+      if (!document.hidden) {
+        untrack(() => scheduleComposerAutoFocus());
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      cancelScheduledAutoFocus?.();
+    };
+  });
+
+  // Clicking passive empty space in the chat stream restores composer focus.
+  $effect(() => {
+    const el = streamEl;
+    if (!el) return;
+    const onStreamClick = (event: MouseEvent): void => {
+      if (event.button !== 0) return;
+      untrack(() => {
+        if (!focused) return;
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.getSelection === 'function' &&
+          window.getSelection()?.toString().trim()
+        ) {
+          return;
+        }
+        const rawTarget = event.target;
+        const targetEl =
+          rawTarget instanceof Element
+            ? rawTarget
+            : rawTarget instanceof Node
+              ? rawTarget.parentElement
+              : null;
+        if (targetEl?.closest(STREAM_CLICK_IGNORE_SELECTOR)) {
+          return;
+        }
+        if (session.focusedBlockId !== null) {
+          onUpdateSession(threadId, (s) => ({ ...s, focusedBlockId: null }));
+        }
+        if (
+          canAutoFocusComposer({ focusedBlockId: null }) &&
+          (typeof document === 'undefined' || document.activeElement !== promptEl)
+        ) {
+          focusPromptPreventScroll();
+        }
+      });
+    };
+    el.addEventListener('click', onStreamClick);
+    return () => {
+      el.removeEventListener('click', onStreamClick);
+    };
   });
 
   // Keep activeMatchIdx clamped when search results change.
@@ -1459,9 +1648,13 @@
     }
     await tick();
     if (!streamEl) return;
-    const button = streamEl.querySelector<HTMLButtonElement>(
-      `button[data-block-id="${CSS.escape(blockId)}"]`,
-    );
+    const button =
+      streamEl.querySelector<HTMLButtonElement>(
+        `button[data-block-id="${CSS.escape(blockId)}"]`,
+      ) ??
+      streamEl.querySelector<HTMLButtonElement>(
+        `[data-block-id="${CSS.escape(blockId)}"] button[data-slot="collapsible-trigger"]`,
+      );
     if (button) {
       button.focus();
       button.scrollIntoView({ block: 'nearest' });
@@ -1554,6 +1747,7 @@
       if (!shellCmd) return;
       pushPromptHistory(`!${shellCmd}`);
       historyCursor = { index: null, draft: '' };
+      pulledQueuedText = null;
       promptText = '';
       shellMode = false;
       clearThreadDraft(threadId);
@@ -1580,6 +1774,7 @@
     if (cmd && cmd.kind !== 'unknown') {
       pushPromptHistory(trimmed);
       historyCursor = { index: null, draft: '' };
+      pulledQueuedText = null;
       promptText = '';
       slashMenuDismissed = false;
       localNotice = null;
@@ -1665,66 +1860,129 @@
           await handleSelectConfigOption(effortOpt.id, cmd.effort);
           return;
         }
-        case 'ultracode': {
-          if (threadHarness !== 'claude') {
-            localNotice = 'Ultracode is only supported on Claude Code sessions.';
-            return;
-          }
-          const val = cmd.value.trim().toLowerCase();
-          const next =
-            val === 'off' || val === 'false'
-              ? false
-              : val === 'on' || val === 'true'
-                ? true
-                : !Boolean(session.ultracode);
-          await handleToggleUltracode(next);
-          return;
-        }
         case 'swarm': {
-          if (threadHarness !== 'agy') {
-            localNotice = 'Antigravity /swarm is only supported on Antigravity (agy) sessions.';
-            return;
-          }
           if (isSwarmBoardCommand(cmd.goal)) {
-            if (!agySwarm?.exists) {
-              localNotice = 'No active Antigravity swarm detected on this thread yet.';
+            if (effectiveApexSwarm) {
+              onOpenSwarm?.(threadId);
               return;
             }
-            onOpenSwarm?.(threadId);
-            return;
-          }
-          if (isRecovering) {
-            localError =
-              'Agent is recovering automatically. Click Resume now (/resume) to reconnect immediately or Stop (/stop) to cancel.';
-            return;
-          }
-          if (session.runState === 'stopped' || session.runState === 'error') {
-            localError =
-              'Thread is stopped. Click Resume (/resume) to continue or Restart (/restart) for fresh session.';
-            return;
-          }
-          if (session.runState !== 'idle') {
-            localError = `Thread is ${session.runState}. Press Esc or Ctrl+C to cancel.`;
-            return;
-          }
-          const swarmPrompt = buildAgySwarmCommand(cmd.goal);
-          const filesToSend = [...attachedFiles];
-          attachedFiles = [];
-          fileMenuItems = [];
-          fileMenuDismissed = false;
-          localError = null;
-          pinnedToBottom = true;
-          try {
-            if (filesToSend.length > 0) {
-              await client.sendPromptWithFiles(threadId, swarmPrompt, filesToSend);
-            } else {
-              await client.sendPrompt(threadId, swarmPrompt);
+            if (threadHarness === 'agy' && agySwarm?.exists) {
+              onOpenSwarm?.(threadId);
+              return;
             }
-            localNotice = 'Antigravity /swarm started';
+            const anyApex = Object.values(swarmQuotaCtx?.apexSwarms ?? {});
+            if (anyApex.length > 0) {
+              onOpenSwarm?.('');
+              return;
+            }
+            localNotice = 'No active swarm detected yet. Run /swarm <task> to start one.';
+            return;
+          }
+
+          const intent = isCrossAcpSwarmIntent(
+            cmd.goal,
+            threadHarness,
+            Boolean(effectiveApexSwarm?.live),
+          );
+
+          if (!intent.useApex) {
+            if (session.runState !== 'idle' && session.runState !== 'stopped' && session.runState !== 'error') {
+              localError = `Thread is ${session.runState}. Press Esc or Ctrl+C to cancel.`;
+              return;
+            }
+            const swarmPrompt = buildAgySwarmCommand(intent.cleanGoal);
+            const filesToSend = [...attachedFiles];
+            attachedFiles = [];
+            fileMenuItems = [];
+            fileMenuDismissed = false;
+            localError = null;
+            pinnedToBottom = true;
+            try {
+              await client.submitPrompt(threadId, swarmPrompt, filesToSend, 'soft');
+              localNotice = 'Antigravity /swarm started';
+            } catch (err) {
+              promptText = raw;
+              attachedFiles = filesToSend;
+              void tick().then(resizePrompt);
+              localError = formatError(err);
+            }
+            return;
+          }
+
+          if (!intent.cleanGoal) {
+            if (effectiveApexSwarm) {
+              onOpenSwarm?.(threadId);
+            } else {
+              localError = 'Usage: /swarm [--apex] <task>';
+            }
+            return;
+          }
+
+          localError = null;
+          try {
+            const daemonSt = await client.ensureSwarmDaemon();
+            swarmQuotaCtx?.onDaemonStatus(daemonSt);
+            let targetSwarm = effectiveApexSwarm?.live ? effectiveApexSwarm : null;
+            if (!targetSwarm) {
+              targetSwarm = await client.createApexSwarm({
+                title: intent.cleanGoal.slice(0, 64),
+                rootThreadId: threadId,
+                repoPaths: effectiveCwd ? [effectiveCwd] : [],
+                preferredHarness: threadHarness,
+              });
+              swarmQuotaCtx?.onApexSwarmSnapshot(targetSwarm);
+            }
+            const task = await client.submitSwarmRequest({
+              swarmId: targetSwarm.swarmId,
+              prompt: intent.cleanGoal,
+              title: intent.cleanGoal.slice(0, 64),
+              repoPath: effectiveCwd || targetSwarm.repoPaths[0] || '',
+              preferredHarness: threadHarness,
+            });
+            void client
+              .getApexSwarm(targetSwarm.swarmId)
+              .then((updated) => swarmQuotaCtx?.onApexSwarmSnapshot(updated))
+              .catch(() => {});
+            onOpenSwarm?.(targetSwarm.rootThreadId || targetSwarm.swarmId);
+            localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId}) — queued feature ${task.id}`;
           } catch (err) {
             promptText = raw;
-            attachedFiles = filesToSend;
             void tick().then(resizePrompt);
+            localError = formatError(err);
+          }
+          return;
+        }
+        case 'improve': {
+          const filter = (cmd.filter ?? '').trim();
+          const swarmMatch = /^swarm=(\S+)$/i.exec(filter);
+          const swarmFilterId = swarmMatch ? swarmMatch[1] : '';
+          localError = null;
+          try {
+            const [stats, digest] = await Promise.all([
+              client.getReflectionStats(effectiveCwd).catch(() => null),
+              client.getReflectionDigest(effectiveCwd, 'pending', swarmFilterId),
+            ]);
+            if (
+              (stats && stats.pending === 0 && !swarmFilterId) ||
+              !digest.trim() ||
+              digest.includes('_No matching reflections._')
+            ) {
+              localNotice = 'No pending sign-off reflections found for an improvement cycle.';
+              return;
+            }
+            const improvePrompt = [
+              '/improve-cycle',
+              filter ? `Filter: ${filter}` : '',
+              '',
+              'Run an Improvement Cycle over the accumulated sign-off reflections below. Analyze cross-feature patterns, audit repo tooling/skills/configs for inconsistencies, implement improvements, and mark processed reflections consumed.',
+              '',
+              digest.trim(),
+            ]
+              .filter((line, idx) => idx > 1 || line.length > 0)
+              .join('\n');
+            await client.submitPrompt(threadId, improvePrompt, [], 'soft');
+            localNotice = 'Improvement cycle submitted with pending reflections digest.';
+          } catch (err) {
             localError = formatError(err);
           }
           return;
@@ -1764,16 +2022,12 @@
       }
     }
 
-    if (session.runState === 'stopped' || (session.runState === 'error' && !isRecovering)) {
-      localError = 'Thread is stopped. Click Resume (/resume) to continue or Restart (/restart) for fresh session.';
-      return;
-    }
-
     const filesToSend = [...attachedFiles];
     const skillPrefix = skillsToSend.map((s) => `/${s}`).join(' ');
     const fullPrompt = [skillPrefix, trimmed].filter(Boolean).join('\n').trim();
     pushPromptHistory(fullPrompt);
     historyCursor = { index: null, draft: '' };
+    pulledQueuedText = null;
     promptText = '';
     selectedSkills = [];
     attachedFiles = [];
@@ -1800,13 +2054,26 @@
     if (queueBusy) return;
     queueBusy = true;
     localError = null;
+    const targetThreadId = threadId;
     try {
-      const removed = await client.removeQueuedPrompt(threadId, queueId);
+      const removed = await client.removeQueuedPrompt(targetThreadId, queueId);
+      // Immediately clear the unsent item from the steer/queue bar without waiting for the next state event.
+      onUpdateSession(targetThreadId, (s) => ({
+        ...s,
+        queuedPrompts: s.queuedPrompts.filter((q) => q.id !== queueId),
+      }));
+      if (removed.text) {
+        removePromptHistoryEntry(removed.text);
+      }
+      if (threadId !== targetThreadId) {
+        return;
+      }
       if (removed.text) {
         promptText = promptText.trim()
           ? `${removed.text}\n${promptText}`
           : removed.text;
       }
+      pulledQueuedText = promptText.trim() || null;
       historyCursor = { index: null, draft: '' };
       if (removed.files && removed.files.length > 0) {
         const merged = new Set([...attachedFiles, ...removed.files]);
@@ -1831,8 +2098,13 @@
     if (queueBusy) return;
     queueBusy = true;
     localError = null;
+    const targetThreadId = threadId;
     try {
-      await client.removeQueuedPrompt(threadId, queueId);
+      await client.removeQueuedPrompt(targetThreadId, queueId);
+      onUpdateSession(targetThreadId, (s) => ({
+        ...s,
+        queuedPrompts: s.queuedPrompts.filter((q) => q.id !== queueId),
+      }));
     } catch (err) {
       localError = formatError(err);
     } finally {
@@ -1883,6 +2155,7 @@
   }
 
   function applyHistoryEntry(nextText: string): void {
+    pulledQueuedText = null;
     if (nextText.startsWith('!')) {
       shellMode = true;
       promptText = nextText.slice(1);
@@ -2019,26 +2292,32 @@
       const selEnd = promptEl?.selectionEnd ?? selStart;
       if (selStart === selEnd) {
         if (event.key === 'ArrowUp') {
-          // Pressing Up in an empty prompt pops the most recently queued command for editing.
-          if (
-            !shellMode &&
-            session.queuedPrompts.length > 0 &&
-            promptText.length === 0 &&
-            selectedSkills.length === 0 &&
-            historyCursor.index === null &&
-            !queueBusy
-          ) {
-            event.preventDefault();
-            const latest = session.queuedPrompts[session.queuedPrompts.length - 1];
-            void handleEditQueuedPrompt(latest.id);
-            return;
-          }
           const atTop =
             promptText.length === 0 ||
             selStart === 0 ||
             isPromptSingleLine() ||
             (historyCursor.index !== null && !promptText.slice(0, selStart).includes('\n'));
-          if (atTop) {
+          const upAction = resolveComposerUpArrowAction({
+            queuedPrompts: session.queuedPrompts,
+            promptText,
+            pulledQueuedText,
+            shellMode,
+            hasSelectedSkills: selectedSkills.length > 0,
+            queueBusy,
+            atTop,
+          });
+          if (upAction.kind === 'edit_queued') {
+            event.preventDefault();
+            event.stopPropagation();
+            void handleEditQueuedPrompt(upAction.queueId);
+            return;
+          }
+          if (upAction.kind === 'wait_queue') {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (upAction.kind === 'history') {
             const stepped = stepPromptHistory(
               'up',
               getPromptHistory(),
@@ -2175,6 +2454,37 @@
       return;
     }
 
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const blockNavActive =
+      hasCollapsible &&
+      session.focusedBlockId !== null &&
+      isInsideCollapsibleOrStreamBlock(activeEl);
+
+    if (
+      event.key.length === 1 &&
+      !blockNavActive &&
+      !activeCmdPicker &&
+      !searchOpen &&
+      event.target !== promptEl &&
+      !(
+        event.key === ' ' &&
+        activeEl instanceof HTMLElement &&
+        activeEl.tagName === 'BUTTON'
+      ) &&
+      !elementSwallowsKeybinds(activeEl, promptEl) &&
+      shouldAutoFocusComposer({
+        focused,
+        hasPendingPermission: Boolean(activePermission),
+        hasPendingVaultRequest: Boolean(activeVaultRequest),
+        activeElement: activeEl,
+        promptEl,
+        focusedBlockId: session.focusedBlockId,
+      })
+    ) {
+      focusPromptPreventScroll();
+      return;
+    }
+
     if (event.key === 'j' || event.key === 'ArrowDown') {
       if (hasCollapsible) {
         event.preventDefault();
@@ -2185,6 +2495,32 @@
         }
       }
       return;
+    }
+
+    if (event.key === 'ArrowUp') {
+      const waitingItem = pickQueuedPromptForUpArrow(session.queuedPrompts);
+      if (waitingItem && !shellMode) {
+        const upAction = resolveComposerUpArrowAction({
+          queuedPrompts: session.queuedPrompts,
+          promptText,
+          pulledQueuedText,
+          shellMode,
+          hasSelectedSkills: selectedSkills.length > 0,
+          queueBusy,
+          atTop: false,
+        });
+        if (upAction.kind === 'edit_queued') {
+          event.preventDefault();
+          event.stopPropagation();
+          void handleEditQueuedPrompt(upAction.queueId);
+          return;
+        }
+        if (upAction.kind === 'wait_queue') {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+      }
     }
 
     if (event.key === 'k' || event.key === 'ArrowUp') {
@@ -2209,6 +2545,7 @@
       event.preventDefault();
       if (promptText.length === 0) {
         promptText = '/';
+        pulledQueuedText = null;
       }
       promptEl?.focus();
       return;
@@ -2345,20 +2682,40 @@
         {/if}
       </div>
       <div class="head-actions">
+        {#if constrainedQuotaAccounts.length > 0 && worstQuota}
+          <button
+            type="button"
+            class="quota-pill"
+            class:warn={worstQuota === 'constrained'}
+            class:err={worstQuota === 'throttled' || worstQuota === 'cooldown'}
+            title={constrainedQuotaAccounts
+              .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
+              .join('\n')}
+            onclick={() => {
+              if (swarmQuotaCtx) {
+                swarmQuotaCtx.onOpenSettingsModels();
+              } else {
+                onOpenSettings?.();
+              }
+            }}
+          >
+            Quota: {worstQuota}
+          </button>
+        {/if}
         <span class="state-pill state-text-{displayStateClass}">{displayStateLabel}</span>
-        {#if onOpenSwarm && threadHarness === 'agy' && Boolean(agySwarm?.exists)}
+        {#if onOpenSwarm && Boolean(activeDisplaySwarm)}
           <button
             type="button"
             class="swarm-head-btn"
-            class:has-active={swarmActiveCount > 0 || Boolean(agySwarm?.exists)}
-            title="Open Antigravity Swarm Board"
+            class:has-active={swarmActiveCount > 0 || Boolean(activeDisplaySwarm)}
+            title={effectiveApexSwarm ? 'Open Persistent Swarm Board' : 'Open Antigravity Swarm Board'}
             onclick={() => onOpenSwarm(threadId)}
           >
             <span>Swarm</span>
             {#if swarmActiveCount > 0}
               <span class="swarm-badge">{swarmActiveCount}</span>
-            {:else if agySwarm?.exists && agySwarm.postCount > 0}
-              <span class="swarm-badge muted">#{agySwarm.postCount}</span>
+            {:else if activeDisplaySwarm && activeDisplaySwarm.postCount > 0}
+              <span class="swarm-badge muted">#{activeDisplaySwarm.postCount}</span>
             {/if}
           </button>
         {/if}
@@ -2573,15 +2930,15 @@
                 Starting session…
               {:else if isRecoveryExhausted}
                 Session crashed
-              {:else if session.runState === 'stopped' || session.runState === 'error'}
-                Session {session.runState}
+              {:else if session.runState === 'error'}
+                Session error
               {:else}
                 Ready when you are
               {/if}
             </div>
             <div class="empty-sub">
-              {#if isRecoveryExhausted || session.runState === 'stopped' || session.runState === 'error'}
-                Run <code translate="no">/resume</code> to continue or <code translate="no">/restart</code> for a fresh session
+              {#if isRecoveryExhausted || session.runState === 'error'}
+                Send a message to reconnect automatically, or run <code translate="no">/restart</code> for a fresh session
               {:else if !isRecovering && session.runState !== 'starting'}
                 Ask a question, mention <code translate="no">@file</code>, or type <code translate="no">/</code> for commands
               {/if}
@@ -2598,66 +2955,139 @@
             {/if}
             {#each visibleBlocks as block, offsetIdx (block.id)}
               {@const blockIndex = virtualWindow.startIndex + offsetIdx}
+              {@const prevBlock = blockIndex > 0 ? displayBlocks[blockIndex - 1] : null}
+              {@const legacyA2A = block.kind === 'user' ? parseLegacyA2AEnvelope(block.text, block.timestamp) : null}
+              {@const parsedA2A = block.kind === 'a2a_message' ? parseA2AMessageBlock(block) : null}
+              {@const swarmMsg = block.kind === 'system' ? parseSwarmSystemBlock(block) : null}
+              {@const isMessageBubble = Boolean(legacyA2A || parsedA2A || swarmMsg)}
+              {@const isActualUser = block.kind === 'user' && !legacyA2A}
+              {@const isOutgoing = isActualUser || parsedA2A?.direction === 'outgoing' || swarmMsg?.direction === 'outgoing'}
+              {@const isCollapsible = block.kind !== 'user' && block.kind !== 'assistant' && block.kind !== 'plan' && block.kind !== 'system'}
+              {@const isTurnSwitch = Boolean(prevBlock && blockSpeakerKey(prevBlock) !== blockSpeakerKey(block))}
               {@const blockOffset = searchResult.blockOffsets[block.id] ?? 0}
               {@const blockCount = searchResult.blockMatchCounts[block.id] ?? 0}
               <div
                 class="virtual-row"
-                class:is-user={block.kind === 'user'}
-                class:is-collapsible={block.kind !== 'user' && block.kind !== 'assistant' && block.kind !== 'plan' && block.kind !== 'system'}
+                class:is-user={isActualUser}
+                class:is-outgoing={isOutgoing}
+                class:is-message-bubble={isMessageBubble}
+                class:is-collapsible={isCollapsible && !parsedA2A}
+                class:is-turn-switch={isTurnSwitch}
                 data-block-index={blockIndex}
+                data-block-id={block.id}
                 use:measureBlock={{ key: blockMeasureKey(block), index: blockIndex, block }}
               >
                 {#if block.kind === 'user'}
+                  {#if legacyA2A}
+                    <MessageBubble
+                      variant="a2a"
+                      direction={legacyA2A.direction}
+                      sender={legacyA2A.from}
+                      target={legacyA2A.to}
+                      sourceId={legacyA2A.fromThreadId}
+                      badge={legacyA2A.subtype}
+                      summary={legacyA2A.summary}
+                      body={legacyA2A.body}
+                      timestamp={legacyA2A.timestamp}
+                      collapsible={false}
+                      searchQuery={activeSearchQuery}
+                      matchOffset={blockOffset}
+                      activeMatchIndex={activeMatchIdx}
+                      {client}
+                      cwd={effectiveCwd}
+                      {onOpenFileLink}
+                    />
+                  {:else}
+                  {@const userTime = formatMessageTimestamp(block.timestamp)}
                   <div class="user-bubble" class:is-steer={block.delivery === 'hard'} data-slot="user-turn">
-                    {#if activeSearchQuery}
-                      <div class="text-body user-text"><HighlightedText
-                          text={block.text}
-                          query={activeSearchQuery}
-                          baseMatchIndex={blockOffset}
-                          activeMatchIndex={activeMatchIdx}
-                        /></div>
-                    {:else}
-                      <div class="user-text">
-                        <ChatMarkdown
-                          text={block.text}
-                          {client}
-                          cwd={effectiveCwd}
-                          mode="inline"
-                          {onOpenFileLink}
-                        />
-                      </div>
-                    {/if}
-                    {#if block.delivery === 'hard'}
-                      {@const readLabel = formatSteerTime(block.steerReadAt)}
-                      {@const sentLabel = formatSteerTime(block.timestamp)}
-                      {@const delayLabel = formatSteerDelay(block.timestamp, block.steerReadAt)}
-                      <div
-                        class="steer-receipt"
-                        class:is-read={Boolean(block.steerReadAt)}
-                        data-slot="steer-receipt"
-                        title={formatSteerReceiptTooltip(block.timestamp, block.steerReadAt)}
-                      >
-                        {#if block.steerReadAt}
-                          <svg class="steer-receipt-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <polyline points="20 6 9 17 4 12"></polyline>
-                          </svg>
-                          <span>Steer · Read{readLabel ? ` ${readLabel}` : ''}</span>
-                          {#if delayLabel}
-                            <span class="steer-receipt-delay">({delayLabel})</span>
-                          {/if}
-                        {:else if isTurnActive}
-                          <span class="steer-receipt-dot" aria-hidden="true"></span>
-                          <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''} · waiting</span>
+                    <div class="user-row">
+                      <span class="user-prompt-mark" aria-hidden="true">›</span>
+                      <div class="user-content">
+                        {#if activeSearchQuery}
+                          <div class="text-body user-text"><HighlightedText
+                              text={block.text}
+                              query={activeSearchQuery}
+                              baseMatchIndex={blockOffset}
+                              activeMatchIndex={activeMatchIdx}
+                            /></div>
                         {:else}
-                          <span>Steer · Sent{sentLabel ? ` ${sentLabel}` : ''}</span>
+                          <div class="user-text">
+                            <ChatMarkdown
+                              text={block.text}
+                              {client}
+                              cwd={effectiveCwd}
+                              mode="inline"
+                              {onOpenFileLink}
+                            />
+                          </div>
+                        {/if}
+                        {#if block.delivery === 'hard'}
+                          {@const readLabel = formatSteerTime(block.steerReadAt)}
+                          {@const delayLabel = formatSteerDelay(block.timestamp, block.steerReadAt)}
+                          <div
+                            class="steer-receipt"
+                            class:is-read={Boolean(block.steerReadAt)}
+                            data-slot="steer-receipt"
+                            title={formatSteerReceiptTooltip(block.timestamp, block.steerReadAt)}
+                          >
+                            {#if block.steerReadAt}
+                              <svg class="steer-receipt-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="20 6 9 17 4 12"></polyline>
+                              </svg>
+                              <span>Steer · Read{readLabel ? ` ${readLabel}` : ''}</span>
+                              {#if delayLabel}
+                                <span class="steer-receipt-delay">({delayLabel})</span>
+                              {/if}
+                            {:else if isTurnActive}
+                              <span class="steer-receipt-dot" aria-hidden="true"></span>
+                              <span>Steer · Sent · waiting</span>
+                            {:else}
+                              <span>Steer · Sent</span>
+                            {/if}
+                          </div>
                         {/if}
                       </div>
-                    {/if}
+                      {#if userTime}
+                        <span class="timestamp tabular-nums user-timestamp" data-slot="message-timestamp" title={block.timestamp}>{userTime}</span>
+                      {/if}
+                    </div>
                   </div>
+                  {/if}
+                {:else if block.kind === 'a2a_message'}
+                  {@const parsed = parsedA2A ?? parseA2AMessageBlock(block)}
+                  <MessageBubble
+                    variant="a2a"
+                    direction={parsed.direction}
+                    sender={parsed.from}
+                    target={parsed.to}
+                    sourceId={parsed.fromThreadId}
+                    badge={parsed.subtype}
+                    summary={parsed.summary}
+                    body={parsed.body}
+                    timestamp={parsed.timestamp}
+                    collapsible={true}
+                    collapsed={block.collapsed}
+                    focused={focused && session.focusedBlockId === block.id}
+                    searchQuery={activeSearchQuery}
+                    matchOffset={blockOffset}
+                    matchCount={blockCount}
+                    activeMatchIndex={activeMatchIdx}
+                    {client}
+                    cwd={effectiveCwd}
+                    {onOpenFileLink}
+                    onToggle={() => handleToggleBlock(block.id)}
+                    onFocus={() => handleFocusBlock(block.id)}
+                  />
                 {:else if block.kind === 'assistant'}
+                  {@const assistantTime = formatMessageTimestamp(block.timestamp)}
                   {@const segments = parseMessageSegments(block.text)}
                   {@const segOffsets = segmentOffsets(segments, blockOffset, activeSearchQuery)}
                   <div class="assistant-block" data-slot="assistant-turn">
+                    {#if assistantTime}
+                      <div class="assistant-head">
+                        <span class="timestamp tabular-nums" data-slot="message-timestamp" title={block.timestamp}>{assistantTime}</span>
+                      </div>
+                    {/if}
                     {#each segments as seg, sIdx (sIdx)}
                       {#if seg.kind === 'code'}
                         {@const copyKey = `${block.id}:${sIdx}`}
@@ -2733,15 +3163,36 @@
                     </ul>
                   </div>
                 {:else if block.kind === 'system'}
-                  <div class="sys-line {block.level}">
-                    <span class="sys-dot" aria-hidden="true"></span>
-                    <div class="sys-body"><HighlightedText
-                        text={block.message}
-                        query={activeSearchQuery}
-                        baseMatchIndex={blockOffset}
-                        activeMatchIndex={activeMatchIdx}
-                      /></div>
-                  </div>
+                  {#if swarmMsg}
+                    <MessageBubble
+                      variant="swarm"
+                      direction={swarmMsg.direction}
+                      sender={swarmMsg.from}
+                      sourceId={swarmMsg.swarmId}
+                      badge={swarmMsg.kind}
+                      featureId={swarmMsg.featureId}
+                      summary={swarmMsg.summary}
+                      body={swarmMsg.body}
+                      timestamp={swarmMsg.timestamp}
+                      collapsible={false}
+                      searchQuery={activeSearchQuery}
+                      matchOffset={blockOffset}
+                      activeMatchIndex={activeMatchIdx}
+                      {client}
+                      cwd={effectiveCwd}
+                      {onOpenFileLink}
+                    />
+                  {:else}
+                    <div class="sys-line {block.level}">
+                      <span class="sys-dot" aria-hidden="true"></span>
+                      <div class="sys-body"><HighlightedText
+                          text={block.message}
+                          query={activeSearchQuery}
+                          baseMatchIndex={blockOffset}
+                          activeMatchIndex={activeMatchIdx}
+                        /></div>
+                    </div>
+                  {/if}
                 {:else}
                   <CollapsibleBlock
                     {block}
@@ -2767,36 +3218,6 @@
               ></div>
             {/if}
           </div>
-
-          {#if canRestart}
-            <div class="resume-bar">
-              <span class="muted">
-                {#if isRecoveryExhausted}
-                  Auto-recovery stopped after {session.crashCount} {session.crashCount === 1 ? 'crash' : 'crashes'}. Resume to retry or start a fresh session.
-                {:else}
-                  Session is {session.runState} (conversation history preserved).
-                {/if}
-              </span>
-              <div class="resume-actions">
-                <button
-                  type="button"
-                  class="pill-btn ok"
-                  disabled={actionBusy}
-                  onclick={() => void handleResume()}
-                >
-                  Resume
-                </button>
-                <button
-                  type="button"
-                  class="pill-btn"
-                  disabled={actionBusy}
-                  onclick={() => void handleRestart()}
-                >
-                  Restart fresh
-                </button>
-              </div>
-            </div>
-          {/if}
         {/if}
       {/if}
     </div>
@@ -2881,57 +3302,6 @@
         </div>
       {/if}
 
-      {#if showSwarmStatusRow && agySwarm}
-        <div class="swarm-status-row" role="status" aria-label="Antigravity swarm status">
-          <div class="swarm-status-main">
-            {#if agySwarm.live}
-              <span class="swarm-live-dot" title="Swarm live" aria-hidden="true"></span>
-            {/if}
-            <span class="swarm-status-tag">Swarm</span>
-            <span class="swarm-status-title truncate" title={agySwarm.title || agySwarm.swarmId}>
-              {agySwarm.title || 'Antigravity Swarm'}
-            </span>
-            <span class="swarm-status-meta">
-              {agySwarm.workingCount > 0 ? `${agySwarm.workingCount} working` : 'idle'}
-            </span>
-            <span class="swarm-status-sep" aria-hidden="true">·</span>
-            <span class="swarm-status-meta">#{agySwarm.postCount} posts</span>
-            {#if swarmLatest}
-              <span class="swarm-status-sep" aria-hidden="true">·</span>
-              <span class="swarm-status-snippet truncate" title={`#${swarmLatest.seq} @${swarmLatest.agent}: ${swarmLatest.snippet}`}>
-                <span class="swarm-status-agent" translate="no">@{swarmLatest.agent}:</span> {swarmLatest.snippet}
-              </span>
-            {/if}
-          </div>
-          <div class="swarm-status-actions">
-            {#if onOpenSwarm}
-              <button
-                type="button"
-                class="swarm-status-btn"
-                onclick={() => onOpenSwarm(threadId)}
-              >
-                Board
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="ghost-icon-btn"
-              title="Dismiss until next post"
-              aria-label="Dismiss swarm status row"
-              onclick={() => {
-                dismissedSwarmThreadId = threadId;
-                dismissedSwarmPostCount = agySwarm.postCount;
-              }}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18"></line>
-                <line x1="6" y1="6" x2="18" y2="18"></line>
-              </svg>
-            </button>
-          </div>
-        </div>
-      {/if}
-
       {#if session.queuedPrompts.length > 0}
         <div class="queue-tray" role="region" aria-label="Queued prompts">
           <div class="queue-tray-head">
@@ -2940,10 +3310,10 @@
               <span class="queue-status paused">Paused</span>
             {:else if hasWaitingSteer}
               <span class="queue-status steer">
-                Waiting for {session.activeToolCount} {session.activeToolCount === 1 ? 'tool' : 'tools'}…
+                Waiting for {session.activeToolCount} {session.activeToolCount === 1 ? 'tool' : 'tools'}… · ↑ edit
               </span>
             {:else}
-              <span class="queue-hint">Auto-sends in order when ready</span>
+              <span class="queue-hint">Auto-sends in order when ready · ↑ edit</span>
             {/if}
             <div class="queue-head-actions">
               {#if session.queuePaused || session.runState === 'idle'}
@@ -2970,6 +3340,7 @@
           </div>
           <div class="queue-list">
             {#each session.queuedPrompts as item, idx (item.id)}
+              {@const queuedTime = formatMessageTimestamp(item.queuedAt)}
               <div class="queue-row mode-{item.mode}">
                 <span class="queue-idx">#{idx + 1}</span>
                 <span class="queue-mode-badge mode-{item.mode}">
@@ -2980,6 +3351,9 @@
                 </span>
                 {#if item.files && item.files.length > 0}
                   <span class="queue-files">+{item.files.length}f</span>
+                {/if}
+                {#if queuedTime}
+                  <span class="timestamp tabular-nums queue-timestamp" data-slot="message-timestamp" title={item.queuedAt}>{queuedTime}</span>
                 {/if}
                 <div class="queue-row-actions">
                   <button
@@ -3272,6 +3646,7 @@
               onfocus={() => onFocusPane?.()}
               oninput={() => {
                 historyCursor = { index: null, draft: '' };
+                pulledQueuedText = null;
                 if (!shellMode && selectedSkills.length === 0 && promptText.startsWith('!')) {
                   shellMode = true;
                   promptText = promptText.slice(1);
@@ -3357,7 +3732,7 @@
                     : 'Send prompt (Enter)'}
                 disabled={shellMode
                   ? !promptText.trim()
-                  : (!promptText.trim() && selectedSkills.length === 0) || canRestart}
+                  : !promptText.trim() && selectedSkills.length === 0}
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="12" y1="19" x2="12" y2="5"></line>
@@ -3557,6 +3932,41 @@
 
   .sbx-pill.strict:hover {
     background: color-mix(in srgb, var(--warn) 18%, transparent);
+  }
+
+  .quota-pill {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: var(--fg-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    touch-action: manipulation;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease);
+  }
+
+  .quota-pill.warn {
+    color: var(--warn);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+  }
+
+  .quota-pill.warn:hover {
+    background: color-mix(in srgb, var(--warn) 20%, transparent);
+  }
+
+  .quota-pill.err {
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  .quota-pill.err:hover {
+    background: color-mix(in srgb, var(--err) 20%, transparent);
   }
 
   .state-pill {
@@ -3779,7 +4189,7 @@
   }
 
   .notice-bar.minimal {
-    top: 10px;
+    top: 8px;
   }
 
   .notice-inner {
@@ -3836,8 +4246,8 @@
 
   .search-input:focus-visible {
     outline: none;
-    border-color: var(--accent);
-    box-shadow: var(--ring, 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent));
+    border-color: var(--border-strong);
+    box-shadow: none;
   }
 
   .search-count {
@@ -3897,11 +4307,12 @@
     flex-shrink: 0;
   }
 
-  /* ── Full-width left-aligned TUI conversation stream ────────────────── */
+  /* ── Phone-conversation message board stream (75% max bubble width) ─── */
   .stream-wrap {
     position: relative;
     flex: 1;
     min-height: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
   }
@@ -3909,19 +4320,22 @@
   .stream {
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 14px 14px 20px;
+    padding: 10px 14px 14px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 0;
   }
 
   .virtual-list {
     width: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 0;
+    gap: 2px;
     flex-shrink: 0;
   }
 
@@ -3932,20 +4346,52 @@
 
   .virtual-row {
     box-sizing: border-box;
-    padding-bottom: 14px;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 4px 0;
     flex-shrink: 0;
   }
 
+  .virtual-row.is-turn-switch {
+    margin-top: 6px;
+  }
+
+  .virtual-row[data-block-index='0'] {
+    margin-top: 0;
+    padding-top: 0;
+  }
+
   .virtual-row.is-collapsible {
-    padding-bottom: 8px;
+    padding: 2px 0;
+  }
+
+  .virtual-row.is-collapsible > :global(.block) {
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
   }
 
   .virtual-row.is-user {
-    padding-top: 8px;
-    padding-bottom: 14px;
+    align-items: flex-end;
+    padding: 4px 0;
   }
 
-  .virtual-row[data-block-index='0'].is-user {
+  .virtual-row.is-outgoing {
+    align-items: flex-end;
+  }
+
+  .virtual-row.is-message-bubble {
+    width: 100%;
+    align-items: stretch;
+    padding: 4px 0;
+  }
+
+  .virtual-row[data-block-index='0'].is-user,
+  .virtual-row[data-block-index='0'].is-message-bubble {
     padding-top: 0;
   }
 
@@ -3993,11 +4439,11 @@
 
   .stream-cap-notice {
     width: 100%;
-    padding: 7px 12px;
-    border-radius: var(--radius-md, 8px);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+    padding: 4px 0;
+    border-radius: 0;
+    background: transparent;
     color: var(--warn);
-    font-size: 12px;
+    font-size: 11.5px;
   }
 
   .empty {
@@ -4061,25 +4507,76 @@
     border-radius: var(--radius-xs, 4px);
   }
 
-  /* User prompt card */
+  /* Outgoing user / operator bubble */
   .user-bubble {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    padding: 11px 15px;
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent)));
+    border-radius: 12px 12px 3px 12px;
+    padding: 8px 12px;
+  }
+
+  .user-bubble.is-steer {
+    border-color: color-mix(in srgb, var(--accent) 44%, var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent)));
+  }
+
+  .user-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .user-prompt-mark {
+    font-family: var(--font-mono);
+    font-size: calc(var(--tui-font-size, 13px) * 1.1);
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--accent);
+    opacity: 0.85;
+    flex-shrink: 0;
+    user-select: none;
+  }
+
+  .timestamp {
+    font-size: 10.5px;
+    line-height: 1;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .user-timestamp {
+    margin-left: auto;
+    align-self: flex-start;
+    padding-left: 6px;
+    padding-top: 3px;
+  }
+
+  .user-content {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .user-text {
     color: var(--fg);
-    font-weight: 450;
+    font-weight: 500;
     line-height: 1.55;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .steer-receipt {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    margin-top: 6px;
+    margin-top: 4px;
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.2;
@@ -4105,18 +4602,49 @@
     opacity: 0.8;
   }
 
-  /* Open editorial assistant turn */
+  /* Incoming assistant / agent bubble */
   .assistant-block {
-    padding: 2px 2px;
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 12px 12px 12px 3px;
+    padding: 9px 13px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 6px;
+  }
+
+  .assistant-head {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin-bottom: -2px;
+  }
+
+  .assistant-block :global(.prose-block) {
+    max-width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .assistant-block :global(.prose-table-wrap),
+  .assistant-block :global(pre),
+  .assistant-block :global(table) {
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
   }
 
   .text-body {
     margin: 0;
+    max-width: 100%;
+    min-width: 0;
     white-space: pre-wrap;
     word-break: break-word;
+    overflow-wrap: anywhere;
     font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif);
     font-size: calc(var(--tui-font-size, 13px) * 1.05);
     line-height: 1.62;
@@ -4125,8 +4653,10 @@
 
   /* Code blocks */
   .code-block {
+    max-width: 100%;
+    min-width: 0;
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
+    border-radius: var(--radius-sm, 6px);
     background: var(--bg-code);
     overflow: hidden;
   }
@@ -4136,9 +4666,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 5px 10px 5px 13px;
+    padding: 4px 10px;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    background: transparent;
   }
 
   .code-lang {
@@ -4180,12 +4710,14 @@
 
   .code-pre {
     margin: 0;
-    padding: 12px 14px;
+    padding: 8px 10px;
+    max-width: 100%;
+    min-width: 0;
     overflow-x: auto;
     white-space: pre;
     font-family: var(--font-mono);
     font-size: calc(var(--tui-font-size, 13px) * 0.94);
-    line-height: 1.55;
+    line-height: 1.52;
   }
 
   .code-pre code {
@@ -4195,20 +4727,25 @@
 
   /* Plan block */
   .plan-block {
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
-    padding: 10px 14px;
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    border: none;
+    border-left: 2px solid var(--border);
+    border-radius: 0;
+    padding: 2px 0 2px 10px;
+    background: transparent;
     font-size: 12.5px;
   }
 
   .plan-head {
-    color: var(--fg-muted);
-    font-size: 11px;
+    color: var(--fg-dim);
+    font-size: 10.5px;
     font-weight: 600;
     letter-spacing: 0.03em;
     text-transform: uppercase;
-    margin-bottom: 8px;
+    margin-bottom: 4px;
   }
 
   .plan-list {
@@ -4217,7 +4754,7 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
   }
 
   .plan-item {
@@ -4266,29 +4803,33 @@
 
   /* System lines */
   .sys-line {
+    width: fit-content;
+    max-width: 75%;
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    padding: 6px 11px;
-    border-radius: var(--radius-md, 8px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    padding: 2px 0;
+    border-radius: 0;
+    background: transparent;
     font-size: 12px;
     color: var(--fg-muted);
   }
 
   .sys-line.warn {
     color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+    background: transparent;
   }
 
   .sys-line.error {
     color: var(--err);
-    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    background: transparent;
   }
 
   .sys-dot {
-    width: 6px;
-    height: 6px;
+    width: 5px;
+    height: 5px;
     border-radius: 50%;
     background: currentColor;
     opacity: 0.7;
@@ -4300,30 +4841,8 @@
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.5;
+    line-height: 1.48;
     min-width: 0;
-  }
-
-  /* Resume bar */
-  .resume-bar {
-    width: 100%;
-    margin: 8px 0 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    background: var(--bg-elevated);
-    font-size: 12.5px;
-    flex-wrap: wrap;
-  }
-
-  .resume-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
   }
 
   /* Jump to bottom floating pill */
@@ -4357,7 +4876,8 @@
 
   /* ── Full-width composer dock ───────────────────────────────────────── */
   .composer-dock {
-    padding: 8px 14px 22px;
+    padding: 4px 14px 10px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     background: var(--bg);
     flex-shrink: 0;
   }
@@ -4367,7 +4887,7 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
   }
 
   /* Floating non-shifting @file and / command popover */
@@ -4442,115 +4962,16 @@
     font-size: 11px;
   }
 
-  /* Swarm live status card */
-  .swarm-status-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 6px 10px 6px 12px;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-md, 8px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
-    font-size: 12px;
-    color: var(--fg);
-    min-width: 0;
-  }
-
-  .swarm-status-main {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-    flex: 1 1 auto;
-    overflow: hidden;
-  }
-
-  .swarm-status-tag {
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-    padding: 1px 7px;
-    border-radius: var(--radius-pill, 999px);
-    flex-shrink: 0;
-  }
-
-  .swarm-live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--ok);
-    flex-shrink: 0;
-  }
-
-  .swarm-status-title {
-    font-weight: 500;
-    color: var(--fg);
-    max-width: 180px;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-meta {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg-muted);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-sep {
-    color: var(--fg-dim);
-    flex-shrink: 0;
-  }
-
-  .swarm-status-snippet {
-    color: var(--fg-muted);
-    min-width: 0;
-    flex: 1 1 auto;
-  }
-
-  .swarm-status-agent {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--accent);
-    font-weight: 500;
-  }
-
-  .swarm-status-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-btn {
-    padding: 2px 9px;
-    font-size: 11px;
-    font-weight: 500;
-    border-radius: var(--radius-pill, 999px);
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-    border: 1px solid transparent;
-    cursor: pointer;
-    touch-action: manipulation;
-    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease);
-  }
-
-  .swarm-status-btn:hover {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    border-color: transparent;
-  }
-
   /* Queued prompts strip */
   .queue-tray {
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
-    padding: 8px 10px;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: 0;
+    background: transparent;
+    padding: 5px 0 6px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     font-size: 12px;
   }
 
@@ -4620,7 +5041,7 @@
   .queue-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     max-height: 136px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -4630,19 +5051,21 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 5px 8px;
-    background: var(--bg-surface, var(--bg-elevated));
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-radius: var(--radius-sm, 6px);
+    padding: 3px 2px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
     min-width: 0;
   }
 
   .queue-row.mode-hard {
-    border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+    border-left: 2px solid color-mix(in srgb, var(--warn) 55%, transparent);
+    padding-left: 6px;
   }
 
   .queue-row.mode-interrupt {
-    border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    border-left: 2px solid color-mix(in srgb, var(--err) 55%, transparent);
+    padding-left: 6px;
   }
 
   .queue-idx {
@@ -4758,13 +5181,11 @@
   }
 
   .voice-bar.recording {
-    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border-bottom-color: color-mix(in srgb, var(--accent) 45%, transparent);
   }
 
   .voice-bar.has-error {
-    border-color: color-mix(in srgb, var(--err) 40%, transparent);
-    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    border-bottom-color: color-mix(in srgb, var(--err) 45%, transparent);
   }
 
   .voice-rec-dot {
@@ -4835,27 +5256,25 @@
     color: var(--err);
   }
 
-  /* Elevated modern composer card — borders stay neutral on the outer box;
-     focus highlights belong on individual interactive elements inside. */
+  /* Flat cardless TUI composer — keeps red tint/border ONLY in shell (`!`) mode */
   .composer-card {
     display: flex;
     flex-direction: column;
-    background: var(--bg-surface, var(--bg-elevated));
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 65%, transparent));
-    border-radius: var(--radius-lg, 12px);
-    box-shadow: var(--shadow-xs, 0 1px 3px rgba(0, 0, 0, 0.14));
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 4px 0;
     transition:
       border-color var(--dur-fast, 120ms) var(--ease-out, ease),
       background-color var(--dur-fast, 120ms) var(--ease-out, ease);
   }
 
-  .composer-card:focus-within {
-    border-color: var(--border);
-  }
-
   .composer-card.shell-mode,
   .composer-card.shell-mode:focus-within {
-    border-color: color-mix(in srgb, var(--syn-del, var(--err)) 72%, var(--border));
+    border: 1px solid color-mix(in srgb, var(--syn-del, var(--err)) 72%, var(--border));
+    border-radius: var(--radius-sm, 6px);
+    padding: 4px 8px;
     background: color-mix(in srgb, var(--syn-del, var(--err)) 11%, var(--bg-surface, var(--bg-elevated)));
   }
 
@@ -4863,7 +5282,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 12px 0;
+    padding: 2px 0 4px;
     flex-wrap: wrap;
   }
 
@@ -4911,7 +5330,7 @@
     flex-wrap: nowrap;
     align-items: flex-end;
     gap: 8px;
-    padding: 7px 8px 7px 12px;
+    padding: 2px 0;
   }
 
   .composer-input-main {
@@ -5311,7 +5730,7 @@
     border-color: transparent;
   }
 
-  /* Focus-visible rings */
+  /* Quiet focus-visible styling inside chat canvas (no distracting glowing focus rings) */
   .env-pill:focus-visible,
   .sbx-pill:focus-visible,
   .head-icon-btn:focus-visible,
@@ -5321,7 +5740,6 @@
   .copy-btn:focus-visible,
   .jump-bottom:focus-visible,
   .slash-item:focus-visible,
-  .swarm-status-btn:focus-visible,
   .queue-btn:focus-visible,
   .voice-mic-btn:focus-visible,
   .send-btn:focus-visible,
@@ -5330,7 +5748,15 @@
   .shell-mode-bang:focus-visible,
   .file-chip-rm:focus-visible {
     outline: none;
-    box-shadow: var(--ring, 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent));
+    box-shadow: none;
+  }
+
+  .head-icon-btn:focus-visible,
+  .ghost-icon-btn:focus-visible,
+  .copy-btn:focus-visible,
+  .queue-btn:focus-visible,
+  .voice-mic-btn:focus-visible {
+    color: var(--fg);
   }
 
   .truncate {
@@ -5361,7 +5787,6 @@
     .copy-btn,
     .jump-bottom,
     .slash-item,
-    .swarm-status-btn,
     .queue-btn,
     .voice-meter-fill,
     .composer-card,

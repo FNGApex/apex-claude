@@ -83,6 +83,18 @@ const (
 	ToolHTMLPreview      = "html_preview"
 	ToolHTMLRender       = "html_render"
 	ToolRequestSecret    = "request_secret"
+
+	// SwarmQuotaBackend tools.
+	ToolSwarmStart       = "swarm_start"
+	ToolSwarmRequest     = "swarm_request"
+	ToolSwarmStatus      = "swarm_status"
+	ToolSwarmPost        = "swarm_post"
+	ToolSwarmRead        = "swarm_read"
+	ToolSwarmConclude    = "swarm_conclude"
+	ToolQuotaStatus      = "quota_status"
+	ToolQuotaSelect      = "quota_select"
+	ToolReflectionList   = "reflection_list"
+	ToolReflectionDigest = "reflection_digest"
 )
 
 // ServerInstructions is returned in MCP initialize responses so every ACP agent knows how to use ApexCode's
@@ -96,6 +108,9 @@ const ServerInstructions = `ApexCode provides native cross-ACP communication and
 - get_app_state / configure_settings / manage_app_window / manage_mcp_servers: Inspect and configure ApexCode settings, windows, workspaces, and global MCP servers.
 - open_file: Open a local file (text/code, image, PDF) or directory in an ApexCode File Browser tab for the user to inspect (optional mode: "tab" or "split").
 - read_apexcode_guide: Passive guide tool—call with an optional topic (overview, architecture, settings, windows, mcp, comms, shortcuts, all) whenever you need to understand how ApexCode works.
+- swarm_start / swarm_request / swarm_status / swarm_post / swarm_read / swarm_conclude: Manage persistent elastic cross-ACP swarms hosted by apex-swarmd.
+- quota_status / quota_select: Inspect provider usage headroom/cooldowns and select the best equivalent harness/model for a capability tier.
+- reflection_list / reflection_digest: List sign-off reflections or generate a Markdown digest for improvement cycles.
 When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.`
 
 // ErrBrokerClosed is returned when issuing tokens on a closed broker.
@@ -206,7 +221,6 @@ type LaunchThreadArgs struct {
 	AccountID   string   `json:"accountId,omitempty"`
 	Model       string   `json:"model,omitempty"`
 	Effort      string   `json:"effort,omitempty"`
-	Ultracode   bool     `json:"ultracode,omitempty"`
 	WorkspaceID string   `json:"workspaceId,omitempty"`
 	Cwd         string   `json:"cwd,omitempty"`
 	Skills      []string `json:"skills,omitempty"`
@@ -235,7 +249,6 @@ type SpawnSubagentArgs struct {
 	AccountID string   `json:"accountId,omitempty"`
 	Model     string   `json:"model,omitempty"`
 	Effort    string   `json:"effort,omitempty"`
-	Ultracode bool     `json:"ultracode,omitempty"`
 	Cwd       string   `json:"cwd,omitempty"`
 	Skills    []string `json:"skills,omitempty"`
 }
@@ -274,6 +287,7 @@ type ConfigureSettingsArgs struct {
 	UIScale               *float64                      `json:"uiScale,omitempty"`
 	ShowSystemLogs        *bool                         `json:"showSystemLogs,omitempty"`
 	DefaultHarness        *string                       `json:"defaultHarness,omitempty"`
+	LeftSidebarWidth      *int                          `json:"leftSidebarWidth,omitempty"`
 	LeftSidebarCollapsed  *bool                         `json:"leftSidebarCollapsed,omitempty"`
 	RightSidebarCollapsed *bool                         `json:"rightSidebarCollapsed,omitempty"`
 	SidebarPlacement      *ConfigureSidebarPlacement    `json:"sidebarPlacement,omitempty"`
@@ -302,6 +316,81 @@ type ConfigureACPUIPref struct {
 // at once as a <user_steer_nudge> content block without cancelling the active turn.
 type SteerNudgeDrainer interface {
 	DrainSteerNudge(threadID string) []string
+}
+
+// SwarmStartArgs are the arguments to swarm_start.
+type SwarmStartArgs struct {
+	Title            string   `json:"title"`
+	RepoPaths        []string `json:"repoPaths,omitempty"`
+	PreferredHarness string   `json:"preferredHarness,omitempty"`
+}
+
+// SwarmRequestArgs are the arguments to swarm_request.
+type SwarmRequestArgs struct {
+	SwarmID          string `json:"swarmId"`
+	Prompt           string `json:"prompt"`
+	Title            string `json:"title,omitempty"`
+	RepoPath         string `json:"repoPath,omitempty"`
+	Tier             string `json:"tier,omitempty"`
+	PreferredHarness string `json:"preferredHarness,omitempty"`
+}
+
+// SwarmStatusArgs are the arguments to swarm_status.
+type SwarmStatusArgs struct {
+	SwarmID string `json:"swarmId,omitempty"`
+}
+
+// SwarmPostArgs are the arguments to swarm_post.
+type SwarmPostArgs struct {
+	SwarmID string `json:"swarmId"`
+	Text    string `json:"text"`
+	Channel string `json:"channel,omitempty"`
+}
+
+// SwarmReadArgs are the arguments to swarm_read.
+type SwarmReadArgs struct {
+	SwarmID string `json:"swarmId"`
+	Since   int    `json:"since,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+	Seqs    []int  `json:"seqs,omitempty"`
+}
+
+// SwarmConcludeArgs are the arguments to swarm_conclude.
+type SwarmConcludeArgs struct {
+	SwarmID      string `json:"swarmId"`
+	ReflectionID string `json:"reflectionId,omitempty"`
+}
+
+// QuotaSelectArgs are the arguments to quota_select.
+type QuotaSelectArgs struct {
+	Tier             string   `json:"tier"`
+	Effort           string   `json:"effort,omitempty"`
+	PreferredHarness string   `json:"preferredHarness,omitempty"`
+	ExcludeHarnesses []string `json:"excludeHarnesses,omitempty"`
+	RequireHealthy   bool     `json:"requireHealthy,omitempty"`
+}
+
+// ReflectionFilterArgs are the arguments to reflection_list and reflection_digest.
+type ReflectionFilterArgs struct {
+	RepoPath string `json:"repoPath,omitempty"`
+	Status   string `json:"status,omitempty"`
+	SwarmID  string `json:"swarmId,omitempty"`
+}
+
+// SwarmQuotaBackend is an optional interface implemented by Backend to expose persistent
+// cross-ACP swarm, quota routing, and reflection tools without breaking minimal mocks.
+type SwarmQuotaBackend interface {
+	SwarmQuotaEnabled() bool
+	SwarmStart(ctx context.Context, callerThreadID string, args SwarmStartArgs) (any, error)
+	SwarmRequest(ctx context.Context, callerThreadID string, args SwarmRequestArgs) (any, error)
+	SwarmStatus(ctx context.Context, callerThreadID string, args SwarmStatusArgs) (any, error)
+	SwarmPost(ctx context.Context, callerThreadID string, args SwarmPostArgs) (any, error)
+	SwarmRead(ctx context.Context, callerThreadID string, args SwarmReadArgs) (any, error)
+	SwarmConclude(ctx context.Context, callerThreadID string, args SwarmConcludeArgs) (any, error)
+	QuotaStatus(ctx context.Context, callerThreadID string) (any, error)
+	QuotaSelect(ctx context.Context, callerThreadID string, args QuotaSelectArgs) (any, error)
+	ReflectionList(ctx context.Context, callerThreadID string, args ReflectionFilterArgs) (any, error)
+	ReflectionDigest(ctx context.Context, callerThreadID string, args ReflectionFilterArgs) (any, error)
 }
 
 // ConfigureSettingsResult returns the updated normalized UI preferences.
@@ -934,6 +1023,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		if _, ok := b.backend.(ToolsParityBackend); ok {
 			tools = append(tools, parityToolDefinitions()...)
 		}
+		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
+			tools = append(tools, swarmQuotaToolDefinitions()...)
+		}
 		return map[string]any{
 			"tools": tools,
 		}, nil
@@ -1077,6 +1169,13 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		res, err := b.backend.OpenFile(ctx, callerID, args)
 		return toolOutcome(res, err), nil
 
+	case ToolSwarmStart, ToolSwarmRequest, ToolSwarmStatus, ToolSwarmPost, ToolSwarmRead, ToolSwarmConclude,
+		ToolQuotaStatus, ToolQuotaSelect, ToolReflectionList, ToolReflectionDigest:
+		sq, ok := b.backend.(SwarmQuotaBackend)
+		if !ok || !sq.SwarmQuotaEnabled() {
+			return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("tool %q is not supported by this backend", name)}
+		}
+		return b.callSwarmQuotaTool(ctx, sq, callerID, name, rawArgs)
 	}
 
 	if p, ok := b.backend.(OrchestrationParityBackend); ok {
@@ -1114,6 +1213,82 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		}
 	}
 	return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
+}
+
+func (b *Broker) callSwarmQuotaTool(ctx context.Context, sq SwarmQuotaBackend, callerID, name string, rawArgs json.RawMessage) (any, *rpcError) {
+	switch name {
+	case ToolSwarmStart:
+		var args SwarmStartArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_start arguments: " + err.Error()}
+		}
+		res, err := sq.SwarmStart(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolSwarmRequest:
+		var args SwarmRequestArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_request arguments: " + err.Error()}
+		}
+		res, err := sq.SwarmRequest(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolSwarmStatus:
+		var args SwarmStatusArgs
+		if err := decodeOptionalStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_status arguments: " + err.Error()}
+		}
+		res, err := sq.SwarmStatus(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolSwarmPost:
+		var args SwarmPostArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_post arguments: " + err.Error()}
+		}
+		res, err := sq.SwarmPost(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolSwarmRead:
+		var args SwarmReadArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_read arguments: " + err.Error()}
+		}
+		res, err := sq.SwarmRead(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolSwarmConclude:
+		var args SwarmConcludeArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_conclude arguments: " + err.Error()}
+		}
+		res, err := sq.SwarmConclude(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolQuotaStatus:
+		if err := decodeOptionalStrict(rawArgs, &struct{}{}); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "quota_status arguments: " + err.Error()}
+		}
+		res, err := sq.QuotaStatus(ctx, callerID)
+		return toolOutcome(res, err), nil
+	case ToolQuotaSelect:
+		var args QuotaSelectArgs
+		if err := decodeStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "quota_select arguments: " + err.Error()}
+		}
+		res, err := sq.QuotaSelect(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolReflectionList:
+		var args ReflectionFilterArgs
+		if err := decodeOptionalStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "reflection_list arguments: " + err.Error()}
+		}
+		res, err := sq.ReflectionList(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	case ToolReflectionDigest:
+		var args ReflectionFilterArgs
+		if err := decodeOptionalStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "reflection_digest arguments: " + err.Error()}
+		}
+		res, err := sq.ReflectionDigest(ctx, callerID, args)
+		return toolOutcome(res, err), nil
+	default:
+		return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
+	}
 }
 
 // invoke strictly decodes rawArgs for one optional-interface tool and calls it.
@@ -1296,10 +1471,6 @@ func toolDefinitions() []toolDefinition {
 						"type":        "string",
 						"description": "Optional reasoning effort level (e.g. low, medium, high, xhigh, max).",
 					},
-					"ultracode": map[string]any{
-						"type":        "boolean",
-						"description": "Optional Claude Ultracode toggle (standing dynamic-workflow orchestration alongside any effort level).",
-					},
 					"workspaceId": map[string]any{
 						"type":        "string",
 						"description": "Optional target workspaceId. Defaults to caller's workspace.",
@@ -1351,10 +1522,6 @@ func toolDefinitions() []toolDefinition {
 						"type":        "string",
 						"description": "Optional reasoning effort level.",
 					},
-					"ultracode": map[string]any{
-						"type":        "boolean",
-						"description": "Optional Claude Ultracode toggle alongside any effort level.",
-					},
 					"cwd": map[string]any{
 						"type":        "string",
 						"description": "Optional working directory inside the caller's workspace.",
@@ -1398,10 +1565,6 @@ func toolDefinitions() []toolDefinition {
 					"effort": map[string]any{
 						"type":        "string",
 						"description": "Optional reasoning effort level.",
-					},
-					"ultracode": map[string]any{
-						"type":        "boolean",
-						"description": "Optional Claude Ultracode toggle alongside any effort level.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
@@ -1795,5 +1958,145 @@ func parityToolDefinitions() []toolDefinition {
 			"saveToVault": prop("boolean", "Also store it in the vault."),
 			"timeoutSec":  prop("integer", "How long to wait."),
 		}, "label")},
+	}
+}
+
+func swarmQuotaToolDefinitions() []toolDefinition {
+	return []toolDefinition{
+		{
+			Name:        ToolSwarmStart,
+			Description: "Create and start a persistent elastic cross-ACP swarm hosted by apex-swarmd (linked to the caller thread). Denied for delegated workers.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":            map[string]any{"type": "string", "description": "Short title for the swarm."},
+					"repoPaths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository paths managed by the swarm."},
+					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness (claude, agy, codex)."},
+				},
+				"required":             []string{"title"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolSwarmRequest,
+			Description: "Submit a feature request to an existing persistent swarm. Denied for delegated workers.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"swarmId":          map[string]any{"type": "string", "description": "Target swarm id."},
+					"prompt":           map[string]any{"type": "string", "description": "Feature request prompt."},
+					"title":            map[string]any{"type": "string", "description": "Optional short feature title."},
+					"repoPath":         map[string]any{"type": "string", "description": "Optional target repository path."},
+					"tier":             map[string]any{"type": "string", "description": "Optional capability tier (fast, standard, deep, audit, security)."},
+					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness."},
+				},
+				"required":             []string{"swarmId", "prompt"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolSwarmStatus,
+			Description: "Inspect one persistent swarm (by swarmId) or list all swarms.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"swarmId": map[string]any{"type": "string", "description": "Optional swarm id."},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolSwarmPost,
+			Description: "Post a message to a persistent swarm board.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"swarmId": map[string]any{"type": "string", "description": "Target swarm id."},
+					"text":    map[string]any{"type": "string", "description": "Message text."},
+					"channel": map[string]any{"type": "string", "description": "Optional board channel."},
+				},
+				"required":             []string{"swarmId", "text"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolSwarmRead,
+			Description: "Read messages from a persistent swarm board.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"swarmId": map[string]any{"type": "string", "description": "Target swarm id."},
+					"since":   map[string]any{"type": "integer", "description": "Return posts with seq > since."},
+					"limit":   map[string]any{"type": "integer", "description": "Max posts to return."},
+					"seqs":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Exact sequence numbers to fetch."},
+				},
+				"required":             []string{"swarmId"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolSwarmConclude,
+			Description: "Explicitly conclude a persistent swarm while preserving board history and reflections. Denied for delegated workers.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"swarmId":      map[string]any{"type": "string", "description": "Target swarm id."},
+					"reflectionId": map[string]any{"type": "string", "description": "Optional sign-off reflection id."},
+				},
+				"required":             []string{"swarmId"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolQuotaStatus,
+			Description: "Return cross-provider usage limits, headroom, windows, and active rate-limit cooldowns.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolQuotaSelect,
+			Description: "Select the best available provider/account/model candidate for a capability tier using live quota headroom.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tier":             map[string]any{"type": "string", "description": "Capability tier (fast, standard, deep, audit, security)."},
+					"effort":           map[string]any{"type": "string", "description": "Optional effort override."},
+					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness."},
+					"excludeHarnesses": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional harnesses to exclude."},
+					"requireHealthy":   map[string]any{"type": "boolean", "description": "Require healthy status (no constrained/throttled fallback)."},
+				},
+				"required":             []string{"tier"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolReflectionList,
+			Description: "List stored sign-off reflections filtered by repoPath, status, or swarmId.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repoPath": map[string]any{"type": "string", "description": "Optional repository path."},
+					"status":   map[string]any{"type": "string", "description": "Optional status filter (pending, consumed, all)."},
+					"swarmId":  map[string]any{"type": "string", "description": "Optional swarm id filter."},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        ToolReflectionDigest,
+			Description: "Build a structured Markdown digest of stored reflections for an improvement cycle.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repoPath": map[string]any{"type": "string", "description": "Optional repository path."},
+					"status":   map[string]any{"type": "string", "description": "Optional status filter (pending, consumed, all)."},
+					"swarmId":  map[string]any{"type": "string", "description": "Optional swarm id filter."},
+				},
+				"additionalProperties": false,
+			},
+		},
 	}
 }

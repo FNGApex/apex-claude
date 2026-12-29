@@ -28,8 +28,10 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 #include "include/cef_api_hash.h"
@@ -44,6 +46,7 @@
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_keyboard_handler_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
+#include "include/capi/cef_load_handler_capi.h"
 #include "include/capi/cef_permission_handler_capi.h"
 #include "include/capi/cef_registration_capi.h"
 #include "include/capi/cef_request_capi.h"
@@ -73,7 +76,7 @@ typedef char cefhost_abi_check_config_mainx[(offsetof(cefhost_config_t, main_x) 
 typedef char cefhost_abi_check_config_bg[(offsetof(cefhost_config_t, background_color) == 96) ? 1 : -1];
 typedef char cefhost_abi_check_config_argv[(offsetof(cefhost_config_t, argv) == 112) ? 1 : -1];
 #ifdef CEFHOST_BUILD_DLL
-typedef char cefhost_abi_check_cb_size[(sizeof(cefhost_callbacks_t) == 64) ? 1 : -1];
+typedef char cefhost_abi_check_cb_size[(sizeof(cefhost_callbacks_t) == 80) ? 1 : -1];
 #endif
 #endif
 
@@ -119,6 +122,16 @@ static void goCEFLog(char* msg) {
         g_callbacks.on_log(msg);
     } else if (msg) {
         fprintf(stderr, "apexcode: %s\n", msg);
+    }
+}
+static void goCEFOnLoadError(char* tab_id, int error_code, char* error_text, char* failed_url) {
+    if (g_callbacks.on_load_error) {
+        g_callbacks.on_load_error(tab_id, error_code, error_text, failed_url);
+    }
+}
+static void goCEFOnRenderProcessTerminated(char* tab_id, int status, char* reason) {
+    if (g_callbacks.on_render_process_terminated) {
+        g_callbacks.on_render_process_terminated(tab_id, status, reason);
     }
 }
 #endif
@@ -227,6 +240,9 @@ static cef_panel_t* (*p_cef_panel_create)(cef_panel_delegate_t*) = NULL;
 static cef_browser_view_t* (*p_cef_browser_view_create)(
     cef_client_t*, const cef_string_t*, const cef_browser_settings_t*,
     struct _cef_dictionary_value_t*, cef_request_context_t*, cef_browser_view_delegate_t*) = NULL;
+static int (*p_cef_browser_host_create_browser)(
+    const cef_window_info_t*, cef_client_t*, const cef_string_t*,
+    const cef_browser_settings_t*, struct _cef_dictionary_value_t*, cef_request_context_t*) = NULL;
 static cef_request_context_t* (*p_cef_request_context_create_context)(
     const cef_request_context_settings_t*, struct _cef_request_context_handler_t*) = NULL;
 static size_t (*p_cef_display_get_count)(void) = NULL;
@@ -260,6 +276,7 @@ static int resolve_all_symbols(void) {
     RESOLVE_SYM(cef_window_create_top_level);
     RESOLVE_SYM(cef_panel_create);
     RESOLVE_SYM(cef_browser_view_create);
+    RESOLVE_SYM(cef_browser_host_create_browser);
     RESOLVE_SYM(cef_request_context_create_context);
     RESOLVE_SYM(cef_display_get_count);
     RESOLVE_SYM(cef_display_get_alls);
@@ -552,9 +569,12 @@ typedef struct ref_obj {
  * Global state
  * ---------------------------------------------------------------------- */
 static cefhost_mutex_t g_mu;
+static cefhost_mutex_t g_launch_mu;
 static int g_mu_inited = 0;
 static cefhost_atomic_t g_initialized = 0;
 static cefhost_atomic_t g_shutting_down = 0;
+static cefhost_atomic_t g_cef_exited = 0;
+static cefhost_atomic_t g_child_breaker_tripped = 0;
 static cefhost_atomic_t g_open_browsers = 0;
 static double g_zoom_level = 0.0;
 static cefhost_config_t g_cfg;
@@ -576,6 +596,8 @@ typedef struct pending_cdp_msg {
     struct pending_cdp_msg* next;
 } pending_cdp_msg_t;
 
+typedef struct apex_bv_delegate apex_bv_delegate_t;
+
 typedef struct tab_entry {
     char* tab_id;
     char* window_id;
@@ -583,6 +605,14 @@ typedef struct tab_entry {
     char* last_title;
     cef_browser_t* browser;
     cef_overlay_controller_t* overlay;
+    apex_bv_delegate_t* bv_delegate;
+    void* native_container; /* macOS: retained ApexEmbeddedHostView* subview */
+    int has_bounds;
+    int bounds_x;
+    int bounds_y;
+    int bounds_w;
+    int bounds_h;
+    int visible;
     cef_registration_t* devtools_reg;
     pending_cdp_msg_t* pending_head;
     pending_cdp_msg_t* pending_tail;
@@ -602,6 +632,8 @@ static ctx_cache_entry_t* g_ctx_cache = NULL;
 
 static cef_window_t* retain_window(const char* id);
 static int is_background_mode(void);
+typedef void (*task_fn_t)(void* arg);
+static int post_ui_delayed_task(task_fn_t fn, void* arg, int64_t delay_ms);
 
 static void ui_destroy_overlay_task(void* raw) {
     cef_overlay_controller_t* ov = (cef_overlay_controller_t*)raw;
@@ -612,9 +644,45 @@ static void ui_destroy_overlay_task(void* raw) {
     ov->base.release((cef_base_ref_counted_t*)ov);
 }
 
+#if defined(__APPLE__)
+typedef struct destroy_native_container_arg {
+    void* container;
+    void* emb_view;
+} destroy_native_container_arg_t;
+
+static void ui_destroy_native_container_task(void* raw) {
+    destroy_native_container_arg_t* a = (destroy_native_container_arg_t*)raw;
+    if (!a) return;
+    cefhost_platform_destroy_embedded_container(a->container, a->emb_view);
+    free(a);
+}
+
+static void schedule_destroy_native_container(void* container, void* emb_view) {
+    if (!container) return;
+    destroy_native_container_arg_t* a = (destroy_native_container_arg_t*)calloc(1, sizeof(destroy_native_container_arg_t));
+    if (!a) {
+        cefhost_platform_destroy_embedded_container(container, emb_view);
+        return;
+    }
+    a->container = container;
+    a->emb_view = emb_view;
+    if (post_ui_delayed_task(ui_destroy_native_container_task, a, 0) != 0) {
+        cefhost_platform_destroy_embedded_container(container, emb_view);
+        free(a);
+    }
+}
+#endif
+
+CEFHOST_API int cefhost_should_show_embedded_on_focus(int has_bounds, int w, int h, int bg_mode) {
+    if (bg_mode) return 0;
+    if (!has_bounds || w <= 0 || h <= 0) return 0;
+    return 1;
+}
+
 static void ensure_mu(void) {
     if (!g_mu_inited) {
         mtx_init(&g_mu);
+        mtx_init(&g_launch_mu);
         g_mu_inited = 1;
     }
 }
@@ -649,8 +717,6 @@ static void free_pending_cdp(tab_entry_t* t) {
 /* -------------------------------------------------------------------------
  * Generic UI-thread task wrapper
  * ---------------------------------------------------------------------- */
-typedef void (*task_fn_t)(void* arg);
-
 typedef struct apex_task {
     cef_task_t base;
     cefhost_atomic_t ref_count;
@@ -855,6 +921,40 @@ static cef_resource_request_handler_t* CEF_CALLBACK apex_req_get_resource_reques
     return out;
 }
 
+static const char* termination_status_str(cef_termination_status_t status) {
+    switch (status) {
+        case TS_ABNORMAL_TERMINATION: return "abnormal_termination";
+        case TS_PROCESS_WAS_KILLED:   return "killed";
+        case TS_PROCESS_CRASHED:      return "crashed";
+        case TS_PROCESS_OOM:          return "oom";
+        case TS_LAUNCH_FAILED:        return "launch_failed";
+        case TS_INTEGRITY_FAILURE:    return "integrity_failure";
+        default:                      return "terminated";
+    }
+}
+
+static void CEF_CALLBACK apex_req_on_render_process_terminated(
+    cef_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_termination_status_t status,
+    int error_code,
+    const cef_string_t* error_string) {
+    apex_req_handler_t* h = (apex_req_handler_t*)self;
+    if (h->is_embedded) {
+        char* err_str = str_to_cstr(error_string);
+        const char* status_str = termination_status_str(status);
+        char reason_buf[512];
+        if (err_str && err_str[0] != '\0') {
+            snprintf(reason_buf, sizeof(reason_buf), "%s (code %d): %s", status_str, error_code, err_str);
+        } else {
+            snprintf(reason_buf, sizeof(reason_buf), "%s (code %d)", status_str, error_code);
+        }
+        goCEFOnRenderProcessTerminated(h->owner_id, (int)status, reason_buf);
+        free(err_str);
+    }
+    cef_release(browser);
+}
+
 static apex_req_handler_t* new_req_handler(int is_embedded, const char* owner_id) {
     apex_req_handler_t* h = (apex_req_handler_t*)calloc(1, sizeof(apex_req_handler_t));
     if (!h) return NULL;
@@ -863,6 +963,56 @@ static apex_req_handler_t* new_req_handler(int is_embedded, const char* owner_id
     h->owner_id = dup_str(owner_id);
     h->base.on_before_browse = apex_req_on_before_browse;
     h->base.get_resource_request_handler = apex_req_get_resource_request_handler;
+    h->base.on_render_process_terminated = apex_req_on_render_process_terminated;
+    return h;
+}
+
+/* -------------------------------------------------------------------------
+ * LoadHandler (embedded tabs — main-frame load error reporting)
+ * ---------------------------------------------------------------------- */
+typedef struct apex_load_handler {
+    cef_load_handler_t base;
+    cefhost_atomic_t ref_count;
+    char* tab_id;
+} apex_load_handler_t;
+
+DEFINE_REFCOUNT_METHODS(apex_load, apex_load_handler_t, ref_count)
+static int CEF_CALLBACK apex_load_release(cef_base_ref_counted_t* self) {
+    apex_load_handler_t* h = (apex_load_handler_t*)self;
+    int r = atomic_sub(&h->ref_count, 1);
+    if (r == 0) {
+        free(h->tab_id);
+        free(h);
+        return 1;
+    }
+    return 0;
+}
+
+static void CEF_CALLBACK apex_load_on_load_error(
+    cef_load_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_errorcode_t errorCode,
+    const cef_string_t* errorText,
+    const cef_string_t* failedUrl) {
+    if (frame && frame->is_main && frame->is_main(frame)) {
+        apex_load_handler_t* h = (apex_load_handler_t*)self;
+        char* err_str = str_to_cstr(errorText);
+        char* url_str = str_to_cstr(failedUrl);
+        goCEFOnLoadError(h->tab_id, (int)errorCode, err_str, url_str);
+        free(err_str);
+        free(url_str);
+    }
+    cef_release(browser);
+    cef_release(frame);
+}
+
+static apex_load_handler_t* new_load_handler(const char* tab_id) {
+    apex_load_handler_t* h = (apex_load_handler_t*)calloc(1, sizeof(apex_load_handler_t));
+    if (!h) return NULL;
+    INIT_BASE_REF(h, cef_load_handler_t, apex_load, ref_count);
+    h->tab_id = dup_str(tab_id);
+    h->base.on_load_error = apex_load_on_load_error;
     return h;
 }
 
@@ -1095,6 +1245,11 @@ static void CEF_CALLBACK apex_ls_on_after_created(
     }
 
     pending_cdp_msg_t* flush_head = NULL;
+#if defined(__APPLE__)
+    void* native_container = NULL;
+    int sync_has_bounds = 0, sync_x = 0, sync_y = 0, sync_w = 0, sync_h = 0, sync_vis = 0;
+    cef_window_t* host_win = NULL;
+#endif
     mtx_lock(&g_mu);
     tab_entry_t* t = find_tab_locked(h->owner_id);
     if (t && !t->closed) {
@@ -1108,11 +1263,43 @@ static void CEF_CALLBACK apex_ls_on_after_created(
         t->devtools_reg = reg;
         flush_head = t->pending_head;
         t->pending_head = t->pending_tail = NULL;
+#if defined(__APPLE__)
+        native_container = t->native_container;
+        sync_has_bounds = t->has_bounds;
+        sync_x = t->bounds_x;
+        sync_y = t->bounds_y;
+        sync_w = t->bounds_w;
+        sync_h = t->bounds_h;
+        sync_vis = (!is_background_mode() && t->visible && t->has_bounds && t->bounds_w > 0 && t->bounds_h > 0) ? 1 : 0;
+        const char* wid = (t->window_id && *t->window_id) ? t->window_id : "main";
+        window_entry_t* w = find_window_locked(wid);
+        if (w && w->window) {
+            host_win = w->window;
+            ((cef_base_ref_counted_t*)host_win)->add_ref((cef_base_ref_counted_t*)host_win);
+        }
+#endif
     } else {
         if (reg) reg->base.release((cef_base_ref_counted_t*)reg);
         browser->base.release((cef_base_ref_counted_t*)browser);
     }
     mtx_unlock(&g_mu);
+
+#if defined(__APPLE__)
+    if (native_container) {
+        void* win_handle = (host_win && !host_win->is_closed(host_win))
+            ? (void*)host_win->get_window_handle(host_win) : NULL;
+        void* emb_view = host ? (void*)host->get_window_handle(host) : NULL;
+        cefhost_platform_update_embedded_container(
+            native_container, win_handle, emb_view,
+            sync_has_bounds ? sync_x : 0,
+            sync_has_bounds ? sync_y : 0,
+            sync_has_bounds ? sync_w : 0,
+            sync_has_bounds ? sync_h : 0,
+            sync_vis,
+            1 /* preserve_shell_focus: never steal focus when tab finishes creating */);
+    }
+    if (host_win) cef_release(host_win);
+#endif
 
     if (host && flush_head) {
         pending_cdp_msg_t* m = flush_head;
@@ -1163,6 +1350,8 @@ static void CEF_CALLBACK apex_ls_on_before_close(
     cef_browser_t* old_b = NULL;
     cef_registration_t* old_reg = NULL;
     cef_overlay_controller_t* old_ov = NULL;
+    apex_bv_delegate_t* old_bvd = NULL;
+    void* old_container = NULL;
     tab_entry_t* removed = NULL;
 
     mtx_lock(&g_mu);
@@ -1174,9 +1363,13 @@ static void CEF_CALLBACK apex_ls_on_before_close(
             old_b = removed->browser;
             old_reg = removed->devtools_reg;
             old_ov = removed->overlay;
+            old_bvd = removed->bv_delegate;
+            old_container = removed->native_container;
             removed->browser = NULL;
             removed->devtools_reg = NULL;
             removed->overlay = NULL;
+            removed->bv_delegate = NULL;
+            removed->native_container = NULL;
             removed->closed = 1;
             break;
         }
@@ -1190,6 +1383,24 @@ static void CEF_CALLBACK apex_ls_on_before_close(
             old_ov->base.release((cef_base_ref_counted_t*)old_ov);
         }
     }
+    if (old_bvd) {
+        cef_release(old_bvd);
+    }
+#if defined(__APPLE__)
+    if (old_container) {
+        void* emb_view = NULL;
+        if (old_b) {
+            cef_browser_host_t* bhost = old_b->get_host(old_b);
+            if (bhost) {
+                emb_view = (void*)bhost->get_window_handle(bhost);
+                bhost->base.release((cef_base_ref_counted_t*)bhost);
+            }
+        }
+        schedule_destroy_native_container(old_container, emb_view);
+    }
+#else
+    (void)old_container;
+#endif
     if (old_b) old_b->base.release((cef_base_ref_counted_t*)old_b);
     if (removed) {
         free_pending_cdp(removed);
@@ -1208,16 +1419,20 @@ static int CEF_CALLBACK apex_ls_do_close(
     cef_browser_t* browser) {
     apex_lifespan_handler_t* h = (apex_lifespan_handler_t*)self;
     if (h->is_embedded) {
-        /* Defer overlay destruction to the next TID_UI turn to avoid re-entrant
+        /* Defer overlay/container destruction to the next TID_UI turn to avoid re-entrant
          * widget teardown inside DoClose(), and return 1 so closing an embedded
          * tab never forwards a close event to the hosting shell CefWindow. */
         cef_overlay_controller_t* ov = NULL;
+        void* container = NULL;
         mtx_lock(&g_mu);
         tab_entry_t* t = find_tab_locked(h->owner_id);
         if (t) {
             t->closed = 1;
+            t->visible = 0;
             ov = t->overlay;
             t->overlay = NULL;
+            container = t->native_container;
+            t->native_container = NULL;
         }
         mtx_unlock(&g_mu);
         if (ov) {
@@ -1228,6 +1443,21 @@ static int CEF_CALLBACK apex_ls_do_close(
                 ov->base.release((cef_base_ref_counted_t*)ov);
             }
         }
+#if defined(__APPLE__)
+        if (container) {
+            void* emb_view = NULL;
+            if (browser) {
+                cef_browser_host_t* bhost = browser->get_host(browser);
+                if (bhost) {
+                    emb_view = (void*)bhost->get_window_handle(bhost);
+                    bhost->base.release((cef_base_ref_counted_t*)bhost);
+                }
+            }
+            schedule_destroy_native_container(container, emb_view);
+        }
+#else
+        (void)container;
+#endif
         cef_release(browser);
         return 1;
     }
@@ -1553,6 +1783,7 @@ static int CEF_CALLBACK apex_kbd_on_pre_key_event(
              * embedded page never double-processes or beeps. */
             if (event->type == KEYEVENT_RAWKEYDOWN) {
                 cef_browser_t* shell_br = NULL;
+                cef_window_t* shell_win = NULL;
                 mtx_lock(&g_mu);
                 tab_entry_t* t = find_tab_locked(h->tab_id);
                 const char* wid = (t && t->window_id && *t->window_id) ? t->window_id : "main";
@@ -1561,10 +1792,19 @@ static int CEF_CALLBACK apex_kbd_on_pre_key_event(
                     shell_br = w->browser;
                     shell_br->base.add_ref((cef_base_ref_counted_t*)shell_br);
                 }
+                if (w && w->window) {
+                    shell_win = w->window;
+                    ((cef_base_ref_counted_t*)shell_win)->add_ref((cef_base_ref_counted_t*)shell_win);
+                }
                 mtx_unlock(&g_mu);
 
                 if (shell_br) {
                     if (focus_shell && !is_background_mode() && cefhost_platform_app_is_active()) {
+#if defined(__APPLE__)
+                        if (shell_win && !shell_win->is_closed(shell_win)) {
+                            cefhost_platform_focus_shell_view((void*)shell_win->get_window_handle(shell_win));
+                        }
+#endif
                         cef_browser_host_t* shost = shell_br->get_host(shell_br);
                         if (shost) {
                             shost->set_focus(shost, 1);
@@ -1592,6 +1832,9 @@ static int CEF_CALLBACK apex_kbd_on_pre_key_event(
                         frame->base.release((cef_base_ref_counted_t*)frame);
                     }
                     shell_br->base.release((cef_base_ref_counted_t*)shell_br);
+                }
+                if (shell_win) {
+                    cef_release(shell_win);
                 }
             }
         }
@@ -1621,6 +1864,7 @@ typedef struct apex_client {
     apex_drag_handler_t* drag;
     apex_perm_handler_t* permission;
     apex_kbd_handler_t* keyboard;
+    apex_load_handler_t* load;
     apex_req_handler_t* request;
 } apex_client_t;
 
@@ -1634,6 +1878,7 @@ static int CEF_CALLBACK apex_cli_release(cef_base_ref_counted_t* self) {
         if (c->drag) apex_drag_release((cef_base_ref_counted_t*)c->drag);
         if (c->permission) apex_perm_release((cef_base_ref_counted_t*)c->permission);
         if (c->keyboard) apex_kbd_release((cef_base_ref_counted_t*)c->keyboard);
+        if (c->load) apex_load_release((cef_base_ref_counted_t*)c->load);
         if (c->request) apex_req_release((cef_base_ref_counted_t*)c->request);
         free(c);
         return 1;
@@ -1676,6 +1921,13 @@ static cef_keyboard_handler_t* CEF_CALLBACK apex_cli_get_keyboard(cef_client_t* 
     return &c->keyboard->base;
 }
 
+static cef_load_handler_t* CEF_CALLBACK apex_cli_get_load(cef_client_t* self) {
+    apex_client_t* c = (apex_client_t*)self;
+    if (!c->load) return NULL;
+    apex_load_add_ref((cef_base_ref_counted_t*)c->load);
+    return &c->load->base;
+}
+
 static cef_request_handler_t* CEF_CALLBACK apex_cli_get_request(cef_client_t* self) {
     apex_client_t* c = (apex_client_t*)self;
     if (!c->request) return NULL;
@@ -1691,6 +1943,7 @@ static apex_client_t* new_client(int is_embedded, const char* owner_id) {
     if (is_embedded) {
         c->display = new_display_handler(owner_id);
         c->keyboard = new_kbd_handler(owner_id);
+        c->load = new_load_handler(owner_id);
     } else {
         c->drag = new_drag_handler(owner_id);
         c->permission = new_perm_handler(owner_id);
@@ -1701,6 +1954,7 @@ static apex_client_t* new_client(int is_embedded, const char* owner_id) {
     c->base.get_drag_handler = apex_cli_get_drag;
     c->base.get_permission_handler = apex_cli_get_permission;
     c->base.get_keyboard_handler = apex_cli_get_keyboard;
+    c->base.get_load_handler = apex_cli_get_load;
     c->base.get_request_handler = apex_cli_get_request;
     return c;
 }
@@ -1708,12 +1962,12 @@ static apex_client_t* new_client(int is_embedded, const char* owner_id) {
 /* -------------------------------------------------------------------------
  * BrowserViewDelegate (Alloy runtime style)
  * ---------------------------------------------------------------------- */
-typedef struct apex_bv_delegate {
+struct apex_bv_delegate {
     cef_browser_view_delegate_t base;
     cefhost_atomic_t ref_count;
-    int pref_w;
-    int pref_h;
-} apex_bv_delegate_t;
+    cefhost_atomic_t pref_w;
+    cefhost_atomic_t pref_h;
+};
 
 DEFINE_REFCOUNT_METHODS(apex_bvd, apex_bv_delegate_t, ref_count)
 static int CEF_CALLBACK apex_bvd_release(cef_base_ref_counted_t* self) {
@@ -1730,7 +1984,9 @@ static cef_size_t CEF_CALLBACK apex_bvd_get_preferred_size(
     cef_view_delegate_t* self,
     cef_view_t* view) {
     apex_bv_delegate_t* d = (apex_bv_delegate_t*)self;
-    cef_size_t sz = {d->pref_w > 0 ? d->pref_w : 1280, d->pref_h > 0 ? d->pref_h : 800};
+    int pw = atomic_load(&d->pref_w);
+    int ph = atomic_load(&d->pref_h);
+    cef_size_t sz = {pw > 0 ? pw : 1280, ph > 0 ? ph : 800};
     cef_release(view);
     return sz;
 }
@@ -1892,21 +2148,33 @@ static void CEF_CALLBACK apex_wd_on_window_destroyed(cef_window_delegate_t* self
     (void)window;
     apex_win_delegate_t* d = (apex_win_delegate_t*)self;
 
-    /* Destroy any embedded overlays hosted in this window before releasing window ref. */
+    /* Destroy any embedded overlays / native containers hosted in this window before releasing window ref. */
     mtx_lock(&g_mu);
     int ov_cap = 0;
+    int nc_cap = 0;
     for (tab_entry_t* t = g_tabs; t; t = t->next) {
-        if (t->window_id && strcmp(t->window_id, d->id) == 0 && t->overlay) ov_cap++;
+        if (t->window_id && strcmp(t->window_id, d->id) == 0) {
+            if (t->overlay) ov_cap++;
+            if (t->native_container) nc_cap++;
+        }
     }
     cef_overlay_controller_t** ovs = ov_cap > 0
         ? (cef_overlay_controller_t**)calloc((size_t)ov_cap, sizeof(cef_overlay_controller_t*))
         : NULL;
+    void** ncs = nc_cap > 0
+        ? (void**)calloc((size_t)nc_cap, sizeof(void*))
+        : NULL;
     int ov_count = 0;
-    if (ovs) {
-        for (tab_entry_t* t = g_tabs; t; t = t->next) {
-            if (t->window_id && strcmp(t->window_id, d->id) == 0 && t->overlay) {
+    int nc_count = 0;
+    for (tab_entry_t* t = g_tabs; t; t = t->next) {
+        if (t->window_id && strcmp(t->window_id, d->id) == 0) {
+            if (ovs && t->overlay) {
                 ovs[ov_count++] = t->overlay;
                 t->overlay = NULL;
+            }
+            if (ncs && t->native_container) {
+                ncs[nc_count++] = t->native_container;
+                t->native_container = NULL;
             }
         }
     }
@@ -1930,6 +2198,14 @@ static void CEF_CALLBACK apex_wd_on_window_destroyed(cef_window_delegate_t* self
         ovs[i]->base.release((cef_base_ref_counted_t*)ovs[i]);
     }
     free(ovs);
+#if defined(__APPLE__)
+    for (int i = 0; i < nc_count; i++) {
+        cefhost_platform_destroy_embedded_container(ncs[i], NULL);
+    }
+#else
+    (void)nc_count;
+#endif
+    free(ncs);
 
     if (removed) {
         if (removed->browser) {
@@ -2464,6 +2740,12 @@ static void remove_and_free_tab(const char* tab_id) {
     if (removed) {
         if (removed->devtools_reg) cef_release(removed->devtools_reg);
         if (removed->overlay) cef_release(removed->overlay);
+        if (removed->bv_delegate) cef_release(removed->bv_delegate);
+#if defined(__APPLE__)
+        if (removed->native_container) {
+            cefhost_platform_destroy_embedded_container(removed->native_container, NULL);
+        }
+#endif
         if (removed->browser) cef_release(removed->browser);
         free_pending_cdp(removed);
         free(removed->tab_id);
@@ -2499,11 +2781,11 @@ static void ui_create_embedded_tab(void* raw) {
         init_url = "about:blank";
     }
 
-    cef_request_context_t* rctx = get_or_create_embedded_ctx(a->cache_path);
-    apex_client_t* client = new_client(1, a->tab_id);
+    int bg = is_background_mode();
     int pref_w = a->w > 0 ? a->w : 1280;
     int pref_h = a->h > 0 ? a->h : 800;
-    apex_bv_delegate_t* bvd = new_bv_delegate_sized(pref_w, pref_h);
+    int init_has_bounds = (a->w > 0 && a->h > 0 && a->visible) ? 1 : 0;
+    int init_visible = (!bg && init_has_bounds) ? 1 : 0;
 
     cef_string_t url_s;
     str_from_utf8(init_url, &url_s);
@@ -2512,6 +2794,99 @@ static void ui_create_embedded_tab(void* raw) {
     bs.size = sizeof(bs);
     bs.background_color = 0xFFFFFFFF;
 
+#if defined(__APPLE__)
+    /* On macOS, host the embedded Alloy browser directly inside a clipped native NSView
+     * container added as a subview of the parent CefNSWindow's contentView. This avoids
+     * CefWindow::AddOverlayView (which in CEF 156 breaks BridgedContentView -hitTest:
+     * across the entire parent shell window and spawns a separate child NSWindow that
+     * steals keyWindow). */
+    void* win_handle = (void*)win->get_window_handle(win);
+    void* container = cefhost_platform_create_embedded_container(
+        win_handle,
+        init_has_bounds ? a->x : 0,
+        init_has_bounds ? a->y : 0,
+        pref_w,
+        pref_h,
+        init_visible);
+    if (!container) {
+        str_clear(&url_s);
+        ceflog("cefhost: failed to create macOS embedded container for tab %s", a->tab_id);
+        cef_release(win);
+        remove_and_free_tab(a->tab_id);
+        free(a->tab_id); free(a->window_id); free(a->cache_path); free(a->initial_url); free(a);
+        return;
+    }
+
+    int tab_alive = 0;
+    mtx_lock(&g_mu);
+    tab_entry_t* t = find_tab_locked(a->tab_id);
+    if (t && !t->closed) {
+        if (t->native_container) {
+            void* old_c = t->native_container;
+            t->native_container = NULL;
+            mtx_unlock(&g_mu);
+            cefhost_platform_destroy_embedded_container(old_c, NULL);
+            mtx_lock(&g_mu);
+            t = find_tab_locked(a->tab_id);
+        }
+        if (t && !t->closed) {
+            t->native_container = container;
+            t->has_bounds = init_has_bounds;
+            t->bounds_x = init_has_bounds ? a->x : 0;
+            t->bounds_y = init_has_bounds ? a->y : 0;
+            t->bounds_w = init_has_bounds ? a->w : 0;
+            t->bounds_h = init_has_bounds ? a->h : 0;
+            t->visible = init_visible;
+            free(t->window_id);
+            t->window_id = dup_str(target_win);
+            tab_alive = 1;
+        }
+    }
+    mtx_unlock(&g_mu);
+
+    if (!tab_alive) {
+        str_clear(&url_s);
+        cefhost_platform_destroy_embedded_container(container, NULL);
+        cef_release(win);
+        free(a->tab_id); free(a->window_id); free(a->cache_path); free(a->initial_url); free(a);
+        return;
+    }
+
+    cef_window_info_t wi;
+    memset(&wi, 0, sizeof(wi));
+    wi.size = sizeof(wi);
+    wi.parent_view = container;
+    wi.bounds.x = 0;
+    wi.bounds.y = 0;
+    wi.bounds.width = pref_w;
+    wi.bounds.height = pref_h;
+    wi.hidden = init_visible ? 0 : 1;
+    wi.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+
+    cef_request_context_t* rctx = get_or_create_embedded_ctx(a->cache_path);
+    apex_client_t* client = new_client(1, a->tab_id);
+    int created = p_cef_browser_host_create_browser(&wi, &client->base, &url_s, &bs, NULL, rctx);
+    if (!created && a->cache_path && *a->cache_path) {
+        ceflog("cefhost: create_browser failed with profile %s for tab %s; retrying incognito",
+               a->cache_path, a->tab_id);
+        cef_request_context_t* incog_ctx = get_or_create_embedded_ctx("");
+        apex_client_t* client2 = new_client(1, a->tab_id);
+        created = p_cef_browser_host_create_browser(&wi, &client2->base, &url_s, &bs, NULL, incog_ctx);
+    }
+    str_clear(&url_s);
+
+    if (!created) {
+        ceflog("cefhost: failed to create embedded browser for tab %s", a->tab_id);
+        remove_and_free_tab(a->tab_id);
+    }
+#else
+    cef_request_context_t* rctx = get_or_create_embedded_ctx(a->cache_path);
+    apex_client_t* client = new_client(1, a->tab_id);
+    apex_bv_delegate_t* bvd = new_bv_delegate_sized(pref_w, pref_h);
+    if (bvd) {
+        apex_bvd_add_ref((cef_base_ref_counted_t*)bvd); /* retain our ref for dynamic preferred-size sync */
+    }
+
     cef_browser_view_t* bv = p_cef_browser_view_create(
         &client->base, &url_s, &bs, NULL, rctx, &bvd->base);
     /* CEF consumes client's, bvd's, and rctx's refs on entry (Wrap/Unwrap semantics). */
@@ -2519,16 +2894,24 @@ static void ui_create_embedded_tab(void* raw) {
     if (!bv && a->cache_path && *a->cache_path) {
         ceflog("cefhost: browser_view_create failed with profile %s for tab %s; retrying incognito",
                a->cache_path, a->tab_id);
+        if (bvd) {
+            apex_bvd_release((cef_base_ref_counted_t*)bvd);
+            bvd = NULL;
+        }
         cef_request_context_t* incog_ctx = get_or_create_embedded_ctx("");
         apex_client_t* client2 = new_client(1, a->tab_id);
-        apex_bv_delegate_t* bvd2 = new_bv_delegate_sized(pref_w, pref_h);
+        bvd = new_bv_delegate_sized(pref_w, pref_h);
+        if (bvd) {
+            apex_bvd_add_ref((cef_base_ref_counted_t*)bvd);
+        }
         bv = p_cef_browser_view_create(
-            &client2->base, &url_s, &bs, NULL, incog_ctx, &bvd2->base);
+            &client2->base, &url_s, &bs, NULL, incog_ctx, &bvd->base);
     }
     str_clear(&url_s);
 
     if (!bv) {
         ceflog("cefhost: failed to create embedded browser_view for tab %s", a->tab_id);
+        if (bvd) apex_bvd_release((cef_base_ref_counted_t*)bvd);
         cef_release(win);
         remove_and_free_tab(a->tab_id);
         free(a->tab_id); free(a->window_id); free(a->cache_path); free(a->initial_url); free(a);
@@ -2538,7 +2921,6 @@ static void ui_create_embedded_tab(void* raw) {
     /* Wrap BrowserView inside a FillLayout CefPanel before attaching as an overlay so
      * CefOverlayViewHost hosts a plain container view rather than directly observing a
      * CefBrowserView. Never allow activation in background mode. */
-    int bg = is_background_mode();
     int can_activate = bg ? 0 : 1;
     cef_overlay_controller_t* ov = NULL;
     cef_panel_t* holder = p_cef_panel_create ? p_cef_panel_create(NULL) : NULL;
@@ -2552,10 +2934,10 @@ static void ui_create_embedded_tab(void* raw) {
     }
 
     if (ov) {
-        if (a->w > 0 && a->h > 0) {
+        if (init_has_bounds) {
             cef_rect_t r = {a->x, a->y, a->w, a->h};
             ov->set_bounds(ov, &r);
-            ov->set_visible(ov, (!bg && a->visible) ? 1 : 0);
+            ov->set_visible(ov, init_visible);
         } else {
             ov->set_visible(ov, 0);
         }
@@ -2565,18 +2947,31 @@ static void ui_create_embedded_tab(void* raw) {
             if (t->overlay) {
                 t->overlay->base.release((cef_base_ref_counted_t*)t->overlay);
             }
+            if (t->bv_delegate) {
+                cef_release(t->bv_delegate);
+            }
             t->overlay = ov;
+            t->bv_delegate = bvd;
+            t->has_bounds = init_has_bounds;
+            t->bounds_x = init_has_bounds ? a->x : 0;
+            t->bounds_y = init_has_bounds ? a->y : 0;
+            t->bounds_w = init_has_bounds ? a->w : 0;
+            t->bounds_h = init_has_bounds ? a->h : 0;
+            t->visible = init_visible;
             free(t->window_id);
             t->window_id = dup_str(target_win);
         } else {
             ov->destroy(ov);
             ov->base.release((cef_base_ref_counted_t*)ov);
+            if (bvd) apex_bvd_release((cef_base_ref_counted_t*)bvd);
         }
         mtx_unlock(&g_mu);
     } else {
         ceflog("cefhost: add_overlay_view returned NULL for tab %s", a->tab_id);
+        if (bvd) apex_bvd_release((cef_base_ref_counted_t*)bvd);
         remove_and_free_tab(a->tab_id);
     }
+#endif
 
     cef_base_ref_counted_t* wb = (cef_base_ref_counted_t*)win;
     wb->release(wb);
@@ -2585,36 +2980,118 @@ static void ui_create_embedded_tab(void* raw) {
 
 static void ui_sync_embedded_bounds(void* raw) {
     win_str_arg_t* a = (win_str_arg_t*)raw;
+    int bg = is_background_mode();
+    int want_visible = (!bg && a->flag && a->w > 0 && a->h > 0) ? 1 : 0;
+    int was_visible = 0;
     cef_overlay_controller_t* ov = NULL;
+    apex_bv_delegate_t* bvd = NULL;
+    void* native_container = NULL;
+    cef_browser_t* emb_br = NULL;
     cef_browser_t* shell_br = NULL;
+    cef_window_t* shell_win = NULL;
+    char* prev_wid = NULL;
+    int wid_changed = 0;
+
     mtx_lock(&g_mu);
     tab_entry_t* t = find_tab_locked(a->id);
-    if (t && !t->closed && t->overlay) {
-        ov = t->overlay;
-        ov->base.add_ref((cef_base_ref_counted_t*)ov);
+    if (t && !t->closed) {
+        const char* cur_wid = (t->window_id && *t->window_id) ? t->window_id : "main";
+        if (a->val && *a->val && strcmp(cur_wid, a->val) != 0) {
+            prev_wid = dup_str(cur_wid);
+            free(t->window_id);
+            t->window_id = dup_str(a->val);
+            wid_changed = (t->overlay != NULL || t->native_container != NULL) ? 1 : 0;
+        }
+        was_visible = t->visible;
+        if (a->w > 0 && a->h > 0) {
+            t->has_bounds = 1;
+            t->bounds_x = a->x;
+            t->bounds_y = a->y;
+            t->bounds_w = a->w;
+            t->bounds_h = a->h;
+        }
+        t->visible = want_visible;
+        if (t->overlay) {
+            ov = t->overlay;
+            ov->base.add_ref((cef_base_ref_counted_t*)ov);
+        }
+        if (t->bv_delegate) {
+            bvd = t->bv_delegate;
+            apex_bvd_add_ref((cef_base_ref_counted_t*)bvd);
+        }
+        native_container = t->native_container;
+        if (t->browser) {
+            emb_br = t->browser;
+            emb_br->base.add_ref((cef_base_ref_counted_t*)emb_br);
+        }
         const char* wid = (t->window_id && *t->window_id) ? t->window_id : "main";
         window_entry_t* w = find_window_locked(wid);
-        if (w && w->browser) {
-            shell_br = w->browser;
-            shell_br->base.add_ref((cef_base_ref_counted_t*)shell_br);
+        if (w) {
+            if (w->browser) {
+                shell_br = w->browser;
+                shell_br->base.add_ref((cef_base_ref_counted_t*)shell_br);
+            }
+            if (w->window) {
+                shell_win = w->window;
+                ((cef_base_ref_counted_t*)shell_win)->add_ref((cef_base_ref_counted_t*)shell_win);
+            }
         }
     }
     mtx_unlock(&g_mu);
 
+    if (prev_wid) {
+        if (wid_changed) {
+            ceflog("cefhost: embedded tab %s target window updated %s -> %s while attached",
+                   a->id, prev_wid, a->val);
+        }
+        free(prev_wid);
+    }
+
+    if (bvd) {
+        if (a->w > 0 && a->h > 0) {
+            atomic_store(&bvd->pref_w, a->w);
+            atomic_store(&bvd->pref_h, a->h);
+        }
+        apex_bvd_release((cef_base_ref_counted_t*)bvd);
+    }
+
+#if defined(__APPLE__)
+    if (native_container) {
+        void* win_handle = (shell_win && !shell_win->is_closed(shell_win))
+            ? (void*)shell_win->get_window_handle(shell_win) : NULL;
+        void* emb_view = NULL;
+        if (emb_br) {
+            cef_browser_host_t* ehost = emb_br->get_host(emb_br);
+            if (ehost) {
+                emb_view = (void*)ehost->get_window_handle(ehost);
+                ehost->base.release((cef_base_ref_counted_t*)ehost);
+            }
+        }
+        int preserve_shell_focus = (want_visible && !was_visible) ? 1 : 0;
+        cefhost_platform_update_embedded_container(
+            native_container, win_handle, emb_view,
+            a->x, a->y, a->w, a->h,
+            want_visible,
+            preserve_shell_focus);
+        if (preserve_shell_focus && shell_br && !bg && cefhost_platform_app_is_active()) {
+            cef_browser_host_t* shost = shell_br->get_host(shell_br);
+            if (shost) {
+                shost->set_focus(shost, 1);
+                shost->base.release((cef_base_ref_counted_t*)shost);
+            }
+        }
+    }
+#else
+    (void)native_container;
     if (ov) {
         if (ov->is_valid(ov)) {
-            int bg = is_background_mode();
-            int want_visible = (!bg && a->flag && a->w > 0 && a->h > 0) ? 1 : 0;
-            int was_visible = ov->is_visible(ov) ? 1 : 0;
+            int ov_was_visible = ov->is_visible(ov) ? 1 : 0;
             if (a->w > 0 && a->h > 0) {
                 cef_rect_t r = {a->x, a->y, a->w, a->h};
                 ov->set_bounds(ov, &r);
             }
-            if (want_visible != was_visible) {
+            if (want_visible != ov_was_visible) {
                 ov->set_visible(ov, want_visible);
-                /* Showing a can_activate overlay widget on macOS can steal keyboard focus
-                 * from the shell WebView (e.g. BrowserPane's URL bar). Keep focus on the
-                 * shell until the user explicitly clicks inside the embedded page. */
                 if (want_visible && shell_br && !bg && cefhost_platform_app_is_active()) {
                     cef_browser_host_t* shost = shell_br->get_host(shell_br);
                     if (shost) {
@@ -2624,11 +3101,13 @@ static void ui_sync_embedded_bounds(void* raw) {
                 }
             }
         }
-        ov->base.release((cef_base_ref_counted_t*)ov);
     }
-    if (shell_br) {
-        shell_br->base.release((cef_base_ref_counted_t*)shell_br);
-    }
+#endif
+
+    if (ov) ov->base.release((cef_base_ref_counted_t*)ov);
+    if (emb_br) emb_br->base.release((cef_base_ref_counted_t*)emb_br);
+    if (shell_br) shell_br->base.release((cef_base_ref_counted_t*)shell_br);
+    if (shell_win) cef_release(shell_win);
     free_win_str_arg(a);
 }
 
@@ -2636,24 +3115,31 @@ static void ui_close_embedded_tab(void* raw) {
     win_str_arg_t* a = (win_str_arg_t*)raw;
     cef_overlay_controller_t* ov = NULL;
     cef_browser_t* br = NULL;
+    void* native_container = NULL;
+    int destroy_container_now = 0;
 
     mtx_lock(&g_mu);
     tab_entry_t* t = find_tab_locked(a->id);
     if (t) {
         t->closed = 1;
+        t->visible = 0;
         br = t->browser;
         if (br) {
             br->base.add_ref((cef_base_ref_counted_t*)br);
-            /* Hide overlay immediately; apex_ls_do_close / on_before_close tears it down
-             * cleanly once close_browser finishes without racing widget destruction. */
+            /* Hide immediately; apex_ls_do_close / on_before_close tears it down
+             * cleanly once close_browser finishes without racing teardown. */
             if (t->overlay) {
                 ov = t->overlay;
                 ov->base.add_ref((cef_base_ref_counted_t*)ov);
             }
+            native_container = t->native_container;
         } else {
-            /* Browser never finished creating; destroy overlay now. */
+            /* Browser never finished creating; destroy overlay/container now. */
             ov = t->overlay;
             t->overlay = NULL;
+            native_container = t->native_container;
+            t->native_container = NULL;
+            destroy_container_now = 1;
         }
     }
     mtx_unlock(&g_mu);
@@ -2663,60 +3149,129 @@ static void ui_close_embedded_tab(void* raw) {
             if (ov->is_valid(ov)) ov->set_visible(ov, 0);
             ov->base.release((cef_base_ref_counted_t*)ov);
         }
+#if defined(__APPLE__)
+        if (native_container) {
+            cefhost_platform_update_embedded_container(native_container, NULL, NULL, 0, 0, 0, 0, 0, 0);
+        }
+#endif
         cef_browser_host_t* host = br->get_host(br);
         if (host) {
             host->close_browser(host, 1);
             host->base.release((cef_base_ref_counted_t*)host);
         }
         br->base.release((cef_base_ref_counted_t*)br);
-    } else if (ov) {
-        if (ov->is_valid(ov)) {
-            ov->destroy(ov);
+    } else {
+        if (ov) {
+            if (ov->is_valid(ov)) {
+                ov->destroy(ov);
+            }
+            ov->base.release((cef_base_ref_counted_t*)ov);
         }
-        ov->base.release((cef_base_ref_counted_t*)ov);
+#if defined(__APPLE__)
+        if (destroy_container_now && native_container) {
+            cefhost_platform_destroy_embedded_container(native_container, NULL);
+        }
+#else
+        (void)destroy_container_now;
+        (void)native_container;
+#endif
     }
     free_win_str_arg(a);
 }
 
 static void ui_focus_embedded_tab(void* raw) {
     win_str_arg_t* a = (win_str_arg_t*)raw;
-    if (is_background_mode()) {
+    int bg = is_background_mode();
+    if (bg) {
         free_win_str_arg(a);
         return;
     }
     cef_overlay_controller_t* ov = NULL;
     cef_browser_t* br = NULL;
+    cef_window_t* win = NULL;
+    void* native_container = NULL;
+    int has_bounds = 0, bx = 0, by = 0, bw = 0, bh = 0;
 
     mtx_lock(&g_mu);
     tab_entry_t* t = find_tab_locked(a->id);
     if (t && !t->closed) {
-        if (t->overlay) {
-            ov = t->overlay;
-            ov->base.add_ref((cef_base_ref_counted_t*)ov);
+        has_bounds = t->has_bounds;
+        bx = t->bounds_x;
+        by = t->bounds_y;
+        bw = t->bounds_w;
+        bh = t->bounds_h;
+        if (cefhost_should_show_embedded_on_focus(has_bounds, bw, bh, bg)) {
+            t->visible = 1;
+            if (t->overlay) {
+                ov = t->overlay;
+                ov->base.add_ref((cef_base_ref_counted_t*)ov);
+            }
+            native_container = t->native_container;
         }
         if (t->browser) {
             br = t->browser;
             br->base.add_ref((cef_base_ref_counted_t*)br);
         }
+        const char* wid = (t->window_id && *t->window_id) ? t->window_id : "main";
+        window_entry_t* w = find_window_locked(wid);
+        if (w && w->window) {
+            win = w->window;
+            ((cef_base_ref_counted_t*)win)->add_ref((cef_base_ref_counted_t*)win);
+        }
     }
     mtx_unlock(&g_mu);
 
-    if (ov) {
-        if (ov->is_valid(ov)) ov->set_visible(ov, 1);
-        ov->base.release((cef_base_ref_counted_t*)ov);
+    int can_show = cefhost_should_show_embedded_on_focus(has_bounds, bw, bh, bg);
+    if (can_show) {
+#if defined(__APPLE__)
+        if (native_container) {
+            void* win_handle = (win && !win->is_closed(win))
+                ? (void*)win->get_window_handle(win) : NULL;
+            void* emb_view = NULL;
+            if (br) {
+                cef_browser_host_t* ehost = br->get_host(br);
+                if (ehost) {
+                    emb_view = (void*)ehost->get_window_handle(ehost);
+                    ehost->base.release((cef_base_ref_counted_t*)ehost);
+                }
+            }
+            cefhost_platform_update_embedded_container(
+                native_container, win_handle, emb_view, bx, by, bw, bh, 1, 0);
+        }
+#else
+        (void)native_container;
+        if (ov) {
+            if (ov->is_valid(ov)) {
+                cef_rect_t r = {bx, by, bw, bh};
+                ov->set_bounds(ov, &r);
+                ov->set_visible(ov, 1);
+            }
+        }
+#endif
     }
-    /* Only grant keyboard focus when ApexCode is already the active app so agent actions
-     * never steal OS focus from the user. */
-    if (br) {
-        if (cefhost_platform_app_is_active()) {
+    if (ov) ov->base.release((cef_base_ref_counted_t*)ov);
+
+    /* Only activate/focus when ApexCode is already the active app AND the tab has
+     * valid synced slot bounds, so agent actions never steal OS focus or reveal an
+     * unbounded full-window overlay. */
+    if (can_show && cefhost_platform_app_is_active()) {
+        if (win) {
+            if (!win->is_closed(win)) {
+                if (win->is_minimized(win)) win->restore(win);
+                win->show(win);
+                win->activate(win);
+            }
+        }
+        if (br) {
             cef_browser_host_t* host = br->get_host(br);
             if (host) {
                 host->set_focus(host, 1);
                 host->base.release((cef_base_ref_counted_t*)host);
             }
         }
-        br->base.release((cef_base_ref_counted_t*)br);
     }
+    if (win) cef_release(win);
+    if (br) br->base.release((cef_base_ref_counted_t*)br);
     free_win_str_arg(a);
 }
 
@@ -2823,7 +3378,7 @@ static int g_quit_attempts = 0;
 static void ui_wait_and_quit(void* arg) {
     (void)arg;
     int open = atomic_load(&g_open_browsers);
-    if (open <= 0 || g_quit_attempts >= 15) {
+    if (open <= 0 || g_quit_attempts >= 15 || atomic_load(&g_child_breaker_tripped)) {
         /* Release cached request contexts prior to cef_shutdown(). */
         mtx_lock(&g_mu);
         ctx_cache_entry_t* c = g_ctx_cache;
@@ -2855,16 +3410,25 @@ static void ui_begin_shutdown(void* arg) {
     cef_overlay_controller_t** ovs = tab_cap > 0
         ? (cef_overlay_controller_t**)calloc((size_t)tab_cap, sizeof(cef_overlay_controller_t*))
         : NULL;
+    void** ncs = tab_cap > 0
+        ? (void**)calloc((size_t)tab_cap, sizeof(void*))
+        : NULL;
     cef_browser_t** tab_brs = tab_cap > 0
         ? (cef_browser_t**)calloc((size_t)tab_cap, sizeof(cef_browser_t*))
         : NULL;
     int ov_count = 0;
+    int nc_count = 0;
     int br_count = 0;
     for (tab_entry_t* t = g_tabs; t; t = t->next) {
         t->closed = 1;
+        t->visible = 0;
         if (ovs && t->overlay) {
             ovs[ov_count++] = t->overlay;
             t->overlay = NULL;
+        }
+        if (ncs && t->native_container) {
+            ncs[nc_count++] = t->native_container;
+            t->native_container = NULL;
         }
         if (tab_brs && t->browser) {
             t->browser->base.add_ref((cef_base_ref_counted_t*)t->browser);
@@ -2901,6 +3465,14 @@ static void ui_begin_shutdown(void* arg) {
         tab_brs[i]->base.release((cef_base_ref_counted_t*)tab_brs[i]);
     }
     free(tab_brs);
+#if defined(__APPLE__)
+    for (int i = 0; i < nc_count; i++) {
+        cefhost_platform_destroy_embedded_container(ncs[i], NULL);
+    }
+#else
+    (void)nc_count;
+#endif
+    free(ncs);
 
     for (int i = 0; i < count; i++) {
         if (!wins[i]->is_closed(wins[i])) {
@@ -2932,6 +3504,312 @@ static int CEF_CALLBACK apex_bph_release(cef_base_ref_counted_t* self) {
         return 1;
     }
     return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Child process launch logging & circuit breaker
+ *
+ * Chromium services (notably audio.mojom.AudioService) can enter an uncapped
+ * respawn loop (~1,500-2,700 spawns/sec) if the helper executable disappears
+ * while the app is running (e.g. bundle moved or deleted). CEF's
+ * on_before_child_process_launch cannot cancel an individual launch directly,
+ * so we log every launch, detect missing helpers or runaway spawn bursts in a
+ * sliding window, throttle off-UI retries, and trigger a clean shutdown with a
+ * hard watchdog failsafe.
+ * ---------------------------------------------------------------------- */
+#define CHILD_LAUNCH_WINDOW_MS      5000LL
+#define CHILD_LAUNCH_RING_CAP       64
+#define CHILD_MISSING_LIMIT         3
+#define CHILD_SAME_SERVICE_LIMIT    8
+#define CHILD_SAME_RENDERER_LIMIT   16
+#define CHILD_GLOBAL_LIMIT          25
+
+typedef struct child_launch_rec {
+    int64_t ts_ms;
+    int exists;
+    int valid;
+    char ptype[48];
+    char subtype[96];
+} child_launch_rec_t;
+
+static child_launch_rec_t g_launch_ring[CHILD_LAUNCH_RING_CAP];
+static int g_launch_ring_next = 0;
+static cefhost_atomic_t g_child_launch_seq = 0;
+static cefhost_atomic_t g_child_suppressed_count = 0;
+#define CHILD_BREAKER_FORCE_EXIT_SUPPRESSED 5
+
+static void post_breaker_quit_async(void) {
+    if (!atomic_load(&g_initialized)) return;
+    if (atomic_xchg(&g_shutting_down, 1)) return;
+    /* Always post asynchronously to TID_UI so we never re-enter window close from inside
+     * Chromium's ChildProcessLauncher stack frame. */
+    if (p_cef_post_task) {
+        apex_task_t* t = (apex_task_t*)calloc(1, sizeof(apex_task_t));
+        if (t) {
+            INIT_BASE_REF(t, cef_task_t, apex_task, ref_count);
+            t->base.execute = apex_task_execute;
+            t->fn = ui_begin_shutdown;
+            p_cef_post_task(TID_UI, &t->base);
+        }
+    }
+}
+
+static void force_breaker_exit(const char* why) {
+    fprintf(stderr, "apexcode: cefhost: %s; forcing exit\n", why);
+    fflush(stderr);
+#if defined(_WIN32)
+    ExitProcess(70);
+#else
+    _exit(70);
+#endif
+}
+
+static int64_t monotonic_ms(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000L);
+#endif
+}
+
+static void sleep_ms(int ms) {
+    if (ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec req;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&req, NULL);
+#endif
+}
+
+static int program_exists_on_disk(const char* path) {
+    if (!path || !*path) return 1;
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return 1;
+    wchar_t* wpath = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wpath) return 1;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode)) return 0;
+    return access(path, X_OK) == 0 ? 1 : 0;
+#endif
+}
+
+static void copy_cstr_bounded(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+CEFHOST_API void cefhost_reset_child_launch_tracker(void) {
+    ensure_mu();
+    mtx_lock(&g_launch_mu);
+    memset(g_launch_ring, 0, sizeof(g_launch_ring));
+    g_launch_ring_next = 0;
+    mtx_unlock(&g_launch_mu);
+    atomic_store(&g_child_launch_seq, 0);
+    atomic_store(&g_child_breaker_tripped, 0);
+    atomic_store(&g_child_suppressed_count, 0);
+}
+
+CEFHOST_API int cefhost_eval_child_launch(int64_t now_ms,
+                                          const char* ptype,
+                                          const char* subtype,
+                                          int program_exists,
+                                          char* reason_buf,
+                                          size_t reason_cap,
+                                          int* out_count) {
+    ensure_mu();
+    if (reason_buf && reason_cap > 0) reason_buf[0] = '\0';
+    if (out_count) *out_count = 0;
+
+    const char* norm_type = (ptype && *ptype) ? ptype : "(none)";
+    const char* norm_sub = (subtype && *subtype) ? subtype : "(none)";
+
+    mtx_lock(&g_launch_mu);
+    child_launch_rec_t* slot = &g_launch_ring[g_launch_ring_next];
+    g_launch_ring_next = (g_launch_ring_next + 1) % CHILD_LAUNCH_RING_CAP;
+    slot->ts_ms = now_ms;
+    slot->exists = program_exists ? 1 : 0;
+    slot->valid = 1;
+    copy_cstr_bounded(slot->ptype, sizeof(slot->ptype), norm_type);
+    copy_cstr_bounded(slot->subtype, sizeof(slot->subtype), norm_sub);
+
+    int total_in_window = 0;
+    int missing_in_window = 0;
+    int same_in_window = 0;
+    for (int i = 0; i < CHILD_LAUNCH_RING_CAP; i++) {
+        child_launch_rec_t* r = &g_launch_ring[i];
+        if (!r->valid) continue;
+        int64_t age = now_ms - r->ts_ms;
+        if (age < 0 || age > CHILD_LAUNCH_WINDOW_MS) continue;
+        total_in_window++;
+        if (!r->exists) missing_in_window++;
+        if (strcmp(r->ptype, norm_type) == 0 && strcmp(r->subtype, norm_sub) == 0) {
+            same_in_window++;
+        }
+    }
+    mtx_unlock(&g_launch_mu);
+
+    int same_limit = (strcmp(norm_type, "renderer") == 0)
+        ? CHILD_SAME_RENDERER_LIMIT
+        : CHILD_SAME_SERVICE_LIMIT;
+
+    if (!program_exists && missing_in_window >= CHILD_MISSING_LIMIT) {
+        copy_cstr_bounded(reason_buf, reason_cap, "missing-helper");
+        if (out_count) *out_count = missing_in_window;
+        return 1;
+    }
+    if (same_in_window >= same_limit) {
+        copy_cstr_bounded(reason_buf, reason_cap, "service-loop");
+        if (out_count) *out_count = same_in_window;
+        return 1;
+    }
+    if (total_in_window >= CHILD_GLOBAL_LIMIT) {
+        copy_cstr_bounded(reason_buf, reason_cap, "global-rate-limit");
+        if (out_count) *out_count = total_in_window;
+        return 1;
+    }
+    return 0;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI breaker_watchdog_main(LPVOID arg) {
+    (void)arg;
+    for (int i = 0; i < 30; i++) {
+        if (atomic_load(&g_cef_exited)) return 0;
+        sleep_ms(100);
+    }
+    if (!atomic_load(&g_cef_exited)) {
+        fprintf(stderr, "apexcode: cefhost: shutdown timed out after child launch circuit breaker; forcing exit\n");
+        fflush(stderr);
+        ExitProcess(70);
+    }
+    return 0;
+}
+#else
+static void* breaker_watchdog_main(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 30; i++) {
+        if (atomic_load(&g_cef_exited)) return NULL;
+        sleep_ms(100);
+    }
+    if (!atomic_load(&g_cef_exited)) {
+        fprintf(stderr, "apexcode: cefhost: shutdown timed out after child launch circuit breaker; forcing exit\n");
+        fflush(stderr);
+        _exit(70);
+    }
+    return NULL;
+}
+#endif
+
+static void start_breaker_watchdog(void) {
+#if defined(_WIN32)
+    HANDLE h = CreateThread(NULL, 0, breaker_watchdog_main, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+#else
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&tid, &attr, breaker_watchdog_main, NULL);
+        pthread_attr_destroy(&attr);
+    }
+#endif
+}
+
+static void CEF_CALLBACK apex_bph_on_before_child_process_launch(
+    cef_browser_process_handler_t* self,
+    cef_command_line_t* command_line) {
+    (void)self;
+    if (!command_line) return;
+
+    if (atomic_load(&g_child_breaker_tripped)) {
+        int sup = atomic_add(&g_child_suppressed_count, 1);
+        if (sup == 1) {
+            ceflog("cefhost: child launch breaker active (suppressed=%d); awaiting shutdown", sup);
+        }
+        cef_release(command_line);
+        if (sup >= CHILD_BREAKER_FORCE_EXIT_SUPPRESSED) {
+            force_breaker_exit("child launches continued after circuit breaker tripped");
+        }
+        /* Throttle off-UI retries so IO/launcher threads cannot flood PIDs while TID_UI exits. */
+        if (!p_cef_currently_on || !p_cef_currently_on(TID_UI)) {
+            sleep_ms(100);
+        }
+        return;
+    }
+
+    char* prog = command_line->get_program
+        ? userfree_to_cstr(command_line->get_program(command_line))
+        : dup_str("");
+    cef_string_t sw_type, sw_sub;
+    str_from_utf8("type", &sw_type);
+    str_from_utf8("utility-sub-type", &sw_sub);
+    char* ptype = command_line->get_switch_value
+        ? userfree_to_cstr(command_line->get_switch_value(command_line, &sw_type))
+        : dup_str("");
+    char* sub = command_line->get_switch_value
+        ? userfree_to_cstr(command_line->get_switch_value(command_line, &sw_sub))
+        : dup_str("");
+    str_clear(&sw_type);
+    str_clear(&sw_sub);
+
+    const char* type_str = (ptype && *ptype) ? ptype : "(none)";
+    const char* sub_str = (sub && *sub) ? sub : "(none)";
+    const char* prog_str = (prog && *prog) ? prog : "(empty)";
+    int exists = program_exists_on_disk(prog);
+    int seq = atomic_add(&g_child_launch_seq, 1);
+
+    ceflog("cefhost: child_launch #%d type=%s utility-sub-type=%s exists=%d program=%s",
+           seq, type_str, sub_str, exists, prog_str);
+    if (!exists) {
+        ceflog("cefhost: helper executable missing on disk (app bundle moved or deleted?): %s", prog_str);
+    }
+
+    char reason[32];
+    int count = 0;
+    int tripped = cefhost_eval_child_launch(
+        monotonic_ms(), type_str, sub_str, exists, reason, sizeof(reason), &count);
+
+    if (tripped) {
+        if (atomic_xchg(&g_child_breaker_tripped, 1) == 0) {
+            ceflog("cefhost: child process launch circuit breaker tripped "
+                   "(reason=%s type=%s utility-sub-type=%s count=%d/%lldms program=%s); exiting cleanly",
+                   reason, type_str, sub_str, count, (long long)CHILD_LAUNCH_WINDOW_MS, prog_str);
+            start_breaker_watchdog();
+            post_breaker_quit_async();
+        }
+    }
+
+    free(prog);
+    free(ptype);
+    free(sub);
+    cef_release(command_line);
+
+    if (tripped && (!p_cef_currently_on || !p_cef_currently_on(TID_UI))) {
+        sleep_ms(100);
+    }
 }
 
 static void CEF_CALLBACK apex_bph_on_context_initialized(cef_browser_process_handler_t* self) {
@@ -3015,6 +3893,7 @@ static apex_app_t* new_apex_app(void) {
     }
     INIT_BASE_REF(b, cef_browser_process_handler_t, apex_bph, ref_count);
     b->base.on_context_initialized = apex_bph_on_context_initialized;
+    b->base.on_before_child_process_launch = apex_bph_on_before_child_process_launch;
 
     INIT_BASE_REF(a, cef_app_t, apex_app, ref_count);
     a->bph = b;
@@ -3160,6 +4039,8 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
     if (!cfg) return -1;
     ensure_mu();
     atomic_store(&g_shutting_down, 0);
+    atomic_store(&g_cef_exited, 0);
+    cefhost_reset_child_launch_tracker();
 
     g_cfg = *cfg;
     free(g_app_name); g_app_name = dup_str(cfg->app_name);
@@ -3348,10 +4229,13 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
     }
 
     atomic_store(&g_initialized, 1);
-    p_cef_run_message_loop();
+    if (!atomic_load(&g_child_breaker_tripped)) {
+        p_cef_run_message_loop();
+    }
     atomic_store(&g_initialized, 0);
 
     p_cef_shutdown();
+    atomic_store(&g_cef_exited, 1);
     apex_app_release((cef_base_ref_counted_t*)app);
 #if !defined(_WIN32)
     if (patched_argv) {
@@ -3359,7 +4243,7 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
         free(patched_argv);
     }
 #endif
-    return 0;
+    return atomic_load(&g_child_breaker_tripped) ? -2 : 0;
 }
 
 CEFHOST_API void cefhost_quit(void) {
@@ -3584,4 +4468,443 @@ CEFHOST_API int cefhost_send_devtools_message(const char* tab_id, const void* js
         return -1;
     }
     return 0;
+}
+
+typedef struct inspect_overlay_arg {
+    cefhost_atomic_t ref_count;
+    char* tab_id;
+    char* result_json;
+    int done;
+    cefhost_mutex_t mu;
+    cefhost_cond_t cond;
+} inspect_overlay_arg_t;
+
+static void inspect_overlay_arg_release(inspect_overlay_arg_t* a) {
+    if (!a) return;
+    if (atomic_sub(&a->ref_count, 1) == 0) {
+        free(a->tab_id);
+        free(a->result_json);
+        cnd_destroy(&a->cond);
+        mtx_destroy(&a->mu);
+        free(a);
+    }
+}
+
+static void json_escape_into(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    size_t o = 0;
+    if (src) {
+        for (const unsigned char* p = (const unsigned char*)src; *p && o + 2 < cap; p++) {
+            if (*p == '"' || *p == '\\') {
+                if (o + 3 >= cap) break;
+                dst[o++] = '\\';
+                dst[o++] = (char)*p;
+            } else if (*p >= 0x20) {
+                dst[o++] = (char)*p;
+            }
+        }
+    }
+    dst[o] = '\0';
+}
+
+static void ui_inspect_overlay(void* raw) {
+    inspect_overlay_arg_t* a = (inspect_overlay_arg_t*)raw;
+    if (!a) return;
+
+    int found = 0;
+    int closed = 0;
+    int has_bounds = 0;
+    char win_id_buf[128] = "main";
+    cef_overlay_controller_t* ov = NULL;
+    void* native_container = NULL;
+    cef_browser_t* emb_br = NULL;
+    cef_window_t* win = NULL;
+
+    mtx_lock(&g_mu);
+    tab_entry_t* t = (a->tab_id && *a->tab_id) ? find_tab_locked(a->tab_id) : g_tabs;
+    if (t) {
+        found = 1;
+        closed = t->closed;
+        has_bounds = t->has_bounds;
+        copy_cstr_bounded(win_id_buf, sizeof(win_id_buf),
+                          (t->window_id && *t->window_id) ? t->window_id : "main");
+        if (t->overlay) {
+            ov = t->overlay;
+            ov->base.add_ref((cef_base_ref_counted_t*)ov);
+        }
+        native_container = t->native_container;
+        if (t->browser) {
+            emb_br = t->browser;
+            emb_br->base.add_ref((cef_base_ref_counted_t*)emb_br);
+        }
+    }
+    window_entry_t* w = find_window_locked(win_id_buf);
+    if (w && w->window) {
+        win = w->window;
+        ((cef_base_ref_counted_t*)win)->add_ref((cef_base_ref_counted_t*)win);
+    }
+    mtx_unlock(&g_mu);
+
+    int ov_valid = 0, ov_visible = 0, ov_drawn = 0, ov_docking = 0;
+    cef_rect_t ov_bounds = {0, 0, 0, 0};
+    cef_rect_t ov_screen = {0, 0, 0, 0};
+    cef_rect_t contents_bounds = {0, 0, 0, 0};
+    cef_size_t contents_pref = {0, 0};
+    int contents_has_focus = 0;
+    const char* hosting_mode = native_container ? "native-subview" : (ov ? "overlay-controller" : "none");
+
+    if (ov) {
+        ov_valid = ov->is_valid(ov) ? 1 : 0;
+        if (ov_valid) {
+            ov_visible = ov->is_visible(ov) ? 1 : 0;
+            ov_drawn = ov->is_drawn(ov) ? 1 : 0;
+            ov_docking = (int)ov->get_docking_mode(ov);
+            ov_bounds = ov->get_bounds(ov);
+            ov_screen = ov->get_bounds_in_screen(ov);
+            cef_view_t* cv = ov->get_contents_view(ov);
+            if (cv) {
+                contents_bounds = cv->get_bounds(cv);
+                contents_pref = cv->get_preferred_size(cv);
+                contents_has_focus = cv->has_focus(cv) ? 1 : 0;
+                cef_release(cv);
+            }
+        }
+        ov->base.release((cef_base_ref_counted_t*)ov);
+    }
+
+    int win_valid = 0, win_visible = 0, win_active = 0;
+    cef_rect_t win_bounds = {0, 0, 0, 0};
+    cef_rect_t win_screen = {0, 0, 0, 0};
+    cef_rect_t win_client = {0, 0, 0, 0};
+    char focused_view_type[128] = "";
+    char view_tree[1024] = "";
+    void* win_handle = NULL;
+
+    if (win) {
+        win_valid = !win->is_closed(win);
+        if (win_valid) {
+            cef_view_t* wv = &win->base.base;
+            win_visible = wv->is_visible(wv) ? 1 : 0;
+            win_active = win->is_active(win) ? 1 : 0;
+            win_bounds = wv->get_bounds(wv);
+            win_screen = wv->get_bounds_in_screen(wv);
+            win_client = win->get_client_area_bounds_in_screen(win);
+            win_handle = (void*)win->get_window_handle(win);
+            if (wv->to_string) {
+                char* tree = userfree_to_cstr(wv->to_string(wv, 1));
+                if (tree) {
+                    copy_cstr_bounded(view_tree, sizeof(view_tree), tree);
+                    free(tree);
+                }
+            }
+            cef_view_t* fv = win->get_focused_view(win);
+            if (fv) {
+                char* ts = userfree_to_cstr(fv->get_type_string(fv));
+                if (ts) {
+                    copy_cstr_bounded(focused_view_type, sizeof(focused_view_type), ts);
+                    free(ts);
+                }
+                cef_release(fv);
+            }
+        }
+        cef_release(win);
+    }
+
+#if defined(__APPLE__)
+    if (native_container) {
+        cefhost_platform_embedded_container_info(
+            native_container, win_handle,
+            &ov_valid, &ov_visible, &ov_drawn,
+            &ov_bounds.x, &ov_bounds.y, &ov_bounds.width, &ov_bounds.height,
+            &ov_screen.x, &ov_screen.y, &ov_screen.width, &ov_screen.height,
+            &contents_has_focus);
+        contents_bounds.x = 0;
+        contents_bounds.y = 0;
+        contents_bounds.width = ov_bounds.width;
+        contents_bounds.height = ov_bounds.height;
+        contents_pref.width = ov_bounds.width;
+        contents_pref.height = ov_bounds.height;
+    }
+#endif
+
+    int emb_exists = 0, emb_has_view = 0;
+    void* emb_handle = NULL;
+    if (emb_br) {
+        emb_exists = 1;
+        cef_browser_host_t* host = emb_br->get_host(emb_br);
+        if (host) {
+            emb_has_view = host->has_view(host) ? 1 : 0;
+            emb_handle = (void*)host->get_window_handle(host);
+            host->base.release((cef_base_ref_counted_t*)host);
+        }
+        emb_br->base.release((cef_base_ref_counted_t*)emb_br);
+    }
+
+    char* plat_json = cefhost_platform_inspect_window(win_handle, emb_handle);
+    const char* plat_str = (plat_json && *plat_json) ? plat_json : "null";
+
+    char esc_tab[256], esc_win[256], esc_fv[256], esc_tree[2048];
+    json_escape_into(esc_tab, sizeof(esc_tab), a->tab_id ? a->tab_id : "");
+    json_escape_into(esc_win, sizeof(esc_win), win_id_buf);
+    json_escape_into(esc_fv, sizeof(esc_fv), focused_view_type);
+    json_escape_into(esc_tree, sizeof(esc_tree), view_tree);
+
+    size_t cap = strlen(plat_str) + 4096;
+    char* out = (char*)malloc(cap);
+    if (out) {
+        snprintf(out, cap,
+            "{"
+            "\"tabId\":\"%s\","
+            "\"windowId\":\"%s\","
+            "\"found\":%s,"
+            "\"closed\":%s,"
+            "\"hasBounds\":%s,"
+            "\"hostingMode\":\"%s\","
+            "\"backgroundMode\":%s,"
+            "\"appActive\":%s,"
+            "\"overlay\":{"
+              "\"valid\":%s,\"visible\":%s,\"drawn\":%s,\"dockingMode\":%d,"
+              "\"bounds\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},"
+              "\"boundsInScreen\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},"
+              "\"contentsBounds\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},"
+              "\"contentsPreferredSize\":{\"width\":%d,\"height\":%d},"
+              "\"contentsHasFocus\":%s"
+            "},"
+            "\"shellWindow\":{"
+              "\"valid\":%s,\"visible\":%s,\"isActive\":%s,"
+              "\"bounds\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},"
+              "\"boundsInScreen\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},"
+              "\"clientAreaInScreen\":{\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d},"
+              "\"focusedViewType\":\"%s\","
+              "\"viewTree\":\"%s\""
+            "},"
+            "\"embeddedBrowser\":{"
+              "\"exists\":%s,\"hasView\":%s,\"sameHandleAsParent\":%s"
+            "},"
+            "\"platform\":%s"
+            "}",
+            esc_tab, esc_win,
+            found ? "true" : "false",
+            closed ? "true" : "false",
+            has_bounds ? "true" : "false",
+            hosting_mode,
+            is_background_mode() ? "true" : "false",
+            cefhost_platform_app_is_active() ? "true" : "false",
+            ov_valid ? "true" : "false",
+            ov_visible ? "true" : "false",
+            ov_drawn ? "true" : "false",
+            ov_docking,
+            ov_bounds.x, ov_bounds.y, ov_bounds.width, ov_bounds.height,
+            ov_screen.x, ov_screen.y, ov_screen.width, ov_screen.height,
+            contents_bounds.x, contents_bounds.y, contents_bounds.width, contents_bounds.height,
+            contents_pref.width, contents_pref.height,
+            contents_has_focus ? "true" : "false",
+            win_valid ? "true" : "false",
+            win_visible ? "true" : "false",
+            win_active ? "true" : "false",
+            win_bounds.x, win_bounds.y, win_bounds.width, win_bounds.height,
+            win_screen.x, win_screen.y, win_screen.width, win_screen.height,
+            win_client.x, win_client.y, win_client.width, win_client.height,
+            esc_fv,
+            esc_tree,
+            emb_exists ? "true" : "false",
+            emb_has_view ? "true" : "false",
+            (win_handle && emb_handle && win_handle == emb_handle) ? "true" : "false",
+            plat_str
+        );
+    }
+    free(plat_json);
+
+    mtx_lock(&a->mu);
+    a->result_json = out;
+    a->done = 1;
+    cnd_signal(&a->cond);
+    mtx_unlock(&a->mu);
+    inspect_overlay_arg_release(a);
+}
+
+CEFHOST_API char* cefhost_inspect_overlay(const char* tab_id) {
+    if (!atomic_load(&g_initialized) || atomic_load(&g_shutting_down) || !p_cef_currently_on) {
+        return NULL;
+    }
+    inspect_overlay_arg_t* arg = (inspect_overlay_arg_t*)calloc(1, sizeof(inspect_overlay_arg_t));
+    if (!arg) return NULL;
+    arg->ref_count = 2;
+    arg->tab_id = dup_str(tab_id ? tab_id : "");
+    mtx_init(&arg->mu);
+    cnd_init(&arg->cond);
+
+    if (p_cef_currently_on(TID_UI)) {
+        ui_inspect_overlay(arg);
+        char* out = arg->result_json;
+        arg->result_json = NULL;
+        inspect_overlay_arg_release(arg);
+        return out;
+    }
+    if (post_ui_task(ui_inspect_overlay, arg) != 0) {
+        inspect_overlay_arg_release(arg);
+        inspect_overlay_arg_release(arg);
+        return NULL;
+    }
+    mtx_lock(&arg->mu);
+    if (!arg->done) {
+        (void)cnd_wait_ms(&arg->cond, &arg->mu, 2000);
+    }
+    char* out = NULL;
+    if (arg->done) {
+        out = arg->result_json;
+        arg->result_json = NULL;
+    }
+    mtx_unlock(&arg->mu);
+    inspect_overlay_arg_release(arg);
+    return out;
+}
+
+typedef struct test_input_arg {
+    cefhost_atomic_t ref_count;
+    char* window_id;
+    char* tab_id;
+    char* kind;
+    char* text;
+    int x;
+    int y;
+    char* result_json;
+    int done;
+    cefhost_mutex_t mu;
+    cefhost_cond_t cond;
+} test_input_arg_t;
+
+static void test_input_arg_release(test_input_arg_t* a) {
+    if (!a) return;
+    if (atomic_sub(&a->ref_count, 1) == 0) {
+        free(a->window_id);
+        free(a->tab_id);
+        free(a->kind);
+        free(a->text);
+        free(a->result_json);
+        cnd_destroy(&a->cond);
+        mtx_destroy(&a->mu);
+        free(a);
+    }
+}
+
+static void ui_test_native_input(void* raw) {
+    test_input_arg_t* a = (test_input_arg_t*)raw;
+    if (!a) return;
+
+    const char* wid = (a->window_id && *a->window_id) ? a->window_id : "main";
+    cef_window_t* win = NULL;
+    cef_browser_t* emb_br = NULL;
+    cef_overlay_controller_t* ov = NULL;
+
+    mtx_lock(&g_mu);
+    window_entry_t* w = find_window_locked(wid);
+    if (w && w->window) {
+        win = w->window;
+        ((cef_base_ref_counted_t*)win)->add_ref((cef_base_ref_counted_t*)win);
+    }
+    tab_entry_t* t = (a->tab_id && *a->tab_id) ? find_tab_locked(a->tab_id) : g_tabs;
+    if (t && !t->closed) {
+        if (t->browser) {
+            emb_br = t->browser;
+            emb_br->base.add_ref((cef_base_ref_counted_t*)emb_br);
+        }
+        if (t->overlay) {
+            ov = t->overlay;
+            ov->base.add_ref((cef_base_ref_counted_t*)ov);
+        }
+    }
+    mtx_unlock(&g_mu);
+
+    void* win_handle = NULL;
+    if (win) {
+        if (!win->is_closed(win)) {
+            win_handle = (void*)win->get_window_handle(win);
+            if (a->kind && strcmp(a->kind, "invalidate_layout") == 0) {
+                if (ov && ov->is_valid(ov)) {
+                    cef_view_t* cv = ov->get_contents_view(ov);
+                    if (cv) {
+                        cv->invalidate_layout(cv);
+                        cef_release(cv);
+                    }
+                }
+                win->base.layout(&win->base);
+            }
+        }
+        cef_release(win);
+    }
+    if (ov) {
+        ov->base.release((cef_base_ref_counted_t*)ov);
+    }
+
+    void* emb_handle = NULL;
+    if (emb_br) {
+        cef_browser_host_t* host = emb_br->get_host(emb_br);
+        if (host) {
+            emb_handle = (void*)host->get_window_handle(host);
+            host->base.release((cef_base_ref_counted_t*)host);
+        }
+        emb_br->base.release((cef_base_ref_counted_t*)emb_br);
+    }
+
+    char* res = NULL;
+    if (a->kind && strcmp(a->kind, "invalidate_layout") == 0) {
+        res = dup_str("{\"ok\":true,\"kind\":\"invalidate_layout\"}");
+    } else {
+        res = cefhost_platform_dispatch_test_input(win_handle, emb_handle, a->kind, a->x, a->y, a->text);
+    }
+
+    mtx_lock(&a->mu);
+    a->result_json = res;
+    a->done = 1;
+    cnd_signal(&a->cond);
+    mtx_unlock(&a->mu);
+    test_input_arg_release(a);
+}
+
+CEFHOST_API char* cefhost_test_native_input(const char* window_id,
+                                            const char* tab_id,
+                                            const char* kind,
+                                            int x,
+                                            int y,
+                                            const char* text) {
+    if (!atomic_load(&g_initialized) || atomic_load(&g_shutting_down) || !p_cef_currently_on) {
+        return NULL;
+    }
+    test_input_arg_t* arg = (test_input_arg_t*)calloc(1, sizeof(test_input_arg_t));
+    if (!arg) return NULL;
+    arg->ref_count = 2;
+    arg->window_id = dup_str((window_id && *window_id) ? window_id : "main");
+    arg->tab_id = dup_str(tab_id ? tab_id : "");
+    arg->kind = dup_str(kind ? kind : "");
+    arg->text = dup_str(text ? text : "");
+    arg->x = x;
+    arg->y = y;
+    mtx_init(&arg->mu);
+    cnd_init(&arg->cond);
+
+    if (p_cef_currently_on(TID_UI)) {
+        ui_test_native_input(arg);
+        char* out = arg->result_json;
+        arg->result_json = NULL;
+        test_input_arg_release(arg);
+        return out;
+    }
+    if (post_ui_task(ui_test_native_input, arg) != 0) {
+        test_input_arg_release(arg);
+        test_input_arg_release(arg);
+        return NULL;
+    }
+    mtx_lock(&arg->mu);
+    if (!arg->done) {
+        (void)cnd_wait_ms(&arg->cond, &arg->mu, 3000);
+    }
+    char* out = NULL;
+    if (arg->done) {
+        out = arg->result_json;
+        arg->result_json = NULL;
+    }
+    mtx_unlock(&arg->mu);
+    test_input_arg_release(arg);
+    return out;
 }

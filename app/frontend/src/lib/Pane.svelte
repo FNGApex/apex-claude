@@ -14,12 +14,19 @@
   import FilesPane from './FilesPane.svelte';
   import LauncherPane from './LauncherPane.svelte';
   import {
-    THREAD_DRAG_MIME,
+    PANE_TAB_DRAG_MIME,
+    getActiveTabDrag,
+    parseTabDragPayload,
+    serializeTabDragPayload,
+    setActiveTabDrag,
     threadTab,
     type DropZone,
     type LeafNode,
     type PaneTab,
+    type PaneTabDragPayload,
+    type ScreenOwner,
     type SplitDirection,
+    type SubagentPaneTab,
   } from './layout';
   import LedgerPane from './LedgerPane.svelte';
   import BoardPane from './BoardPane.svelte';
@@ -27,7 +34,17 @@
   import HtmlPreviewTabPane from './HtmlPreviewTabPane.svelte';
   import SubagentPane from './SubagentPane.svelte';
   import { extractNativeSubagents } from './subagents';
+  import {
+    formatSwarmIndicatorStatus,
+    formatWorkingTabTitle,
+    isSwarmWorking,
+    isThreadWorkingState,
+    resolveSwarmTabWorkingCount,
+    resolveThreadSwarm,
+    shouldShowContextBar,
+  } from './swarm';
   import SwarmPane from './SwarmPane.svelte';
+  import WindowPicker from './WindowPicker.svelte';
   import type { SessionState } from './stream';
   import {
     countChildWorkers,
@@ -39,10 +56,12 @@
     AgentInfo,
     AgySwarmSnapshot,
     ApexChangedEvent,
+    ApexSwarmSnapshot,
     BrowserHostContext,
     BrowserTabInfo,
     EnvironmentStatus,
     QuickLaunchOptions,
+    SwarmQuotaHostContext,
     UIPrefs,
     VaultEntryRequest,
     VoiceStatus,
@@ -52,6 +71,9 @@
   interface Props {
     pane: LeafNode;
     tabsById: Record<string, PaneTab>;
+    screenId?: string;
+    screenOwner?: ScreenOwner | null;
+    screenTabs?: Array<{ paneId: string; tab: PaneTab }>;
     isActive: boolean;
     hotkeysEnabled?: boolean;
     windowId?: string;
@@ -62,6 +84,7 @@
     canZoom: boolean;
     threads: ThreadsState;
     agySwarms?: Record<string, AgySwarmSnapshot>;
+    apexSwarms?: Record<string, ApexSwarmSnapshot>;
     onSwarmSnapshot?: (snap: AgySwarmSnapshot) => void;
     workspaces: Workspace[];
     activeWorkspaceId: string;
@@ -87,7 +110,18 @@
     onSplit: (paneId: string, direction: SplitDirection) => void;
     onSwap: (paneId: string) => void;
     onToggleZoom: (paneId: string) => void;
-    onDropThread: (paneId: string, threadId: string, zone: DropZone) => void;
+    onDropThread?: (paneId: string, threadId: string, zone: DropZone) => void;
+    onDropTab?: (sourcePaneId: string, tabId: string, targetPaneId: string, zone: DropZone) => void;
+    onSplitTab?: (paneId: string, tabId: string, direction: SplitDirection) => void;
+    onMoveTabToPane?: (sourcePaneId: string, tabId: string, targetPaneId: string) => void;
+    onOpenSubagentInOwnScreen?: (tab: SubagentPaneTab) => void;
+    onOpenNativeSubagentInPane?: (
+      paneId: string,
+      parentThreadId: string,
+      subagentId: string,
+      label?: string,
+    ) => void;
+    onOpenChildThreadInPane?: (paneId: string, threadId: string) => void;
     onUpdateSession: (threadId: string, updater: (state: SessionState) => SessionState) => void;
     onResumeThread: (threadId: string) => Promise<void>;
     onRestartThread: (threadId: string) => Promise<void>;
@@ -120,6 +154,9 @@
   let {
     pane,
     tabsById,
+    screenId = 'screen-1',
+    screenOwner = null,
+    screenTabs = [],
     isActive,
     hotkeysEnabled = true,
     windowId,
@@ -130,6 +167,7 @@
     canZoom,
     threads,
     agySwarms = {},
+    apexSwarms,
     onSwarmSnapshot,
     workspaces,
     activeWorkspaceId,
@@ -155,7 +193,12 @@
     onSplit,
     onSwap,
     onToggleZoom,
-    onDropThread,
+    onDropTab,
+    onSplitTab,
+    onMoveTabToPane,
+    onOpenSubagentInOwnScreen,
+    onOpenNativeSubagentInPane,
+    onOpenChildThreadInPane,
     onUpdateSession,
     onResumeThread,
     onRestartThread,
@@ -184,6 +227,10 @@
   let dropZone = $state<DropZone | null>(null);
 
   const browserHostCtx = getContext<BrowserHostContext | undefined>('apexcode:browser-host-context');
+  const swarmQuotaCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
+  let effectiveApexSwarms = $derived<Record<string, ApexSwarmSnapshot>>(
+    apexSwarms ?? swarmQuotaCtx?.apexSwarms ?? {},
+  );
   let effectiveWindowId = $derived(windowId ?? browserHostCtx?.windowId ?? 'main');
   let effectiveOverlaySuppressed = $derived(
     Boolean(overlaySuppressed ?? browserHostCtx?.overlaySuppressed ?? false) || Boolean(dropZone),
@@ -223,15 +270,106 @@
       : 0,
   );
   let activeTotalSubagentCount = $derived(activeChildCount + activeNativeSubagentCount);
-  let swarmActiveCount = $derived.by(() => {
-    let total = 0;
-    for (const snap of Object.values(agySwarms)) {
-      if (snap.exists && snap.live) {
-        total += snap.workingCount;
+  let swarmActiveCount = $derived(
+    resolveSwarmTabWorkingCount(undefined, effectiveApexSwarms, agySwarms),
+  );
+  let activeThreadHarness = $derived(
+    activeThread ? (activeThread.session.harness || activeThread.info.harness || 'agy') : undefined,
+  );
+  let activeSwarm = $derived(
+    activeThread
+      ? resolveThreadSwarm(activeThread.info.threadId, effectiveApexSwarms, agySwarms, {
+          harness: activeThreadHarness,
+          liveOnlyAgy: true,
+        })
+      : null,
+  );
+  let activeSwarmWorking = $derived(isSwarmWorking(activeSwarm));
+  let activeSwarmStatus = $derived(activeSwarm ? formatSwarmIndicatorStatus(activeSwarm) : '');
+
+  let activeWorkingKey = $derived.by(() => {
+    const ids: string[] = [];
+    for (const tabId of pane.tabs) {
+      const tab = tabForId(tabId);
+      if (tab.kind !== 'thread') continue;
+      const rec = threads.byId[tab.threadId];
+      if (!rec) continue;
+      const runState = rec.session.runState ?? rec.info.state ?? 'stopped';
+      const recovering = Boolean(rec.session.recovering || rec.info.recovering);
+      if (
+        isThreadWorkingState(runState, recovering) ||
+        runState === 'waiting-permission' ||
+        recovering
+      ) {
+        ids.push(tab.threadId);
       }
     }
-    return total;
+    return ids.join('\u0000');
   });
+
+  // Scoped 1Hz elapsed timer — runs ONLY while at least one thread tab in this pane is working.
+  let workingNowMs = $state(0);
+  const workingStartByThread = new Map<string, number>();
+
+  $effect(() => {
+    const activeIds = activeWorkingKey ? activeWorkingKey.split('\u0000') : [];
+    const activeSet = new Set(activeIds);
+    const now = Date.now();
+    for (const tid of [...workingStartByThread.keys()]) {
+      if (!activeSet.has(tid)) {
+        workingStartByThread.delete(tid);
+      }
+    }
+    for (const tid of activeIds) {
+      if (!workingStartByThread.has(tid)) {
+        workingStartByThread.set(tid, now);
+      }
+    }
+    if (activeIds.length === 0) {
+      workingNowMs = 0;
+      return;
+    }
+    workingNowMs = now;
+    const handle = setInterval(() => {
+      workingNowMs = Date.now();
+    }, 1000);
+    return () => {
+      clearInterval(handle);
+    };
+  });
+
+  function latestActiveToolTitle(session: SessionState | undefined): string | undefined {
+    if (!session || session.activeToolCount <= 0) return undefined;
+    for (let i = session.blocks.length - 1; i >= 0; i--) {
+      const blk = session.blocks[i];
+      if (blk.kind === 'tool_call' && (blk.status === 'in_progress' || blk.status === 'pending')) {
+        return (blk.title || blk.toolKind || '').trim() || undefined;
+      }
+    }
+    return undefined;
+  }
+
+  function threadTabTooltip(
+    threadId: string,
+    fallbackTitle: string,
+    runState: string,
+    recovering: boolean,
+    session: SessionState | undefined,
+  ): string {
+    const startedAt = workingStartByThread.get(threadId);
+    const elapsedSec =
+      startedAt !== undefined && workingNowMs > 0
+        ? Math.max(0, Math.floor((workingNowMs - startedAt) / 1000))
+        : undefined;
+    const status = formatWorkingTabTitle({
+      runState,
+      recovering,
+      activeToolCount: session?.activeToolCount,
+      activeToolTitle: latestActiveToolTitle(session),
+      elapsedSec,
+    });
+    return status ? `${fallbackTitle} · ${status}` : fallbackTitle;
+  }
 
   function computeDropZone(event: DragEvent): DropZone {
     if (!paneEl) return 'center';
@@ -247,13 +385,43 @@
     return 'center';
   }
 
-  function hasThreadPayload(dt: DataTransfer | null): boolean {
-    if (!dt) return false;
-    return dt.types.includes(THREAD_DRAG_MIME) || dt.types.includes('text/plain');
+  function resolveSameScreenDrag(
+    dt: DataTransfer | null,
+    allowGetData: boolean,
+  ): PaneTabDragPayload | null {
+    const hasMime = Boolean(dt?.types.includes(PANE_TAB_DRAG_MIME));
+    const inMemory = getActiveTabDrag();
+    if (!hasMime && !inMemory) {
+      return null;
+    }
+    let payload: PaneTabDragPayload | null = null;
+    if (allowGetData && dt && hasMime) {
+      payload = parseTabDragPayload(dt.getData(PANE_TAB_DRAG_MIME));
+    }
+    if (!payload) {
+      payload = inMemory;
+    }
+    if (!payload || payload.screenId !== screenId) {
+      return null;
+    }
+    if (
+      screenTabs.length > 0 &&
+      !screenTabs.some((e) => e.paneId === payload.sourcePaneId && e.tab.id === payload.tabId)
+    ) {
+      return null;
+    }
+    if (payload.sourcePaneId === pane.id && pane.tabs.length <= 1) {
+      return null;
+    }
+    return payload;
   }
 
   function handleDragOver(event: DragEvent): void {
-    if (!hasThreadPayload(event.dataTransfer)) return;
+    const payload = resolveSameScreenDrag(event.dataTransfer, false);
+    if (!payload) {
+      dropZone = null;
+      return;
+    }
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'move';
@@ -273,30 +441,39 @@
   }
 
   function handleDrop(event: DragEvent): void {
-    event.preventDefault();
     const zone = dropZone ?? computeDropZone(event);
     dropZone = null;
-    const threadId =
-      event.dataTransfer?.getData(THREAD_DRAG_MIME) ||
-      event.dataTransfer?.getData('text/plain') ||
-      '';
-    if (!threadId || !(threadId in threads.byId)) {
+    const payload = resolveSameScreenDrag(event.dataTransfer, true);
+    setActiveTabDrag(null);
+    if (!payload) {
       return;
     }
-    onDropThread(pane.id, threadId, zone);
+    event.preventDefault();
+    onDropTab?.(payload.sourcePaneId, payload.tabId, pane.id, zone);
   }
 
-  function handleTabDragStart(event: DragEvent, threadId: string): void {
-    if (!event.dataTransfer) return;
-    event.dataTransfer.setData(THREAD_DRAG_MIME, threadId);
-    event.dataTransfer.setData('text/plain', threadId);
-    event.dataTransfer.effectAllowed = 'move';
+  function handleTabDragStart(event: DragEvent, tabId: string): void {
+    const payload: PaneTabDragPayload = {
+      screenId,
+      sourcePaneId: pane.id,
+      tabId,
+    };
+    setActiveTabDrag(payload);
+    if (event.dataTransfer) {
+      event.dataTransfer.setData(PANE_TAB_DRAG_MIME, serializeTabDragPayload(payload));
+      event.dataTransfer.effectAllowed = 'move';
+    }
+  }
+
+  function handleTabDragEnd(): void {
+    setActiveTabDrag(null);
+    dropZone = null;
   }
 
   function dropLabel(zone: DropZone): string {
     switch (zone) {
       case 'center':
-        return 'open tab';
+        return 'move here';
       case 'left':
         return 'split left';
       case 'right':
@@ -353,7 +530,6 @@
     }
     if (activeThread) {
       const tid = activeThread.info.threadId;
-      const runState = activeThread.session.runState;
       items.push(
         { kind: 'separator' },
         {
@@ -362,13 +538,9 @@
           action: () => onDetachThread(tid),
         },
         {
-          label: runState === 'stopped' || runState === 'error' ? 'Resume Thread' : 'Restart Thread',
+          label: 'Restart Thread',
           action: () => {
-            if (runState === 'stopped' || runState === 'error') {
-              void onResumeThread(tid);
-            } else {
-              void onRestartThread(tid);
-            }
+            void onRestartThread(tid);
           },
         },
         {
@@ -431,14 +603,25 @@
       {
         label: 'Split Right',
         shortcut: `${mod}D`,
-        action: () => onSplit(pane.id, 'horizontal'),
+        action: () =>
+          onSplitTab ? onSplitTab(pane.id, tabId, 'horizontal') : onSplit(pane.id, 'horizontal'),
       },
       {
         label: 'Split Down',
         shortcut: `⇧${mod}D`,
-        action: () => onSplit(pane.id, 'vertical'),
+        action: () =>
+          onSplitTab ? onSplitTab(pane.id, tabId, 'vertical') : onSplit(pane.id, 'vertical'),
       },
     ];
+    if (tab.kind === 'subagent' && onOpenSubagentInOwnScreen) {
+      items.push(
+        { kind: 'separator' },
+        {
+          label: 'Open in Own Screen',
+          action: () => onOpenSubagentInOwnScreen(tab),
+        },
+      );
+    }
     if (tab.kind === 'thread') {
       items.push(
         { kind: 'separator' },
@@ -527,36 +710,47 @@
   <header class="pane-bar" data-slot="pane-bar">
     <div class="tabs" role="tablist" aria-label={`Subtabs in pane ${pane.id}`} data-slot="pane-tabs">
       {#if pane.tabs.length === 0}
-        <span class="pane-plain-title">New Pane</span>
+        <span class="pane-plain-title">{screenOwner ? 'Pick Window' : 'New Screen'}</span>
       {:else}
         {#each pane.tabs as tabId (tabId)}
           {@const tab = tabForId(tabId)}
           {@const isSelected = pane.activeTabId === tabId}
           {#if tab.kind === 'thread'}
             {@const rec = threads.byId[tab.threadId]}
+            {@const tabRunState = rec?.session.runState ?? rec?.info.state ?? 'stopped'}
+            {@const tabRecovering = Boolean(rec?.session.recovering || rec?.info.recovering)}
+            {@const tabWorking = isThreadWorkingState(tabRunState, tabRecovering)}
+            {@const tabTitle = rec?.info.title ?? tab.threadId}
+            {@const tabTooltip =
+              tabWorking || tabRunState === 'waiting-permission' || tabRecovering
+                ? threadTabTooltip(tab.threadId, tabTitle, tabRunState, tabRecovering, rec?.session)
+                : tabTitle}
             <div
               class="tab"
               class:selected={isSelected}
+              class:working={tabWorking}
               data-slot="pane-tab"
               data-state={isSelected ? 'active' : 'inactive'}
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              title={tabTooltip}
               draggable="true"
-              ondragstart={(e) => handleTabDragStart(e, tab.threadId)}
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
             >
               <span
-                class="dot state-{rec?.session.runState ?? rec?.info.state ?? 'stopped'}"
+                class="dot state-{tabRecovering ? 'recovering' : tabRunState}"
                 aria-hidden="true"
               ></span>
               <span class="tab-badge">
                 {harnessBadge(rec?.info.harness ?? 'agy', agents)}
               </span>
-              <span class="tab-title" title={rec?.info.title ?? tab.threadId}>
-                {rec?.info.title ?? tab.threadId}
+              <span class="tab-title">
+                {tabTitle}
               </span>
               {#if rec?.unreadA2A && (!isSelected || !isActive)}
                 <span
@@ -661,6 +855,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -688,6 +885,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -721,6 +921,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -740,26 +943,35 @@
             </div>
           {:else if tab.kind === 'swarm'}
             {@const swarmLabel = tab.label ?? 'Swarm'}
-            {@const tabSwarm = tab.rootThreadId ? agySwarms[tab.rootThreadId] : null}
             {@const tabWorkingCount = tab.rootThreadId
-              ? (tabSwarm?.exists && tabSwarm.live ? tabSwarm.workingCount : 0)
+              ? resolveSwarmTabWorkingCount(tab.rootThreadId, effectiveApexSwarms, agySwarms)
               : swarmActiveCount}
+            {@const swarmTabTooltip =
+              tabWorkingCount > 0 ? `${swarmLabel} · ${tabWorkingCount} working` : swarmLabel}
             <div
               class="tab tab-inspector"
               class:selected={isSelected}
+              class:working={tabWorkingCount > 0}
               data-slot="pane-tab"
               data-state={isSelected ? 'active' : 'inactive'}
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              title={swarmTabTooltip}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
             >
+              {#if tabWorkingCount > 0}
+                <span class="dot state-running" aria-hidden="true"></span>
+              {/if}
               {#if swarmLabel !== 'Swarm'}
                 <span class="tab-badge badge-swarm">Swarm</span>
               {/if}
-              <span class="tab-title" title={swarmLabel}>{swarmLabel}</span>
+              <span class="tab-title">{swarmLabel}</span>
               {#if tabWorkingCount > 0}
                 <span class="tab-swarm-count" aria-label={`${tabWorkingCount} active`}>
                   {tabWorkingCount}
@@ -786,11 +998,16 @@
             <div
               class="tab tab-inspector"
               class:selected={isSelected}
+              class:working={nativeItem?.status === 'running'}
               data-slot="pane-tab"
               data-state={isSelected ? 'active' : 'inactive'}
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              title={nativeItem?.status === 'running' ? `${subTitle} · Working…` : subTitle}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -804,7 +1021,7 @@
                 aria-hidden="true"
               ></span>
               <span class="tab-badge badge-subagent">Sub</span>
-              <span class="tab-title" title={subTitle}>{subTitle}</span>
+              <span class="tab-title">{subTitle}</span>
               <button
                 type="button"
                 class="tab-close"
@@ -826,6 +1043,9 @@
               role="tab"
               aria-selected={isSelected}
               tabindex={isSelected ? 0 : -1}
+              draggable="true"
+              ondragstart={(e) => handleTabDragStart(e, tabId)}
+              ondragend={handleTabDragEnd}
               onclick={() => onActivateTab(pane.id, tabId)}
               oncontextmenu={(e) => handleInnerTabContextMenu(e, tabId)}
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
@@ -899,7 +1119,7 @@
     </div>
   </header>
 
-  {#if activeTab?.kind === 'thread' && activeThread && (activeIsWorker || activeTotalSubagentCount > 0)}
+  {#if activeTab?.kind === 'thread' && activeThread && shouldShowContextBar({ isWorker: activeIsWorker, subagentCount: activeTotalSubagentCount, hasSwarm: Boolean(activeSwarm) })}
     <div class="context-bar" aria-label="Thread relationship context">
       <div class="context-left">
         {#if activeIsWorker}
@@ -941,10 +1161,35 @@
               {activeThread.session.branch || activeThread.info.branch}
             </span>
           {/if}
-        {:else}
+        {:else if activeTotalSubagentCount > 0}
           <span class="ctx-pill orch">
             {activeTotalSubagentCount} {activeTotalSubagentCount === 1 ? 'subagent' : 'subagents'}
           </span>
+        {/if}
+        {#if activeSwarm}
+          {@const swarmTitle = activeSwarm.title || (activeSwarm.backend === 'apex-swarmd' ? 'Apex Swarm' : 'Swarm')}
+          {@const swarmTooltip = `${swarmTitle} · ${activeSwarmStatus} · ${activeSwarm.postCount} ${activeSwarm.postCount === 1 ? 'post' : 'posts'}${onOpenSwarm ? ' — Click to open Swarm board' : ''}`}
+          <button
+            type="button"
+            class="ctx-swarm-btn"
+            class:live={activeSwarm.live}
+            class:working={activeSwarmWorking}
+            data-slot="context-swarm-indicator"
+            disabled={!onOpenSwarm}
+            title={swarmTooltip}
+            aria-label={`Swarm ${swarmTitle}: ${activeSwarmStatus}`}
+            onclick={(e) => {
+              e.stopPropagation();
+              onOpenSwarm?.(pane.id, activeThread.info.threadId);
+            }}
+          >
+            <span class="ctx-swarm-dot" aria-hidden="true"></span>
+            <svg class="ctx-swarm-icon" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="8,1.5 13.8,4.8 13.8,11.2 8,14.5 2.2,11.2 2.2,4.8" />
+            </svg>
+            <span class="ctx-swarm-title truncate">{swarmTitle}</span>
+            <span class="ctx-swarm-status">{activeSwarmStatus}</span>
+          </button>
         {/if}
       </div>
 
@@ -959,7 +1204,7 @@
               onOpenWorkerDiff(
                 activeWorkerRepoRoot,
                 activeWorkerId,
-                'split',
+                'active',
                 `w${activeWorkerId} ${activeThread.info.title}`,
               );
             }}
@@ -991,6 +1236,7 @@
         workspaceEnvSummary={threadWs?.envSummary ?? ''}
         {agents}
         focused={isActive && hotkeysEnabled}
+        minimalChrome={true}
         {voiceStatus}
         {pendingVaultRequests}
         {showSystemLogs}
@@ -1106,6 +1352,26 @@
         onFocusParent={onFocusThread}
         onOpenSwarm={onOpenSwarm ? (tid) => onOpenSwarm(pane.id, tid) : undefined}
       />
+    {:else if screenOwner}
+      <WindowPicker
+        paneId={pane.id}
+        {screenOwner}
+        {screenTabs}
+        focused={isActive && hotkeysEnabled}
+        {threads}
+        {agySwarms}
+        {workspaces}
+        {activeWorkspaceId}
+        {agents}
+        {onOpenSwarm}
+        {onOpenFilesInPane}
+        {onOpenBrowser}
+        {onOpenNativeSubagentInPane}
+        {onOpenChildThreadInPane}
+        {onOpenWorkerDiff}
+        {onMoveTabToPane}
+        {onClosePane}
+      />
     {:else}
       <LauncherPane
         paneId={pane.id}
@@ -1125,9 +1391,9 @@
         {onOpenSettings}
         {onOpenVoiceSettings}
         {onOpenEnv}
-        {onOpenFilesInPane}
+        onOpenFilesInPane={undefined}
         onOpenVault={onOpenVault ? (pId) => onOpenVault(pId) : undefined}
-        onOpenBrowser={onOpenBrowser ? (pId, url) => onOpenBrowser(pId, url) : undefined}
+        onOpenBrowser={undefined}
         {onOpenThreadInPane}
         {onQuickLaunchInPane}
         {onArchiveThread}
@@ -1163,17 +1429,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    background: var(--bg);
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     padding: 0 8px;
-    height: 32px;
+    height: 30px;
     flex-shrink: 0;
     min-width: 0;
-    transition: background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .pane.active .pane-bar {
-    background: var(--bg);
   }
 
   .tabs {
@@ -1231,7 +1492,7 @@
   }
 
   .pane:not(.active) .tab {
-    opacity: 0.72;
+    opacity: 0.84;
   }
 
   .tab:hover {
@@ -1241,26 +1502,49 @@
   }
 
   .tab.selected {
-    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    background: var(--bg-hover, color-mix(in srgb, var(--fg) 6%, transparent));
     color: var(--fg);
     font-weight: 500;
     opacity: 1;
   }
 
-  .tab.selected::after {
+  .tab.working {
+    position: relative;
+    color: var(--fg);
+    opacity: 1;
+  }
+
+  .tab.working::before {
     content: '';
     position: absolute;
-    left: 10px;
-    right: 10px;
-    bottom: -3px;
-    height: 1.5px;
-    border-radius: var(--radius-pill, 999px);
-    background: var(--border-strong);
+    top: 0;
+    left: 5px;
+    right: 5px;
+    height: 2px;
+    border-radius: 999px;
+    background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 30%,
+      var(--accent) 50%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 70%,
+      transparent 100%
+    );
+    background-size: 38% 100%;
+    background-repeat: no-repeat;
+    box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 45%, transparent);
+    animation: pane-tab-bounce 1.2s ease-in-out infinite alternate;
     pointer-events: none;
   }
 
-  .pane.active .tab.selected::after {
-    background: var(--accent);
+  @keyframes pane-tab-bounce {
+    0% {
+      background-position: 0% 0;
+    }
+    100% {
+      background-position: 100% 0;
+    }
   }
 
   .tab-badge {
@@ -1435,12 +1719,39 @@
     background: var(--accent);
   }
 
-  .dot.state-waiting-permission {
+  .dot.state-waiting-permission,
+  .dot.state-recovering {
     background: var(--warn);
+    animation: pane-dot-pulse 1.4s ease-in-out infinite;
+  }
+
+  @keyframes pane-dot-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
   }
 
   .dot.state-error {
     background: var(--err);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tab.working::before,
+    .ctx-swarm-btn.working::before {
+      animation: none;
+      background-size: 100% 100%;
+      background-position: 50% 0;
+      opacity: 0.8;
+    }
+
+    .dot.state-waiting-permission,
+    .dot.state-recovering {
+      animation: none;
+    }
   }
 
   .unread-dot {
@@ -1468,10 +1779,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 4px 10px;
-    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    padding: 3px 12px;
+    background: transparent;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    font-size: 11.5px;
+    font-size: 11px;
     flex-shrink: 0;
     min-width: 0;
   }
@@ -1480,7 +1791,7 @@
   .context-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     min-width: 0;
   }
 
@@ -1494,33 +1805,151 @@
   }
 
   .ctx-pill {
+    font-family: var(--font-mono);
     font-size: 10.5px;
     font-weight: 500;
-    padding: 1px 8px;
-    border-radius: var(--radius-pill, 999px);
-    border: 1px solid transparent;
+    padding: 0;
+    border-radius: 0;
+    border: none;
+    background: transparent;
     flex-shrink: 0;
   }
 
   .ctx-pill.worker {
     color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
   }
 
   .ctx-pill.orch {
-    color: var(--ok);
-    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
+    color: var(--fg-muted);
     font-variant-numeric: tabular-nums;
+  }
+
+  .ctx-swarm-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 280px;
+    min-width: 0;
+    padding: 1px 8px;
+    border-radius: var(--radius-pill, 999px);
+    border: 1px solid color-mix(in srgb, var(--warn) 26%, transparent);
+    background: color-mix(in srgb, var(--warn) 10%, transparent);
+    color: var(--warn);
+    font-size: 11px;
+    line-height: 1.45;
+    cursor: pointer;
+    flex-shrink: 1;
+    touch-action: manipulation;
+    transition:
+      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .ctx-swarm-btn:disabled {
+    cursor: default;
+    opacity: 0.78;
+  }
+
+  .ctx-swarm-btn:not(:disabled):hover {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+    color: var(--fg);
+    transform: translateY(-0.5px);
+  }
+
+  .ctx-swarm-btn:focus-visible {
+    outline: none;
+    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+
+  .ctx-swarm-btn.working {
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    color: var(--accent);
+  }
+
+  .ctx-swarm-btn.working:not(:disabled):hover {
+    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--fg);
+  }
+
+  .ctx-swarm-btn.working::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 6px;
+    right: 6px;
+    height: 1.5px;
+    border-radius: 999px;
+    background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 30%,
+      var(--accent) 50%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 70%,
+      transparent 100%
+    );
+    background-size: 38% 100%;
+    background-repeat: no-repeat;
+    box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 45%, transparent);
+    animation: pane-tab-bounce 1.2s ease-in-out infinite alternate;
+    pointer-events: none;
+  }
+
+  .ctx-swarm-dot {
+    width: 5.5px;
+    height: 5.5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--fg-dim);
+  }
+
+  .ctx-swarm-btn.live .ctx-swarm-dot {
+    background: var(--ok);
+  }
+
+  .ctx-swarm-btn.working .ctx-swarm-dot {
+    background: var(--accent);
+  }
+
+  .ctx-swarm-icon {
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .ctx-swarm-title {
+    min-width: 0;
+    font-weight: 500;
+    color: var(--fg);
+  }
+
+  .ctx-swarm-status {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    color: var(--fg-muted);
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .ctx-swarm-btn.working .ctx-swarm-status {
+    color: var(--accent);
   }
 
   .ctx-btn {
     font-size: 11px;
     font-weight: 500;
-    padding: 2px 8px;
-    border-radius: var(--radius-sm, 6px);
+    padding: 1px 5px;
+    border-radius: var(--radius-xs, 4px);
     color: var(--fg-muted);
     background: transparent;
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border: none;
     max-width: 200px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1529,25 +1958,22 @@
     touch-action: manipulation;
     transition:
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
   .ctx-btn:hover {
     background: var(--bg-hover);
-    border-color: var(--border);
     color: var(--fg);
   }
 
   .ctx-btn.diff {
     color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
-    border-color: transparent;
+    background: transparent;
+    border: none;
   }
 
   .ctx-btn.diff:hover {
-    background: color-mix(in srgb, var(--warn) 20%, transparent);
-    border-color: transparent;
+    background: var(--bg-hover);
     color: var(--fg);
   }
 
@@ -1629,11 +2055,11 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pane-bar,
     .tab,
     .pane-actions,
     .pane-btn,
-    .ctx-btn {
+    .ctx-btn,
+    .ctx-swarm-btn {
       transition: none;
     }
   }

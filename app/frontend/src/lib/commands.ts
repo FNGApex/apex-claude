@@ -1,5 +1,5 @@
 import type { FocusDirection, SplitDirection } from './layout';
-import type { PermissionOption, PermissionRequest, PermissionResponse } from './types';
+import type { PermissionOption, PermissionRequest, PermissionResponse, QueuedPromptItem } from './types';
 
 export type SlashCommand =
   | { kind: 'resume' }
@@ -12,8 +12,8 @@ export type SlashCommand =
   | { kind: 'mode'; modeId: string }
   | { kind: 'model'; modelId: string }
   | { kind: 'effort'; effort: string }
-  | { kind: 'ultracode'; value: string }
   | { kind: 'swarm'; goal: string }
+  | { kind: 'improve'; filter?: string }
   | { kind: 'detach' }
   | { kind: 'redock' }
   | { kind: 'settings' }
@@ -38,8 +38,6 @@ export type LayoutShortcut =
   | { kind: 'detach_active' }
   | { kind: 'open_palette' }
   | { kind: 'open_settings' }
-  | { kind: 'toggle_left_sidebar' }
-  | { kind: 'toggle_right_sidebar' }
   | { kind: 'zoom_in' }
   | { kind: 'zoom_out' }
   | { kind: 'zoom_reset' };
@@ -86,10 +84,12 @@ export function parseSlashCommand(input: string): SlashCommand | null {
       return { kind: 'model', modelId: trimmed.slice(parts[0].length).trim() };
     case '/effort':
       return { kind: 'effort', effort: trimmed.slice(parts[0].length).trim() };
-    case '/ultracode':
-      return { kind: 'ultracode', value: trimmed.slice(parts[0].length).trim() };
     case '/swarm':
       return { kind: 'swarm', goal: trimmed.slice(parts[0].length).trim() };
+    case '/improve': {
+      const filter = trimmed.slice(parts[0].length).trim();
+      return filter ? { kind: 'improve', filter } : { kind: 'improve' };
+    }
     case '/detach':
     case '/popout':
       return { kind: 'detach' };
@@ -321,24 +321,12 @@ export function resolveLayoutShortcut(
     return { kind: 'toggle_zoom' };
   }
 
-  if (!event.shiftKey && event.key === '[') {
-    return { kind: 'toggle_left_sidebar' };
-  }
-
-  if (!event.shiftKey && event.key === ']') {
-    return { kind: 'toggle_right_sidebar' };
-  }
-
   if (!event.shiftKey && lower === 'w') {
     return tabWindowMod ? { kind: 'close_tab' } : null;
   }
 
   if (lower === 't') {
     return tabWindowMod ? { kind: event.shiftKey ? 'new_window' : 'new_tab' } : null;
-  }
-
-  if (lower === 'b') {
-    return { kind: event.shiftKey ? 'toggle_right_sidebar' : 'toggle_left_sidebar' };
   }
 
   if (!event.shiftKey && event.key === ',') {
@@ -414,11 +402,85 @@ export function resolveDetachedShortcut(
   return null;
 }
 
+/**
+ * Selects which waiting queued prompt pressing ArrowUp should unsend from the
+ * queue/steer bar back into the composer for editing:
+ * - Prefers the most recently queued waiting `steer` (`mode === 'hard'`) item
+ *   (since steer items sit ahead of soft items in the queue).
+ * - Otherwise returns the most recently queued item (LIFO).
+ */
+export function pickQueuedPromptForUpArrow(
+  queued: readonly QueuedPromptItem[],
+): QueuedPromptItem | null {
+  if (!queued || queued.length === 0) return null;
+  for (let i = queued.length - 1; i >= 0; i--) {
+    if (queued[i].mode === 'hard') {
+      return queued[i];
+    }
+  }
+  return queued[queued.length - 1] ?? null;
+}
+
+export type ComposerUpArrowAction =
+  | { kind: 'edit_queued'; queueId: string }
+  | { kind: 'wait_queue' }
+  | { kind: 'history' }
+  | { kind: 'none' };
+
+export interface ComposerUpArrowInput {
+  queuedPrompts: readonly QueuedPromptItem[];
+  promptText: string;
+  pulledQueuedText: string | null;
+  shellMode: boolean;
+  hasSelectedSkills: boolean;
+  queueBusy: boolean;
+  atTop: boolean;
+}
+
+/**
+ * Decides what pressing ArrowUp should do in the composer:
+ * - While not in shell mode and queued/steered items exist:
+ *   - If composer is empty or still holds unedited text pulled from the queue:
+ *     returns `'edit_queued'` (or `'wait_queue'` while a queue RPC is in flight
+ *     so ArrowUp never leaks into sent prompt history).
+ *   - If the user has edited a non-empty draft (or selected skills):
+ *     returns `'wait_queue'` when busy at top, otherwise `'none'` so their
+ *     edit is never clobbered by prompt history.
+ * - Otherwise (shell mode or empty queue): returns `'history'` when `atTop`,
+ *   else `'none'` for normal multiline caret navigation.
+ */
+export function resolveComposerUpArrowAction(
+  input: ComposerUpArrowInput,
+): ComposerUpArrowAction {
+  const waitingItem = pickQueuedPromptForUpArrow(input.queuedPrompts);
+  const trimmed = input.promptText.trim();
+  const isEmpty = trimmed.length === 0 && !input.hasSelectedSkills;
+  const isUneditedPulled =
+    input.pulledQueuedText !== null &&
+    !input.hasSelectedSkills &&
+    trimmed === input.pulledQueuedText;
+
+  if (!input.shellMode && waitingItem !== null) {
+    if (isEmpty || isUneditedPulled) {
+      if (input.queueBusy) {
+        return { kind: 'wait_queue' };
+      }
+      return { kind: 'edit_queued', queueId: waitingItem.id };
+    }
+    if (input.atTop && input.queueBusy) {
+      return { kind: 'wait_queue' };
+    }
+    return { kind: 'none' };
+  }
+
+  return input.atTop ? { kind: 'history' } : { kind: 'none' };
+}
+
 export const HELP_TEXT = [
-  'commands: /mode <id> · /model <id> · /effort <level> · /ultracode [on|off] · /swarm [task|board] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
+  'commands: /mode <id> · /model <id> · /effort <level> · /swarm [task|board] · /improve [filter] · /browser [url] · /vault · /env · /onboard · /rename <title> · /resume · /restart · /stop · /cancel · /clear · /detach · /redock · /settings · /help',
   'prompt: Enter send (mid-run uses Per-ACP Queue or Steer) · Ctrl/Cmd+Enter interrupt & clear backlog · Shift+Enter newline · / command & skill menu · Esc/Ctrl+C cancel turn',
   'screens & windows: Cmd/Ctrl+T new screen · Cmd/Ctrl+Shift+T new window · Cmd/Ctrl+W close subtab/pane/screen · Cmd/Ctrl+Shift+O pop out / re-dock',
-  'sidebars & settings: Cmd/Ctrl+[ or B left sidebar · Cmd/Ctrl+] or Shift+B right sidebar · Cmd/Ctrl+, settings window · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',
+  'settings & view: Cmd/Ctrl+, settings window (incl. Apex) · Ctrl+~ quick console · Cmd/Ctrl+K palette · Cmd/Ctrl+=/-/0 zoom',
   'voice: Ctrl+Space push-to-talk dictation',
   'panes: Shift+Tab next split pane · Ctrl+Tab / Ctrl+Shift+Tab cycle screens · Alt/Cmd+Opt+Arrow focus · Cmd/Ctrl+D split right · Cmd/Ctrl+Shift+D split down · Cmd/Ctrl+Shift+Enter zoom · Cmd/Ctrl+Shift+S swap',
   'stream: j/k or ↑/↓ focus block · Space/Enter toggle block · i or / focus prompt',

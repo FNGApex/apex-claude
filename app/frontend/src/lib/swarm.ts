@@ -1,14 +1,29 @@
+import { isOutgoingSwarmAgent } from './messages';
 import type {
+  AccountUsage,
   AgySwarmMemberState,
   AgySwarmPost,
   AgySwarmSnapshot,
+  ApexSwarmMember,
+  ApexSwarmSnapshot,
+  QuotaStatus,
+  SwarmBoardPost,
+  SwarmFeatureTask,
+  SwarmHardwareSnapshot,
+  SwarmMergeRequest,
+  SwarmPlan,
+  SwarmScreenshot,
+  UsageSnapshot,
 } from './types';
+
+export type UnifiedSwarmSnapshot = AgySwarmSnapshot | ApexSwarmSnapshot;
 
 export interface SwarmGraphNode {
   name: string;
   role: string;
   state: AgySwarmMemberState;
   model: string;
+  harness?: string;
   postCount: number;
   mentionCount: number;
 }
@@ -32,6 +47,340 @@ export interface SwarmPostFilterOptions {
   channel?: string;
 }
 
+export interface NormalizedSwarmMember {
+  name: string;
+  role: string;
+  availability?: string;
+  harness?: string;
+  accountId?: string;
+  model: string;
+  effort?: string;
+  tier?: string;
+  repoPath?: string;
+  featureId?: string;
+  worktreePath?: string;
+  branch?: string;
+  workspaceMode?: string;
+  state: AgySwarmMemberState;
+  waitSince?: number;
+  lastReadSeq?: number;
+  lastPostSeq?: number;
+  lastPostTime?: string;
+  lastPostSnippet?: string;
+  task?: string;
+  killed: boolean;
+  reflectionId?: string;
+}
+
+export interface NormalizedSwarmSnapshot {
+  key: string;
+  kind: 'apex' | 'agy';
+  swarmId: string;
+  threadId: string;
+  title: string;
+  backend: string;
+  repoPaths: string[];
+  createdAt?: string;
+  live: boolean;
+  elastic: boolean;
+  workingCount: number;
+  waitingCount: number;
+  stoppedCount: number;
+  killedCount: number;
+  postCount: number;
+  members: NormalizedSwarmMember[];
+  plan?: SwarmPlan;
+  posts: SwarmBoardPost[];
+  screenshots?: SwarmScreenshot[];
+  features: SwarmFeatureTask[];
+  mergeQueue: SwarmMergeRequest[];
+  watchdog?: SwarmHardwareSnapshot;
+  pendingHitlCount: number;
+  reflectionCount: number;
+}
+
+export interface CrossAcpSwarmIntent {
+  useApex: boolean;
+  cleanGoal: string;
+  forced: boolean;
+}
+
+export type SwarmRoleTone = 'accent' | 'ok' | 'warn' | 'muted';
+
+/**
+ * Type guard distinguishing a persistent cross-ACP `ApexSwarmSnapshot` from a native `AgySwarmSnapshot`.
+ */
+export function isApexSwarmSnapshot(snap: UnifiedSwarmSnapshot): snap is ApexSwarmSnapshot {
+  return (
+    snap.backend === 'apex-swarmd' ||
+    ('features' in snap && Array.isArray(snap.features)) ||
+    ('mergeQueue' in snap && Array.isArray(snap.mergeQueue)) ||
+    !('exists' in snap)
+  );
+}
+
+/**
+ * Normalizes a persistent cross-ACP `ApexSwarmSnapshot` into the unified presentation model.
+ */
+export function normalizeApexSwarm(snap: ApexSwarmSnapshot): NormalizedSwarmSnapshot {
+  const members: NormalizedSwarmMember[] = (snap.members ?? []).map((m: ApexSwarmMember) => ({
+    name: m.name,
+    role: m.role || 'swarm-worker',
+    availability: m.availability,
+    harness: m.harness,
+    accountId: m.accountId,
+    model: m.model ?? '',
+    effort: m.effort,
+    tier: m.tier,
+    repoPath: m.repoPath,
+    featureId: m.featureId,
+    worktreePath: m.worktreePath,
+    branch: m.branch,
+    state: m.killed ? 'killed' : m.state,
+    waitSince: m.waitSince,
+    lastReadSeq: m.lastReadSeq,
+    lastPostSeq: m.lastPostSeq,
+    lastPostTime: m.lastPostTime,
+    lastPostSnippet: m.lastPostSnippet,
+    task: m.task,
+    killed: Boolean(m.killed),
+    reflectionId: m.reflectionId,
+  }));
+
+  return {
+    key: `apex:${snap.swarmId}`,
+    kind: 'apex',
+    swarmId: snap.swarmId,
+    threadId: snap.rootThreadId ?? '',
+    title: snap.title || snap.swarmId || 'Apex Swarm',
+    backend: snap.backend || 'apex-swarmd',
+    repoPaths: snap.repoPaths ?? [],
+    createdAt: snap.createdAt,
+    live: Boolean(snap.live),
+    elastic: Boolean(snap.elastic),
+    workingCount: snap.workingCount ?? 0,
+    waitingCount: snap.waitingCount ?? 0,
+    stoppedCount: snap.stoppedCount ?? 0,
+    killedCount: snap.killedCount ?? 0,
+    postCount: snap.postCount ?? (snap.posts?.length ?? 0),
+    members,
+    plan: snap.plan,
+    posts: snap.posts ?? [],
+    screenshots: snap.screenshots,
+    features: snap.features ?? [],
+    mergeQueue: snap.mergeQueue ?? [],
+    watchdog: snap.watchdog,
+    pendingHitlCount: snap.pendingHitlCount ?? 0,
+    reflectionCount: snap.reflectionCount ?? 0,
+  };
+}
+
+/**
+ * Normalizes either an `ApexSwarmSnapshot` or an `AgySwarmSnapshot` into the unified model.
+ */
+export function normalizeUnifiedSwarm(snap: UnifiedSwarmSnapshot): NormalizedSwarmSnapshot {
+  if (isApexSwarmSnapshot(snap)) {
+    return normalizeApexSwarm(snap);
+  }
+  const members: NormalizedSwarmMember[] = (snap.members ?? []).map((m) => ({
+    name: m.name,
+    role: m.role || (m.name === 'coordinator' ? 'coordinator' : 'worker'),
+    harness: 'agy',
+    model: m.appliedModel || m.model || m.desiredModel || '',
+    workspaceMode: m.workspaceMode,
+    state: m.killed ? 'killed' : m.state,
+    waitSince: m.waitSince,
+    lastReadSeq: m.lastReadSeq,
+    lastPostSeq: m.lastPostSeq,
+    lastPostTime: m.lastPostTime,
+    lastPostSnippet: m.lastPostSnippet,
+    task: m.task,
+    killed: Boolean(m.killed),
+  }));
+  return {
+    key: `agy:${snap.threadId}`,
+    kind: 'agy',
+    swarmId: snap.swarmId,
+    threadId: snap.threadId,
+    title: snap.title || snap.swarmId || 'Antigravity Swarm',
+    backend: snap.backend || 'agy',
+    repoPaths: [],
+    createdAt: snap.createdAt,
+    live: Boolean(snap.live),
+    elastic: false,
+    workingCount: snap.workingCount ?? 0,
+    waitingCount: snap.waitingCount ?? 0,
+    stoppedCount: snap.stoppedCount ?? 0,
+    killedCount: snap.killedCount ?? 0,
+    postCount: snap.postCount ?? (snap.posts?.length ?? 0),
+    members,
+    plan: snap.plan,
+    posts: snap.posts ?? [],
+    screenshots: snap.screenshots,
+    features: [],
+    mergeQueue: [],
+    pendingHitlCount: 0,
+    reflectionCount: 0,
+  };
+}
+
+/**
+ * Determines whether `/swarm <goal>` should route to the persistent cross-ACP `apex-swarmd`
+ * daemon or to Antigravity's native `/swarm` command.
+ *
+ * - Explicit `--apex` flag forces cross-ACP on any harness (stripping `--apex` from `cleanGoal`).
+ * - Non-`agy` harnesses (`claude`, `codex`, etc.) always route to cross-ACP `apex-swarmd`.
+ * - On `agy`, routes to `apex-swarmd` when an `apex-swarmd` swarm is already attached to the thread;
+ *   otherwise preserves native Antigravity `/swarm`.
+ */
+export function isCrossAcpSwarmIntent(
+  goal: string,
+  harness: string,
+  hasAttachedApexSwarm = false,
+): CrossAcpSwarmIntent {
+  const trimmed = goal.trim();
+  const apexFlagMatch = /^--apex(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (apexFlagMatch) {
+    return {
+      useApex: true,
+      cleanGoal: (apexFlagMatch[1] ?? '').trim(),
+      forced: true,
+    };
+  }
+  const normalizedHarness = harness.trim().toLowerCase();
+  if (normalizedHarness !== 'agy' && normalizedHarness !== 'antigravity') {
+    return {
+      useApex: true,
+      cleanGoal: trimmed,
+      forced: false,
+    };
+  }
+  if (hasAttachedApexSwarm) {
+    return {
+      useApex: true,
+      cleanGoal: trimmed,
+      forced: false,
+    };
+  }
+  return {
+    useApex: false,
+    cleanGoal: trimmed,
+    forced: false,
+  };
+}
+
+/**
+ * Crisp short role pill label for `SwarmPane` and member lists.
+ */
+export function swarmRoleLabel(role: string): string {
+  switch (role.trim().toLowerCase()) {
+    case 'swarm-orchestrator':
+      return 'Swarm Orch';
+    case 'feature-orchestrator':
+      return 'Feature';
+    case 'merge-resolver':
+      return 'Merge';
+    case 'hardware-watchdog':
+      return 'Watchdog';
+    case 'swarm-worker':
+    case 'worker':
+      return 'Worker';
+    case 'hitl':
+      return 'HITL';
+    case 'coordinator':
+      return 'Coordinator';
+    default: {
+      const clean = role.trim();
+      if (!clean) return 'Worker';
+      return clean.charAt(0).toUpperCase() + clean.slice(1);
+    }
+  }
+}
+
+/**
+ * Group heading title for the Members tab grouped by Swarm Mode role.
+ */
+export function swarmRoleGroupTitle(role: string): string {
+  switch (role.trim().toLowerCase()) {
+    case 'swarm-orchestrator':
+      return 'Swarm Orchestrator';
+    case 'feature-orchestrator':
+      return 'Feature Orchestrators';
+    case 'merge-resolver':
+      return 'Merge Resolvers';
+    case 'hardware-watchdog':
+      return 'Hardware Watchdog';
+    case 'swarm-worker':
+    case 'worker':
+      return 'Workers';
+    case 'hitl':
+      return 'HITL';
+    case 'coordinator':
+      return 'Coordinator';
+    default: {
+      const clean = role.trim();
+      if (!clean) return 'Workers';
+      return clean.charAt(0).toUpperCase() + clean.slice(1);
+    }
+  }
+}
+
+/**
+ * Visual accent tone for role pills.
+ */
+export function swarmRoleTone(role: string): SwarmRoleTone {
+  switch (role.trim().toLowerCase()) {
+    case 'swarm-orchestrator':
+    case 'feature-orchestrator':
+    case 'coordinator':
+      return 'accent';
+    case 'merge-resolver':
+    case 'hitl':
+      return 'ok';
+    case 'hardware-watchdog':
+      return 'warn';
+    default:
+      return 'muted';
+  }
+}
+
+/**
+ * Canonical bracketed harness badge (`[AGY]`, `[CLD]`, `[CDX]`).
+ */
+export function swarmHarnessBadge(harness?: string): string {
+  const h = (harness ?? '').trim().toLowerCase();
+  if (!h) return '';
+  if (h === 'agy' || h === 'antigravity') return '[AGY]';
+  if (h === 'claude' || h === 'claude-code' || h === 'claudecode') return '[CLD]';
+  if (h === 'codex') return '[CDX]';
+  return `[${h.slice(0, 3).toUpperCase()}]`;
+}
+
+/**
+ * Returns tracked provider accounts currently in `constrained`, `throttled`, or `cooldown` state.
+ */
+export function nonHealthyQuotaAccounts(snapshot?: UsageSnapshot | null): AccountUsage[] {
+  if (!snapshot?.accounts?.length) return [];
+  return snapshot.accounts.filter(
+    (a) => a.status === 'constrained' || a.status === 'throttled' || a.status === 'cooldown',
+  );
+}
+
+/**
+ * Returns the most severe non-healthy quota status across accounts, or `null` if all are healthy.
+ */
+export function worstQuotaStatus(
+  accounts: readonly AccountUsage[],
+): Exclude<QuotaStatus, 'healthy'> | null {
+  let worst: 'constrained' | 'throttled' | 'cooldown' | null = null;
+  for (const acc of accounts) {
+    if (acc.status === 'cooldown') return 'cooldown';
+    if (acc.status === 'throttled') worst = 'throttled';
+    else if (acc.status === 'constrained' && worst === null) worst = 'constrained';
+  }
+  return worst;
+}
+
 /**
  * Formats a goal string as a native Google Antigravity `/swarm` command.
  * Does not wrap prompts for non-agy harnesses.
@@ -43,8 +392,8 @@ export function buildAgySwarmCommand(goal: string): string {
 }
 
 /**
- * Returns true when `/swarm <arg>` should open the Antigravity Swarm Board UI
- * instead of sending a command to the agy session.
+ * Returns true when `/swarm <arg>` should open the Swarm Board UI
+ * instead of starting a new swarm or submitting a feature request.
  */
 export function isSwarmBoardCommand(arg: string): boolean {
   const lower = arg.trim().toLowerCase();
@@ -56,25 +405,28 @@ function normalizeMentionName(raw: string): string {
 }
 
 /**
- * Builds the directed `@mention` communication graph from an Antigravity swarm snapshot,
+ * Builds the directed `@mention` communication graph from either an Antigravity or Apex swarm snapshot,
  * optionally filtered to posts with `seq <= maxSeq` for timeline replay.
  */
-export function buildSwarmGraph(snapshot: AgySwarmSnapshot, maxSeq?: number): SwarmGraph {
+export function buildSwarmGraph(snapshot: UnifiedSwarmSnapshot, maxSeq?: number): SwarmGraph {
+  const posts = snapshot.posts ?? [];
   let highestSeq = 0;
-  for (const post of snapshot.posts) {
+  for (const post of posts) {
     if (post.seq > highestSeq) {
       highestSeq = post.seq;
     }
   }
 
   const nodeMap = new Map<string, SwarmGraphNode>();
-  for (const member of snapshot.members) {
+  for (const member of snapshot.members ?? []) {
     if (!member.name) continue;
+    const agyMember = member as { appliedModel?: string; desiredModel?: string; harness?: string };
     nodeMap.set(member.name, {
       name: member.name,
       role: member.role || (member.name === 'coordinator' ? 'coordinator' : 'worker'),
       state: member.killed ? 'killed' : member.state,
-      model: member.appliedModel || member.model || member.desiredModel || '',
+      model: agyMember.appliedModel || member.model || agyMember.desiredModel || '',
+      harness: agyMember.harness,
       postCount: 0,
       mentionCount: 0,
     });
@@ -82,12 +434,17 @@ export function buildSwarmGraph(snapshot: AgySwarmSnapshot, maxSeq?: number): Sw
 
   // Ensure all post authors appear even if absent from members snapshot (respecting maxSeq).
   const rosterNames = [...nodeMap.keys()];
-  for (const post of snapshot.posts) {
+  for (const post of posts) {
     if (maxSeq !== undefined && post.seq > maxSeq) continue;
     if (post.agent && !nodeMap.has(post.agent)) {
       nodeMap.set(post.agent, {
         name: post.agent,
-        role: post.agent === 'coordinator' ? 'coordinator' : 'worker',
+        role:
+          post.agent === 'coordinator'
+            ? 'coordinator'
+            : post.agent === 'swarm-orchestrator' || post.agent === 'swarm-orch'
+              ? 'swarm-orchestrator'
+              : 'worker',
         state: 'stopped',
         model: '',
         postCount: 0,
@@ -98,7 +455,7 @@ export function buildSwarmGraph(snapshot: AgySwarmSnapshot, maxSeq?: number): Sw
 
   const edgeMap = new Map<string, SwarmGraphEdge>();
 
-  for (const post of snapshot.posts) {
+  for (const post of posts) {
     if (maxSeq !== undefined && post.seq > maxSeq) continue;
 
     const from = post.agent;
@@ -131,7 +488,12 @@ export function buildSwarmGraph(snapshot: AgySwarmSnapshot, maxSeq?: number): Sw
       if (!targetNode) {
         targetNode = {
           name: to,
-          role: to === 'coordinator' ? 'coordinator' : 'worker',
+          role:
+            to === 'coordinator'
+              ? 'coordinator'
+              : to === 'swarm-orchestrator' || to === 'swarm-orch'
+                ? 'swarm-orchestrator'
+                : 'worker',
           state: 'stopped',
           model: '',
           postCount: 0,
@@ -169,10 +531,10 @@ export function buildSwarmGraph(snapshot: AgySwarmSnapshot, maxSeq?: number): Sw
 /**
  * Filters swarm board posts by free-text query, participating member, and optional channel.
  */
-export function filterSwarmPosts(
-  posts: readonly AgySwarmPost[],
+export function filterSwarmPosts<T extends AgySwarmPost | SwarmBoardPost>(
+  posts: readonly T[],
   opts: SwarmPostFilterOptions = {},
-): AgySwarmPost[] {
+): T[] {
   const query = (opts.query ?? '').trim().toLowerCase();
   const member = (opts.member ?? '').trim();
   const memberNormalized = normalizeMentionName(member);
@@ -213,11 +575,42 @@ export function filterSwarmPosts(
 }
 
 /**
+ * Returns the chat-bubble direction for a swarm board post author.
+ * Operator / HITL / user / human posts align right (`'outgoing'`);
+ * all swarm agent posts align left (`'incoming'`).
+ */
+export function swarmPostDirection(agent: string): 'incoming' | 'outgoing' {
+  return isOutgoingSwarmAgent(agent) ? 'outgoing' : 'incoming';
+}
+
+/**
+ * Formats a concise badge string for a swarm board bubble from member role and/or post kind.
+ * Prefers the member role when present, appending a distinct kind like `brief`, or falls back to kind.
+ */
+export function formatSwarmMemberBadge(
+  member: Pick<NormalizedSwarmMember, 'role' | 'harness'> | undefined,
+  kind?: string,
+): string | undefined {
+  const cleanRole = member?.role?.trim() ?? '';
+  const cleanKind = kind?.trim() ?? '';
+  if (cleanRole && cleanKind && cleanKind.toLowerCase() !== cleanRole.toLowerCase()) {
+    return `${cleanRole} · ${cleanKind.replace(/_/g, ' ')}`;
+  }
+  if (cleanRole) {
+    return cleanRole;
+  }
+  if (cleanKind) {
+    return cleanKind.replace(/_/g, ' ');
+  }
+  return undefined;
+}
+
+/**
  * Returns the latest post's `#seq`, author, and single-line trimmed snippet (<= 96 chars)
  * for the compact live swarm status row in ChatCanvas.
  */
 export function latestPostSnippet(
-  snapshot: AgySwarmSnapshot,
+  snapshot: UnifiedSwarmSnapshot,
 ): { seq: number; agent: string; snippet: string } | null {
   if (!snapshot.posts || snapshot.posts.length === 0) {
     return null;
@@ -235,4 +628,266 @@ export function latestPostSnippet(
     agent: latest.agent,
     snippet,
   };
+}
+
+export interface ResolveThreadSwarmOptions {
+  harness?: string;
+  liveOnlyAgy?: boolean;
+}
+
+function apexSwarmCreatedAtMs(snap: ApexSwarmSnapshot): number {
+  return snap.createdAt ? Date.parse(snap.createdAt) || 0 : 0;
+}
+
+/**
+ * Resolves the swarm snapshot associated with a thread, preferring persistent
+ * `apex-swarmd` swarms over native Antigravity swarms.
+ */
+export function resolveThreadSwarm(
+  threadId: string,
+  apexSwarms: Record<string, ApexSwarmSnapshot>,
+  agySwarms: Record<string, AgySwarmSnapshot>,
+  opts: ResolveThreadSwarmOptions = {},
+): ApexSwarmSnapshot | AgySwarmSnapshot | null {
+  if (!threadId) return null;
+
+  let bestApex: ApexSwarmSnapshot | null = null;
+  let bestApexMs = -Infinity;
+  for (const s of Object.values(apexSwarms)) {
+    if (!s.swarmId) continue;
+    if (s.rootThreadId !== threadId && s.swarmId !== threadId) continue;
+    if (!s.live && !(s.postCount > 0) && !((s.members?.length ?? 0) > 0)) continue;
+    const ms = apexSwarmCreatedAtMs(s);
+    if (!bestApex) {
+      bestApex = s;
+      bestApexMs = ms;
+      continue;
+    }
+    if (s.live !== bestApex.live) {
+      if (s.live) {
+        bestApex = s;
+        bestApexMs = ms;
+      }
+      continue;
+    }
+    if (ms > bestApexMs) {
+      bestApex = s;
+      bestApexMs = ms;
+    }
+  }
+  if (bestApex) return bestApex;
+
+  if (opts.harness && opts.harness !== 'agy') return null;
+  const agy = agySwarms[threadId];
+  if (!agy || !agy.exists) return null;
+  if (opts.liveOnlyAgy !== false && !agy.live) return null;
+  return agy;
+}
+
+/**
+ * Returns true when a swarm snapshot is live and currently has at least one working member.
+ */
+export function isSwarmWorking(snap: UnifiedSwarmSnapshot | null | undefined): boolean {
+  if (!snap) return false;
+  if (!isApexSwarmSnapshot(snap) && !snap.exists) return false;
+  return Boolean(snap.live && snap.workingCount > 0);
+}
+
+/**
+ * Computes the working member count for the Swarm tab.
+ * When `rootThreadId` is set, scopes to that thread's live apex swarm (falling back to a live
+ * AGY swarm on that thread). Otherwise sums live apex and AGY swarms without double-counting
+ * a thread already counted from a live apex swarm.
+ */
+export function resolveSwarmTabWorkingCount(
+  rootThreadId: string | undefined,
+  apexSwarms: Record<string, ApexSwarmSnapshot>,
+  agySwarms: Record<string, AgySwarmSnapshot>,
+): number {
+  if (rootThreadId) {
+    let bestApex: ApexSwarmSnapshot | null = null;
+    let bestApexMs = -Infinity;
+    for (const s of Object.values(apexSwarms)) {
+      if (!s.swarmId || !s.live) continue;
+      if (s.rootThreadId !== rootThreadId && s.swarmId !== rootThreadId) continue;
+      const ms = apexSwarmCreatedAtMs(s);
+      if (
+        !bestApex ||
+        s.workingCount > bestApex.workingCount ||
+        (s.workingCount === bestApex.workingCount && ms > bestApexMs)
+      ) {
+        bestApex = s;
+        bestApexMs = ms;
+      }
+    }
+    if (bestApex) {
+      return Math.max(0, bestApex.workingCount);
+    }
+    const agy = agySwarms[rootThreadId];
+    if (agy && agy.exists && agy.live && agy.workingCount > 0) {
+      return agy.workingCount;
+    }
+    return 0;
+  }
+
+  let total = 0;
+  const countedThreadIds = new Set<string>();
+  for (const s of Object.values(apexSwarms)) {
+    if (!s.swarmId || !s.live || !(s.workingCount > 0)) continue;
+    total += s.workingCount;
+    countedThreadIds.add(s.rootThreadId || s.swarmId);
+  }
+  for (const [key, s] of Object.entries(agySwarms)) {
+    if (!s.exists || !s.live || !(s.workingCount > 0)) continue;
+    const tid = s.threadId || key;
+    if (countedThreadIds.has(tid)) continue;
+    total += s.workingCount;
+  }
+  return total;
+}
+
+/**
+ * Formats the concise status string shown in the top-bar Swarm indicator.
+ */
+export function formatSwarmIndicatorStatus(snap: UnifiedSwarmSnapshot): string {
+  if (snap.live && snap.workingCount > 0) {
+    return `${snap.workingCount} working`;
+  }
+  if (snap.live && snap.waitingCount > 0) {
+    return `${snap.waitingCount} waiting`;
+  }
+  if (snap.live) {
+    return 'waiting';
+  }
+  const memberCount = (snap.members ?? []).length;
+  if (memberCount > 0) {
+    return `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`;
+  }
+  return 'idle';
+}
+
+/**
+ * Returns true when the top context bar should be displayed for a thread view.
+ */
+export function shouldShowContextBar(opts: {
+  isWorker: boolean;
+  subagentCount: number;
+  hasSwarm: boolean;
+}): boolean {
+  return Boolean(opts.isWorker || opts.subagentCount > 0 || opts.hasSwarm);
+}
+
+/**
+ * Returns true when a thread should display as actively working (excluding recovery states).
+ */
+export function isThreadWorkingState(runState?: string, recovering?: boolean): boolean {
+  return Boolean(!recovering && (runState === 'running' || runState === 'starting'));
+}
+
+/**
+ * Formats an elapsed turn duration in seconds (`42s` or `1:05`).
+ */
+export function formatElapsedTurn(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0s';
+  const whole = Math.floor(sec);
+  if (whole < 60) return `${whole}s`;
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+
+export interface WorkingTabTooltipOptions {
+  runState?: string;
+  recovering?: boolean;
+  activeToolCount?: number;
+  activeToolTitle?: string;
+  elapsedSec?: number;
+}
+
+/**
+ * Formats the tooltip title for a working tab indicator, optionally appending elapsed time.
+ */
+export function formatWorkingTabTitle(opts: WorkingTabTooltipOptions): string {
+  let base: string;
+  if (opts.recovering) {
+    base = opts.runState === 'starting' ? 'Reconnecting…' : 'Recovering…';
+  } else if (opts.runState === 'starting') {
+    base = 'Starting session…';
+  } else if (opts.runState === 'waiting-permission') {
+    base = 'Waiting for approval…';
+  } else if (opts.runState === 'running') {
+    const count = opts.activeToolCount ?? 0;
+    const rawTitle = (opts.activeToolTitle ?? '').trim();
+    const truncated = rawTitle.length > 44;
+    const title = truncated ? `${rawTitle.slice(0, 43)}…` : rawTitle;
+    if (count > 1) {
+      base = title ? `Running ${count} tools · ${title}` : `Running ${count} tools…`;
+    } else if (count === 1) {
+      base = title ? (truncated ? `Running ${title}` : `Running ${title}…`) : 'Running 1 tool…';
+    } else {
+      base = 'Working…';
+    }
+  } else {
+    return '';
+  }
+
+  if (opts.elapsedSec && opts.elapsedSec > 0) {
+    return `${base} · ${formatElapsedTurn(opts.elapsedSec)}`;
+  }
+  return base;
+}
+
+export const SWARM_ZOOM_MIN = 0.7;
+export const SWARM_ZOOM_MAX = 1.5;
+export const SWARM_ZOOM_STEP = 0.1;
+export const SWARM_ZOOM_DEFAULT = 1;
+export const SWARM_ZOOM_STORAGE_KEY = 'apexcode.swarm.zoom';
+
+/**
+ * Snaps a Swarm pane zoom value to 2 decimal places and clamps it to `[0.7, 1.5]`.
+ * Non-finite inputs fall back to `SWARM_ZOOM_DEFAULT` (`1`).
+ */
+export function clampSwarmZoom(value: number): number {
+  if (!Number.isFinite(value)) return SWARM_ZOOM_DEFAULT;
+  const snapped = Math.round(value * 100) / 100;
+  return Math.min(SWARM_ZOOM_MAX, Math.max(SWARM_ZOOM_MIN, snapped));
+}
+
+/**
+ * Steps a Swarm pane zoom value by `delta`, rounding cleanly to the nearest 10% step
+ * without floating-point drift, and clamping to `[0.7, 1.5]`.
+ */
+export function stepSwarmZoom(current: number, delta: number): number {
+  const base = Number.isFinite(current) ? current : SWARM_ZOOM_DEFAULT;
+  if (!Number.isFinite(delta)) return clampSwarmZoom(base);
+  const stepped = Math.round((base + delta) / SWARM_ZOOM_STEP) * SWARM_ZOOM_STEP;
+  return clampSwarmZoom(stepped);
+}
+
+/**
+ * Loads the persisted Swarm pane zoom factor from `storage` (or `globalThis.localStorage`),
+ * falling back to `SWARM_ZOOM_DEFAULT` (`1`) when unavailable, invalid, or throwing.
+ */
+export function loadSwarmZoom(storage?: Pick<Storage, 'getItem'> | null): number {
+  try {
+    const store = storage === undefined ? globalThis.localStorage : storage;
+    if (!store) return SWARM_ZOOM_DEFAULT;
+    const raw = store.getItem(SWARM_ZOOM_STORAGE_KEY);
+    if (raw === null || raw === '') return SWARM_ZOOM_DEFAULT;
+    return clampSwarmZoom(Number.parseFloat(raw));
+  } catch {
+    return SWARM_ZOOM_DEFAULT;
+  }
+}
+
+/**
+ * Persists a clamped Swarm pane zoom factor to `storage` (or `globalThis.localStorage`),
+ * silently ignoring missing storage or quota/security errors.
+ */
+export function saveSwarmZoom(zoom: number, storage?: Pick<Storage, 'setItem'> | null): void {
+  try {
+    const store = storage === undefined ? globalThis.localStorage : storage;
+    if (!store) return;
+    store.setItem(SWARM_ZOOM_STORAGE_KEY, String(clampSwarmZoom(zoom)));
+  } catch {
+    // Ignore storage quota/security errors.
+  }
 }

@@ -38,6 +38,10 @@ func main() {
 	// CEF / AppKit UI loop MUST run on the process main OS thread.
 	runtime.LockOSThread()
 
+	// Snapshot the running executable and CEF helper paths at startup before the bundle
+	// can ever be moved or deleted on disk.
+	_ = shell.DefaultRuntimeBundleMonitor()
+
 	// Never inherit ambient provider API keys (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
 	// from the user's shell or launchd environment.
 	acp.ScrubAmbientAPIKeyEnv()
@@ -151,6 +155,9 @@ func main() {
 		envCreds = vaultManager
 	}
 	envMgr := envexec.NewManager(stateDir, envCreds, host)
+	usageService := shell.NewUsageService(stateDir, harnesses, host)
+	usageService.StartAutoRefresh(5 * time.Minute)
+	swarmService := shell.NewSwarmService(stateDir, host)
 
 	sessions := shell.NewSessionManager(host, workspaces)
 	sessions.SetAutoApprovePermissions(true)
@@ -168,12 +175,12 @@ func main() {
 	sessions.SetVaultManager(vaultManager)
 	sessions.SetBrowserManager(browserManager)
 	sessions.SetEnvManager(envMgr)
+	sessions.SetUsageService(usageService)
+	sessions.SetSwarmService(swarmService)
 	shell.InstallCommsSkill()
 	shell.InstallAppGuide(stateDir)
 	sessions.SetCommsInstructions(shell.CommsSessionPreamble())
-	if idleTimeout := initialIdleTimeout(); idleTimeout > 0 {
-		sessions.StartIdleReaper(idleTimeout, time.Minute)
-	}
+	sessions.StartIdleReaper(initialIdleTimeout(), time.Minute)
 	sessions.StartSwarmWatcher(time.Second)
 	if err := sessions.StartMCPBroker(); err != nil {
 		log.Fatal(err)
@@ -202,7 +209,7 @@ func main() {
 	envService := shell.NewEnvService(envMgr, workspaces, sessions)
 	voiceMgr := voice.NewManager(stateDir, host)
 	voiceService := shell.NewVoiceService(voiceMgr)
-	usageService := shell.NewUsageService(stateDir, sessions, stateStore)
+	usageStatsService := shell.NewUsageStatsService(stateDir, sessions, stateStore)
 
 	// Register all shell services on the authenticated loopback RPC server.
 	services := []struct {
@@ -219,7 +226,9 @@ func main() {
 		{"apex/app/internal/shell.EnvService", envService},
 		{"apex/app/internal/shell.VoiceService", voiceService},
 		{"apex/app/internal/shell.ParityService", parityService},
+		{"apex/app/internal/shell.SwarmService", swarmService},
 		{"apex/app/internal/shell.UsageService", usageService},
+		{"apex/app/internal/shell.UsageStatsService", usageStatsService},
 	}
 	for _, entry := range services {
 		if err := rpcSrv.RegisterService(entry.fqn, entry.svc); err != nil {
@@ -232,10 +241,12 @@ func main() {
 		windows.Shutdown()
 		_ = appService.ServiceShutdown()
 		_ = voiceService.ServiceShutdown()
-		_ = usageService.ServiceShutdown()
+		_ = usageStatsService.ServiceShutdown()
 		_ = browserService.ServiceShutdown()
 		_ = vaultService.ServiceShutdown()
 		_ = sessionService.ServiceShutdown()
+		_ = swarmService.ServiceShutdown()
+		_ = usageService.ServiceShutdown()
 		_ = envService.ServiceShutdown()
 		_ = wsService.ServiceShutdown()
 		_ = apex.ServiceShutdown()
@@ -325,7 +336,8 @@ func initialUIScale(persisted float64) float64 {
 	return shell.DefaultUIScale
 }
 
-// initialIdleTimeout returns $APEXCODE_IDLE_TIMEOUT when set (e.g. "15m", "0" to disable), else 30m.
+// initialIdleTimeout returns $APEXCODE_IDLE_TIMEOUT when explicitly set (e.g. "30m"), else 0 (disabled by default
+// so live ACP sessions are never paused in the background unexpectedly).
 func initialIdleTimeout() time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("APEXCODE_IDLE_TIMEOUT")); raw != "" {
 		if raw == "0" || strings.EqualFold(raw, "off") || strings.EqualFold(raw, "false") {
@@ -335,7 +347,7 @@ func initialIdleTimeout() time.Duration {
 			return d
 		}
 	}
-	return 30 * time.Minute
+	return 0
 }
 
 // initialModelDiscoveryInterval returns $APEXCODE_MODEL_DISCOVERY_INTERVAL when set (e.g. "10m", "0" to disable), else 15m.

@@ -68,6 +68,7 @@ Resolve `<state>`, `<skills>`, and `<workers>` from `apex where --json` (honorin
    | `<skills>/worker-protocol/SKILL.md` | `templates/<integration>/worker-protocol/SKILL.md` |
    | `<skills>/sign-off/SKILL.md` | `templates/<integration>/sign-off/SKILL.md` |
    | `<skills>/git-discipline/SKILL.md` | `templates/<integration>/git-discipline/SKILL.md` |
+   | `<skills>/{swarm-orchestrator,feature-orchestrator,merge-resolver,hardware-watchdog,swarm-worker}/SKILL.md` | `templates/apexcode/<role>/SKILL.md` (**ApexCode only**; opt-in Swarm Mode role skills) |
    | `<state>/orchestrator/.gitignore` | `*` |
    | `<state>/orchestrator/LIVE.md` | `templates/LIVE.md` (`{{Agent}}` = `Orchestrator`) |
    | `<state>/orchestrator/skills/` | empty directory |
@@ -86,6 +87,9 @@ Resolve `<state>`, `<skills>`, and `<workers>` from `apex where --json` (honorin
      `medium`–`high`, Review Model always `medium`, capability tiers, effort & quota safety notes); confirm with operator.
    - **Static config (`.apex/config.json`):** run `apex config init --workflow <t3|apexcode>` (preserving any existing
      config) and offer repo-specific pipeline settings where useful:
+     - `orchestration.mode` (opt-in `"swarm"` vs default `"direct"`; pair with `metadata.swarm: true` on the
+       orchestrator skill when enabling ApexCode Swarm Mode, plus optional `maxParallelFeatures`,
+       `maxWorkersPerFeature`, `watchdog`, and `quotaRouting`)
      - `worktrees.integrationRefs` (e.g. `["origin/main"]` or multi-branch `["origin/dev", "origin/main"]`)
      - `worktrees.protectedBranches` and `worktrees.ignoredAllowlist` (e.g. Unity `Library/`, build caches)
      - `worktrees.sparseProfiles` (for asset-heavy / game repos, e.g. `code-only` excluding `!/art/**/*.png`, `!/art/**/*.blend`)
@@ -144,7 +148,8 @@ Never overwrite user-owned `orchestrator/SKILL.md` or custom domain worker skill
 
 1. Report drifted files grouped by category (protocol skills, starter skills, `tiers.md`, `AGENTS.md`, `.apex/config.json`).
 2. Overwrite drifted protocol skills (`orchestrator-protocol`, `worker-protocol`, `sign-off`, `git-discipline`) from
-   `templates/<integration>/`.
+   `templates/<integration>/` (and for `apexcode` repos, refresh the optional swarm role skills:
+   `swarm-orchestrator`, `feature-orchestrator`, `merge-resolver`, `hardware-watchdog`, `swarm-worker`).
 3. For drifted starter skills (`implement`, `review`, `research`, `debug`, `draft`), show the diff and ask whether to
    overwrite or merge repo customizations.
 4. Upgrade `<state>/tiers.md` preserving existing model selections while adding any missing effort/quota sections, and

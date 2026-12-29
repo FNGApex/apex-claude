@@ -1,12 +1,23 @@
 <script lang="ts">
   import { formatError, type BackendClient } from './backend';
+  import {
+    canShowEmbeddedOverlay,
+    computeEmbeddedOverlayBounds,
+    createEmbeddedOverlayController,
+    normalizeUIScale,
+    type EmbeddedOverlayBounds,
+  } from './browserOverlay';
   import type {
     BrowserConsoleEntry,
     BrowserDOMRef,
+    BrowserErrorLogEntry,
     BrowserInputMode,
+    BrowserModeTelemetry,
     BrowserNetworkEntry,
     BrowserScreenshotResult,
     BrowserTabInfo,
+    BrowserTelemetrySnapshot,
+    BrowserTelemetryStats,
   } from './types';
 
   interface Props {
@@ -34,6 +45,17 @@
   }: Props = $props();
 
   type InspectorTab = 'refs' | 'network' | 'console' | 'snapshot';
+  type DiagScope = 'tab' | 'all';
+
+  const DIAG_ERROR_CATEGORIES = [
+    'load',
+    'cdp',
+    'console',
+    'crash',
+    'policy_blocked',
+    'tool_error',
+    'input_error',
+  ] as const;
 
   interface LiveCodeEntry {
     code: string;
@@ -67,8 +89,20 @@
   const fetchingCodeIds = new Set<string>();
 
   // Native embedded CEF viewport slot & collapsible Agent Inspector drawer
+  let browserPaneEl = $state<HTMLDivElement | null>(null);
+  let embeddedWorkspaceEl = $state<HTMLDivElement | null>(null);
   let slotEl = $state<HTMLDivElement | null>(null);
   let inspectorOpen = $state(false);
+
+  // Diagnostics, telemetry & error log drawer
+  let diagnosticsOpen = $state(false);
+  let diagScope = $state<DiagScope>('tab');
+  let diagCategoryFilter = $state<string>('all');
+  let diagTelemetry = $state<BrowserTelemetrySnapshot | null>(null);
+  let diagErrors = $state<BrowserErrorLogEntry[]>([]);
+  let diagLoading = $state(false);
+  let diagBusy = $state(false);
+  let diagError = $state<string | null>(null);
 
   // Inspector tabs (full-pane when external CDP/Gecko; collapsible drawer when embedded CEF)
   let activeTab = $state<InspectorTab>('refs');
@@ -177,6 +211,92 @@
       return { kind: 'crashed', label: 'Crashed' };
     }
     return { kind: 'live', label: `Live in ${browserWindowLabel} window` };
+  });
+
+  function emptyModeTelemetry(): BrowserModeTelemetry {
+    return {
+      actions: {
+        navigations: 0,
+        clicks: 0,
+        types: 0,
+        scrolls: 0,
+        screenshots: 0,
+        snapshots: 0,
+        evals: 0,
+        autofills: 0,
+        other: 0,
+        total: 0,
+      },
+      successCount: 0,
+      failureCount: 0,
+      turns: 0,
+      durationMs: 0,
+    };
+  }
+
+  function emptyTelemetryStats(): BrowserTelemetryStats {
+    return {
+      totalActions: 0,
+      successCount: 0,
+      failureCount: 0,
+      byMode: {},
+      modeSwitches: 0,
+      awaitingHumanCount: 0,
+      errorsByCategory: {},
+      latency: { count: 0, lastMs: 0, avgMs: 0, p50Ms: 0, maxMs: 0 },
+      navigationLatency: { count: 0, lastMs: 0, avgMs: 0, p50Ms: 0, maxMs: 0 },
+    };
+  }
+
+  function sumErrorCounts(map: Record<string, number> | undefined): number {
+    if (!map) return 0;
+    let total = 0;
+    for (const v of Object.values(map)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        total += Math.floor(v);
+      }
+    }
+    return total;
+  }
+
+  function formatDurationMs(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return '0ms';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const mins = Math.floor(ms / 60_000);
+    const secs = Math.round((ms % 60_000) / 1000);
+    return secs === 60 ? `${mins + 1}m 0s` : `${mins}m ${secs}s`;
+  }
+
+  function formatLatencyMs(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return '—';
+    return `${Math.round(ms)}ms`;
+  }
+
+  let diagTabTelemetry = $derived(diagTelemetry?.tabs?.[tabId] ?? null);
+  let diagActiveStats = $derived.by(() =>
+    diagScope === 'tab'
+      ? (diagTabTelemetry?.stats ?? emptyTelemetryStats())
+      : (diagTelemetry?.aggregate ?? emptyTelemetryStats()),
+  );
+  let diagAgenticMode = $derived(diagActiveStats.byMode?.agentic ?? emptyModeTelemetry());
+  let diagHumanMode = $derived(diagActiveStats.byMode?.human ?? emptyModeTelemetry());
+  let diagTotalErrorCount = $derived(sumErrorCounts(diagTelemetry?.aggregate?.errorsByCategory));
+  let diagScopeErrorCount = $derived(sumErrorCounts(diagActiveStats.errorsByCategory));
+  let diagCategoryKeys = $derived.by(() => {
+    const known = new Set<string>(DIAG_ERROR_CATEGORIES);
+    const extras = Object.keys(diagActiveStats.errorsByCategory).filter((k) => !known.has(k));
+    return [...DIAG_ERROR_CATEGORIES, ...extras];
+  });
+  let diagFilteredErrors = $derived.by(() => {
+    let list = diagErrors;
+    if (diagScope === 'tab') {
+      list = list.filter((e) => e.tabId === tabId);
+    }
+    if (diagCategoryFilter !== 'all') {
+      list = list.filter((e) => e.category === diagCategoryFilter);
+    }
+    return list;
   });
 
   function showNotice(msg: string): void {
@@ -351,6 +471,56 @@
     }
   }
 
+  async function refreshDiagErrors(
+    scope: DiagScope = diagScope,
+    expectedTabId = tabId,
+    silent = false,
+  ): Promise<void> {
+    if (typeof client.getBrowserErrorLogs !== 'function') return;
+    try {
+      const targetTab = scope === 'tab' ? expectedTabId : '';
+      const entries = await client.getBrowserErrorLogs(targetTab, 200);
+      if (expectedTabId !== tabId || scope !== diagScope) return;
+      diagErrors = entries;
+    } catch (err) {
+      if (!silent && expectedTabId === tabId) {
+        diagError = formatError(err);
+      }
+    }
+  }
+
+  async function refreshDiagnostics(
+    scope: DiagScope = diagScope,
+    expectedTabId = tabId,
+    silent = false,
+  ): Promise<void> {
+    const hasTelemetry = typeof client.getBrowserTelemetry === 'function';
+    const hasErrors = typeof client.getBrowserErrorLogs === 'function';
+    if (!hasTelemetry && !hasErrors) return;
+    if (!silent) {
+      diagLoading = true;
+      diagError = null;
+    }
+    try {
+      const targetTab = scope === 'tab' ? expectedTabId : '';
+      const [telemetryRes, errorsRes] = await Promise.all([
+        hasTelemetry ? client.getBrowserTelemetry() : Promise.resolve(null),
+        hasErrors ? client.getBrowserErrorLogs(targetTab, 200) : Promise.resolve(null),
+      ]);
+      if (expectedTabId !== tabId) return;
+      if (telemetryRes) diagTelemetry = telemetryRes;
+      if (errorsRes && scope === diagScope) diagErrors = errorsRes;
+    } catch (err) {
+      if (!silent && expectedTabId === tabId) {
+        diagError = formatError(err);
+      }
+    } finally {
+      if (!silent && expectedTabId === tabId) {
+        diagLoading = false;
+      }
+    }
+  }
+
   // Subscribe to backend browser events + hydrate tab info for this tabId.
   $effect(() => {
     const currentTabId = tabId;
@@ -358,6 +528,8 @@
     tab = null;
     hasHydratedTab = false;
     tabNotFound = false;
+    navigating = false;
+    actionBusy = false;
     paneError = null;
     humanBannerReason = '';
     refs = [];
@@ -389,17 +561,41 @@
         };
       }
     });
+    const offDiag =
+      typeof client.onBrowserDiagnosticsChanged === 'function'
+        ? client.onBrowserDiagnosticsChanged((snap) => {
+            if (disposed) return;
+            const prevErrTotal = sumErrorCounts(diagTelemetry?.aggregate?.errorsByCategory);
+            diagTelemetry = snap;
+            const nextErrTotal = sumErrorCounts(snap.aggregate?.errorsByCategory);
+            if (diagnosticsOpen && nextErrTotal !== prevErrTotal) {
+              void refreshDiagErrors(diagScope, currentTabId, true);
+            }
+          })
+        : () => {};
 
     void refreshTabMeta(currentTabId).then((found) => {
       if (!disposed && found && !tabNotFound && (!tab?.embedded || inspectorOpen) && activeTab !== 'snapshot') {
         void refreshInspectorTab(activeTab, currentTabId);
       }
     });
+    if (typeof client.getBrowserTelemetry === 'function') {
+      void client
+        .getBrowserTelemetry()
+        .then((snap) => {
+          if (!disposed) diagTelemetry = snap;
+        })
+        .catch(() => {});
+    }
+    if (diagnosticsOpen) {
+      void refreshDiagErrors(diagScope, currentTabId, true);
+    }
 
     return () => {
       disposed = true;
       offChanged();
       offHuman();
+      offDiag();
     };
   });
 
@@ -411,47 +607,72 @@
   //   CefBrowser applies native page zoom via `uiScale` (`set_zoom_level(log(scale)/log(1.2))`),
   //   1 CSS px = `uiScale` window DIPs, so multiplying rect values by `zoom` converts CSS px to
   //   exact window DIPs. When `uiScale === 1.0`, DIPs === CSS pixels.
-  let lastSentBoundsKey = '';
-  let syncedEmbeddedTabKey = '';
+  const overlayCtrl = createEmbeddedOverlayController(
+    (targetTabId, targetWindowId, bounds) => {
+      void client
+        .syncEmbeddedBounds(
+          targetTabId,
+          targetWindowId,
+          bounds.x,
+          bounds.y,
+          bounds.width,
+          bounds.height,
+          bounds.visible,
+        )
+        .catch(() => {});
+    },
+  );
 
-  function pushEmbeddedBoundsNow(
+  function isSlotElementHidden(el: HTMLElement | null): boolean {
+    if (!el || !el.isConnected) return true;
+    if (typeof getComputedStyle === 'function') {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+    }
+    return false;
+  }
+
+  function syncOverlayBounds(
     targetTabId: string,
     targetWindowId: string,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    visible: boolean,
+    bounds: EmbeddedOverlayBounds,
     force = false,
   ): void {
     if (!targetTabId || typeof client.syncEmbeddedBounds !== 'function') return;
-    const rx = visible ? Math.max(0, Math.round(x)) : 0;
-    const ry = visible ? Math.max(0, Math.round(y)) : 0;
-    const rw = visible ? Math.max(0, Math.round(width)) : 0;
-    const rh = visible ? Math.max(0, Math.round(height)) : 0;
-    const key = `${targetTabId}|${targetWindowId}|${rx}|${ry}|${rw}|${rh}|${visible ? 1 : 0}`;
-    if (!force && key === lastSentBoundsKey) return;
-    lastSentBoundsKey = key;
-    syncedEmbeddedTabKey = `${targetTabId}|${targetWindowId}`;
-    void client
-      .syncEmbeddedBounds(targetTabId, targetWindowId, rx, ry, rw, rh, visible)
-      .catch(() => {});
+    overlayCtrl.push(targetTabId, targetWindowId, bounds, force);
+  }
+
+  function hideOverlayNow(targetTabId: string, targetWindowId: string, force = false): void {
+    if (!targetTabId || typeof client.syncEmbeddedBounds !== 'function') return;
+    overlayCtrl.hide(targetTabId, targetWindowId, force);
   }
 
   // Immediately hide any active native CEF overlay when unmounting, switching tabs, or moving windows
   // so no native Chromium overlay ever ghosts over another tab.
+  let embeddedSeenForTabKey = new Set<string>();
   $effect(() => {
     const currentTabId = tabId;
     const currentWindowId = windowId || 'main';
-    lastSentBoundsKey = '';
-    syncedEmbeddedTabKey = '';
+    const currentKey = `${currentTabId}|${currentWindowId}`;
+    if (isEmbedded && currentTabId) {
+      embeddedSeenForTabKey.add(currentKey);
+    }
+  });
+
+  $effect(() => {
+    const currentTabId = tabId;
+    const currentWindowId = windowId || 'main';
+    const currentKey = `${currentTabId}|${currentWindowId}`;
 
     return () => {
       if (
         currentTabId &&
-        (syncedEmbeddedTabKey === `${currentTabId}|${currentWindowId}` || tab?.embedded)
+        (overlayCtrl.isSyncedVisible(currentTabId, currentWindowId) ||
+          overlayCtrl.hasTouched(currentTabId, currentWindowId) ||
+          embeddedSeenForTabKey.has(currentKey))
       ) {
-        pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false, true);
+        embeddedSeenForTabKey.delete(currentKey);
+        hideOverlayNow(currentTabId, currentWindowId, true);
       }
     };
   });
@@ -467,39 +688,46 @@
     const missing = tabNotFound;
     const active = isActiveTab;
     const inspector = inspectorOpen;
-    const scale = Number.isFinite(uiScale) && uiScale > 0 ? uiScale : 1;
+    const diagnostics = diagnosticsOpen;
+    const scale = normalizeUIScale(uiScale);
     const el = slotEl;
+    const wsEl = embeddedWorkspaceEl;
+    const paneRootEl = browserPaneEl;
 
     // Re-measure whenever dynamic flex siblings above/beside `.native-browser-slot` toggle.
     void isAwaitingHuman;
     void vaultMatches.length;
     void tab?.hasTaintedFields;
     void paneError;
+    void notice;
     void inspector;
+    void diagnostics;
     void focused;
 
     if (!currentTabId) return;
 
     if (!embedded) {
-      if (syncedEmbeddedTabKey === `${currentTabId}|${currentWindowId}`) {
-        pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false);
+      if (overlayCtrl.hasTouched(currentTabId, currentWindowId)) {
+        hideOverlayNow(currentTabId, currentWindowId);
       }
       return;
     }
 
-    const canShow = Boolean(
-      embedded &&
-        active &&
-        !missing &&
-        tabState !== 'closed' &&
-        tabState !== 'crashed' &&
-        !suppressed &&
-        !vaultOpen,
-    );
+    const canShow = canShowEmbeddedOverlay({
+      tabId: currentTabId,
+      isEmbedded: embedded,
+      isActiveTab: active,
+      tabNotFound: missing,
+      tabState,
+      overlaySuppressed: suppressed,
+      vaultPopoverOpen: vaultOpen,
+      slotConnected: el?.isConnected ?? false,
+      slotHidden: isSlotElementHidden(el),
+    });
 
     if (!canShow || !el) {
       // Hide immediately (without waiting for rAF) so modals/popovers are never occluded for a frame.
-      pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false);
+      hideOverlayNow(currentTabId, currentWindowId);
       return;
     }
 
@@ -509,23 +737,27 @@
     const measureAndSync = (): void => {
       rafId = 0;
       if (disposed || !el) return;
-      const r = el.getBoundingClientRect();
-      const width = Math.round(r.width * scale);
-      const height = Math.round(r.height * scale);
-      const visible = width > 10 && height > 10;
-      if (!visible) {
-        pushEmbeddedBoundsNow(currentTabId, currentWindowId, 0, 0, 0, 0, false);
+      if (isSlotElementHidden(el)) {
+        hideOverlayNow(currentTabId, currentWindowId);
         return;
       }
-      pushEmbeddedBoundsNow(
-        currentTabId,
-        currentWindowId,
-        Math.round(r.left * scale),
-        Math.round(r.top * scale),
-        width,
-        height,
-        true,
-      );
+      const viewportWidth =
+        typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+      const viewportHeight =
+        typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+          ? window.innerHeight
+          : 0;
+      const wsRect = wsEl?.isConnected ? wsEl.getBoundingClientRect() : null;
+      const rootRect = paneRootEl?.isConnected ? paneRootEl.getBoundingClientRect() : null;
+      const bounds = computeEmbeddedOverlayBounds({
+        slotRect: el.getBoundingClientRect(),
+        viewportWidth,
+        viewportHeight,
+        uiScale: scale,
+        chromeBottom: wsRect ? wsRect.top : undefined,
+        paneRect: wsRect ?? rootRect,
+      });
+      syncOverlayBounds(currentTabId, currentWindowId, bounds);
     };
 
     const scheduleSync = (): void => {
@@ -543,8 +775,12 @@
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => scheduleSync());
       ro.observe(el);
-      if (typeof document !== 'undefined' && document.documentElement) {
-        ro.observe(document.documentElement);
+      if (wsEl) ro.observe(wsEl);
+      if (paneRootEl) ro.observe(paneRootEl);
+      if (typeof document !== 'undefined') {
+        if (document.documentElement) ro.observe(document.documentElement);
+        const toastEl = document.querySelector('.toast-region');
+        if (toastEl) ro.observe(toastEl);
       }
     }
 
@@ -553,6 +789,7 @@
       window.addEventListener('resize', onWindowEvent);
       window.addEventListener('scroll', onWindowEvent, true);
       window.addEventListener('transitionend', onWindowEvent, true);
+      window.addEventListener('animationend', onWindowEvent, true);
     }
 
     return () => {
@@ -566,8 +803,16 @@
         window.removeEventListener('resize', onWindowEvent);
         window.removeEventListener('scroll', onWindowEvent, true);
         window.removeEventListener('transitionend', onWindowEvent, true);
+        window.removeEventListener('animationend', onWindowEvent, true);
       }
     };
+  });
+
+  // Close Vault popover if tab becomes inactive, closes, or another shell overlay suppresses it.
+  $effect(() => {
+    if (vaultPopoverOpen && (!isActiveTab || tabNotFound || overlaySuppressed)) {
+      vaultPopoverOpen = false;
+    }
   });
 
   // Live TOTP countdown & fetch ONLY while the Vault Autofill dropdown is open.
@@ -604,7 +849,17 @@
   $effect(() => {
     const curId = tabId;
     const blank = !effectiveUrl || effectiveUrl.toLowerCase() === 'about:blank';
-    if (curId && isActiveTab && focused && hasHydratedTab && !tabNotFound && blank && urlInputEl) {
+    if (
+      curId &&
+      isActiveTab &&
+      focused &&
+      !overlaySuppressed &&
+      !vaultPopoverOpen &&
+      hasHydratedTab &&
+      !tabNotFound &&
+      blank &&
+      urlInputEl
+    ) {
       if (autoFocusedBlankTabId !== curId) {
         autoFocusedBlankTabId = curId;
         urlInputEl.focus();
@@ -616,7 +871,9 @@
   // Cmd+L (macOS) / Ctrl+L (Linux/Windows) focuses & selects the URL bar (works even when the
   // embedded Chromium view previously held focus, via bridge.c's KeyboardHandler).
   $effect(() => {
-    if (!isActiveTab || tabNotFound || typeof window === 'undefined') return;
+    if (!isActiveTab || !focused || overlaySuppressed || tabNotFound || typeof window === 'undefined') {
+      return;
+    }
     const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
     const onKeyDown = (e: KeyboardEvent): void => {
       const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
@@ -667,7 +924,8 @@
     action: 'goto' | 'back' | 'forward' | 'reload',
     targetUrl = '',
   ): Promise<void> {
-    if (navigating || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (navigating || tabNotFound || !requestedTabId) return;
     const cleanUrl = action === 'goto' ? normalizeUserUrl(targetUrl || urlDraft) : '';
     if (action === 'goto' && !cleanUrl) return;
     navigating = true;
@@ -676,7 +934,8 @@
       urlInputEl?.blur();
     }
     try {
-      const res = await client.navigate(tabId, action, cleanUrl);
+      const res = await client.navigate(requestedTabId, action, cleanUrl);
+      if (requestedTabId !== tabId) return;
       if (res.committedUrl && (action === 'goto' || !urlFocused)) {
         urlDraft = res.committedUrl.toLowerCase() === 'about:blank' ? '' : res.committedUrl;
       }
@@ -704,81 +963,235 @@
       }
       onLabelChange?.(res.title || res.committedUrl || 'Browser');
       if ((!isEmbedded || inspectorOpen) && activeTab !== 'snapshot') {
-        void refreshInspectorTab(activeTab);
+        void refreshInspectorTab(activeTab, requestedTabId);
       }
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      navigating = false;
+      if (requestedTabId === tabId) {
+        navigating = false;
+      }
     }
   }
 
   async function handleToggleDevTools(): Promise<void> {
-    if (actionBusy || tabNotFound || !isEmbedded) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !isEmbedded || !requestedTabId) return;
     actionBusy = true;
     paneError = null;
     try {
-      await client.toggleDevTools(tabId);
+      await client.toggleDevTools(requestedTabId);
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
   function handleToggleInspector(): void {
     inspectorOpen = !inspectorOpen;
-    if (inspectorOpen && activeTab !== 'snapshot' && !tabNotFound) {
-      void refreshInspectorTab(activeTab);
+    if (inspectorOpen) {
+      diagnosticsOpen = false;
+      if (activeTab !== 'snapshot' && !tabNotFound) {
+        void refreshInspectorTab(activeTab);
+      }
+    }
+  }
+
+  function handleToggleDiagnostics(): void {
+    diagnosticsOpen = !diagnosticsOpen;
+    if (diagnosticsOpen) {
+      inspectorOpen = false;
+      void refreshDiagnostics(diagScope);
+    }
+  }
+
+  function handleSetDiagScope(next: DiagScope): void {
+    if (diagScope === next) return;
+    diagScope = next;
+    diagCategoryFilter = 'all';
+    void refreshDiagnostics(next);
+  }
+
+  async function handleClearDiagErrors(): Promise<void> {
+    if (diagBusy || typeof client.clearBrowserErrorLogs !== 'function') return;
+    diagBusy = true;
+    diagError = null;
+    try {
+      await client.clearBrowserErrorLogs();
+      diagErrors = [];
+      if (typeof client.getBrowserTelemetry === 'function') {
+        diagTelemetry = await client.getBrowserTelemetry();
+      }
+      showNotice('Error logs cleared');
+    } catch (err) {
+      diagError = formatError(err);
+    } finally {
+      diagBusy = false;
+    }
+  }
+
+  async function handleResetDiagTelemetry(): Promise<void> {
+    if (diagBusy || typeof client.resetBrowserTelemetry !== 'function') return;
+    diagBusy = true;
+    diagError = null;
+    try {
+      await client.resetBrowserTelemetry();
+      await refreshDiagnostics(diagScope, tabId, true);
+      showNotice('Telemetry reset');
+    } catch (err) {
+      diagError = formatError(err);
+    } finally {
+      diagBusy = false;
+    }
+  }
+
+  async function handleExportDiagnostics(): Promise<void> {
+    if (diagBusy || typeof client.exportBrowserDiagnostics !== 'function') return;
+    diagBusy = true;
+    diagError = null;
+    try {
+      const exported = await client.exportBrowserDiagnostics();
+      const json = JSON.stringify(exported, null, 2);
+      let copied = false;
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(json);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (
+        !copied &&
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        typeof document !== 'undefined'
+      ) {
+        const blob = new Blob([json], { type: 'application/json' });
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = `apex-browser-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      }
+      showNotice('Diagnostics exported');
+    } catch (err) {
+      diagError = formatError(err);
+    } finally {
+      diagBusy = false;
     }
   }
 
   async function handleFocusBrowserWindow(): Promise<void> {
-    if (actionBusy || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !requestedTabId) return;
+    if (
+      !overlayCtrl.canFocusNativeWindow({
+        tabId: requestedTabId,
+        windowId: windowId || 'main',
+        isEmbedded,
+        isActiveTab,
+        tabNotFound,
+        tabState: tab?.state,
+        overlaySuppressed,
+        vaultPopoverOpen,
+        slotConnected: slotEl?.isConnected ?? false,
+        slotHidden: isSlotElementHidden(slotEl),
+      })
+    ) {
+      return;
+    }
     actionBusy = true;
     paneError = null;
     try {
-      await client.setNativeWindowVisible(tabId, true);
+      await client.setNativeWindowVisible(requestedTabId, true);
+      if (requestedTabId !== tabId) return;
       if (tab) {
         tab = { ...tab, nativeWindowOpen: true };
       }
       showNotice(`Focused ${browserWindowLabel} window`);
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
   async function handleToggleInputMode(nextMode?: BrowserInputMode): Promise<void> {
-    if (actionBusy || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !requestedTabId) return;
     const target: BrowserInputMode = nextMode ?? (inputMode === 'human' ? 'agent' : 'human');
     actionBusy = true;
     paneError = null;
     try {
-      const updated = await client.setInputMode(tabId, target);
+      const updated = await client.setInputMode(requestedTabId, target);
+      if (requestedTabId !== tabId) return;
       applyTabInfo(updated);
+      const nextEmbedded = Boolean(updated.embedded ?? isEmbedded);
+      if (
+        target === 'human' &&
+        nextEmbedded &&
+        typeof client.setNativeWindowVisible === 'function' &&
+        overlayCtrl.canFocusNativeWindow({
+          tabId: requestedTabId,
+          windowId: windowId || 'main',
+          isEmbedded: nextEmbedded,
+          isActiveTab,
+          tabNotFound: tabNotFound || updated.state === 'closed',
+          tabState: updated.state,
+          overlaySuppressed,
+          vaultPopoverOpen,
+          slotConnected: slotEl?.isConnected ?? false,
+          slotHidden: isSlotElementHidden(slotEl),
+        })
+      ) {
+        void client.setNativeWindowVisible(requestedTabId, true).catch(() => {});
+      }
       showNotice(target === 'human' ? 'Switched to Human control' : 'Switched to Agent control');
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
   async function handleResumeAgent(): Promise<void> {
-    if (actionBusy || tabNotFound) return;
+    const requestedTabId = tabId;
+    if (actionBusy || tabNotFound || !requestedTabId) return;
     actionBusy = true;
     paneError = null;
     try {
-      const updated = await client.resumeAgent(tabId);
+      const updated = await client.resumeAgent(requestedTabId);
+      if (requestedTabId !== tabId) return;
       humanBannerReason = '';
       applyTabInfo(updated);
       showNotice('Handed control back to Agent');
     } catch (err) {
-      paneError = formatError(err);
+      if (requestedTabId === tabId) {
+        paneError = formatError(err);
+      }
     } finally {
-      actionBusy = false;
+      if (requestedTabId === tabId) {
+        actionBusy = false;
+      }
     }
   }
 
@@ -880,13 +1293,14 @@
   }
 </script>
 
-<div class="browser-pane" data-slot="browser-pane" class:focused>
+<div class="browser-pane" data-slot="browser-pane" class:focused bind:this={browserPaneEl}>
   <!-- Sleek Minimalist Top Chrome Bar -->
   <header class="chrome-bar" data-slot="browser-chrome">
     <div class="nav-group" role="group" aria-label="Browser history">
       <button
         type="button"
         class="icon-chrome-btn"
+        data-slot="browser-nav-back"
         title="Back"
         aria-label="Back"
         disabled={navigating || tabNotFound}
@@ -899,6 +1313,7 @@
       <button
         type="button"
         class="icon-chrome-btn"
+        data-slot="browser-nav-forward"
         title="Forward"
         aria-label="Forward"
         disabled={navigating || tabNotFound}
@@ -911,6 +1326,7 @@
       <button
         type="button"
         class="icon-chrome-btn"
+        data-slot="browser-nav-reload"
         title="Reload"
         aria-label="Reload"
         disabled={navigating || tabNotFound}
@@ -926,8 +1342,10 @@
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       class="url-form"
-      onpointerdown={() => {
-        if (!tabNotFound) urlInputEl?.focus();
+      onpointerdown={(e) => {
+        if (tabNotFound) return;
+        if (e.target instanceof Element && e.target.closest('button')) return;
+        urlInputEl?.focus();
       }}
       onsubmit={(e) => {
         e.preventDefault();
@@ -966,6 +1384,7 @@
         bind:this={urlInputEl}
         type="text"
         name="browser-url"
+        data-slot="browser-url-input"
         class="url-input"
         bind:value={urlDraft}
         placeholder="Enter URL (e.g. example.com)…"
@@ -1009,6 +1428,7 @@
       <button
         type="button"
         class="chrome-btn mode-pill"
+        data-slot="browser-mode-toggle"
         class:mode-agent={inputMode === 'agent'}
         class:mode-human={inputMode === 'human'}
         title={inputMode === 'agent'
@@ -1127,6 +1547,26 @@
           </div>
         {/if}
       </div>
+
+      <button
+        type="button"
+        class="chrome-btn diag-toggle-btn"
+        data-slot="browser-diag-toggle"
+        class:active={diagnosticsOpen}
+        aria-pressed={diagnosticsOpen}
+        title="Toggle Browser Diagnostics, Telemetry & Error Logs"
+        onclick={handleToggleDiagnostics}
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="1.75 8.25 4.25 8.25 6.25 3.25 9.75 12.75 11.75 8.25 14.25 8.25" />
+        </svg>
+        <span>Diag</span>
+        {#if diagTotalErrorCount > 0}
+          <span class="diag-err-pill" title={`${diagTotalErrorCount} logged browser error(s)`}>
+            {diagTotalErrorCount}
+          </span>
+        {/if}
+      </button>
 
       {#if isEmbedded}
         <button
@@ -1756,8 +2196,238 @@
   </section>
   {/snippet}
 
+  {#snippet diagnosticsSection()}
+  <section class="diag" aria-label="Browser Diagnostics, Telemetry & Error Logs">
+    <div class="diag-head">
+      <div class="diag-head-left">
+        <span class="diag-title">Diagnostics</span>
+        <div class="diag-scope" role="group" aria-label="Diagnostics scope">
+          <button
+            type="button"
+            class="diag-scope-btn"
+            class:selected={diagScope === 'tab'}
+            aria-pressed={diagScope === 'tab'}
+            onclick={() => handleSetDiagScope('tab')}
+          >
+            This Tab
+          </button>
+          <button
+            type="button"
+            class="diag-scope-btn"
+            class:selected={diagScope === 'all'}
+            aria-pressed={diagScope === 'all'}
+            onclick={() => handleSetDiagScope('all')}
+          >
+            All Tabs
+          </button>
+        </div>
+      </div>
+
+      <div class="diag-head-actions">
+        <button
+          type="button"
+          class="chrome-btn"
+          disabled={diagLoading || diagBusy}
+          onclick={() => void refreshDiagnostics(diagScope)}
+        >
+          {diagLoading ? 'Refreshing…' : 'Refresh'}
+        </button>
+        <button
+          type="button"
+          class="chrome-btn primary"
+          disabled={diagBusy}
+          onclick={() => void handleExportDiagnostics()}
+        >
+          Export JSON
+        </button>
+        <button
+          type="button"
+          class="chrome-btn"
+          disabled={diagBusy}
+          onclick={() => void handleClearDiagErrors()}
+        >
+          Clear Errors
+        </button>
+        <button
+          type="button"
+          class="chrome-btn"
+          disabled={diagBusy}
+          onclick={() => void handleResetDiagTelemetry()}
+        >
+          Reset Telemetry
+        </button>
+        <button
+          type="button"
+          class="strip-dismiss diag-close-btn"
+          aria-label="Close Diagnostics"
+          onclick={() => (diagnosticsOpen = false)}
+        >
+          ×
+        </button>
+      </div>
+    </div>
+
+    {#if diagError}
+      <div class="diag-alert" role="alert">
+        <span class="truncate">{diagError}</span>
+        <button
+          type="button"
+          class="strip-dismiss"
+          aria-label="Dismiss diagnostics error"
+          onclick={() => (diagError = null)}
+        >
+          ×
+        </button>
+      </div>
+    {/if}
+
+    <div class="diag-body">
+      <div class="diag-kpi-grid">
+        <div class="diag-card">
+          <div class="diag-card-label">Actions Summary</div>
+          <div class="diag-stat-row">
+            <div class="diag-metric">
+              <span class="diag-metric-val">{diagActiveStats.totalActions}</span>
+              <span class="diag-metric-key">Total</span>
+            </div>
+            <div class="diag-metric">
+              <span class="diag-metric-val ok-val">{diagActiveStats.successCount}</span>
+              <span class="diag-metric-key">OK</span>
+            </div>
+            <div class="diag-metric">
+              <span class="diag-metric-val" class:err-val={diagActiveStats.failureCount > 0}>
+                {diagActiveStats.failureCount}
+              </span>
+              <span class="diag-metric-key">Fail</span>
+            </div>
+            <div class="diag-metric">
+              <span class="diag-metric-val">{diagActiveStats.modeSwitches}</span>
+              <span class="diag-metric-key">Switches</span>
+            </div>
+            <div class="diag-metric">
+              <span class="diag-metric-val" class:warn-val={diagActiveStats.awaitingHumanCount > 0}>
+                {diagActiveStats.awaitingHumanCount}
+              </span>
+              <span class="diag-metric-key">Handoffs</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="diag-card">
+          <div class="diag-card-label">Mode Breakdown (nav / click / type / scroll / shot / snap)</div>
+          <div class="diag-mode-table">
+            <div class="diag-mode-row">
+              <span class="diag-mode-name agentic-tag">Agentic</span>
+              <span class="diag-mode-counts">
+                {diagAgenticMode.actions.navigations} / {diagAgenticMode.actions.clicks} / {diagAgenticMode.actions.types} / {diagAgenticMode.actions.scrolls} / {diagAgenticMode.actions.screenshots} / {diagAgenticMode.actions.snapshots}
+              </span>
+              <span class="diag-mode-meta">{diagAgenticMode.turns}t · {formatDurationMs(diagAgenticMode.durationMs)}</span>
+            </div>
+            <div class="diag-mode-row">
+              <span class="diag-mode-name human-tag-sm">Human</span>
+              <span class="diag-mode-counts">
+                {diagHumanMode.actions.navigations} / {diagHumanMode.actions.clicks} / {diagHumanMode.actions.types} / {diagHumanMode.actions.scrolls} / {diagHumanMode.actions.screenshots} / {diagHumanMode.actions.snapshots}
+              </span>
+              <span class="diag-mode-meta">{diagHumanMode.turns}t · {formatDurationMs(diagHumanMode.durationMs)}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="diag-card">
+          <div class="diag-card-label">Latency (p50 / avg / last)</div>
+          <div class="diag-lat-grid">
+            <div class="diag-lat-row">
+              <span class="diag-lat-name">Action</span>
+              <span class="diag-lat-val">
+                {formatLatencyMs(diagActiveStats.latency.p50Ms)} / {formatLatencyMs(diagActiveStats.latency.avgMs)} / {formatLatencyMs(diagActiveStats.latency.lastMs)}
+              </span>
+            </div>
+            <div class="diag-lat-row">
+              <span class="diag-lat-name">Navigation</span>
+              <span class="diag-lat-val">
+                {formatLatencyMs(diagActiveStats.navigationLatency.p50Ms)} / {formatLatencyMs(diagActiveStats.navigationLatency.avgMs)} / {formatLatencyMs(diagActiveStats.navigationLatency.lastMs)}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="diag-section">
+        <div class="diag-card-label">Error Categories</div>
+        <div class="diag-chip-row" role="group" aria-label="Filter errors by category">
+          <button
+            type="button"
+            class="diag-cat-chip"
+            class:selected={diagCategoryFilter === 'all'}
+            onclick={() => (diagCategoryFilter = 'all')}
+          >
+            all <span class="diag-cat-count">{diagScopeErrorCount}</span>
+          </button>
+          {#each diagCategoryKeys as cat (cat)}
+            {@const count = diagActiveStats.errorsByCategory[cat] ?? 0}
+            <button
+              type="button"
+              class="diag-cat-chip"
+              class:has-errors={count > 0}
+              class:selected={diagCategoryFilter === cat}
+              onclick={() => (diagCategoryFilter = diagCategoryFilter === cat ? 'all' : cat)}
+            >
+              {cat} <span class="diag-cat-count">{count}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="diag-section diag-errors-section">
+        <div class="diag-errors-head">
+          <span class="diag-card-label">Recent Error Logs</span>
+          <span class="diag-err-meta">{diagFilteredErrors.length} shown</span>
+        </div>
+
+        {#if diagFilteredErrors.length === 0}
+          <div class="diag-empty">
+            {#if diagCategoryFilter !== 'all'}
+              No <code>{diagCategoryFilter}</code> errors logged in this scope.
+            {:else if diagScope === 'tab'}
+              No errors logged for this tab.
+            {:else}
+              No browser errors logged.
+            {/if}
+          </div>
+        {:else}
+          <ul class="diag-error-list">
+            {#each diagFilteredErrors as err (err.id || `${err.timestamp}-${err.category}-${err.message}`)}
+              <li class="diag-error-row" class:is-warn={err.severity === 'warn'}>
+                <div class="diag-error-top">
+                  <span class="diag-err-time" translate="no">{formatTimestamp(err.timestamp)}</span>
+                  <span class="diag-err-cat" class:is-warn={err.severity === 'warn'} translate="no">
+                    {err.category}
+                  </span>
+                  {#if err.action || err.code}
+                    <span class="diag-err-code truncate" translate="no">
+                      {[err.action, err.code].filter(Boolean).join(' · ')}
+                    </span>
+                  {/if}
+                </div>
+                {#if err.url}
+                  <div class="diag-err-url truncate" title={err.url} translate="no">{err.url}</div>
+                {/if}
+                <div class="diag-err-msg">{err.message}</div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    </div>
+  </section>
+  {/snippet}
+
   {#if isEmbedded}
-    <div class="embedded-workspace" class:inspector-open={inspectorOpen}>
+    <div
+      class="embedded-workspace"
+      class:inspector-open={inspectorOpen || diagnosticsOpen}
+      bind:this={embeddedWorkspaceEl}
+    >
       <div class="native-browser-slot" bind:this={slotEl}>
         {#if tabNotFound}
           <div class="empty-state">
@@ -1815,11 +2485,24 @@
         {/if}
       </div>
 
-      {#if inspectorOpen}
+      {#if diagnosticsOpen}
+        <aside class="diagnostics-drawer" data-slot="browser-diag-drawer" aria-label="Browser Diagnostics Drawer">
+          {@render diagnosticsSection()}
+        </aside>
+      {:else if inspectorOpen}
         <aside class="inspector-drawer" aria-label="Agent Inspector Drawer">
           {@render inspectorSection()}
         </aside>
       {/if}
+    </div>
+  {:else if diagnosticsOpen}
+    <div class="non-embedded-workspace">
+      <div class="non-embedded-main">
+        {@render inspectorSection()}
+      </div>
+      <aside class="diagnostics-drawer" data-slot="browser-diag-drawer" aria-label="Browser Diagnostics Drawer">
+        {@render diagnosticsSection()}
+      </aside>
     </div>
   {:else}
     {@render inspectorSection()}
@@ -2128,6 +2811,33 @@
     background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
     border-color: color-mix(in srgb, var(--accent) 30%, transparent);
     color: var(--accent);
+  }
+
+  .chrome-btn.diag-toggle-btn {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .chrome-btn.diag-toggle-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: transparent;
+  }
+
+  .chrome-btn.diag-toggle-btn.active {
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    color: var(--accent);
+  }
+
+  .diag-err-pill {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 5px;
+    border-radius: var(--radius-pill, 999px);
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 14%, transparent));
   }
 
   .pill-count {
@@ -2594,8 +3304,9 @@
     color: var(--fg-dim);
   }
 
-  .inspector-drawer {
-    flex: 0 0 clamp(300px, 38%, 490px);
+  .inspector-drawer,
+  .diagnostics-drawer {
+    flex: 0 0 clamp(310px, 38%, 490px);
     min-width: 0;
     min-height: 0;
     display: flex;
@@ -2605,12 +3316,403 @@
     overflow: hidden;
   }
 
+  .non-embedded-workspace {
+    display: flex;
+    flex-direction: row;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+
+  .non-embedded-main {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  /* Diagnostics, Telemetry & Error Log Drawer */
+
+  .diag {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+
+  .diag-head {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    flex-shrink: 0;
+  }
+
+  .diag-head-left {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .diag-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .diag-scope {
+    display: inline-flex;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-sm, 6px);
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  .diag-scope-btn {
+    border: none;
+    background: transparent;
+    color: var(--fg-muted);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .diag-scope-btn:hover {
+    color: var(--fg);
+    background: var(--bg-hover);
+  }
+
+  .diag-scope-btn.selected {
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 14%, transparent));
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .diag-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .diag-close-btn {
+    margin-left: auto;
+  }
+
+  .diag-alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+    font-size: 11.5px;
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    border-bottom: 1px solid color-mix(in srgb, var(--err) 30%, transparent);
+    flex-shrink: 0;
+  }
+
+  .diag-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .diag-kpi-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-sm, 6px);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .diag-card-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    letter-spacing: 0.02em;
+  }
+
+  .diag-stat-row {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .diag-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .diag-metric-val {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .diag-metric-val.ok-val {
+    color: var(--ok);
+  }
+
+  .diag-metric-val.warn-val {
+    color: var(--warn);
+  }
+
+  .diag-metric-val.err-val {
+    color: var(--err);
+  }
+
+  .diag-metric-key {
+    font-size: 10px;
+    color: var(--fg-muted);
+  }
+
+  .diag-mode-table,
+  .diag-lat-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .diag-mode-row,
+  .diag-lat-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .diag-mode-name,
+  .diag-lat-name {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    flex-shrink: 0;
+  }
+
+  .agentic-tag {
+    color: var(--ok);
+  }
+
+  .human-tag-sm {
+    color: var(--warn);
+  }
+
+  .diag-mode-counts,
+  .diag-mode-meta,
+  .diag-lat-val {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--fg);
+  }
+
+  .diag-mode-meta {
+    color: var(--fg-muted);
+    flex-shrink: 0;
+  }
+
+  .diag-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .diag-chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .diag-cat-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-pill, 999px);
+    background: var(--bg-elevated);
+    color: var(--fg-muted);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .diag-cat-chip:hover {
+    color: var(--fg);
+    border-color: var(--border);
+  }
+
+  .diag-cat-chip.has-errors {
+    color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 35%, transparent);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 10%, transparent));
+  }
+
+  .diag-cat-chip.selected {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 14%, transparent));
+    font-weight: 600;
+  }
+
+  .diag-cat-count {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.85;
+  }
+
+  .diag-errors-section {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .diag-errors-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .diag-err-meta {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    color: var(--fg-muted);
+  }
+
+  .diag-empty {
+    border: 1px dashed var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-radius: var(--radius-sm, 6px);
+    padding: 14px 10px;
+    text-align: center;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
+
+  .diag-empty code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg);
+  }
+
+  .diag-error-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .diag-error-row {
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    border-left: 2px solid var(--err);
+    border-radius: var(--radius-sm, 6px);
+    background: var(--bg-elevated);
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .diag-error-row.is-warn {
+    border-left-color: var(--warn);
+  }
+
+  .diag-error-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .diag-err-time {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    flex-shrink: 0;
+  }
+
+  .diag-err-cat {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 6px;
+    border-radius: var(--radius-pill, 999px);
+    color: var(--err);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    flex-shrink: 0;
+  }
+
+  .diag-err-cat.is-warn {
+    color: var(--warn);
+    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
+  }
+
+  .diag-err-code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    min-width: 0;
+  }
+
+  .diag-err-url {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--fg-muted);
+  }
+
+  .diag-err-msg {
+    font-size: 11.5px;
+    color: var(--fg);
+    word-break: break-word;
+    line-height: 1.4;
+  }
+
+  .diag-scope-btn:focus-visible,
+  .diag-cat-chip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
   @media (max-width: 780px) {
-    .embedded-workspace {
+    .embedded-workspace,
+    .non-embedded-workspace {
       flex-direction: column;
     }
 
-    .inspector-drawer {
+    .inspector-drawer,
+    .diagnostics-drawer {
       flex: 0 0 42%;
       border-left: none;
       border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));

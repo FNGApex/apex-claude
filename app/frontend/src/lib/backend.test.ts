@@ -11,6 +11,10 @@ import {
   EVENT_BROWSER_HUMAN_REQUIRED,
   EVENT_BROWSER_OPEN,
   EVENT_ENVIRONMENT_CHANGED,
+  EVENT_SWARM_CHANGED,
+  EVENT_SWARM_HITL,
+  EVENT_SWARM_WATCHDOG,
+  EVENT_USAGE_CHANGED,
   EVENT_VAULT_CHANGED,
   EVENT_VAULT_CONFIG_CHANGED,
   EVENT_VAULT_REQUESTS_CHANGED,
@@ -21,6 +25,10 @@ import {
   METHODS,
   SESSION_METHODS,
   SESSION_SERVICE_FQN,
+  SWARM_METHODS,
+  SWARM_SERVICE_FQN,
+  USAGE_METHODS,
+  USAGE_SERVICE_FQN,
   VAULT_METHODS,
   VAULT_SERVICE_FQN,
   VOICE_METHODS,
@@ -28,7 +36,9 @@ import {
   WORKSPACE_METHODS,
   WORKSPACE_SERVICE_FQN,
   createBackend,
+  createBackendClient,
   createLoopbackEventSubscriber,
+  createMemoryClient,
   createMockEnvAdapter,
   createWailsBackend,
   formatError,
@@ -37,9 +47,12 @@ import {
   normalizeAgySwarmSnapshot,
   normalizeAgySwarmSnapshotList,
   normalizeApexChangedEvent,
+  normalizeApexSwarmSnapshot,
+  normalizeApexSwarmSnapshotList,
   normalizeBrowserTabInfo,
   normalizeEnvironmentProbeResult,
   normalizeEnvironmentStatus,
+  normalizeProviderTierList,
   normalizeHarnessHealthList,
   normalizeHelperBootstrapResult,
   normalizeHelperBundleInfo,
@@ -50,6 +63,7 @@ import {
   normalizeProjectConfigSnapshot,
   normalizeProjectInspection,
   normalizeProjectSandboxConfig,
+  normalizeQuotaRouteDecision,
   normalizeRedockEvent,
   normalizeRelocateWorkspaceResult,
   normalizeRepoOverview,
@@ -57,10 +71,16 @@ import {
   normalizeSessionEvent,
   normalizeSessionSnapshot,
   normalizeSkillListResult,
+  normalizeSwarmDaemonStatus,
+  normalizeSwarmHardwareSnapshot,
+  normalizeSwarmHITLMessageList,
+  normalizeSwarmReflectionList,
+  normalizeSwarmReflectionStats,
   normalizeThreadInfo,
   normalizeThreadRoster,
   normalizeUIPrefs,
   normalizeUIState,
+  normalizeUsageSnapshot,
   normalizeVaultCredentialDetail,
   normalizeVaultCredentialSummary,
   normalizeVaultStatus,
@@ -177,7 +197,6 @@ describe('createWailsBackend', () => {
       'apex/app/internal/shell.SessionService.RespondPermission',
     );
     expect(SESSION_METHODS.clearEvents).toBe('apex/app/internal/shell.SessionService.ClearEvents');
-    expect(SESSION_METHODS.setUltracode).toBe('apex/app/internal/shell.SessionService.SetUltracode');
     expect(SESSION_METHODS.runShellCommand).toBe(
       'apex/app/internal/shell.SessionService.RunShellCommand',
     );
@@ -2750,6 +2769,9 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
   it('invokes VoiceService and extended VaultService (import + entry requests) RPCs and events', async () => {
     expect(VOICE_SERVICE_FQN).toBe('apex/app/internal/shell.VoiceService');
     expect(VOICE_METHODS.status).toBe('apex/app/internal/shell.VoiceService.Status');
+    expect(VOICE_METHODS.checkCaptureReady).toBe(
+      'apex/app/internal/shell.VoiceService.CheckCaptureReady',
+    );
     expect(VOICE_METHODS.updateConfig).toBe('apex/app/internal/shell.VoiceService.UpdateConfig');
     expect(VOICE_METHODS.installEngine).toBe('apex/app/internal/shell.VoiceService.InstallEngine');
     expect(VOICE_METHODS.downloadModel).toBe('apex/app/internal/shell.VoiceService.DownloadModel');
@@ -2883,6 +2905,18 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     const unsubVoice = client.onVoiceStatus((st) => voiceEvents.push(st.activeModelId));
     emit(EVENT_VOICE_STATUS, { activeModelId: 'small.en', config: { modelId: 'small.en' } });
     unsubVoice();
+
+    callByName.mockResolvedValueOnce({
+      ready: false,
+      error: 'ApexCode was moved or deleted. Please restart it.',
+      missingPath: '/Applications/ApexCode.app/Contents/Frameworks/ApexCode Helper.app/Contents/MacOS/ApexCode Helper',
+    });
+    const capReady = await client.checkVoiceCaptureReady();
+    expect(capReady).toEqual({
+      ready: false,
+      error: 'ApexCode was moved or deleted. Please restart it.',
+      missingPath: '/Applications/ApexCode.app/Contents/Frameworks/ApexCode Helper.app/Contents/MacOS/ApexCode Helper',
+    });
     expect(voiceEvents).toEqual(['small.en']);
 
     const reqEvents: number[] = [];
@@ -2986,5 +3020,494 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
 
     const dotEnvRes = await client.importDotEnv({ filePath: '/repo/.env.local', secretsOnly: true });
     expect(dotEnvRes.imported).toBe(1);
+  });
+
+  it('round-trips openMainPane / onMainOpenPane and normalizes leftSidebarWidth', async () => {
+    const adapter = createMockEnvAdapter();
+    const client = createWailsBackend(adapter);
+    const received: import('./types').MainPaneRequest[] = [];
+    const off = client.onMainOpenPane((req) => received.push(req));
+
+    await client.openMainPane({
+      kind: 'ledger',
+      repoPath: '/repo',
+      agent: 'main',
+      itemId: 42,
+      mode: 'split',
+      label: '#042 Fix',
+    });
+    await client.openMainPane({
+      kind: 'worker-diff',
+      repoPath: '/repo',
+      workerId: 'w1',
+    });
+    off();
+
+    expect(received).toEqual([
+      {
+        kind: 'ledger',
+        repoPath: '/repo',
+        agent: 'main',
+        itemId: 42,
+        workerId: undefined,
+        mode: 'split',
+        label: '#042 Fix',
+      },
+      {
+        kind: 'worker-diff',
+        repoPath: '/repo',
+        agent: undefined,
+        itemId: undefined,
+        workerId: 'w1',
+        mode: 'active',
+        label: undefined,
+      },
+    ]);
+
+    expect(normalizeUIPrefs({}).leftSidebarWidth).toBe(240);
+    expect(normalizeUIPrefs({ leftSidebarWidth: 100 }).leftSidebarWidth).toBe(180);
+    expect(normalizeUIPrefs({ leftSidebarWidth: 900 }).leftSidebarWidth).toBe(480);
+    expect(normalizeUIPrefs({ leftSidebarWidth: 312.4 }).leftSidebarWidth).toBe(312);
+  });
+
+  it('wires all SwarmService RPC methods, events, and AGY vs apex-swarmd event separation', async () => {
+    expect(SWARM_SERVICE_FQN).toBe('apex/app/internal/shell.SwarmService');
+    expect(SWARM_METHODS.daemonStatus).toBe('apex/app/internal/shell.SwarmService.DaemonStatus');
+    expect(SWARM_METHODS.ensureDaemon).toBe('apex/app/internal/shell.SwarmService.EnsureDaemon');
+    expect(SWARM_METHODS.listSwarms).toBe('apex/app/internal/shell.SwarmService.ListSwarms');
+    expect(SWARM_METHODS.getSwarm).toBe('apex/app/internal/shell.SwarmService.GetSwarm');
+    expect(SWARM_METHODS.createSwarm).toBe('apex/app/internal/shell.SwarmService.CreateSwarm');
+    expect(SWARM_METHODS.submitRequest).toBe('apex/app/internal/shell.SwarmService.SubmitRequest');
+    expect(SWARM_METHODS.postBoard).toBe('apex/app/internal/shell.SwarmService.PostBoard');
+    expect(SWARM_METHODS.getMemberLog).toBe('apex/app/internal/shell.SwarmService.GetMemberLog');
+    expect(SWARM_METHODS.listHITL).toBe('apex/app/internal/shell.SwarmService.ListHITL');
+    expect(SWARM_METHODS.ackHITL).toBe('apex/app/internal/shell.SwarmService.AckHITL');
+    expect(SWARM_METHODS.getWatchdogStatus).toBe(
+      'apex/app/internal/shell.SwarmService.GetWatchdogStatus',
+    );
+    expect(SWARM_METHODS.listToolRequests).toBe(
+      'apex/app/internal/shell.SwarmService.ListToolRequests',
+    );
+    expect(SWARM_METHODS.concludeSwarm).toBe('apex/app/internal/shell.SwarmService.ConcludeSwarm');
+    expect(SWARM_METHODS.listReflections).toBe(
+      'apex/app/internal/shell.SwarmService.ListReflections',
+    );
+    expect(SWARM_METHODS.getReflectionStats).toBe(
+      'apex/app/internal/shell.SwarmService.GetReflectionStats',
+    );
+    expect(SWARM_METHODS.getReflectionDigest).toBe(
+      'apex/app/internal/shell.SwarmService.GetReflectionDigest',
+    );
+    expect(SWARM_METHODS.consumeReflections).toBe(
+      'apex/app/internal/shell.SwarmService.ConsumeReflections',
+    );
+    expect(EVENT_SWARM_CHANGED).toBe('swarm:changed');
+    expect(EVENT_SWARM_WATCHDOG).toBe('swarm:watchdog');
+    expect(EVENT_SWARM_HITL).toBe('swarm:hitl');
+    expect(EVENTS.swarmWatchdog).toBe('swarm:watchdog');
+    expect(EVENTS.swarmHitl).toBe('swarm:hitl');
+
+    const { adapter, callByName, emit, listenerCount } = makeMockAdapter();
+    const client = createBackendClient(adapter);
+
+    const daemonStatus = {
+      running: true,
+      url: 'http://127.0.0.1:43123',
+      pid: 9876,
+      version: '0.2.0',
+      stateDir: '/tmp/apex-state',
+    };
+    const apexSnap = {
+      swarmId: 'sw-cross-1',
+      title: 'Cross-ACP Sprint',
+      backend: 'apex-swarmd',
+      rootThreadId: 't-hitl',
+      repoPaths: ['/repo/a'],
+      live: true,
+      elastic: true,
+      workingCount: 1,
+      waitingCount: 1,
+      stoppedCount: 0,
+      killedCount: 0,
+      postCount: 1,
+      members: [
+        {
+          name: 'swarm-orch',
+          role: 'swarm-orchestrator',
+          harness: 'claude',
+          model: 'opus',
+          tier: 'deep',
+          state: 'working',
+          killed: false,
+        },
+      ],
+      posts: [{ seq: 1, agent: 'swarm-orch', text: 'Started', mentions: ['feat-1'] }],
+      features: [
+        {
+          id: 'feat-1',
+          title: 'Build OAuth',
+          prompt: 'Build OAuth PKCE',
+          repoPath: '/repo/a',
+          branch: 'swarm/feat-1',
+          status: 'implementing',
+          createdAt: '2026-12-28T10:00:00Z',
+          updatedAt: '2026-12-28T10:01:00Z',
+        },
+      ],
+      mergeQueue: [],
+      pendingHitlCount: 1,
+      reflectionCount: 2,
+    };
+    const featureTask = apexSnap.features[0];
+    const postResult = {
+      post: { seq: 2, agent: 'hitl', text: '@swarm-orch focus tests', mentions: ['swarm-orch'] },
+      wakeTargets: ['swarm-orch'],
+    };
+    const hitlMsg = {
+      seq: 1,
+      swarmId: 'sw-cross-1',
+      from: 'swarm-orch',
+      kind: 'completed',
+      featureId: 'feat-1',
+      summary: 'OAuth merged',
+      createdAt: '2026-12-28T10:10:00Z',
+      delivered: false,
+    };
+    const watchdog = {
+      timestamp: '2026-12-28T10:11:00Z',
+      cpuCount: 10,
+      load1: 2.5,
+      load5: 2.0,
+      load15: 1.8,
+      loadPerCpu: 0.25,
+      cpuPercent: 25,
+      ramTotalGb: 64,
+      ramFreeGb: 32,
+      ramUsedPercent: 50,
+      diskFreeGb: 200,
+      diskTotalGb: 1000,
+      activeLeases: 2,
+      queuedWaiters: 0,
+      activeCheckouts: 1,
+      throttled: false,
+    };
+    const toolReq = {
+      id: 'tr-1',
+      requestedBy: 'feat-1',
+      swarmId: 'sw-cross-1',
+      toolName: 'cargo-test-wrap',
+      purpose: 'Cap parallel test jobs',
+      status: 'pending',
+      createdAt: '2026-12-28T10:05:00Z',
+    };
+    const concludedMeta = {
+      version: 1,
+      swarmId: 'sw-cross-1',
+      title: 'Cross-ACP Sprint',
+      backend: 'apex-swarmd',
+      repoPaths: ['/repo/a'],
+      createdAt: '2026-12-28T10:00:00Z',
+      concludedAt: '2026-12-28T10:20:00Z',
+      live: false,
+      elastic: true,
+      reflectionId: 'refl-1',
+    };
+    const reflection = {
+      id: '20261228-102000-0001',
+      swarmId: 'sw-cross-1',
+      role: 'feature-orchestrator',
+      agentName: 'feat-1',
+      createdAt: '2026-12-28T10:20:00Z',
+      status: 'pending',
+      summary: 'Good handoff with merge resolver',
+      wentRight: ['Clean worktree'],
+    };
+    const stats = {
+      pending: 1,
+      consumed: 0,
+      total: 1,
+      byRole: { 'feature-orchestrator': 1 },
+      bySwarm: { 'sw-cross-1': 1 },
+    };
+
+    callByName
+      .mockResolvedValueOnce(daemonStatus)
+      .mockResolvedValueOnce(daemonStatus)
+      .mockResolvedValueOnce([apexSnap]) // 1-element list must NOT be unwrapped
+      .mockResolvedValueOnce(apexSnap)
+      .mockResolvedValueOnce(apexSnap)
+      .mockResolvedValueOnce(featureTask)
+      .mockResolvedValueOnce(postResult)
+      .mockResolvedValueOnce([{ stepIndex: 1, type: 'assistant', content: 'ok' }])
+      .mockResolvedValueOnce([hitlMsg])
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(watchdog)
+      .mockResolvedValueOnce([toolReq])
+      .mockResolvedValueOnce(concludedMeta)
+      .mockResolvedValueOnce([reflection])
+      .mockResolvedValueOnce(stats)
+      .mockResolvedValueOnce('# Reflection Digest\n')
+      .mockResolvedValueOnce([{ ...reflection, status: 'consumed' }]);
+
+    await expect(client.getSwarmDaemonStatus()).resolves.toEqual(daemonStatus);
+    await expect(client.ensureSwarmDaemon()).resolves.toEqual(daemonStatus);
+    const list = await client.listApexSwarms();
+    expect(list).toHaveLength(1);
+    expect(list[0].swarmId).toBe('sw-cross-1');
+    await expect(client.getApexSwarm('sw-cross-1')).resolves.toMatchObject({ elastic: true });
+    await expect(
+      client.createApexSwarm({ title: 'Cross-ACP Sprint', rootThreadId: 't-hitl' }),
+    ).resolves.toMatchObject({ swarmId: 'sw-cross-1' });
+    await expect(
+      client.submitSwarmRequest({ swarmId: 'sw-cross-1', prompt: 'Build OAuth PKCE' }),
+    ).resolves.toMatchObject({ id: 'feat-1', status: 'implementing' });
+    await expect(
+      client.postSwarmBoard('sw-cross-1', 'hitl', '@swarm-orch focus tests', 'general'),
+    ).resolves.toMatchObject({ wakeTargets: ['swarm-orch'] });
+    await expect(client.getSwarmMemberLog('sw-cross-1', 'swarm-orch')).resolves.toHaveLength(1);
+    await expect(client.listSwarmHITL('sw-cross-1', false)).resolves.toHaveLength(1);
+    await expect(client.ackSwarmHITL('sw-cross-1', 1)).resolves.toBeUndefined();
+    await expect(client.getWatchdogStatus('/repo/a')).resolves.toMatchObject({ cpuCount: 10 });
+    await expect(client.listSwarmToolRequests('sw-cross-1')).resolves.toHaveLength(1);
+    await expect(client.concludeSwarm('sw-cross-1', 'refl-1')).resolves.toMatchObject({
+      live: false,
+      reflectionId: 'refl-1',
+    });
+    await expect(client.listReflections('/repo/a', 'pending', 'sw-cross-1')).resolves.toHaveLength(1);
+    await expect(client.getReflectionStats('/repo/a')).resolves.toMatchObject({ pending: 1 });
+    await expect(client.getReflectionDigest('/repo/a', 'pending', '')).resolves.toBe(
+      '# Reflection Digest\n',
+    );
+    const consumed = await client.consumeReflections('/repo/a', ['20261228-102000-0001'], false, 'cycle-1');
+    expect(consumed[0]?.status).toBe('consumed');
+
+    expect(callByName).toHaveBeenCalledWith(SWARM_METHODS.postBoard, 'sw-cross-1', 'hitl', '@swarm-orch focus tests', 'general');
+    expect(callByName).toHaveBeenCalledWith(SWARM_METHODS.ackHITL, 'sw-cross-1', 1);
+    expect(callByName).toHaveBeenCalledWith(SWARM_METHODS.concludeSwarm, 'sw-cross-1', 'refl-1');
+    expect(callByName).toHaveBeenCalledWith(
+      SWARM_METHODS.consumeReflections,
+      '/repo/a',
+      ['20261228-102000-0001'],
+      false,
+      'cycle-1',
+    );
+
+    // Event routing: apex-swarmd vs AGY on shared `swarm:changed` channel
+    const apexEvents: string[] = [];
+    const agyEvents: string[] = [];
+    const wdEvents: number[] = [];
+    const hitlEvents: string[] = [];
+
+    const offApex = client.onSwarmChanged((s) => apexEvents.push(s.swarmId));
+    const offAgy = client.onAgySwarmChanged((s) => agyEvents.push(s.threadId));
+    const offWd = client.onSwarmWatchdog((w) => wdEvents.push(w.cpuCount));
+    const offHitl = client.onSwarmHITL((m) => hitlEvents.push(m.summary));
+
+    emit(EVENT_SWARM_CHANGED, [apexSnap]);
+    emit(EVENT_SWARM_CHANGED, [
+      { threadId: 't-agy-9', swarmId: 'sw-agy-9', exists: true, title: 'AGY', members: [], posts: [] },
+    ]);
+    emit(EVENT_SWARM_WATCHDOG, [watchdog]);
+    emit(EVENT_SWARM_HITL, [hitlMsg]);
+
+    expect(apexEvents).toEqual(['sw-cross-1']);
+    expect(agyEvents).toEqual(['t-agy-9']);
+    expect(wdEvents).toEqual([10]);
+    expect(hitlEvents).toEqual(['OAuth merged']);
+
+    offApex();
+    offAgy();
+    offWd();
+    offHitl();
+    expect(listenerCount(EVENT_SWARM_CHANGED)).toBe(0);
+    expect(listenerCount(EVENT_SWARM_WATCHDOG)).toBe(0);
+    expect(listenerCount(EVENT_SWARM_HITL)).toBe(0);
+
+    // Normalizer edge cases
+    expect(normalizeSwarmDaemonStatus(null)).toMatchObject({ running: false, pid: 0 });
+    expect(normalizeSwarmHardwareSnapshot(null)).toMatchObject({ cpuCount: 0, throttled: false });
+    expect(normalizeApexSwarmSnapshot(null)).toMatchObject({ swarmId: '', members: [], features: [] });
+    expect(normalizeApexSwarmSnapshotList(null)).toEqual([]);
+    expect(normalizeSwarmHITLMessageList(null)).toEqual([]);
+    expect(normalizeSwarmReflectionList(null)).toEqual([]);
+    expect(normalizeSwarmReflectionStats(null)).toEqual({
+      pending: 0,
+      consumed: 0,
+      total: 0,
+      byRole: {},
+      bySwarm: {},
+    });
+  });
+
+  it('wires all UsageService RPC methods, events, normalizers, and createMemoryClient defaults', async () => {
+    expect(USAGE_SERVICE_FQN).toBe('apex/app/internal/shell.UsageService');
+    expect(USAGE_METHODS.getUsageSnapshot).toBe(
+      'apex/app/internal/shell.UsageService.GetUsageSnapshot',
+    );
+    expect(USAGE_METHODS.getProviderTiers).toBe(
+      'apex/app/internal/shell.UsageService.GetProviderTiers',
+    );
+    expect(USAGE_METHODS.selectForTier).toBe('apex/app/internal/shell.UsageService.SelectForTier');
+    expect(USAGE_METHODS.setSoftLimit).toBe('apex/app/internal/shell.UsageService.SetSoftLimit');
+    expect(USAGE_METHODS.clearCooldown).toBe('apex/app/internal/shell.UsageService.ClearCooldown');
+    expect(USAGE_METHODS.refreshUsage).toBe('apex/app/internal/shell.UsageService.RefreshUsage');
+    expect(EVENT_USAGE_CHANGED).toBe('usage:changed');
+    expect(EVENTS.usageChanged).toBe('usage:changed');
+
+    const { adapter, callByName, emit, listenerCount } = makeMockAdapter();
+    const client = createBackendClient(adapter);
+
+    const usageSnap = {
+      updatedAt: '2026-12-28T11:00:00Z',
+      accounts: [
+        {
+          harness: 'claude',
+          accountId: 'work',
+          label: 'Work',
+          modelFamily: 'sonnet',
+          inputTokens: 12000,
+          outputTokens: 4000,
+          totalTokens: 16000,
+          costUsd: 0.42,
+          turnCount: 8,
+          windows: [{ name: '5h', utilization: 0.78, source: 'oauth' }],
+          softTokenLimit: 100000,
+          softCostLimitUsd: 10,
+          headroom: 0.22,
+          status: 'constrained',
+        },
+      ],
+    };
+    const groups = [
+      {
+        tier: 'standard',
+        members: [
+          { harness: 'claude', modelFamily: 'sonnet' },
+          { harness: 'agy', modelFamily: 'helium' },
+          { harness: 'codex', modelFamily: 'codex' },
+        ],
+      },
+    ];
+    const decision = {
+      selected: {
+        harness: 'claude',
+        accountId: 'work-2',
+        model: 'sonnet',
+        modelFamily: 'sonnet',
+        available: true,
+      },
+      tier: 'standard',
+      headroom: 0.95,
+      status: 'healthy',
+      reason: 'selected claude/work-2/sonnet; same-provider fallback from claude/work/sonnet (constrained)',
+      fallbackUsed: true,
+    };
+
+    callByName
+      .mockResolvedValueOnce(usageSnap)
+      .mockResolvedValueOnce(groups)
+      .mockResolvedValueOnce(decision)
+      .mockResolvedValueOnce(usageSnap)
+      .mockResolvedValueOnce({ ...usageSnap, accounts: [{ ...usageSnap.accounts[0], status: 'healthy', headroom: 1 }] })
+      .mockResolvedValueOnce(usageSnap);
+
+    const snap = await client.getUsageSnapshot();
+    expect(snap.accounts).toHaveLength(1);
+    expect(snap.accounts[0]).toMatchObject({
+      harness: 'claude',
+      status: 'constrained',
+      headroom: 0.22,
+      softTokenLimit: 100000,
+    });
+    expect(snap.accounts[0].windows?.[0]).toMatchObject({ name: '5h', utilization: 0.78 });
+
+    const tiers = await client.getProviderTiers();
+    expect(tiers).toHaveLength(1);
+    expect(tiers[0].members).toHaveLength(3);
+
+    const routed = await client.selectForTier({ tier: 'standard', harness: 'claude' });
+    expect(routed.fallbackUsed).toBe(true);
+    expect(routed.selected.harness).toBe('claude');
+
+    await client.setSoftLimit({
+      harness: 'claude',
+      accountId: 'work',
+      modelFamily: 'sonnet',
+      maxTokens: 100000,
+      maxCostUsd: 10,
+    });
+    const cleared = await client.clearCooldown({
+      harness: 'claude',
+      accountId: 'work',
+      modelFamily: 'sonnet',
+    });
+    expect(cleared.accounts[0]?.status).toBe('healthy');
+    await expect(client.refreshUsage()).resolves.toMatchObject({ updatedAt: '2026-12-28T11:00:00Z' });
+
+    const usageEvents: number[] = [];
+    const offUsage = client.onUsageChanged((u) => usageEvents.push(u.accounts.length));
+    emit(EVENT_USAGE_CHANGED, [usageSnap]);
+    expect(usageEvents).toEqual([1]);
+    offUsage();
+    expect(listenerCount(EVENT_USAGE_CHANGED)).toBe(0);
+
+    expect(normalizeUsageSnapshot(null)).toEqual({ updatedAt: '', accounts: [] });
+    expect(normalizeProviderTierList(null)).toEqual([]);
+    expect(normalizeQuotaRouteDecision(null)).toMatchObject({ tier: '', fallbackUsed: false });
+
+    // In-memory client provides safe defaults for SwarmService and UsageService
+    const mem = createMemoryClient();
+    await expect(mem.getSwarmDaemonStatus()).resolves.toMatchObject({ running: true });
+    await expect(mem.listApexSwarms()).resolves.toEqual([]);
+    await expect(mem.getUsageSnapshot()).resolves.toMatchObject({ accounts: [] });
+    const memTiers = await mem.getProviderTiers();
+    expect(memTiers.map((g) => g.tier)).toEqual(['fast', 'standard', 'deep', 'audit', 'security']);
+    const secTier = memTiers.find((g) => g.tier === 'security');
+    expect(secTier?.members.find((m) => m.harness === 'claude')?.modelFamily).toBe('fable');
+  });
+
+  it('preserves optional swarm* metadata on system events in normalizeSessionEvent', () => {
+    const withSwarm = normalizeSessionEvent({
+      seq: 10,
+      threadId: 't1',
+      timestamp: '2026-12-28T14:00:00Z',
+      kind: 'system',
+      message: 'Swarm swarm-1 [update from swarm-orch]: Phase 1 done',
+      swarmId: 'swarm-1',
+      swarmFrom: 'swarm-orch',
+      swarmKind: 'update',
+      swarmFeatureId: 'feat-001',
+      swarmSummary: 'Phase 1 done',
+      swarmBody: 'Details in **markdown**.',
+    });
+    expect(withSwarm).toMatchObject({
+      seq: 10,
+      threadId: 't1',
+      kind: 'system',
+      message: 'Swarm swarm-1 [update from swarm-orch]: Phase 1 done',
+      swarmId: 'swarm-1',
+      swarmFrom: 'swarm-orch',
+      swarmKind: 'update',
+      swarmFeatureId: 'feat-001',
+      swarmSummary: 'Phase 1 done',
+      swarmBody: 'Details in **markdown**.',
+    });
+
+    const withoutSwarm = normalizeSessionEvent({
+      seq: 11,
+      threadId: 't1',
+      timestamp: '2026-12-28T14:00:01Z',
+      kind: 'system',
+      message: 'sandbox active: seatbelt',
+      swarmId: '',
+      swarmFrom: 42,
+    });
+    expect(withoutSwarm).not.toBeNull();
+    expect(withoutSwarm?.swarmId).toBeUndefined();
+    expect(withoutSwarm?.swarmFrom).toBeUndefined();
+    expect(withoutSwarm?.swarmKind).toBeUndefined();
+    expect(withoutSwarm?.swarmFeatureId).toBeUndefined();
+    expect(withoutSwarm?.swarmSummary).toBeUndefined();
+    expect(withoutSwarm?.swarmBody).toBeUndefined();
   });
 });

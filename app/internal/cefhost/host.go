@@ -45,14 +45,16 @@ type Config struct {
 
 // Callbacks receives lifecycle, window, navigation, CDP, and resource-guard events from CEF.
 type Callbacks struct {
-	OnStarted             func()
-	OnWindowClosing       func(windowID string)
-	OnWindowBoundsChanged func(windowID string, x, y, width, height int, displayID int64)
-	OnDevToolsMessage     func(tabID string, rawJSON []byte)
-	OnNavigation          func(tabID, rawURL, title string)
-	OnTabClosed           func(tabID string)
-	OnBeforeResourceLoad  func(tabID, rawURL, method string, isNavigation bool) (blocked bool)
-	OnLog                 func(msg string)
+	OnStarted                 func()
+	OnWindowClosing           func(windowID string)
+	OnWindowBoundsChanged     func(windowID string, x, y, width, height int, displayID int64)
+	OnDevToolsMessage         func(tabID string, rawJSON []byte)
+	OnNavigation              func(tabID, rawURL, title string)
+	OnTabClosed               func(tabID string)
+	OnBeforeResourceLoad      func(tabID, rawURL, method string, isNavigation bool) (blocked bool)
+	OnLog                     func(msg string)
+	OnLoadError               func(tabID string, errorCode int, errorText, failedURL string)
+	OnRenderProcessTerminated func(tabID string, status int, reason string)
 }
 
 // ZoomScaleToLevel converts a linear UI zoom scale (e.g. 1.0, 1.2) to Chromium's logarithmic zoom level.

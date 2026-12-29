@@ -1,23 +1,22 @@
 <script lang="ts">
-  import ApexLogo from './ApexLogo.svelte';
-  import ApexSelect from './ApexSelect.svelte';
-  import ApexDrawers from './ApexDrawers.svelte';
-  import { harnessBadge, type BackendClient } from './backend';
+  import { harnessBadge } from './backend';
   import { copyText, openContextMenu, type ContextMenuItem } from './contextMenu';
-  import { subagentTabId, THREAD_DRAG_MIME } from './layout';
+  import { isActiveSandboxMode, sandboxModeLabel } from './env';
+  import { subagentTabId } from './layout';
+  import { formatEnvBadge } from './onboarding';
+  import {
+    clampLeftSidebarWidth,
+    DEFAULT_LEFT_SIDEBAR_WIDTH,
+    MAX_LEFT_SIDEBAR_WIDTH,
+    MIN_LEFT_SIDEBAR_WIDTH,
+    resolveThreadsUsagePrefs,
+    USAGE_HARNESS_IDS,
+  } from './prefs';
   import {
     extractNativeSubagents,
     nativeSubagentBadge,
     type NativeSubagentItem,
   } from './subagents';
-  import {
-    envStateLabel,
-    envStateTone,
-    isActiveSandboxMode,
-    isNonLocalTarget,
-    sandboxModeLabel,
-  } from './env';
-  import { formatEnvBadge, type ProjectModalTab } from './onboarding';
   import {
     buildThreadTree,
     resolveWorkerRepoRoot,
@@ -25,33 +24,23 @@
     type ThreadTreeRow,
   } from './threads';
   import type {
-    AddWorkspaceRequest,
+    AccountUsage,
     AgentInfo,
     AgySwarmSnapshot,
-    ApexChangedEvent,
-    CreateThreadRequest,
-    EnvironmentStatus,
-    SidebarPlacement,
-    SidebarSectionId,
-    SidebarSide,
+    ThreadsUsagePrefs,
+    UsageSnapshot,
+    UsageWindow,
     WindowInfo,
     Workspace,
   } from './types';
 
   interface Props {
-    side: SidebarSide;
-    collapsed: boolean;
-    placement: SidebarPlacement;
-    defaultHarness?: string;
-    onToggleCollapse: () => void;
-    onMoveSection: (section: SidebarSectionId, target: SidebarSide) => void;
-    onSpawnWindow: () => void;
+    width?: number;
+    onResizeWidth: (width: number) => void;
+    onResizeWidthCommit?: (width: number) => void;
     onOpenSettings: () => void;
-    client: BackendClient;
     workspaces: Workspace[];
     activeWorkspaceId: string;
-    workspaceError: string | null;
-    envStatusByWorkspace?: Record<string, EnvironmentStatus>;
     threads: ThreadsState;
     visibleThreadIds: ReadonlySet<string>;
     detachedWindows: ReadonlyMap<string, WindowInfo>;
@@ -59,62 +48,39 @@
     activeTabId?: string | null;
     agySwarms?: Record<string, AgySwarmSnapshot>;
     agents: AgentInfo[];
-    windows: WindowInfo[];
-    apexRevision: number;
-    lastApexEvent: ApexChangedEvent | null;
-    focusRefreshTick: number;
-    onSelectWorkspace: (id: string) => void;
-    onAddWorkspace: (req: AddWorkspaceRequest) => Promise<boolean>;
-    onRemoveWorkspace: (id: string) => Promise<void>;
-    onPinWorkspace: (id: string, pinned: boolean) => Promise<void>;
-    onDismissWorkspaceError: () => void;
-    onLaunchThread: (req: CreateThreadRequest, mode: 'active' | 'split') => Promise<boolean>;
+    usageSnapshot?: UsageSnapshot | null;
+    usageDisplay?: ThreadsUsagePrefs;
+    onUpdateUsageDisplay?: (next: ThreadsUsagePrefs) => void;
+    onRefreshUsage?: () => Promise<void> | void;
+    onOpenUsageSettings?: () => void;
     onFocusThread: (threadId: string) => void;
     onOpenNativeSubagent?: (parentThreadId: string, subagentId: string, label?: string) => void;
-    onSplitOpenThread: (threadId: string) => void;
+    onOpenNativeSubagentInOwnScreen?: (
+      parentThreadId: string,
+      subagentId: string,
+      label?: string,
+    ) => void;
     onDetachThread: (threadId: string) => Promise<void>;
     onRedockThread: (threadId: string) => Promise<void>;
     onFocusDetachedThread: (threadId: string) => Promise<void>;
     onArchiveThread: (threadId: string) => Promise<void>;
     onUnarchiveThread: (threadId: string) => Promise<void>;
     onCloseThread: (threadId: string) => Promise<void>;
-    onFocusWindow: (id: string) => Promise<void>;
-    onCloseWindow: (id: string) => Promise<void>;
-    onOpenLedger: (
-      repoRoot: string,
-      agent: string,
-      itemId: number,
-      mode: 'active' | 'split',
-      label?: string,
-    ) => void;
     onOpenWorkerDiff: (
       repoRoot: string,
       workerId: string,
       mode: 'active' | 'split',
       label?: string,
     ) => void;
-    onOpenOnboarding?: () => void;
-    onManageProject?: (ws: Workspace, tab?: ProjectModalTab) => void;
-    onStartEnvironment?: (ws: Workspace) => Promise<void>;
-    onStopEnvironment?: (ws: Workspace) => Promise<void>;
-    onAttachEnvironment?: (ws: Workspace) => Promise<void>;
-    onBrowseGuestFiles?: (ws: Workspace) => void;
   }
 
   let {
-    side,
-    collapsed,
-    placement,
-    defaultHarness = '',
-    onToggleCollapse,
-    onMoveSection,
-    onSpawnWindow,
+    width = DEFAULT_LEFT_SIDEBAR_WIDTH,
+    onResizeWidth,
+    onResizeWidthCommit,
     onOpenSettings,
-    client,
     workspaces,
     activeWorkspaceId,
-    workspaceError,
-    envStatusByWorkspace = {},
     threads,
     visibleThreadIds,
     detachedWindows,
@@ -122,93 +88,113 @@
     activeTabId = null,
     agySwarms = {},
     agents,
-    windows,
-    apexRevision,
-    lastApexEvent,
-    focusRefreshTick,
-    onSelectWorkspace,
-    onAddWorkspace,
-    onRemoveWorkspace,
-    onPinWorkspace,
-    onDismissWorkspaceError,
-    onLaunchThread,
+    usageSnapshot = null,
+    usageDisplay,
+    onUpdateUsageDisplay,
+    onRefreshUsage,
+    onOpenUsageSettings,
     onFocusThread,
     onOpenNativeSubagent,
-    onSplitOpenThread,
+    onOpenNativeSubagentInOwnScreen,
     onDetachThread,
     onRedockThread,
     onFocusDetachedThread,
     onArchiveThread,
     onUnarchiveThread,
     onCloseThread,
-    onFocusWindow,
-    onCloseWindow,
-    onOpenLedger,
     onOpenWorkerDiff,
-    onOpenOnboarding,
-    onManageProject,
-    onStartEnvironment,
-    onStopEnvironment,
-    onAttachEnvironment,
-    onBrowseGuestFiles,
   }: Props = $props();
 
-  // Add workspace form state (Folder picker or Clone from Git)
-  let showAddWorkspace = $state(false);
-  let addWsMode = $state<'folder' | 'git'>('folder');
-  let newWsName = $state('');
-  let newWsRoots = $state('');
-  let cloneGitUrl = $state('');
-  let cloneParentDir = $state('');
-  let addingWs = $state(false);
-  let addWsLocalError = $state<string | null>(null);
+  const KEYBOARD_RESIZE_STEP = 12;
 
-  // Quick-launch thread form state (In Workspace or Workspaceless Scratch)
-  let launchMode = $state<'workspace' | 'scratch'>('workspace');
-  let launchWorkspaceId = $state('');
-  let launchHarness = $state('agy');
-  let launching = $state(false);
-  let launchError = $state<string | null>(null);
+  let resizing = $state(false);
+  let activeResizeCleanup: (() => void) | null = null;
+  let clampedWidth = $derived(clampLeftSidebarWidth(width));
 
-  let windowsExpanded = $state(true);
-
-  let otherSide = $derived<SidebarSide>(side === 'left' ? 'right' : 'left');
-  let moveGlyph = $derived(side === 'left' ? '→' : '←');
-  let moveTitle = $derived(`Move to ${otherSide} sidebar`);
-  let showWorkspaces = $derived(placement.workspaces === side);
-  let showThreads = $derived(placement.threads === side);
-  let showApex = $derived(placement.apex === side);
-  let showWindows = $derived(placement.windows === side);
-  let hasAnySection = $derived(showWorkspaces || showThreads || showApex || showWindows);
-
-  // Sync default harness preference when updated in Settings.
   $effect(() => {
-    if (defaultHarness && agents.some((a) => a.id === defaultHarness)) {
-      launchHarness = defaultHarness;
-    }
+    return () => {
+      activeResizeCleanup?.();
+      activeResizeCleanup = null;
+    };
   });
 
-  // Keep launchWorkspaceId synced with activeWorkspaceId when valid.
-  $effect(() => {
-    if (activeWorkspaceId && workspaces.some((w) => w.id === activeWorkspaceId)) {
-      launchWorkspaceId = activeWorkspaceId;
-    } else if (!workspaces.some((w) => w.id === launchWorkspaceId)) {
-      launchWorkspaceId = workspaces[0]?.id ?? '';
-    }
-  });
+  function handleResizerPointerDown(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    activeResizeCleanup?.();
 
-  // Default launchHarness to first available agent if current selection isn't listed.
-  $effect(() => {
-    if (agents.length === 0) return;
-    if (!agents.some((a) => a.id === launchHarness)) {
-      const firstAvail = agents.find((a) => a.available) ?? agents[0];
-      launchHarness = firstAvail.id;
+    const target = event.currentTarget as HTMLElement | null;
+    const pointerId = event.pointerId;
+    try {
+      target?.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore environments without pointer capture support.
     }
-  });
 
-  let activeWorkspace = $derived(
-    workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null,
-  );
+    const startX = event.clientX;
+    const startWidth = clampedWidth;
+    let lastWidth = startWidth;
+    resizing = true;
+
+    const cleanup = (): void => {
+      resizing = false;
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
+      try {
+        if (target?.hasPointerCapture?.(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore release errors.
+      }
+      if (activeResizeCleanup === cleanup) {
+        activeResizeCleanup = null;
+      }
+    };
+
+    const onPointerMove = (moveEvent: PointerEvent): void => {
+      const nextWidth = clampLeftSidebarWidth(startWidth + (moveEvent.clientX - startX));
+      if (nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        onResizeWidth(nextWidth);
+      }
+    };
+
+    const onPointerEnd = (): void => {
+      cleanup();
+      if (lastWidth !== startWidth) {
+        onResizeWidthCommit?.(lastWidth);
+      }
+    };
+
+    activeResizeCleanup = cleanup;
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerEnd);
+    window.addEventListener('pointercancel', onPointerEnd);
+  }
+
+  function handleResizerDblClick(): void {
+    onResizeWidth(DEFAULT_LEFT_SIDEBAR_WIDTH);
+    onResizeWidthCommit?.(DEFAULT_LEFT_SIDEBAR_WIDTH);
+  }
+
+  function handleResizerKeydown(event: KeyboardEvent): void {
+    let nextWidth: number | null = null;
+    if (event.key === 'ArrowLeft') {
+      nextWidth = clampLeftSidebarWidth(clampedWidth - KEYBOARD_RESIZE_STEP);
+    } else if (event.key === 'ArrowRight') {
+      nextWidth = clampLeftSidebarWidth(clampedWidth + KEYBOARD_RESIZE_STEP);
+    } else if (event.key === 'Home') {
+      nextWidth = MIN_LEFT_SIDEBAR_WIDTH;
+    } else if (event.key === 'End') {
+      nextWidth = MAX_LEFT_SIDEBAR_WIDTH;
+    }
+    if (nextWidth === null) return;
+    event.preventDefault();
+    onResizeWidth(nextWidth);
+    onResizeWidthCommit?.(nextWidth);
+  }
 
   let workspaceById = $derived.by(() => {
     const map = new Map<string, Workspace>();
@@ -381,248 +367,212 @@
     projectThreadGroups.reduce((sum, g) => sum + g.roots.length, 0),
   );
 
-  // Child windows grouped per workspace (detached thread windows belonging to that workspace).
-  let workspaceChildWindows = $derived.by(() => {
-    const map: Record<string, WindowInfo[]> = {};
-    for (const win of windows) {
-      if (win.kind !== 'detached' || !win.threadId) continue;
-      const wsId = threads.byId[win.threadId]?.info.workspaceId;
-      if (!wsId) continue;
-      if (!map[wsId]) map[wsId] = [];
-      map[wsId].push(win);
-    }
-    return map;
-  });
+  function isThreadWorkingState(runState: string, recovering: boolean): boolean {
+    return !recovering && (runState === 'running' || runState === 'starting');
+  }
 
-  // External windows box: only external (non-main) windows not owned as a workspace child window.
-  let externalWindows = $derived(
-    windows.filter((win) => {
-      if (win.kind === 'main') return false;
-      if (win.kind === 'detached' && win.threadId) {
-        const wsId = threads.byId[win.threadId]?.info.workspaceId;
-        if (wsId && workspaces.some((w) => w.id === wsId)) return false;
+  function countGroupWorking(group: ProjectThreadGroup): number {
+    let count = 0;
+    for (const row of group.roots) {
+      const rec = row.record;
+      const recovering = Boolean(rec.session.recovering || rec.info.recovering);
+      if (isThreadWorkingState(rec.session.runState, recovering)) {
+        count += 1;
       }
-      return true;
-    }),
+      const tid = rec.info.threadId;
+      for (const child of group.childrenByParent[tid] ?? []) {
+        const cRec = child.record;
+        const cRecov = Boolean(cRec.session.recovering || cRec.info.recovering);
+        if (isThreadWorkingState(cRec.session.runState, cRecov)) {
+          count += 1;
+        }
+      }
+      for (const nat of group.nativeByParent[tid] ?? []) {
+        if (nat.status === 'running') {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }
+
+  let totalWorkingThreads = $derived(
+    projectThreadGroups.reduce((sum, g) => sum + countGroupWorking(g), 0),
   );
 
-  function workspaceKindBadge(ws: Workspace): string {
-    switch (ws.kind) {
-      case 'single-repo':
-        return 'repo';
-      case 'multi-repo':
-        return `${ws.repos.length || ws.roots.length} repos`;
-      case 'directory':
-        return 'dir';
-    }
+  // --- Configurable bottom-right ACP Usage widget (5h & Weekly limits) ---
+  let resolvedUsage = $derived(resolveThreadsUsagePrefs(usageDisplay));
+  let usageConfigOpen = $state(false);
+  let usageRefreshing = $state(false);
+
+  interface ACPUsageSummary {
+    harness: string;
+    badge: string;
+    name: string;
+    win5h: UsageWindow | null;
+    winWeekly: UsageWindow | null;
+    pct5hUsed: number | null;
+    pctWeeklyUsed: number | null;
+    cooldown: boolean;
+    cooldownReason: string;
+    totalTokens: number;
+    costUsd: number;
   }
 
-  async function handlePickFolder(target: 'add' | 'clone'): Promise<void> {
-    addWsLocalError = null;
-    try {
-      const picked = await client.pickFolder(
-        target === 'add' ? 'Select Workspace Folder' : 'Select Clone Destination',
+  function pickUsageWindow(accounts: AccountUsage[], matchNames: string[]): UsageWindow | null {
+    let wildcardMatch: UsageWindow | null = null;
+    let maxFamilyMatch: UsageWindow | null = null;
+    for (const acc of accounts) {
+      for (const w of acc.windows ?? []) {
+        const wn = w.name.toLowerCase();
+        if (!matchNames.includes(wn)) continue;
+        if (acc.modelFamily === '*') {
+          if (!wildcardMatch || w.utilization > wildcardMatch.utilization) {
+            wildcardMatch = w;
+          }
+        } else if (!maxFamilyMatch || w.utilization > maxFamilyMatch.utilization) {
+          maxFamilyMatch = w;
+        }
+      }
+    }
+    return wildcardMatch ?? maxFamilyMatch;
+  }
+
+  function formatResetRelative(iso?: string): string {
+    if (!iso) return '';
+    const ms = Date.parse(iso) - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const totalMin = Math.round(ms / 60000);
+    if (totalMin < 60) return `resets in ${totalMin}m`;
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    if (hours < 24) return mins > 0 ? `resets in ${hours}h ${mins}m` : `resets in ${hours}h`;
+    const days = Math.floor(hours / 24);
+    const remH = hours % 24;
+    return remH > 0 ? `resets in ${days}d ${remH}h` : `resets in ${days}d`;
+  }
+
+  function usageToneClass(pctUsed: number | null, cooldown: boolean): string {
+    if (cooldown) return 'tone-err';
+    if (pctUsed === null) return 'tone-none';
+    if (pctUsed >= 90) return 'tone-err';
+    if (pctUsed >= 70) return 'tone-warn';
+    return 'tone-ok';
+  }
+
+  function formatUsageRowTooltip(row: ACPUsageSummary): string {
+    const lines = [`${row.name} (${row.badge})`];
+    if (row.cooldown) {
+      lines.push(`Cooldown: ${row.cooldownReason || 'rate limited'}`);
+    }
+    if (row.pct5hUsed !== null) {
+      const reset = formatResetRelative(row.win5h?.resetsAt);
+      lines.push(
+        `5-hour limit: ${row.pct5hUsed}% used (${100 - row.pct5hUsed}% left)${reset ? ` · ${reset}` : ''}`,
       );
-      if (!picked) return;
-      if (target === 'add') {
-        newWsRoots = picked;
-      } else {
-        cloneParentDir = picked;
-      }
-    } catch (err) {
-      addWsLocalError = err instanceof Error ? err.message : String(err);
+    } else {
+      lines.push('5-hour limit: no live window yet');
     }
-  }
-
-  async function handleAddWorkspaceSubmit(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    if (addingWs) return;
-    addWsLocalError = null;
-
-    if (addWsMode === 'git') {
-      const url = cloneGitUrl.trim();
-      if (!url) return;
-      addingWs = true;
-      try {
-        const ws = await client.cloneWorkspace({
-          url,
-          parentDir: cloneParentDir.trim() || undefined,
-          name: newWsName.trim() || undefined,
-        });
-        onSelectWorkspace(ws.id);
-        cloneGitUrl = '';
-        cloneParentDir = '';
-        newWsName = '';
-        showAddWorkspace = false;
-      } catch (err) {
-        addWsLocalError = err instanceof Error ? err.message : String(err);
-      } finally {
-        addingWs = false;
-      }
-      return;
-    }
-
-    const roots = newWsRoots
-      .split(/[\n,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (roots.length === 0) return;
-
-    addingWs = true;
-    try {
-      const ok = await onAddWorkspace({
-        name: newWsName.trim() || undefined,
-        roots,
-      });
-      if (ok) {
-        newWsName = '';
-        newWsRoots = '';
-        showAddWorkspace = false;
-      }
-    } finally {
-      addingWs = false;
-    }
-  }
-
-  async function handleLaunch(mode: 'active' | 'split'): Promise<void> {
-    if (launching) return;
-    const isScratch = launchMode === 'scratch';
-    const wsId = isScratch ? '' : launchWorkspaceId || activeWorkspaceId || workspaces[0]?.id || '';
-    if (!isScratch && !wsId) {
-      launchError = 'Select a workspace or choose Projectless.';
-      return;
-    }
-    launching = true;
-    launchError = null;
-    try {
-      await onLaunchThread(
-        {
-          workspaceId: wsId,
-          scratch: isScratch,
-          harness: launchHarness,
-        },
-        mode,
+    if (row.pctWeeklyUsed !== null) {
+      const reset = formatResetRelative(row.winWeekly?.resetsAt);
+      lines.push(
+        `Weekly limit: ${row.pctWeeklyUsed}% used (${100 - row.pctWeeklyUsed}% left)${reset ? ` · ${reset}` : ''}`,
       );
-    } catch (err) {
-      launchError = err instanceof Error ? err.message : String(err);
+    } else {
+      lines.push('Weekly limit: no live window yet');
+    }
+    if (row.totalTokens > 0 || row.costUsd > 0) {
+      const tokStr =
+        row.totalTokens >= 1_000_000
+          ? `${(row.totalTokens / 1_000_000).toFixed(1)}M`
+          : row.totalTokens >= 1_000
+            ? `${(row.totalTokens / 1_000).toFixed(1)}k`
+            : `${row.totalTokens}`;
+      lines.push(`Tracked locally: ${tokStr} tok${row.costUsd > 0 ? ` · $${row.costUsd.toFixed(2)}` : ''}`);
+    }
+    return lines.join('\n');
+  }
+
+  let acpUsageRows = $derived.by((): ACPUsageSummary[] => {
+    const allAccounts = usageSnapshot?.accounts ?? [];
+    const nameMap: Record<string, string> = {
+      agy: 'Antigravity',
+      claude: 'Claude Code',
+      codex: 'Codex',
+    };
+    return resolvedUsage.harnesses.map((h) => {
+      const matching = allAccounts.filter((a) => a.harness.toLowerCase() === h);
+      const win5h = pickUsageWindow(matching, ['5h', 'five_hour', '5_hour']);
+      const winWeekly = pickUsageWindow(matching, ['7d', 'weekly', 'seven_day', '7_day']);
+      const cooldownAcc = matching.find((a) => a.status === 'cooldown');
+      const totalTokens = matching.reduce((acc, a) => acc + (a.totalTokens || 0), 0);
+      const costUsd = matching.reduce((acc, a) => acc + (a.costUsd || 0), 0);
+      return {
+        harness: h,
+        badge: harnessBadge(h, agents),
+        name: agents.find((a) => a.id === h)?.name ?? nameMap[h] ?? h,
+        win5h,
+        winWeekly,
+        pct5hUsed: win5h ? Math.round(Math.max(0, Math.min(1, win5h.utilization)) * 100) : null,
+        pctWeeklyUsed: winWeekly
+          ? Math.round(Math.max(0, Math.min(1, winWeekly.utilization)) * 100)
+          : null,
+        cooldown: Boolean(cooldownAcc),
+        cooldownReason: cooldownAcc?.cooldownReason ?? '',
+        totalTokens,
+        costUsd,
+      };
+    });
+  });
+
+  function patchUsageDisplay(patch: Partial<ThreadsUsagePrefs>): void {
+    const cur = resolvedUsage;
+    onUpdateUsageDisplay?.({
+      enabled: patch.enabled ?? cur.enabled,
+      show5h: patch.show5h ?? cur.show5h,
+      showWeekly: patch.showWeekly ?? cur.showWeekly,
+      harnesses: patch.harnesses ?? cur.harnesses,
+    });
+  }
+
+  function toggleUsageHarness(harnessId: string): void {
+    const cur = resolvedUsage.harnesses;
+    const has = cur.includes(harnessId);
+    if (has && cur.length <= 1) return;
+    const next = has
+      ? cur.filter((h) => h !== harnessId)
+      : USAGE_HARNESS_IDS.filter((h) => cur.includes(h) || h === harnessId);
+    patchUsageDisplay({ harnesses: [...next] });
+  }
+
+  async function triggerRefreshUsage(): Promise<void> {
+    if (usageRefreshing || !onRefreshUsage) return;
+    usageRefreshing = true;
+    try {
+      await onRefreshUsage();
     } finally {
-      launching = false;
+      usageRefreshing = false;
     }
   }
 
-  function handleThreadDragStart(event: DragEvent, threadId: string): void {
-    if (!event.dataTransfer) return;
-    event.dataTransfer.setData(THREAD_DRAG_MIME, threadId);
-    event.dataTransfer.setData('text/plain', threadId);
-    event.dataTransfer.effectAllowed = 'move';
-  }
-
-  function handleSectionHeadContextMenu(event: MouseEvent, section: SidebarSectionId): void {
-    openContextMenu(event, [
-      {
-        label: `Move to ${otherSide === 'left' ? 'Left' : 'Right'} Sidebar`,
-        action: () => onMoveSection(section, otherSide),
-      },
-      {
-        label: `Collapse ${side === 'left' ? 'Left' : 'Right'} Sidebar`,
-        action: () => onToggleCollapse(),
-      },
-      { kind: 'separator' },
-      {
-        label: 'Settings',
-        action: () => onOpenSettings(),
-      },
-    ]);
-  }
-
-  function handleWorkspaceContextMenu(event: MouseEvent, ws: Workspace): void {
+  function handleNativeSubagentContextMenu(
+    event: MouseEvent,
+    parentThreadId: string,
+    subagentId: string,
+    title: string,
+  ): void {
     const items: ContextMenuItem[] = [
       {
-        label: 'Select Workspace',
-        action: () => onSelectWorkspace(ws.id),
-      },
-      {
-        label: 'New Thread in Workspace',
-        action: () => {
-          void onLaunchThread({ workspaceId: ws.id, harness: launchHarness }, 'active');
-        },
-      },
-      {
-        label: 'Split New Thread in Workspace',
-        action: () => {
-          void onLaunchThread({ workspaceId: ws.id, harness: launchHarness }, 'split');
-        },
-      },
-      { kind: 'separator' },
-      {
-        label: ws.pinned ? 'Unpin Workspace' : 'Pin Workspace',
-        action: () => void onPinWorkspace(ws.id, !ws.pinned),
+        label: 'Open in Parent Screen',
+        action: () => onOpenNativeSubagent?.(parentThreadId, subagentId, title),
       },
     ];
-    if (ws.roots[0]) {
+    if (onOpenNativeSubagentInOwnScreen) {
       items.push({
-        label: 'Copy Path',
-        action: () => copyText(ws.roots[0]),
+        label: 'Open in Own Screen',
+        action: () => onOpenNativeSubagentInOwnScreen(parentThreadId, subagentId, title),
       });
     }
-    if (onManageProject) {
-      items.push(
-        { kind: 'separator' },
-        {
-          label: 'Project Config & Offload…',
-          action: () => onManageProject(ws, 'config'),
-        },
-        {
-          label: 'Environment…',
-          action: () => onManageProject(ws, 'environment'),
-        },
-        {
-          label: 'Relocate Directory…',
-          action: () => onManageProject(ws, 'relocate'),
-        },
-      );
-    }
-    if (isNonLocalTarget(ws.envTarget)) {
-      const envSt = envStatusByWorkspace[ws.id];
-      const envItems: ContextMenuItem[] = [];
-      if (onStartEnvironment) {
-        envItems.push({
-          label: 'Start Environment',
-          disabled: envSt?.state === 'running' || envSt?.state === 'ready' || envSt?.state === 'starting',
-          action: () => void onStartEnvironment(ws),
-        });
-      }
-      if (onStopEnvironment) {
-        envItems.push({
-          label: 'Stop Environment',
-          disabled: envSt?.state === 'stopped' || envSt?.state === 'stopping',
-          action: () => void onStopEnvironment(ws),
-        });
-      }
-      if (onAttachEnvironment) {
-        envItems.push({
-          label: 'Attach Terminal',
-          action: () => void onAttachEnvironment(ws),
-        });
-      }
-      if (onBrowseGuestFiles) {
-        envItems.push({
-          label: 'Browse Guest Files',
-          action: () => onBrowseGuestFiles(ws),
-        });
-      }
-      if (envItems.length > 0) {
-        items.push({ kind: 'separator' }, ...envItems);
-      }
-    }
-    items.push(
-      { kind: 'separator' },
-      {
-        label: 'Remove Workspace',
-        danger: true,
-        action: () => void onRemoveWorkspace(ws.id),
-      },
-    );
     openContextMenu(event, items);
   }
 
@@ -637,7 +587,7 @@
   ): void {
     const items: ContextMenuItem[] = [
       {
-        label: isDetached ? 'Focus Floating Window' : 'Open in Active Pane',
+        label: isDetached ? 'Focus Floating Window' : 'Open Screen',
         action: () => {
           if (isDetached) {
             void onFocusDetachedThread(tid);
@@ -648,16 +598,10 @@
       },
     ];
     if (!isDetached) {
-      items.push(
-        {
-          label: 'Open in Split Pane',
-          action: () => onSplitOpenThread(tid),
-        },
-        {
-          label: 'Pop Out to External Window',
-          action: () => void onDetachThread(tid),
-        },
-      );
+      items.push({
+        label: 'Pop Out to External Window',
+        action: () => void onDetachThread(tid),
+      });
     } else {
       items.push({
         label: 'Re-dock to Main Window',
@@ -667,7 +611,7 @@
     if (workerId && workerRepoRoot) {
       items.push({
         label: `Open Worker ${workerId} Diff`,
-        action: () => onOpenWorkerDiff(workerRepoRoot, workerId, 'split', `w${workerId} ${title}`),
+        action: () => onOpenWorkerDiff(workerRepoRoot, workerId, 'active', `w${workerId} ${title}`),
       });
     }
     items.push(
@@ -716,45 +660,22 @@
       },
     ]);
   }
-
-  function handleWindowContextMenu(event: MouseEvent, win: WindowInfo): void {
-    openContextMenu(event, [
-      {
-        label: 'Focus Window',
-        action: () => void onFocusWindow(win.id),
-      },
-      { kind: 'separator' },
-      {
-        label: win.kind === 'detached' ? 'Re-dock Window' : 'Close Window',
-        danger: win.kind !== 'detached',
-        action: () => void onCloseWindow(win.id),
-      },
-    ]);
-  }
 </script>
 
 <div
   class="sidebar-shell"
-  class:sidebar-shell-right={side === 'right'}
-  class:collapsed
+  class:resizing
+  style:width={`${clampedWidth}px`}
   data-slot="sidebar-shell"
-  data-side={side}
-  data-state={collapsed ? 'collapsed' : 'pinned'}
+  data-side="left"
+  data-state={resizing ? 'resizing' : 'open'}
 >
-<aside
-  class="sidebar"
-  class:sidebar-right={side === 'right'}
-  data-slot="sidebar"
-  aria-label={side === 'left' ? 'Left sidebar' : 'Right sidebar'}
-  aria-hidden={collapsed}
-  inert={collapsed}
->
-  <div class="sidebar-top" data-slot="sidebar-header">
-    {#if side === 'left'}
+  <aside class="sidebar" data-slot="sidebar" aria-label="Threads sidebar">
+    <div class="sidebar-top" data-slot="sidebar-header">
       <button
         type="button"
         class="sidebar-top-btn"
-        title="Settings (Cmd/Ctrl+K)"
+        title="Settings (Cmd/Ctrl+,)"
         onclick={onOpenSettings}
       >
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -763,1220 +684,776 @@
         </svg>
         <span>Settings</span>
       </button>
-      <button
-        type="button"
-        class="sidebar-top-btn pin-btn"
-        class:pinned={!collapsed}
-        title={collapsed
-          ? 'Expand left sidebar (Cmd/Ctrl+[ or Cmd/Ctrl+B)'
-          : 'Collapse left sidebar (Cmd/Ctrl+[ or Cmd/Ctrl+B)'}
-        aria-label={collapsed ? 'Expand left sidebar' : 'Collapse left sidebar'}
-        aria-pressed={!collapsed}
-        onclick={onToggleCollapse}
-      >
-        <svg class="pin-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M9.828 1.828a1 1 0 0 1 1.414 0l2.93 2.93a1 1 0 0 1-.235 1.595l-2.31 1.155-.524 2.617a1 1 0 0 1-1.688.51L7.12 8.34 3.53 11.93a.75.75 0 0 1-1.06-1.06l3.59-3.59-2.295-2.295a1 1 0 0 1 .51-1.688l2.617-.524 1.155-2.31a1 1 0 0 1 1.781.365Z"
-          />
-        </svg>
-      </button>
-    {:else}
-      <button
-        type="button"
-        class="sidebar-top-btn pin-btn"
-        class:pinned={!collapsed}
-        title={collapsed
-          ? 'Expand right sidebar (Cmd/Ctrl+] or Cmd/Ctrl+Shift+B)'
-          : 'Collapse right sidebar (Cmd/Ctrl+] or Cmd/Ctrl+Shift+B)'}
-        aria-label={collapsed ? 'Expand right sidebar' : 'Collapse right sidebar'}
-        aria-pressed={!collapsed}
-        onclick={onToggleCollapse}
-      >
-        <svg class="pin-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M9.828 1.828a1 1 0 0 1 1.414 0l2.93 2.93a1 1 0 0 1-.235 1.595l-2.31 1.155-.524 2.617a1 1 0 0 1-1.688.51L7.12 8.34 3.53 11.93a.75.75 0 0 1-1.06-1.06l3.59-3.59-2.295-2.295a1 1 0 0 1 .51-1.688l2.617-.524 1.155-2.31a1 1 0 0 1 1.781.365Z"
-          />
-        </svg>
-      </button>
-      <button
-        type="button"
-        class="sidebar-top-btn"
-        title="New external window (Cmd/Ctrl+Shift+T)"
-        onclick={onSpawnWindow}
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-          <line x1="8" y1="3" x2="8" y2="13" />
-          <line x1="3" y1="8" x2="13" y2="8" />
-        </svg>
-        <span>Window</span>
-      </button>
-    {/if}
-  </div>
-
-  {#if !hasAnySection}
-    <div class="muted empty-sidebar">No sections assigned</div>
-  {/if}
-
-  <!-- WORKSPACES -->
-  {#if showWorkspaces}
-  <section class="panel" data-slot="sidebar-section">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="section-head" oncontextmenu={(e) => handleSectionHeadContextMenu(e, 'workspaces')}>
-      <span class="section-title">Workspaces</span>
-      <div class="head-actions">
-        {#if onOpenOnboarding}
-          <button
-            type="button"
-            class="head-btn onboard-head-btn"
-            title="Guided Project Onboarding (new, clone, offload, config)"
-            aria-label="Guided project onboarding"
-            onclick={onOpenOnboarding}
-          >
-            ✦
-          </button>
-        {/if}
-        <button
-          type="button"
-          class="head-btn"
-          title="Quick add workspace"
-          aria-label={showAddWorkspace ? 'Close add workspace form' : 'Add workspace'}
-          aria-expanded={showAddWorkspace}
-          onclick={() => (showAddWorkspace = !showAddWorkspace)}
-        >
-          {showAddWorkspace ? '−' : '+'}
-        </button>
-        <button
-          type="button"
-          class="head-btn move-btn"
-          title={moveTitle}
-          aria-label={`Move Workspaces to ${otherSide} sidebar`}
-          onclick={() => onMoveSection('workspaces', otherSide)}
-        >
-          {moveGlyph}
-        </button>
-      </div>
     </div>
 
-    {#if workspaceError}
-      <div class="inline-err" role="alert" aria-live="polite">
-        <span>{workspaceError}</span>
-        <button type="button" class="icon-btn" onclick={onDismissWorkspaceError} aria-label="Dismiss error">
-          ×
-        </button>
-      </div>
-    {/if}
-
-    {#if showAddWorkspace}
-      <form class="mini-form" onsubmit={handleAddWorkspaceSubmit}>
-        <div class="mode-tabs" role="tablist" aria-label="Workspace source">
-          <button
-            type="button"
-            class="seg-btn"
-            class:seg-active={addWsMode === 'folder'}
-            role="tab"
-            aria-selected={addWsMode === 'folder'}
-            onclick={() => {
-              addWsMode = 'folder';
-              addWsLocalError = null;
-            }}
-          >
-            Folder
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            class:seg-active={addWsMode === 'git'}
-            role="tab"
-            aria-selected={addWsMode === 'git'}
-            onclick={() => {
-              addWsMode = 'git';
-              addWsLocalError = null;
-            }}
-          >
-            Clone Git
-          </button>
-        </div>
-
-        {#if addWsMode === 'folder'}
-          <div class="form-row">
-            <input
-              type="text"
-              class="grow"
-              bind:value={newWsRoots}
-              placeholder="Select folder…"
-              aria-label="Workspace folder"
-              autocomplete="off"
-              spellcheck="false"
-              disabled={addingWs}
-              required
-            />
-            <button
-              type="button"
-              class="mini"
-              disabled={addingWs}
-              onclick={() => void handlePickFolder('add')}
+    <!-- LIVE THREAD ROSTER -->
+    <section class="panel threads-panel" data-slot="sidebar-section">
+      <div class="section-head">
+        <span class="section-title">Threads</span>
+        <span class="section-head-meta">
+          {#if totalWorkingThreads > 0}
+            <span
+              class="working-count-pill"
+              title={`${totalWorkingThreads} active ${totalWorkingThreads === 1 ? 'agent' : 'agents'} working`}
             >
-              Browse…
-            </button>
-          </div>
-        {:else}
-          <input
-            type="text"
-            bind:value={cloneGitUrl}
-            placeholder="https://github.com/org/repo.git"
-            aria-label="Git repository URL"
-            autocomplete="off"
-            spellcheck="false"
-            disabled={addingWs}
-            required
-          />
-          <div class="form-row">
-            <input
-              type="text"
-              class="grow"
-              bind:value={cloneParentDir}
-              placeholder="Destination (default ~/Documents/GitHub)…"
-              aria-label="Clone destination directory"
-              autocomplete="off"
-              spellcheck="false"
-              disabled={addingWs}
-            />
-            <button
-              type="button"
-              class="mini"
-              disabled={addingWs}
-              onclick={() => void handlePickFolder('clone')}
-            >
-              Browse…
-            </button>
-          </div>
-        {/if}
-
-        <input
-          type="text"
-          bind:value={newWsName}
-          placeholder="Name (optional)…"
-          aria-label="Workspace name"
-          autocomplete="off"
-          disabled={addingWs}
-        />
-
-        {#if addWsLocalError}
-          <div class="inline-err" role="alert" aria-live="polite">
-            <span>{addWsLocalError}</span>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="Dismiss error"
-              onclick={() => (addWsLocalError = null)}
-            >
-              ×
-            </button>
-          </div>
-        {/if}
-
-        <div class="form-row">
-          <button
-            type="submit"
-            class="mini primary"
-            disabled={addingWs || (addWsMode === 'folder' ? !newWsRoots.trim() : !cloneGitUrl.trim())}
-          >
-            {addingWs ? (addWsMode === 'git' ? 'Cloning…' : 'Adding…') : addWsMode === 'git' ? 'Clone' : 'Add'}
-          </button>
-          {#if onOpenOnboarding}
-            <button
-              type="button"
-              class="mini"
-              onclick={() => {
-                showAddWorkspace = false;
-                onOpenOnboarding();
-              }}
-            >
-              Guided…
-            </button>
+              <span class="sb-spinner" aria-hidden="true"></span>
+              <span>{totalWorkingThreads}</span>
+            </span>
           {/if}
-          <button type="button" class="mini" onclick={() => (showAddWorkspace = false)}>
-            Cancel
-          </button>
-        </div>
-      </form>
-    {/if}
-
-    {#if workspaces.length === 0}
-      <div class="empty-ws-box">
-        <div class="muted">No workspaces yet</div>
-        {#if onOpenOnboarding}
-          <button type="button" class="mini primary" onclick={onOpenOnboarding}>
-            + Guided Onboarding…
-          </button>
-        {/if}
+          {#if totalRootThreads > 0}
+            <span class="section-count">{totalRootThreads}</span>
+          {/if}
+        </span>
       </div>
-    {:else}
-      <ul class="list">
-        {#each workspaces as ws (ws.id)}
-          {@const active = ws.id === activeWorkspaceId}
-          {@const envBadge = formatEnvBadge(ws.envTarget)}
-          {@const envSt = envStatusByWorkspace[ws.id]}
-          {@const envTone = envStateTone(envSt?.state)}
-          {@const envRunning = envSt?.state === 'running' || envSt?.state === 'ready'}
-          {@const wsSandboxMode = ws.sandboxMode || envSt?.sandboxMode || ''}
-          <li
-            class="ws-item"
-            class:active
-            data-slot="sidebar-row"
-            data-state={active ? 'active' : 'inactive'}
-            oncontextmenu={(e) => handleWorkspaceContextMenu(e, ws)}
-          >
-            <div class="ws-row-top">
+
+      {#if projectThreadGroups.length === 0}
+        <div class="muted empty-hint">No threads yet — open a new pane or screen to start one</div>
+      {:else}
+        <div class="thread-groups">
+          {#each projectThreadGroups as group (group.key)}
+            {@const groupExpanded = !collapsedThreadGroups[group.key]}
+            {@const isActiveProject = group.workspaceId !== null && group.workspaceId === activeWorkspaceId}
+            {@const groupWorking = countGroupWorking(group)}
+            <div
+              class="thread-group"
+              class:active-project={isActiveProject}
+              data-slot="thread-project-group"
+              data-state={groupExpanded ? 'open' : 'closed'}
+            >
               <button
                 type="button"
-                class="ws-main"
-                onclick={() => onSelectWorkspace(ws.id)}
-                title={ws.roots.join('\n')}
+                class="thread-group-head"
+                aria-expanded={groupExpanded}
+                title={groupExpanded ? `Collapse ${group.label} threads` : `Expand ${group.label} threads`}
+                onclick={() => toggleThreadGroup(group.key)}
               >
-                <span class="ws-dot" class:active-dot={active} aria-hidden="true"></span>
-                <span class="name truncate">{ws.name}</span>
-                <span class="kind-badge kind-{ws.kind}">{workspaceKindBadge(ws)}</span>
+                <span class="tg-caret" aria-hidden="true">{groupExpanded ? '▾' : '▸'}</span>
+                {#if isActiveProject}
+                  <span class="tg-active-dot" aria-hidden="true"></span>
+                {/if}
+                <span class="tg-name truncate">{group.label}</span>
+                {#if groupWorking > 0}
+                  <span
+                    class="tg-working-pill"
+                    title={`${groupWorking} active in ${group.label}`}
+                  >
+                    <span class="sb-spinner sm" aria-hidden="true"></span>
+                    <span>{groupWorking}</span>
+                  </span>
+                {/if}
+                <span class="tg-count">{group.roots.length}</span>
               </button>
-              <div class="row-actions">
-                <button
-                  type="button"
-                  class="icon-btn"
-                  class:pinned={ws.pinned}
-                  title={ws.pinned ? 'Unpin workspace' : 'Pin workspace'}
-                  aria-label={ws.pinned ? `Unpin ${ws.name}` : `Pin ${ws.name}`}
-                  onclick={() => void onPinWorkspace(ws.id, !ws.pinned)}
-                >
-                  {ws.pinned ? '★' : '☆'}
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn danger"
-                  title="Remove workspace"
-                  aria-label={`Remove ${ws.name}`}
-                  onclick={() => void onRemoveWorkspace(ws.id)}
-                >
-                  ×
-                </button>
-              </div>
+
+              {#if groupExpanded}
+                <ul class="list thread-list">
+                  {#each group.roots as row (row.record.info.threadId)}
+                    {@const rec = row.record}
+                    {@const tid = rec.info.threadId}
+                    {@const mcpKids = group.childrenByParent[tid] ?? []}
+                    {@const nativeKids = group.nativeByParent[tid] ?? []}
+                    {@const totalSubagents = mcpKids.length + nativeKids.length}
+                    {@const runningSubagents =
+                      mcpKids.filter((c) => {
+                        const st = c.record.session.runState;
+                        return st === 'running' || st === 'starting' || st === 'waiting-permission';
+                      }).length + nativeKids.filter((n) => n.status === 'running').length}
+                    {@const hasActiveSubagent =
+                      mcpKids.some((c) => c.record.info.threadId === activeThreadId) ||
+                      nativeKids.some((n) => activeTabId === subagentTabId(tid, n.id))}
+                    {@const hasUnreadSubagent = mcpKids.some(
+                      (c) => (c.record.unreadA2A || c.record.unread) && !detachedWindows.has(c.record.info.threadId),
+                    )}
+                    {@const subagentsOpen = Boolean(expandedSubagentGroups[tid])}
+                    {@const runState = rec.session.runState}
+                    {@const isRecovering = Boolean(rec.session.recovering || rec.info.recovering)}
+                    {@const crashCount = rec.session.crashCount || rec.info.crashCount || 0}
+                    {@const dotState = isRecovering ? 'recovering' : runState}
+                    {@const isWorking = isThreadWorkingState(runState, isRecovering)}
+                    {@const isVisible = visibleThreadIds.has(tid)}
+                    {@const isActive = activeThreadId === tid}
+                    {@const detachedWin = detachedWindows.get(tid) ?? null}
+                    {@const isDetached = detachedWin !== null}
+                    {@const wsObj = workspaceById.get(rec.info.workspaceId)}
+                    {@const threadEnvBadge = formatEnvBadge(
+                      rec.info.envTarget || (rec.info.scratch ? '' : wsObj?.envTarget),
+                    )}
+                    {@const threadSandboxMode = rec.info.sandboxMode || ''}
+                    {@const threadSandboxBackend = rec.info.sandboxBackend || ''}
+                    {@const threadSandboxActive = isActiveSandboxMode(threadSandboxMode)}
+                    {@const workerId = rec.info.workerId}
+                    {@const branch = rec.session.branch || rec.info.branch}
+                    {@const workerRepoRoot = workerId ? resolveWorkerRepoRoot(rec.info, workspaces) : null}
+                    {@const hasUnreadA2A = rec.unreadA2A && !isDetached}
+                    {@const stateHint = isRecovering ? `recovering${crashCount > 0 ? ` #${crashCount}` : ''}` : runState}
+                    <li
+                      class="thread-item"
+                      class:active={isActive}
+                      class:working={isWorking}
+                      class:visible={isVisible && !isActive}
+                      class:detached={isDetached}
+                      class:recovering={isRecovering}
+                      class:child-row={row.depth > 0}
+                      class:orphan-row={row.isOrphan}
+                      class:unread-a2a={hasUnreadA2A}
+                      data-slot="sidebar-row"
+                      data-state={isActive ? 'active' : 'inactive'}
+                      oncontextmenu={(e) =>
+                        handleThreadContextMenu(
+                          e,
+                          tid,
+                          rec.info.title,
+                          isDetached,
+                          workerId,
+                          workerRepoRoot,
+                          rec.session.cwd || rec.info.cwd,
+                        )}
+                    >
+                      <button
+                        type="button"
+                        class="thread-main"
+                        onclick={() => {
+                          if (isDetached) {
+                            void onFocusDetachedThread(tid);
+                          } else {
+                            onFocusThread(tid);
+                          }
+                        }}
+                        title={isDetached
+                          ? `${rec.info.title} [${rec.info.harness}] (${stateHint}) — detached in ${detachedWin.id}; click to focus floating window`
+                          : `${rec.info.title} [${rec.info.harness}] (${stateHint})${workerId ? ` · worker ${workerId}` : ''}${branch ? ` (${branch})` : ''} — click to focus`}
+                      >
+                        {#if row.depth > 0}
+                          <span class="tree-prefix" aria-hidden="true">
+                            {#each row.guides as guide, idx (idx)}<span class="tree-guide">{guide}</span>{/each}{row.connector}
+                          </span>
+                        {/if}
+                        {#if isWorking}
+                          <span class="sb-spinner" title={runState === 'starting' ? 'Starting' : 'Working'} aria-hidden="true"></span>
+                        {:else}
+                          <span class="dot state-{dotState}" aria-hidden="true"></span>
+                        {/if}
+                        <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
+                        <span class="thread-meta">
+                          <span class="thread-title truncate">{rec.info.title}</span>
+                          {#if workerId || row.isOrphan || threadEnvBadge || threadSandboxActive}
+                            <span class="thread-sub-row">
+                              {#if threadEnvBadge}
+                                <span
+                                  class="thread-env-chip"
+                                  title={`Environment: ${rec.info.envSummary || wsObj?.envSummary || threadEnvBadge}`}
+                                >
+                                  {threadEnvBadge}
+                                </span>
+                              {/if}
+                              {#if threadSandboxActive}
+                                <span
+                                  class="thread-sbx-chip"
+                                  class:strict={threadSandboxMode === 'strict'}
+                                  title={`OS Sandbox: ${sandboxModeLabel(threadSandboxMode)}${threadSandboxBackend ? ` (${threadSandboxBackend})` : ''}`}
+                                >
+                                  sbx
+                                </span>
+                              {/if}
+                              {#if workerId}
+                                <span class="worker-chip" title={`Worker ${workerId}`}>w{workerId}</span>
+                              {/if}
+                              {#if row.isOrphan}
+                                <span class="orphan-chip" title="Parent thread closed or hidden">orphan</span>
+                              {/if}
+                              {#if workerId && branch}
+                                <span class="thread-sub thread-sub-mono truncate" title={branch}>{branch}</span>
+                              {/if}
+                            </span>
+                          {/if}
+                        </span>
+                        {#if isWorking}
+                          <span
+                            class="working-tag"
+                            title={runState === 'starting' ? 'Agent starting' : 'Agent working'}
+                          >
+                            {runState === 'starting' ? 'init' : 'live'}
+                          </span>
+                        {/if}
+                        {#if isDetached}
+                          <span
+                            class="detached-badge"
+                            title={`Detached in ${detachedWin.id} — click to focus`}
+                            aria-label="Detached window"
+                          >
+                            ↗
+                          </span>
+                        {/if}
+                        {#if hasUnreadA2A}
+                          <span
+                            class="a2a-pulse"
+                            title={`${rec.unreadA2ACount || 1} unread A2A message${(rec.unreadA2ACount || 1) === 1 ? '' : 's'}`}
+                            aria-label="Unread A2A message"
+                          >
+                            a2a{#if rec.unreadA2ACount > 1}·{rec.unreadA2ACount}{/if}
+                          </span>
+                        {/if}
+                        {#if isRecovering}
+                          <span
+                            class="recovery-badge"
+                            title={crashCount > 0
+                              ? `Auto-recovering crashed agent (attempt ${crashCount})`
+                              : 'Auto-recovering crashed agent'}
+                            aria-label="Recovering"
+                          >
+                            ↻ rec{#if crashCount > 0}·{crashCount}{/if}
+                          </span>
+                        {/if}
+                        {#if runState === 'waiting-permission'}
+                          <span class="perm-flag" title="Waiting for permission" aria-label="Waiting for permission">!</span>
+                        {/if}
+                        {#if rec.unread && !isDetached && !hasUnreadA2A}
+                          <span class="unread-dot" title="Unread activity" aria-label="Unread"></span>
+                        {/if}
+                      </button>
+
+                      <div class="row-actions">
+                        {#if workerId && workerRepoRoot}
+                          <button
+                            type="button"
+                            class="icon-btn diff-btn"
+                            title={`Open worker ${workerId} diff`}
+                            aria-label={`Open diff for worker ${workerId}`}
+                            onclick={() =>
+                              onOpenWorkerDiff(
+                                workerRepoRoot,
+                                workerId,
+                                'active',
+                                `w${workerId} ${rec.info.title}`,
+                              )}
+                          >
+                            ±
+                          </button>
+                        {/if}
+                        {#if isDetached}
+                          <button
+                            type="button"
+                            class="icon-btn redock"
+                            title="Re-dock into active main pane"
+                            aria-label={`Re-dock ${rec.info.title}`}
+                            onclick={() => void onRedockThread(tid)}
+                          >
+                            ↙
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            class="icon-btn"
+                            title="Pop out / Detach into floating window"
+                            aria-label={`Detach ${rec.info.title}`}
+                            onclick={() => void onDetachThread(tid)}
+                          >
+                            ↗
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="icon-btn"
+                          title="Archive thread (keep history)"
+                          aria-label={`Archive ${rec.info.title}`}
+                          onclick={() => void onArchiveThread(tid)}
+                        >
+                          ⊟
+                        </button>
+                        <button
+                          type="button"
+                          class="icon-btn danger"
+                          title="Delete thread permanently"
+                          aria-label={`Delete ${rec.info.title}`}
+                          onclick={() => void onCloseThread(tid)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </li>
+
+                    {#if totalSubagents > 0}
+                      <li
+                        class="subagent-group-row"
+                        class:expanded={subagentsOpen}
+                        class:has-active={hasActiveSubagent}
+                      >
+                        <button
+                          type="button"
+                          class="subagent-group-toggle"
+                          aria-expanded={subagentsOpen}
+                          title={`Toggle ${totalSubagents} ${totalSubagents === 1 ? 'subagent' : 'subagents'} under ${rec.info.title}`}
+                          onclick={() => toggleSubagentGroup(tid)}
+                        >
+                          <span class="sa-caret" aria-hidden="true">{subagentsOpen ? '▾' : '▸'}</span>
+                          {#if runningSubagents > 0}
+                            <span class="sb-spinner sm" aria-hidden="true"></span>
+                          {/if}
+                          <span class="sa-group-label">
+                            Subagents <span class="sa-count">({totalSubagents})</span>
+                          </span>
+                          {#if runningSubagents > 0}
+                            <span class="sa-group-running">{runningSubagents} running</span>
+                          {/if}
+                          {#if hasUnreadSubagent && !subagentsOpen}
+                            <span class="unread-dot" title="Unread subagent activity" aria-label="Unread"></span>
+                          {/if}
+                        </button>
+                      </li>
+
+                      {#if subagentsOpen}
+                        {#each mcpKids as childRow (childRow.record.info.threadId)}
+                          {@const cRec = childRow.record}
+                          {@const cTid = cRec.info.threadId}
+                          {@const cRunState = cRec.session.runState}
+                          {@const cRecovering = Boolean(cRec.session.recovering || cRec.info.recovering)}
+                          {@const cDotState = cRecovering ? 'recovering' : cRunState}
+                          {@const cWorking = isThreadWorkingState(cRunState, cRecovering)}
+                          {@const cVisible = visibleThreadIds.has(cTid)}
+                          {@const cActive = activeThreadId === cTid}
+                          {@const cDetachedWin = detachedWindows.get(cTid) ?? null}
+                          {@const cDetached = cDetachedWin !== null}
+                          {@const cWorkerId = cRec.info.workerId}
+                          {@const cWorkerRepoRoot = cWorkerId ? resolveWorkerRepoRoot(cRec.info, workspaces) : null}
+                          {@const cUnreadA2A = cRec.unreadA2A && !cDetached}
+                          <li
+                            class="thread-item child-row subagent-child-row"
+                            class:active={cActive}
+                            class:working={cWorking}
+                            class:visible={cVisible && !cActive}
+                            class:detached={cDetached}
+                            class:recovering={cRecovering}
+                            class:unread-a2a={cUnreadA2A}
+                            data-slot="sidebar-row"
+                            data-state={cActive ? 'active' : 'inactive'}
+                            oncontextmenu={(e) =>
+                              handleThreadContextMenu(
+                                e,
+                                cTid,
+                                cRec.info.title,
+                                cDetached,
+                                cWorkerId,
+                                cWorkerRepoRoot,
+                                cRec.session.cwd || cRec.info.cwd,
+                              )}
+                          >
+                            <button
+                              type="button"
+                              class="thread-main"
+                              onclick={() => {
+                                if (cDetached) {
+                                  void onFocusDetachedThread(cTid);
+                                } else {
+                                  onFocusThread(cTid);
+                                }
+                              }}
+                              title={`${cRec.info.title} [${cRec.info.harness}] (${cRunState}) — click to open subagent thread`}
+                            >
+                              {#if cWorking}
+                                <span class="sb-spinner" aria-hidden="true"></span>
+                              {:else}
+                                <span class="dot state-{cDotState}" aria-hidden="true"></span>
+                              {/if}
+                              <span class="thread-badge">{harnessBadge(cRec.info.harness, agents)}</span>
+                              <span class="thread-meta">
+                                <span class="thread-title truncate">{cRec.info.title}</span>
+                                <span class="thread-sub-row">
+                                  {#if cWorkerId}
+                                    <span class="worker-chip">w{cWorkerId}</span>
+                                  {:else}
+                                    <span class="subagent-chip">mcp</span>
+                                  {/if}
+                                </span>
+                              </span>
+                              {#if cUnreadA2A}
+                                <span class="a2a-pulse" aria-label="Unread A2A">a2a</span>
+                              {/if}
+                              {#if cRec.unread && !cDetached && !cUnreadA2A}
+                                <span class="unread-dot" aria-label="Unread"></span>
+                              {/if}
+                            </button>
+                            <div class="row-actions">
+                              {#if cWorkerId && cWorkerRepoRoot}
+                                <button
+                                  type="button"
+                                  class="icon-btn diff-btn"
+                                  title={`Open worker ${cWorkerId} diff`}
+                                  aria-label={`Open diff for worker ${cWorkerId}`}
+                                  onclick={() =>
+                                    onOpenWorkerDiff(
+                                      cWorkerRepoRoot,
+                                      cWorkerId,
+                                      'active',
+                                      `w${cWorkerId} ${cRec.info.title}`,
+                                    )}
+                                >
+                                  ±
+                                </button>
+                              {/if}
+                              <button
+                                type="button"
+                                class="icon-btn danger"
+                                title="Close subagent thread"
+                                aria-label={`Close ${cRec.info.title}`}
+                                onclick={() => void onCloseThread(cTid)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </li>
+                        {/each}
+
+                        {#each nativeKids as native (native.id)}
+                          {@const nTabId = subagentTabId(tid, native.id)}
+                          {@const nActive = activeTabId === nTabId}
+                          <li
+                            class="thread-item child-row subagent-child-row native-subagent-row"
+                            class:active={nActive}
+                            data-slot="sidebar-row"
+                            data-state={nActive ? 'active' : 'inactive'}
+                            oncontextmenu={(e) =>
+                              handleNativeSubagentContextMenu(e, tid, native.id, native.title)}
+                          >
+                            <button
+                              type="button"
+                              class="thread-main"
+                              onclick={() => onOpenNativeSubagent?.(tid, native.id, native.title)}
+                              title={`${native.title} [${nativeSubagentBadge(native.source)}] (${native.status}) — click to view live native subagent tab`}
+                            >
+                              {#if native.status === 'running'}
+                                <span class="sb-spinner" aria-hidden="true"></span>
+                              {:else}
+                                <span
+                                  class="dot state-{native.status === 'failed' ? 'error' : 'idle'}"
+                                  aria-hidden="true"
+                                ></span>
+                              {/if}
+                              <span class="thread-badge native-badge">{nativeSubagentBadge(native.source)}</span>
+                              <span class="thread-meta">
+                                <span class="thread-title truncate">{native.title}</span>
+                                <span class="thread-sub-row">
+                                  <span class="subagent-chip native-chip">{native.status}</span>
+                                  {#if native.model}
+                                    <span class="thread-sub thread-sub-mono truncate">{native.model}</span>
+                                  {/if}
+                                </span>
+                              </span>
+                            </button>
+                          </li>
+                        {/each}
+                      {/if}
+                    {/if}
+                  {/each}
+                </ul>
+              {/if}
             </div>
-            {#if isActiveSandboxMode(wsSandboxMode) || envBadge}
-              <div class="ws-badges-row">
-                {#if isActiveSandboxMode(wsSandboxMode)}
+          {/each}
+        </div>
+      {/if}
+
+      {#if archivedThreads.length > 0}
+        <div class="archived-group">
+          <button
+            type="button"
+            class="archived-toggle"
+            aria-expanded={showArchived}
+            title="Archived threads are stored compressed for 6 months and self-pruned automatically"
+            onclick={() => (showArchived = !showArchived)}
+          >
+            <span>{showArchived ? '▾' : '▸'} Archived <span class="sa-count">({archivedThreads.length} · 6 mo)</span></span>
+          </button>
+          {#if showArchived}
+            <ul class="archived-list">
+              {#each archivedThreads as rec (rec.info.threadId)}
+                {@const tid = rec.info.threadId}
+                {@const archivedWsName = rec.info.workspaceId
+                  ? workspaceById.get(rec.info.workspaceId)?.name ?? rec.info.workspaceId
+                  : ''}
+                <li
+                  class="archived-row"
+                  oncontextmenu={(e) => handleArchivedThreadContextMenu(e, tid)}
+                >
                   <button
                     type="button"
-                    class="ws-meta-badge sbx-badge sbx-btn"
-                    class:strict={wsSandboxMode === 'strict'}
-                    title={`OS Sandbox: ${sandboxModeLabel(wsSandboxMode)}${envSt?.sandboxBackend ? ` (${envSt.sandboxBackend})` : ''} — click for Environment & Sandbox controls`}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      onManageProject?.(ws, 'environment');
-                    }}
+                    class="thread-main"
+                    title={`Restore archived thread ${rec.info.title}`}
+                    onclick={() => void onUnarchiveThread(tid)}
                   >
-                    sbx
-                  </button>
-                {/if}
-                {#if envBadge}
-                  <button
-                    type="button"
-                    class="ws-meta-badge env-badge env-btn tone-{envTone}"
-                    title={`${ws.envSummary || envSt?.summary || envBadge} (${envStateLabel(envSt?.state)}) — click for Environment controls`}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      onManageProject?.(ws, 'environment');
-                    }}
-                  >
-                    <span class="env-state-glyph" aria-hidden="true">{envRunning ? '●' : '○'}</span>
-                    <span>{envBadge}</span>
-                  </button>
-                {/if}
-              </div>
-            {/if}
-          </li>
-          {#if (workspaceChildWindows[ws.id]?.length ?? 0) > 0}
-            <li class="ws-children">
-              {#each workspaceChildWindows[ws.id] as cwin (cwin.id)}
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div class="win-item child-win" oncontextmenu={(e) => handleWindowContextMenu(e, cwin)}>
-                  <button
-                    type="button"
-                    class="win-main"
-                    title={`Focus ${cwin.title}`}
-                    onclick={() => void onFocusWindow(cwin.id)}
-                  >
-                    <span class="glyph active-glyph" aria-hidden="true">↳</span>
-                    <span class="truncate name">{cwin.title}</span>
+                    <span class="dot state-stopped" aria-hidden="true"></span>
+                    <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
+                    <span class="thread-meta">
+                      <span class="thread-title truncate">{rec.info.title}</span>
+                      {#if rec.info.scratch || archivedWsName}
+                        <span class="thread-sub-row">
+                          {#if rec.info.scratch}
+                            <span class="scratch-chip">projectless</span>
+                          {:else if archivedWsName}
+                            <span class="thread-sub truncate">{archivedWsName}</span>
+                          {/if}
+                        </span>
+                      {/if}
+                    </span>
                   </button>
                   <div class="row-actions">
                     <button
                       type="button"
-                      class="icon-btn redock"
-                      title="Re-dock"
-                      aria-label={`Re-dock ${cwin.title}`}
-                      onclick={() => void onCloseWindow(cwin.id)}
+                      class="icon-btn"
+                      title="Restore thread to active list"
+                      aria-label={`Restore ${rec.info.title}`}
+                      onclick={() => void onUnarchiveThread(tid)}
                     >
-                      ↙
+                      ↺
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn danger"
+                      title="Delete thread permanently"
+                      aria-label={`Delete ${rec.info.title}`}
+                      onclick={() => void onCloseThread(tid)}
+                    >
+                      ×
                     </button>
                   </div>
-                </div>
+                </li>
               {/each}
-            </li>
+            </ul>
           {/if}
-          {#if active && ws.repos.length > 0}
-            <li class="ws-repos">
-              {#each ws.repos as repo (repo.path)}
-                <div class="repo-line truncate" title={repo.path}>
-                  <span>{repo.name}</span>
-                  {#if repo.branch}
-                    <span class="meta">({repo.branch})</span>
-                  {/if}
-                </div>
-              {/each}
-            </li>
-          {:else if active && ws.roots[0]}
-            <li class="ws-repos">
-              <div class="repo-line truncate" title={ws.roots[0]}>{ws.roots[0]}</div>
-            </li>
-          {/if}
-        {/each}
-      </ul>
-    {/if}
-  </section>
-  {/if}
-
-  <!-- QUICK LAUNCH NEW THREAD + LIVE THREAD ROSTER -->
-  {#if showThreads}
-  <section class="panel" data-slot="sidebar-section">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="section-head" oncontextmenu={(e) => handleSectionHeadContextMenu(e, 'threads')}>
-      <span class="section-title">New Thread</span>
-      <div class="head-actions">
-        <button
-          type="button"
-          class="head-btn move-btn"
-          title={moveTitle}
-          aria-label={`Move Threads to ${otherSide} sidebar`}
-          onclick={() => onMoveSection('threads', otherSide)}
-        >
-          {moveGlyph}
-        </button>
-      </div>
-    </div>
-
-    <form
-      class="mini-form"
-      onsubmit={(e) => {
-        e.preventDefault();
-        void handleLaunch('active');
-      }}
-    >
-      <div class="mode-tabs" role="tablist" aria-label="Thread scope">
-        <button
-          type="button"
-          class="seg-btn"
-          class:seg-active={launchMode === 'workspace'}
-          role="tab"
-          aria-selected={launchMode === 'workspace'}
-          onclick={() => (launchMode = 'workspace')}
-        >
-          Workspace
-        </button>
-        <button
-          type="button"
-          class="seg-btn"
-          class:seg-active={launchMode === 'scratch'}
-          role="tab"
-          aria-selected={launchMode === 'scratch'}
-          onclick={() => (launchMode = 'scratch')}
-        >
-          Projectless
-        </button>
-      </div>
-
-      <div class="launch-scope-slot" data-slot="launch-workspace-slot" data-state={launchMode}>
-        <ApexSelect
-          value={launchMode === 'workspace' ? launchWorkspaceId : ''}
-          placeholder={launchMode === 'scratch' ? 'No workspace (projectless)' : 'No workspaces'}
-          ariaLabel={launchMode === 'scratch' ? 'No workspace (projectless mode)' : 'Target workspace'}
-          compact={true}
-          fullWidth={true}
-          disabled={launchMode === 'scratch' || launching || workspaces.length === 0}
-          options={launchMode === 'workspace'
-            ? workspaces.map((ws) => ({
-                value: ws.id,
-                label: `${ws.name} (${workspaceKindBadge(ws)})`,
-              }))
-            : []}
-          onChange={(nextId) => {
-            if (launchMode === 'workspace') {
-              launchWorkspaceId = nextId;
-            }
-          }}
-        />
-      </div>
-
-      <div class="harness-picker" role="radiogroup" aria-label="Harness">
-        {#each agents as agent (agent.id)}
-          <button
-            type="button"
-            class="harness-btn"
-            class:selected={launchHarness === agent.id}
-            class:unavail={!agent.available}
-            role="radio"
-            aria-checked={launchHarness === agent.id}
-            title={agent.available
-              ? `${agent.name} (${agent.detail || 'ready'})`
-              : `${agent.name} — unavailable: ${agent.detail || 'binary not found'}`}
-            onclick={() => (launchHarness = agent.id)}
-          >
-            <span class="avail-dot" class:ok={agent.available} aria-hidden="true"></span>
-            <span>{agent.badge}</span>
-          </button>
-        {/each}
-      </div>
-
-      {#if launchError}
-        <div class="inline-err" role="alert" aria-live="polite">
-          <span>{launchError}</span>
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="Dismiss error"
-            onclick={() => (launchError = null)}
-          >
-            ×
-          </button>
         </div>
       {/if}
 
-      <div class="form-row">
-        <button
-          type="submit"
-          class="mini primary grow"
-          disabled={launching || (launchMode === 'workspace' && !launchWorkspaceId)}
-          title="Launch new thread in active pane"
-        >
-          {launching ? 'Launching…' : 'Launch'}
-        </button>
-        <button
-          type="button"
-          class="mini"
-          disabled={launching || (launchMode === 'workspace' && !launchWorkspaceId)}
-          title="Launch new thread in a split pane"
-          onclick={() => void handleLaunch('split')}
-        >
-          Split
-        </button>
-      </div>
-    </form>
-  </section>
-
-  <!-- LIVE THREAD ROSTER -->
-  <section class="panel threads-panel" data-slot="sidebar-section">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="section-head" oncontextmenu={(e) => handleSectionHeadContextMenu(e, 'threads')}>
-      <span class="section-title">Threads</span>
-      {#if totalRootThreads > 0}
-        <span class="section-count">{totalRootThreads}</span>
-      {/if}
-    </div>
-
-    {#if projectThreadGroups.length === 0}
-      <div class="muted empty-hint">No threads yet — launch one above</div>
-    {:else}
-      <div class="thread-groups">
-        {#each projectThreadGroups as group (group.key)}
-          {@const groupExpanded = !collapsedThreadGroups[group.key]}
-          {@const isActiveProject = group.workspaceId !== null && group.workspaceId === activeWorkspaceId}
-          <div
-            class="thread-group"
-            class:active-project={isActiveProject}
-            data-slot="thread-project-group"
-            data-state={groupExpanded ? 'open' : 'closed'}
-          >
-            <button
-              type="button"
-              class="thread-group-head"
-              aria-expanded={groupExpanded}
-              title={groupExpanded ? `Collapse ${group.label} threads` : `Expand ${group.label} threads`}
-              onclick={() => toggleThreadGroup(group.key)}
-            >
-              <span class="tg-caret" aria-hidden="true">{groupExpanded ? '▾' : '▸'}</span>
-              {#if isActiveProject}
-                <span class="tg-active-dot" aria-hidden="true"></span>
-              {/if}
-              <span class="tg-name truncate">{group.label}</span>
-              <span class="tg-count">{group.roots.length}</span>
-            </button>
-
-            {#if groupExpanded}
-              <ul class="list thread-list">
-                {#each group.roots as row (row.record.info.threadId)}
-                  {@const rec = row.record}
-                  {@const tid = rec.info.threadId}
-                  {@const mcpKids = group.childrenByParent[tid] ?? []}
-                  {@const nativeKids = group.nativeByParent[tid] ?? []}
-                  {@const totalSubagents = mcpKids.length + nativeKids.length}
-                  {@const runningSubagents =
-                    mcpKids.filter((c) => {
-                      const st = c.record.session.runState;
-                      return st === 'running' || st === 'starting' || st === 'waiting-permission';
-                    }).length + nativeKids.filter((n) => n.status === 'running').length}
-                  {@const hasActiveSubagent =
-                    mcpKids.some((c) => c.record.info.threadId === activeThreadId) ||
-                    nativeKids.some((n) => activeTabId === subagentTabId(tid, n.id))}
-                  {@const hasUnreadSubagent = mcpKids.some(
-                    (c) => (c.record.unreadA2A || c.record.unread) && !detachedWindows.has(c.record.info.threadId),
-                  )}
-                  {@const subagentsOpen = Boolean(expandedSubagentGroups[tid])}
-                  {@const runState = rec.session.runState}
-                  {@const isRecovering = Boolean(rec.session.recovering || rec.info.recovering)}
-                  {@const crashCount = rec.session.crashCount || rec.info.crashCount || 0}
-                  {@const dotState = isRecovering ? 'recovering' : runState}
-                  {@const isVisible = visibleThreadIds.has(tid)}
-                  {@const isActive = activeThreadId === tid}
-                  {@const detachedWin = detachedWindows.get(tid) ?? null}
-                  {@const isDetached = detachedWin !== null}
-                  {@const wsObj = workspaceById.get(rec.info.workspaceId)}
-                  {@const threadEnvBadge = formatEnvBadge(
-                    rec.info.envTarget || (rec.info.scratch ? '' : wsObj?.envTarget),
-                  )}
-                  {@const threadSandboxMode = rec.info.sandboxMode || ''}
-                  {@const threadSandboxBackend = rec.info.sandboxBackend || ''}
-                  {@const threadSandboxActive = isActiveSandboxMode(threadSandboxMode)}
-                  {@const workerId = rec.info.workerId}
-                  {@const branch = rec.session.branch || rec.info.branch}
-                  {@const workerRepoRoot = workerId ? resolveWorkerRepoRoot(rec.info, workspaces) : null}
-                  {@const hasUnreadA2A = rec.unreadA2A && !isDetached}
-                  {@const stateHint = isRecovering ? `recovering${crashCount > 0 ? ` #${crashCount}` : ''}` : runState}
-                  <li
-                    class="thread-item"
-                    class:active={isActive}
-                    class:visible={isVisible && !isActive}
-                    class:detached={isDetached}
-                    class:recovering={isRecovering}
-                    class:child-row={row.depth > 0}
-                    class:orphan-row={row.isOrphan}
-                    class:unread-a2a={hasUnreadA2A}
-                    data-slot="sidebar-row"
-                    data-state={isActive ? 'active' : 'inactive'}
-                    draggable={!isDetached}
-                    ondragstart={(e) => {
-                      if (!isDetached) handleThreadDragStart(e, tid);
-                    }}
-                    oncontextmenu={(e) =>
-                      handleThreadContextMenu(
-                        e,
-                        tid,
-                        rec.info.title,
-                        isDetached,
-                        workerId,
-                        workerRepoRoot,
-                        rec.session.cwd || rec.info.cwd,
-                      )}
+      {#if resolvedUsage.enabled}
+        <div class="threads-usage-footer" data-slot="threads-usage-box" aria-label="ACP usage limits">
+          {#if usageConfigOpen}
+            <div class="usage-cfg-popover" role="region" aria-label="Configure threads usage display">
+              <div class="usage-cfg-row">
+                <label class="usage-cfg-check">
+                  <input
+                    type="checkbox"
+                    checked={resolvedUsage.show5h}
+                    onchange={(e) =>
+                      patchUsageDisplay({ show5h: (e.currentTarget as HTMLInputElement).checked })}
+                  />
+                  <span>5h limit</span>
+                </label>
+                <label class="usage-cfg-check">
+                  <input
+                    type="checkbox"
+                    checked={resolvedUsage.showWeekly}
+                    onchange={(e) =>
+                      patchUsageDisplay({
+                        showWeekly: (e.currentTarget as HTMLInputElement).checked,
+                      })}
+                  />
+                  <span>Weekly</span>
+                </label>
+              </div>
+              <div class="usage-cfg-acps">
+                {#each USAGE_HARNESS_IDS as hid (hid)}
+                  {@const active = resolvedUsage.harnesses.includes(hid)}
+                  <button
+                    type="button"
+                    class="usage-acp-chip"
+                    class:selected={active}
+                    aria-pressed={active}
+                    onclick={() => toggleUsageHarness(hid)}
                   >
-                    <button
-                      type="button"
-                      class="thread-main"
-                      onclick={() => {
-                        if (isDetached) {
-                          void onFocusDetachedThread(tid);
-                        } else {
-                          onFocusThread(tid);
-                        }
-                      }}
-                      title={isDetached
-                        ? `${rec.info.title} [${rec.info.harness}] (${stateHint}) — detached in ${detachedWin.id}; click to focus floating window`
-                        : `${rec.info.title} [${rec.info.harness}] (${stateHint})${workerId ? ` · worker ${workerId}` : ''}${branch ? ` (${branch})` : ''} — click to focus, drag onto pane to open/split`}
-                    >
-                      {#if row.depth > 0}
-                        <span class="tree-prefix" aria-hidden="true">
-                          {#each row.guides as guide, idx (idx)}<span class="tree-guide">{guide}</span>{/each}{row.connector}
-                        </span>
-                      {/if}
-                      <span class="dot state-{dotState}" aria-hidden="true"></span>
-                      <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
-                      <span class="thread-meta">
-                        <span class="thread-title truncate">{rec.info.title}</span>
-                        {#if workerId || row.isOrphan || threadEnvBadge || threadSandboxActive}
-                          <span class="thread-sub-row">
-                            {#if threadEnvBadge}
-                              <span
-                                class="thread-env-chip"
-                                title={`Environment: ${rec.info.envSummary || wsObj?.envSummary || threadEnvBadge}`}
-                              >
-                                {threadEnvBadge}
-                              </span>
-                            {/if}
-                            {#if threadSandboxActive}
-                              <span
-                                class="thread-sbx-chip"
-                                class:strict={threadSandboxMode === 'strict'}
-                                title={`OS Sandbox: ${sandboxModeLabel(threadSandboxMode)}${threadSandboxBackend ? ` (${threadSandboxBackend})` : ''}`}
-                              >
-                                sbx
-                              </span>
-                            {/if}
-                            {#if workerId}
-                              <span class="worker-chip" title={`Worker ${workerId}`}>w{workerId}</span>
-                            {/if}
-                            {#if row.isOrphan}
-                              <span class="orphan-chip" title="Parent thread closed or hidden">orphan</span>
-                            {/if}
-                            {#if workerId && branch}
-                              <span class="thread-sub thread-sub-mono truncate" title={branch}>{branch}</span>
-                            {/if}
-                          </span>
-                        {/if}
-                      </span>
-                      {#if isDetached}
-                        <span
-                          class="detached-badge"
-                          title={`Detached in ${detachedWin.id} — click to focus`}
-                          aria-label="Detached window"
-                        >
-                          ↗
-                        </span>
-                      {/if}
-                      {#if hasUnreadA2A}
-                        <span
-                          class="a2a-pulse"
-                          title={`${rec.unreadA2ACount || 1} unread A2A message${(rec.unreadA2ACount || 1) === 1 ? '' : 's'}`}
-                          aria-label="Unread A2A message"
-                        >
-                          a2a{#if rec.unreadA2ACount > 1}·{rec.unreadA2ACount}{/if}
-                        </span>
-                      {/if}
-                      {#if isRecovering}
-                        <span
-                          class="recovery-badge"
-                          title={crashCount > 0
-                            ? `Auto-recovering crashed agent (attempt ${crashCount})`
-                            : 'Auto-recovering crashed agent'}
-                          aria-label="Recovering"
-                        >
-                          ↻ rec{#if crashCount > 0}·{crashCount}{/if}
-                        </span>
-                      {/if}
-                      {#if runState === 'waiting-permission'}
-                        <span class="perm-flag" title="Waiting for permission" aria-label="Waiting for permission">!</span>
-                      {/if}
-                      {#if rec.unread && !isDetached && !hasUnreadA2A}
-                        <span class="unread-dot" title="Unread activity" aria-label="Unread"></span>
-                      {/if}
-                    </button>
-
-                    <div class="row-actions">
-                      {#if workerId && workerRepoRoot}
-                        <button
-                          type="button"
-                          class="icon-btn diff-btn"
-                          title={`Open worker ${workerId} diff`}
-                          aria-label={`Open diff for worker ${workerId}`}
-                          onclick={() =>
-                            onOpenWorkerDiff(
-                              workerRepoRoot,
-                              workerId,
-                              'split',
-                              `w${workerId} ${rec.info.title}`,
-                            )}
-                        >
-                          ±
-                        </button>
-                      {/if}
-                      {#if isDetached}
-                        <button
-                          type="button"
-                          class="icon-btn redock"
-                          title="Re-dock into active main pane"
-                          aria-label={`Re-dock ${rec.info.title}`}
-                          onclick={() => void onRedockThread(tid)}
-                        >
-                          ↙
-                        </button>
-                      {:else}
-                        <button
-                          type="button"
-                          class="icon-btn"
-                          title="Pop out / Detach into floating window"
-                          aria-label={`Detach ${rec.info.title}`}
-                          onclick={() => void onDetachThread(tid)}
-                        >
-                          ↗
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn"
-                          title="Open in split pane"
-                          aria-label={`Split open ${rec.info.title}`}
-                          onclick={() => onSplitOpenThread(tid)}
-                        >
-                          ◫
-                        </button>
-                      {/if}
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        title="Archive thread (keep history)"
-                        aria-label={`Archive ${rec.info.title}`}
-                        onclick={() => void onArchiveThread(tid)}
-                      >
-                        ⊟
-                      </button>
-                      <button
-                        type="button"
-                        class="icon-btn danger"
-                        title="Delete thread permanently"
-                        aria-label={`Delete ${rec.info.title}`}
-                        onclick={() => void onCloseThread(tid)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </li>
-
-                  {#if totalSubagents > 0}
-                    <li
-                      class="subagent-group-row"
-                      class:expanded={subagentsOpen}
-                      class:has-active={hasActiveSubagent}
-                    >
-                      <button
-                        type="button"
-                        class="subagent-group-toggle"
-                        aria-expanded={subagentsOpen}
-                        title={`Toggle ${totalSubagents} ${totalSubagents === 1 ? 'subagent' : 'subagents'} under ${rec.info.title}`}
-                        onclick={() => toggleSubagentGroup(tid)}
-                      >
-                        <span class="sa-caret" aria-hidden="true">{subagentsOpen ? '▾' : '▸'}</span>
-                        {#if runningSubagents > 0}
-                          <span class="dot state-running" aria-hidden="true"></span>
-                        {/if}
-                        <span class="sa-group-label">
-                          Subagents <span class="sa-count">({totalSubagents})</span>
-                        </span>
-                        {#if runningSubagents > 0}
-                          <span class="sa-group-running">{runningSubagents} running</span>
-                        {/if}
-                        {#if hasUnreadSubagent && !subagentsOpen}
-                          <span class="unread-dot" title="Unread subagent activity" aria-label="Unread"></span>
-                        {/if}
-                      </button>
-                    </li>
-
-                    {#if subagentsOpen}
-                      {#each mcpKids as childRow (childRow.record.info.threadId)}
-                        {@const cRec = childRow.record}
-                        {@const cTid = cRec.info.threadId}
-                        {@const cRunState = cRec.session.runState}
-                        {@const cRecovering = Boolean(cRec.session.recovering || cRec.info.recovering)}
-                        {@const cDotState = cRecovering ? 'recovering' : cRunState}
-                        {@const cVisible = visibleThreadIds.has(cTid)}
-                        {@const cActive = activeThreadId === cTid}
-                        {@const cDetachedWin = detachedWindows.get(cTid) ?? null}
-                        {@const cDetached = cDetachedWin !== null}
-                        {@const cWorkerId = cRec.info.workerId}
-                        {@const cWorkerRepoRoot = cWorkerId ? resolveWorkerRepoRoot(cRec.info, workspaces) : null}
-                        {@const cUnreadA2A = cRec.unreadA2A && !cDetached}
-                        <li
-                          class="thread-item child-row subagent-child-row"
-                          class:active={cActive}
-                          class:visible={cVisible && !cActive}
-                          class:detached={cDetached}
-                          class:recovering={cRecovering}
-                          class:unread-a2a={cUnreadA2A}
-                          data-slot="sidebar-row"
-                          data-state={cActive ? 'active' : 'inactive'}
-                          draggable={!cDetached}
-                          ondragstart={(e) => {
-                            if (!cDetached) handleThreadDragStart(e, cTid);
-                          }}
-                          oncontextmenu={(e) =>
-                            handleThreadContextMenu(e, cTid, cRec.info.title, cDetached, cWorkerId, cWorkerRepoRoot)}
-                        >
-                          <button
-                            type="button"
-                            class="thread-main"
-                            onclick={() => {
-                              if (cDetached) {
-                                void onFocusDetachedThread(cTid);
-                              } else {
-                                onFocusThread(cTid);
-                              }
-                            }}
-                            title={`${cRec.info.title} [${cRec.info.harness}] (${cRunState}) — click to open subagent thread`}
-                          >
-                            <span class="dot state-{cDotState}" aria-hidden="true"></span>
-                            <span class="thread-badge">{harnessBadge(cRec.info.harness, agents)}</span>
-                            <span class="thread-meta">
-                              <span class="thread-title truncate">{cRec.info.title}</span>
-                              <span class="thread-sub-row">
-                                {#if cWorkerId}
-                                  <span class="worker-chip">w{cWorkerId}</span>
-                                {:else}
-                                  <span class="subagent-chip">mcp</span>
-                                {/if}
-                              </span>
-                            </span>
-                            {#if cUnreadA2A}
-                              <span class="a2a-pulse" aria-label="Unread A2A">a2a</span>
-                            {/if}
-                            {#if cRec.unread && !cDetached && !cUnreadA2A}
-                              <span class="unread-dot" aria-label="Unread"></span>
-                            {/if}
-                          </button>
-                          <div class="row-actions">
-                            {#if cWorkerId && cWorkerRepoRoot}
-                              <button
-                                type="button"
-                                class="icon-btn diff-btn"
-                                title={`Open worker ${cWorkerId} diff`}
-                                aria-label={`Open diff for worker ${cWorkerId}`}
-                                onclick={() =>
-                                  onOpenWorkerDiff(
-                                    cWorkerRepoRoot,
-                                    cWorkerId,
-                                    'split',
-                                    `w${cWorkerId} ${cRec.info.title}`,
-                                  )}
-                              >
-                                ±
-                              </button>
-                            {/if}
-                            <button
-                              type="button"
-                              class="icon-btn"
-                              title="Open in split pane"
-                              aria-label={`Split open ${cRec.info.title}`}
-                              onclick={() => onSplitOpenThread(cTid)}
-                            >
-                              ◫
-                            </button>
-                            <button
-                              type="button"
-                              class="icon-btn danger"
-                              title="Close subagent thread"
-                              aria-label={`Close ${cRec.info.title}`}
-                              onclick={() => void onCloseThread(cTid)}
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </li>
-                      {/each}
-
-                      {#each nativeKids as native (native.id)}
-                        {@const nTabId = subagentTabId(tid, native.id)}
-                        {@const nActive = activeTabId === nTabId}
-                        <li
-                          class="thread-item child-row subagent-child-row native-subagent-row"
-                          class:active={nActive}
-                          data-slot="sidebar-row"
-                          data-state={nActive ? 'active' : 'inactive'}
-                        >
-                          <button
-                            type="button"
-                            class="thread-main"
-                            onclick={() => onOpenNativeSubagent?.(tid, native.id, native.title)}
-                            title={`${native.title} [${nativeSubagentBadge(native.source)}] (${native.status}) — click to view live native subagent tab`}
-                          >
-                            <span
-                              class="dot state-{native.status === 'running'
-                                ? 'running'
-                                : native.status === 'failed'
-                                  ? 'error'
-                                  : 'idle'}"
-                              aria-hidden="true"
-                            ></span>
-                            <span class="thread-badge native-badge">{nativeSubagentBadge(native.source)}</span>
-                            <span class="thread-meta">
-                              <span class="thread-title truncate">{native.title}</span>
-                              <span class="thread-sub-row">
-                                <span class="subagent-chip native-chip">{native.status}</span>
-                                {#if native.model}
-                                  <span class="thread-sub thread-sub-mono truncate">{native.model}</span>
-                                {/if}
-                              </span>
-                            </span>
-                          </button>
-                        </li>
-                      {/each}
-                    {/if}
-                  {/if}
+                    {harnessBadge(hid, agents)}
+                  </button>
                 {/each}
-              </ul>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    {/if}
-
-    {#if archivedThreads.length > 0}
-      <div class="archived-group">
-        <button
-          type="button"
-          class="archived-toggle"
-          aria-expanded={showArchived}
-          title="Archived threads are stored compressed for 6 months and self-pruned automatically"
-          onclick={() => (showArchived = !showArchived)}
-        >
-          <span>{showArchived ? '▾' : '▸'} Archived <span class="sa-count">({archivedThreads.length} · 6 mo)</span></span>
-        </button>
-        {#if showArchived}
-          <ul class="item-list archived-list">
-            {#each archivedThreads as rec (rec.info.threadId)}
-              {@const tid = rec.info.threadId}
-              {@const archivedWsName = rec.info.workspaceId
-                ? workspaceById.get(rec.info.workspaceId)?.name ?? rec.info.workspaceId
-                : ''}
-              <li
-                class="thread-row archived-row"
-                oncontextmenu={(e) => handleArchivedThreadContextMenu(e, tid)}
-              >
-                <button
-                  type="button"
-                  class="thread-main"
-                  title={`Restore archived thread ${rec.info.title}`}
-                  onclick={() => void onUnarchiveThread(tid)}
-                >
-                  <span class="dot state-stopped" aria-hidden="true"></span>
-                  <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
-                  <span class="thread-meta">
-                    <span class="thread-title truncate">{rec.info.title}</span>
-                    {#if rec.info.scratch || archivedWsName}
-                      <span class="thread-sub-row">
-                        {#if rec.info.scratch}
-                          <span class="scratch-chip">projectless</span>
-                        {:else if archivedWsName}
-                          <span class="thread-sub truncate">{archivedWsName}</span>
-                        {/if}
-                      </span>
-                    {/if}
-                  </span>
-                </button>
-                <div class="row-actions">
+              </div>
+              <div class="usage-cfg-actions">
+                {#if onOpenUsageSettings}
                   <button
                     type="button"
-                    class="icon-btn"
-                    title="Restore thread to active list"
-                    aria-label={`Restore ${rec.info.title}`}
-                    onclick={() => void onUnarchiveThread(tid)}
+                    class="usage-cfg-link"
+                    onclick={() => {
+                      usageConfigOpen = false;
+                      onOpenUsageSettings();
+                    }}
                   >
-                    ↺
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn danger"
-                    title="Delete thread permanently"
-                    aria-label={`Delete ${rec.info.title}`}
-                    onclick={() => void onCloseThread(tid)}
-                  >
-                    ×
-                  </button>
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    {/if}
-  </section>
-  {/if}
-
-  <!-- APEX AGENTIC STATE DRAWERS (CP4: Ledger, Worktrees, Skills & Tiers) -->
-  {#if showApex}
-  <section class="panel" data-slot="sidebar-section">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="section-head" oncontextmenu={(e) => handleSectionHeadContextMenu(e, 'apex')}>
-      <span class="section-title apex-section-title">
-        <ApexLogo variant="mark" accentCore={true} size={13} />
-        <span>Apex</span>
-      </span>
-      <div class="head-actions">
-        <button
-          type="button"
-          class="head-btn move-btn"
-          title={moveTitle}
-          aria-label={`Move Apex to ${otherSide} sidebar`}
-          onclick={() => onMoveSection('apex', otherSide)}
-        >
-          {moveGlyph}
-        </button>
-      </div>
-    </div>
-    <ApexDrawers
-      {client}
-      {activeWorkspace}
-      {apexRevision}
-      {lastApexEvent}
-      {focusRefreshTick}
-      {onOpenLedger}
-      {onOpenWorkerDiff}
-      {onManageProject}
-    />
-  </section>
-  {/if}
-
-  <!-- WINDOWS (preserved from CP0/CP1) -->
-  {#if showWindows}
-  <section class="panel" data-slot="sidebar-section">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="section-head" oncontextmenu={(e) => handleSectionHeadContextMenu(e, 'windows')}>
-      <button
-        type="button"
-        class="section-toggle-inline"
-        aria-expanded={windowsExpanded}
-        onclick={() => (windowsExpanded = !windowsExpanded)}
-      >
-        <span class="section-caret" aria-hidden="true">{windowsExpanded ? '▾' : '▸'}</span>
-        <span>Windows</span>
-      </button>
-      <div class="head-actions">
-        <button
-          type="button"
-          class="head-btn"
-          title="New external window (Cmd/Ctrl+Shift+T)"
-          aria-label="New external window"
-          onclick={onSpawnWindow}
-        >
-          +
-        </button>
-        <button
-          type="button"
-          class="head-btn move-btn"
-          title={moveTitle}
-          aria-label={`Move Windows to ${otherSide} sidebar`}
-          onclick={() => onMoveSection('windows', otherSide)}
-        >
-          {moveGlyph}
-        </button>
-      </div>
-    </div>
-
-    {#if windowsExpanded}
-      {#if externalWindows.length === 0}
-        <div class="muted empty-hint">No external windows</div>
-      {:else}
-        <ul class="list">
-          {#each externalWindows as win (win.id)}
-            <li class="win-item" oncontextmenu={(e) => handleWindowContextMenu(e, win)}>
-              <button
-                type="button"
-                class="win-main"
-                title={`Focus ${win.title}`}
-                onclick={() => void onFocusWindow(win.id)}
-              >
-                <span class="glyph" class:active-glyph={win.kind === 'detached'} aria-hidden="true">
-                  ↗
-                </span>
-                <span class="truncate name">{win.title}</span>
-              </button>
-              <div class="row-actions">
-                {#if win.kind === 'detached'}
-                  <button
-                    type="button"
-                    class="icon-btn redock"
-                    title="Re-dock"
-                    aria-label={`Re-dock ${win.title}`}
-                    onclick={() => void onCloseWindow(win.id)}
-                  >
-                    ↙
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    class="icon-btn danger"
-                    title="Close window"
-                    aria-label={`Close ${win.title}`}
-                    onclick={() => void onCloseWindow(win.id)}
-                  >
-                    ×
+                    Settings…
                   </button>
                 {/if}
+                <button
+                  type="button"
+                  class="usage-cfg-link"
+                  onclick={() => {
+                    usageConfigOpen = false;
+                    patchUsageDisplay({ enabled: false });
+                  }}
+                >
+                  Hide
+                </button>
               </div>
-            </li>
-          {/each}
-        </ul>
+            </div>
+          {/if}
+
+          <div class="usage-foot-head">
+            <span class="usage-foot-title">Usage</span>
+            <div class="usage-foot-btns">
+              {#if onRefreshUsage}
+                <button
+                  type="button"
+                  class="usage-foot-btn"
+                  disabled={usageRefreshing}
+                  title="Refresh 5h and weekly ACP usage limits"
+                  aria-label="Refresh ACP usage limits"
+                  onclick={() => void triggerRefreshUsage()}
+                >
+                  <span class:spinning={usageRefreshing} aria-hidden="true">↻</span>
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="usage-foot-btn"
+                class:active={usageConfigOpen}
+                title="Configure usage display (5h, weekly, ACPs)"
+                aria-label="Configure usage display"
+                aria-expanded={usageConfigOpen}
+                onclick={() => (usageConfigOpen = !usageConfigOpen)}
+              >
+                ⚙
+              </button>
+            </div>
+          </div>
+
+          <div class="usage-rows">
+            {#each acpUsageRows as row (row.harness)}
+              <div class="usage-row" title={formatUsageRowTooltip(row)}>
+                <span class="usage-acp-badge" translate="no">{row.badge}</span>
+                <div class="usage-windows">
+                  {#if resolvedUsage.show5h}
+                    {@const tone5h = usageToneClass(row.pct5hUsed, row.cooldown)}
+                    <span class="usage-win {tone5h}">
+                      <span class="usage-win-lbl">5h</span>
+                      {#if row.cooldown}
+                        <span class="usage-win-val">429</span>
+                      {:else if row.pct5hUsed !== null}
+                        <span class="usage-bar" aria-hidden="true">
+                          <span class="usage-bar-fill" style:width={`${row.pct5hUsed}%`}></span>
+                        </span>
+                        <span class="usage-win-val">{row.pct5hUsed}%</span>
+                      {:else}
+                        <span class="usage-win-val dim">—</span>
+                      {/if}
+                    </span>
+                  {/if}
+                  {#if resolvedUsage.showWeekly}
+                    {@const toneWk = usageToneClass(row.pctWeeklyUsed, row.cooldown)}
+                    <span class="usage-win {toneWk}">
+                      <span class="usage-win-lbl">wk</span>
+                      {#if row.cooldown && !resolvedUsage.show5h}
+                        <span class="usage-win-val">429</span>
+                      {:else if row.pctWeeklyUsed !== null}
+                        <span class="usage-bar" aria-hidden="true">
+                          <span class="usage-bar-fill" style:width={`${row.pctWeeklyUsed}%`}></span>
+                        </span>
+                        <span class="usage-win-val">{row.pctWeeklyUsed}%</span>
+                      {:else}
+                        <span class="usage-win-val dim">—</span>
+                      {/if}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
       {/if}
-    {/if}
-  </section>
-  {/if}
-</aside>
+    </section>
+  </aside>
+
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+  <div
+    class="sidebar-resizer"
+    class:active={resizing}
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    aria-valuemin={MIN_LEFT_SIDEBAR_WIDTH}
+    aria-valuemax={MAX_LEFT_SIDEBAR_WIDTH}
+    aria-valuenow={clampedWidth}
+    tabindex="0"
+    title="Drag to resize sidebar · Double-click to reset"
+    onpointerdown={handleResizerPointerDown}
+    ondblclick={handleResizerDblClick}
+    onkeydown={handleResizerKeydown}
+  ></div>
 </div>
 
 <style>
   .sidebar-shell {
     position: relative;
     flex: 0 0 auto;
-    width: 268px;
     height: 100%;
     min-height: 0;
     overflow: visible;
     z-index: 20;
     font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif);
-    transition: width 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-    will-change: width;
+    transition: width 140ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .sidebar-shell.collapsed {
-    width: 0;
+  .sidebar-shell.resizing {
+    transition: none;
+    user-select: none;
   }
 
   .sidebar {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    width: 268px;
+    width: 100%;
     height: 100%;
     background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
     border-right: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    border-left: none;
-    box-shadow: none;
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
     padding: 10px 8px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 10px;
     min-height: 0;
-    opacity: 1;
-    transform: translateX(0);
-    transition:
-      opacity 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      transform 200ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      box-shadow 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      background-color 180ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .sidebar.sidebar-right {
-    left: auto;
-    right: 0;
-    border-right: none;
-    border-left: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    box-shadow: none;
+  .sidebar-resizer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: -3px;
+    width: 6px;
+    cursor: col-resize;
+    z-index: 25;
+    touch-action: none;
+    background: transparent;
   }
 
-  .sidebar-shell.collapsed .sidebar {
-    opacity: 0;
-    transform: translateX(-100%);
-    pointer-events: none;
+  .sidebar-resizer::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    transform: translateX(-50%);
+    background: transparent;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .sidebar-shell.sidebar-shell-right.collapsed .sidebar {
-    transform: translateX(100%);
+  .sidebar-resizer:hover::after,
+  .sidebar-resizer:focus-visible::after,
+  .sidebar-resizer.active::after {
+    background: var(--accent);
+  }
+
+  .sidebar-resizer:focus-visible {
+    outline: none;
   }
 
   .sidebar-top {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-start;
     gap: 6px;
     padding: 0 2px 8px;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    flex-shrink: 0;
   }
 
   .sidebar-top-btn {
@@ -2002,43 +1479,6 @@
     background: var(--bg-hover);
   }
 
-  .pin-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 26px;
-    padding: 0;
-  }
-
-  .pin-btn .pin-icon {
-    transform: rotate(45deg);
-    transition:
-      transform 160ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .pin-btn.pinned {
-    color: var(--accent);
-    border-color: transparent;
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-  }
-
-  .pin-btn.pinned:hover {
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    color: var(--accent);
-  }
-
-  .pin-btn.pinned .pin-icon {
-    transform: rotate(0deg);
-  }
-
-  .empty-sidebar {
-    padding: 16px 8px;
-    text-align: center;
-    line-height: 1.5;
-  }
-
   .panel {
     display: flex;
     flex-direction: column;
@@ -2047,7 +1487,7 @@
   }
 
   .threads-panel {
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     min-height: 0;
   }
 
@@ -2062,6 +1502,7 @@
     font-size: 11.5px;
     font-weight: 500;
     letter-spacing: 0.01em;
+    flex-shrink: 0;
   }
 
   .section-title {
@@ -2071,86 +1512,302 @@
     white-space: nowrap;
   }
 
-  .apex-section-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .section-toggle-inline {
+  .section-head-meta {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    background: transparent;
-    border: none;
-    padding: 0;
-    color: inherit;
-    font: inherit;
-    letter-spacing: inherit;
-    cursor: pointer;
-    text-align: left;
-    touch-action: manipulation;
-    transition: color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .section-toggle-inline:hover {
-    color: var(--fg);
-    background: transparent;
-  }
-
-  .section-caret {
-    color: var(--fg-dim);
-    width: 10px;
-    text-align: center;
     flex-shrink: 0;
   }
 
-  .head-actions {
+  .working-count-pill,
+  .tg-working-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    padding: 1px 5px;
+    border-radius: var(--radius-pill, 999px);
+    line-height: 1.3;
+    flex-shrink: 0;
+  }
+
+  .working-tag {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+    color: var(--accent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+    border-radius: var(--radius-pill, 999px);
+    padding: 0 5px;
+    line-height: 1.4;
+    flex-shrink: 0;
+  }
+
+  .thread-item.working .thread-title {
+    color: var(--fg);
+  }
+
+  .sb-spinner {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    border-top-color: var(--accent);
+    flex-shrink: 0;
+    animation: sidebar-spin 0.8s linear infinite;
+  }
+
+  .sb-spinner.sm {
+    width: 8px;
+    height: 8px;
+    border-width: 1.4px;
+  }
+
+  @keyframes sidebar-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* Bottom-right configurable ACP usage footer inside Threads panel */
+  .threads-usage-footer {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 5px;
+    flex-shrink: 0;
+    position: relative;
+  }
+
+  .usage-foot-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .usage-foot-title {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--fg-dim);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  .usage-foot-btns {
     display: inline-flex;
     align-items: center;
     gap: 2px;
-    flex-shrink: 0;
   }
 
-  .head-btn {
+  .usage-foot-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 22px;
+    width: 18px;
+    height: 18px;
     padding: 0;
-    border: 1px solid transparent;
+    border: none;
     border-radius: var(--radius-xs, 4px);
     background: transparent;
     color: var(--fg-dim);
-    font-size: 12px;
-    line-height: 1;
-    opacity: 0.55;
-    touch-action: manipulation;
+    font-size: 11px;
+    cursor: pointer;
     transition:
-      opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
       color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .head-btn.move-btn {
-    opacity: 0;
-  }
-
-  .panel:hover .head-btn,
-  .section-head:focus-within .head-btn,
-  .head-btn:focus-visible {
-    opacity: 1;
-  }
-
-  .head-btn:hover {
+  .usage-foot-btn:hover,
+  .usage-foot-btn.active {
     background: var(--bg-hover);
-    border-color: transparent;
     color: var(--fg);
   }
 
-  .onboard-head-btn {
+  .usage-foot-btn .spinning {
+    display: inline-block;
+    animation: sidebar-spin 0.8s linear infinite;
+  }
+
+  .usage-rows {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    padding: 0 2px;
+  }
+
+  .usage-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    font-size: 10.5px;
+    min-width: 0;
+  }
+
+  .usage-acp-badge {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    padding: 1px 4px;
+    border-radius: var(--radius-xs, 4px);
+    flex-shrink: 0;
+    margin-right: auto;
+  }
+
+  .usage-windows {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .usage-win {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10px;
+    color: var(--fg-muted);
+  }
+
+  .usage-win-lbl {
+    color: var(--fg-dim);
+    font-size: 9.5px;
+  }
+
+  .usage-bar {
+    width: 24px;
+    height: 3px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--fg) 12%, transparent);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .usage-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+
+  .usage-win.tone-warn {
+    color: var(--warn);
+  }
+
+  .usage-win.tone-warn .usage-bar-fill {
+    background: var(--warn);
+  }
+
+  .usage-win.tone-err {
+    color: var(--err);
+  }
+
+  .usage-win.tone-err .usage-bar-fill {
+    background: var(--err);
+  }
+
+  .usage-win-val {
+    min-width: 22px;
+    text-align: right;
+  }
+
+  .usage-win-val.dim {
+    color: var(--fg-dim);
+  }
+
+  .usage-cfg-popover {
+    width: 100%;
+    padding: 7px 8px;
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 65%, transparent));
+    border-radius: var(--radius-sm, 6px);
+    background: var(--bg-surface, var(--bg-elevated));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .usage-cfg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .usage-cfg-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--fg-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .usage-cfg-acps {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .usage-acp-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs, 4px);
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 60%, transparent));
+    background: transparent;
+    color: var(--fg-dim);
+    cursor: pointer;
+  }
+
+  .usage-acp-chip.selected {
     color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .usage-cfg-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 45%, transparent));
+    padding-top: 5px;
+  }
+
+  .usage-cfg-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--fg-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  .usage-cfg-link:hover {
+    color: var(--fg);
   }
 
   .section-count {
@@ -2168,6 +1825,7 @@
     gap: 8px;
     overflow-y: auto;
     min-height: 0;
+    flex: 1 1 auto;
   }
 
   .thread-group {
@@ -2237,176 +1895,6 @@
     flex-shrink: 0;
   }
 
-  .mini-form {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    padding: 8px;
-    border-radius: var(--radius-md, 8px);
-    background: color-mix(in srgb, var(--fg) 2.5%, transparent);
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-  }
-
-  .mini-form input {
-    width: 100%;
-    font-family: inherit;
-    font-size: 12px;
-    background: var(--bg);
-    color: var(--fg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm, 6px);
-    padding: 5px 8px;
-    min-width: 0;
-    transition: border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .mode-tabs {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--radius-sm, 6px);
-    background: color-mix(in srgb, var(--fg) 5%, transparent);
-  }
-
-  .launch-scope-slot {
-    min-width: 0;
-    transition: opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .launch-scope-slot[data-state='scratch'] {
-    opacity: 0.72;
-  }
-
-  .seg-btn {
-    padding: 4px 8px;
-    border: none;
-    border-radius: var(--radius-xs, 4px);
-    background: transparent;
-    color: var(--fg-muted);
-    font-size: 11.5px;
-    font-weight: 500;
-    line-height: 1.25;
-    touch-action: manipulation;
-    transition:
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      box-shadow var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .seg-btn:hover:not(.seg-active) {
-    color: var(--fg);
-    background: transparent;
-  }
-
-  .seg-btn.seg-active {
-    color: var(--fg);
-    background: var(--bg-surface, var(--bg-elevated));
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
-  }
-
-  .form-row {
-    display: flex;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .grow {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .mini {
-    padding: 5px 10px;
-    border-radius: var(--radius-sm, 6px);
-    font-size: 11.5px;
-    font-weight: 500;
-    border: 1px solid var(--border);
-    background: var(--bg-surface, var(--bg-elevated));
-    color: var(--fg-muted);
-    touch-action: manipulation;
-    transition:
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .mini:hover:not(:disabled) {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--fg);
-  }
-
-  .mini.primary {
-    background: var(--accent);
-    border-color: transparent;
-    color: var(--accent-fg, #fff);
-    transition:
-      opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .mini.primary:hover:not(:disabled) {
-    opacity: 0.88;
-    background: var(--accent);
-    border-color: transparent;
-    color: var(--accent-fg, #fff);
-  }
-
-  .harness-picker {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 4px;
-  }
-
-  .harness-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    padding: 4px 4px;
-    border-radius: var(--radius-sm, 6px);
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    font-weight: 500;
-    background: var(--bg);
-    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
-    color: var(--fg-muted);
-    touch-action: manipulation;
-    transition:
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .harness-btn:hover:not(.selected) {
-    background: var(--bg-hover);
-    color: var(--fg);
-    border-color: var(--border);
-  }
-
-  .harness-btn.selected {
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    color: var(--fg);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-  }
-
-  .harness-btn.unavail {
-    opacity: 0.52;
-  }
-
-  .avail-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--fg-dim);
-    flex-shrink: 0;
-  }
-
-  .avail-dot.ok {
-    background: var(--ok);
-  }
-
   .list,
   .archived-list {
     list-style: none;
@@ -2425,41 +1913,7 @@
     min-height: 0;
   }
 
-  .ws-item {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm, 6px);
-    background: transparent;
-    padding: 6px 8px;
-    min-width: 0;
-    transition:
-      background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
-      border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .ws-row-top {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .ws-badges-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px;
-    padding-left: 13px;
-    min-width: 0;
-  }
-
   .thread-item,
-  .win-item,
   .archived-row {
     position: relative;
     display: flex;
@@ -2475,20 +1929,16 @@
       border-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .ws-item:hover,
   .thread-item:hover,
-  .win-item:hover,
   .archived-row:hover {
     background: var(--bg-hover);
   }
 
-  .ws-item.active,
   .thread-item.active {
     background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
     border-color: transparent;
   }
 
-  .ws-item.active::before,
   .thread-item.active::before {
     content: '';
     position: absolute;
@@ -2532,22 +1982,7 @@
     border-color: color-mix(in srgb, var(--ok) 30%, transparent);
   }
 
-  .ws-children {
-    list-style: none;
-    padding-left: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .child-win {
-    padding: 4px 8px;
-    font-size: 11.5px;
-  }
-
-  .ws-main,
-  .thread-main,
-  .win-main {
+  .thread-main {
     display: flex;
     align-items: center;
     gap: 7px;
@@ -2564,67 +1999,16 @@
     transition: color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .ws-item:hover .ws-main,
-  .ws-item.active .ws-main,
   .thread-item:hover .thread-main,
   .thread-item.active .thread-main,
-  .win-item:hover .win-main,
   .archived-row:hover .thread-main {
     color: var(--fg);
     background: transparent;
   }
 
-  .ws-item.active .name,
   .thread-item.active .thread-title {
     font-weight: 500;
     color: var(--fg);
-  }
-
-  .ws-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: transparent;
-    border: 1.5px solid var(--fg-dim);
-    opacity: 0.65;
-  }
-
-  .ws-dot.active-dot {
-    background: var(--accent);
-    border-color: var(--accent);
-    opacity: 1;
-  }
-
-  .ws-repos {
-    list-style: none;
-    padding: 2px 8px 4px 21px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .repo-line {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    color: var(--fg-dim);
-    min-width: 0;
-  }
-
-  .glyph {
-    color: var(--fg-dim);
-    font-size: 11px;
-    flex-shrink: 0;
-  }
-
-  .glyph.active-glyph {
-    color: var(--accent);
-  }
-
-  .name {
-    flex: 1 1 auto;
-    min-width: 0;
-    font-size: 12.5px;
   }
 
   .tree-prefix {
@@ -2651,8 +2035,6 @@
     margin-top: 2px;
   }
 
-  .kind-badge,
-  .ws-meta-badge,
   .thread-badge,
   .worker-chip,
   .orphan-chip,
@@ -2668,93 +2050,6 @@
     border-radius: var(--radius-xs, 4px);
     border: 1px solid transparent;
     flex-shrink: 0;
-  }
-
-  .kind-badge {
-    color: var(--fg-dim);
-    background: color-mix(in srgb, var(--fg) 5%, transparent);
-  }
-
-  .kind-badge.kind-single-repo {
-    color: var(--ok);
-    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
-  }
-
-  .kind-badge.kind-multi-repo {
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-  }
-
-  .ws-meta-badge.offload-badge {
-    color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
-  }
-
-  .ws-meta-badge.env-badge {
-    color: var(--accent);
-    background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
-  }
-
-  .ws-meta-badge.env-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    cursor: pointer;
-    padding: 1px 6px;
-    touch-action: manipulation;
-    transition: background-color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .ws-meta-badge.env-btn:hover {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    border-color: transparent;
-  }
-
-  .ws-meta-badge.env-btn.tone-ok {
-    color: var(--ok);
-    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
-  }
-
-  .ws-meta-badge.env-btn.tone-warn {
-    color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
-  }
-
-  .ws-meta-badge.env-btn.tone-err {
-    color: var(--err);
-    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
-  }
-
-  .ws-meta-badge.env-btn.tone-muted {
-    color: var(--fg-muted);
-    background: color-mix(in srgb, var(--fg) 7%, transparent);
-  }
-
-  .ws-meta-badge.sbx-badge {
-    color: var(--ok);
-    background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent));
-    text-transform: lowercase;
-  }
-
-  .ws-meta-badge.sbx-badge.strict {
-    color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
-  }
-
-  .ws-meta-badge.sbx-btn {
-    cursor: pointer;
-    padding: 1px 5px;
-    touch-action: manipulation;
-  }
-
-  .ws-meta-badge.sbx-btn:hover {
-    background: color-mix(in srgb, var(--ok) 20%, transparent);
-    border-color: transparent;
-  }
-
-  .env-state-glyph {
-    font-size: 7px;
-    line-height: 1;
   }
 
   .thread-badge {
@@ -2831,16 +2126,9 @@
     }
   }
 
-  .empty-ws-box {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 6px;
-  }
-
   .empty-hint {
     padding: 4px 6px;
+    line-height: 1.45;
   }
 
   .thread-meta {
@@ -2913,8 +2201,6 @@
     flex-shrink: 0;
   }
 
-  /* Quiet floating row actions: reveal cleanly on hover or keyboard focus-within so titles stay full-width at rest;
-     workspace env/sandbox badges live on .ws-badges-row so they are never obscured. */
   .row-actions {
     position: absolute;
     right: 4px;
@@ -2933,16 +2219,8 @@
     transition: opacity var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .ws-row-top > .row-actions {
-    right: -2px;
-  }
-
-  .ws-item:hover .ws-row-top > .row-actions,
-  .ws-item:focus-within .ws-row-top > .row-actions,
   .thread-item:hover > .row-actions,
   .thread-item:focus-within > .row-actions,
-  .win-item:hover > .row-actions,
-  .win-item:focus-within > .row-actions,
   .archived-row:hover > .row-actions,
   .archived-row:focus-within > .row-actions {
     opacity: 1;
@@ -2972,10 +2250,6 @@
     color: var(--fg);
   }
 
-  .icon-btn.pinned {
-    color: var(--warn);
-  }
-
   .icon-btn.diff-btn {
     color: var(--warn);
   }
@@ -2995,20 +2269,6 @@
   .icon-btn.danger:hover {
     background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
     color: var(--err);
-  }
-
-  .inline-err {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11.5px;
-    color: var(--err);
-    border: 1px solid color-mix(in srgb, var(--err) 28%, transparent);
-    border-radius: var(--radius-sm, 6px);
-    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
-    padding: 6px 8px;
-    word-break: break-word;
   }
 
   .dot {
@@ -3057,16 +2317,11 @@
     white-space: nowrap;
   }
 
-  .meta {
-    color: var(--fg-dim);
-    font-size: 10px;
-    margin-left: 3px;
-  }
-
   .archived-group {
     margin-top: 8px;
     border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
     padding-top: 6px;
+    flex-shrink: 0;
   }
 
   .archived-toggle {
@@ -3168,26 +2423,12 @@
 
   @media (prefers-reduced-motion: reduce) {
     .sidebar-shell,
-    .sidebar,
+    .sidebar-resizer::after,
     .sidebar-top-btn,
-    .pin-btn .pin-icon,
-    .section-toggle-inline,
-    .head-btn,
     .thread-group-head,
-    .mini-form input,
-    .launch-scope-slot,
-    .seg-btn,
-    .mini,
-    .mini.primary,
-    .harness-btn,
-    .ws-item,
     .thread-item,
-    .win-item,
     .archived-row,
-    .ws-main,
     .thread-main,
-    .win-main,
-    .ws-meta-badge.env-btn,
     .row-actions,
     .icon-btn,
     .archived-toggle,
@@ -3196,6 +2437,8 @@
     }
 
     .a2a-pulse,
+    .sb-spinner,
+    .usage-foot-btn .spinning,
     .dot.state-recovering {
       animation: none;
     }

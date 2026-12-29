@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +30,8 @@ type cefShellHost struct {
 	cbMu         sync.RWMutex
 	browser      browser.CEFCallbacks
 	mainRestored atomic.Bool
+	startedOnce  sync.Once
+	startedCh    chan struct{}
 }
 
 func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost {
@@ -36,27 +39,44 @@ func newCEFShellHost(rpc *rpcserver.Server, rootCachePath string) *cefShellHost 
 		rpc:           rpc,
 		rootCachePath: rootCachePath,
 		zoom:          shell.DefaultUIScale,
+		startedCh:     make(chan struct{}),
 	}
 	h.cef = cefhost.New(cefhost.Callbacks{
-		OnWindowClosing:       h.onWindowClosing,
-		OnWindowBoundsChanged: h.onWindowBoundsChanged,
-		OnDevToolsMessage:     h.onDevToolsMessage,
-		OnNavigation:          h.onNavigation,
-		OnTabClosed:           h.onTabClosed,
-		OnBeforeResourceLoad:  h.onBeforeResourceLoad,
+		OnStarted:                 h.markStarted,
+		OnWindowClosing:           h.onWindowClosing,
+		OnWindowBoundsChanged:     h.onWindowBoundsChanged,
+		OnDevToolsMessage:         h.onDevToolsMessage,
+		OnNavigation:              h.onNavigation,
+		OnTabClosed:               h.onTabClosed,
+		OnBeforeResourceLoad:      h.onBeforeResourceLoad,
+		OnLoadError:               h.onLoadError,
+		OnRenderProcessTerminated: h.onRenderProcessTerminated,
 	})
 	return h
 }
 
+func (h *cefShellHost) markStarted() {
+	h.startedOnce.Do(func() {
+		close(h.startedCh)
+	})
+}
+
 func (h *cefShellHost) SetOnStarted(fn func()) {
 	cb := cefhost.Callbacks{
-		OnStarted:             fn,
-		OnWindowClosing:       h.onWindowClosing,
-		OnWindowBoundsChanged: h.onWindowBoundsChanged,
-		OnDevToolsMessage:     h.onDevToolsMessage,
-		OnNavigation:          h.onNavigation,
-		OnTabClosed:           h.onTabClosed,
-		OnBeforeResourceLoad:  h.onBeforeResourceLoad,
+		OnStarted: func() {
+			h.markStarted()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnWindowClosing:           h.onWindowClosing,
+		OnWindowBoundsChanged:     h.onWindowBoundsChanged,
+		OnDevToolsMessage:         h.onDevToolsMessage,
+		OnNavigation:              h.onNavigation,
+		OnTabClosed:               h.onTabClosed,
+		OnBeforeResourceLoad:      h.onBeforeResourceLoad,
+		OnLoadError:               h.onLoadError,
+		OnRenderProcessTerminated: h.onRenderProcessTerminated,
 	}
 	h.cef.SetCallbacks(cb)
 }
@@ -243,7 +263,22 @@ func (h *cefShellHost) SetCallbacks(cb browser.CEFCallbacks) {
 	h.cbMu.Unlock()
 }
 
-func (h *cefShellHost) CreateEmbeddedTab(_ context.Context, tabID, windowID, profile, initialURL string, bounds browser.EmbeddedBounds) error {
+func (h *cefShellHost) CreateEmbeddedTab(ctx context.Context, tabID, windowID, profile, initialURL string, bounds browser.EmbeddedBounds) error {
+	if st := shell.DefaultRuntimeBundleMonitor().Check(); !st.Ready {
+		return fmt.Errorf("%s", st.Error)
+	}
+	// Wait for CEF's UI thread and initial shell window to finish booting so early
+	// browser_open calls right after launch never race g_initialized.
+	if h.startedCh != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		select {
+		case <-h.startedCh:
+		case <-ctx.Done():
+			return fmt.Errorf("cef host not ready before context deadline: %w", ctx.Err())
+		}
+	}
 	if windowID == "" {
 		windowID = shell.MainID
 	}
@@ -286,6 +321,40 @@ func (h *cefShellHost) SendDevToolsMessage(tabID string, rawJSON []byte) error {
 	return h.cef.SendDevToolsMessage(tabID, rawJSON)
 }
 
+func (h *cefShellHost) InspectOverlay(tabID string) (map[string]any, error) {
+	raw, err := h.cef.InspectOverlay(tabID)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode overlay inspect JSON: %w", err)
+	}
+	return out, nil
+}
+
+func (h *cefShellHost) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (map[string]any, error) {
+	if windowID == "" {
+		windowID = shell.MainID
+	}
+	raw, err := h.cef.TestNativeInput(windowID, tabID, kind, x, y, text)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode native input JSON: %w", err)
+	}
+	return out, nil
+}
+
+func (h *cefShellHost) SetWindowBounds(windowID string, x, y, width, height int, hasPos bool) error {
+	if windowID == "" {
+		windowID = shell.MainID
+	}
+	return h.cef.SetWindowBounds(windowID, cefhost.Rect{X: x, Y: y, Width: width, Height: height}, hasPos)
+}
+
 func (h *cefShellHost) onDevToolsMessage(tabID string, rawJSON []byte) {
 	h.cbMu.RLock()
 	fn := h.browser.OnDevToolsMessage
@@ -322,4 +391,22 @@ func (h *cefShellHost) onBeforeResourceLoad(tabID, rawURL, method string, isNavi
 	}
 	blocked, _ := fn(tabID, rawURL, method, isNavigation)
 	return blocked
+}
+
+func (h *cefShellHost) onLoadError(tabID string, errorCode int, errorText, failedURL string) {
+	h.cbMu.RLock()
+	fn := h.browser.OnLoadError
+	h.cbMu.RUnlock()
+	if fn != nil {
+		fn(tabID, errorCode, errorText, failedURL)
+	}
+}
+
+func (h *cefShellHost) onRenderProcessTerminated(tabID string, status int, reason string) {
+	h.cbMu.RLock()
+	fn := h.browser.OnRenderProcessTerminated
+	h.cbMu.RUnlock()
+	if fn != nil {
+		fn(tabID, status, reason)
+	}
 }

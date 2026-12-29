@@ -3,6 +3,7 @@ import {
   DEFAULT_SPLIT_RATIO,
   MAX_SPLIT_RATIO,
   MIN_SPLIT_RATIO,
+  PANE_TAB_DRAG_MIME,
   activateTab,
   browserTab,
   browserTabId,
@@ -13,6 +14,7 @@ import {
   createInitialLayout,
   cycleTab,
   dropThreadOnPane,
+  enforceSingleOwnerLayout,
   findLeaf,
   focusDirection,
   filesTab,
@@ -23,29 +25,42 @@ import {
   focusOrOpenThread,
   getActivePane,
   getActiveTab,
+  getActiveTabDrag,
   getActiveThreadId,
+  getLayoutOwner,
+  getLayoutOwnerThreadId,
   getVisibleThreadIds,
   hydrateLayout,
+  isChildWindowKind,
   isDetachableTab,
+  isStandaloneChildOnlyKind,
   ledgerTab,
   ledgerTabId,
+  listLayoutTabs,
   listLeaves,
+  moveTabToPane,
   openFileInRightPane,
   openTabInPane,
   openTabInPaneBackground,
   openThreadInPane,
+  parseTabDragPayload,
   pruneTab,
   pruneTabsMatching,
   pruneThread,
   resolveTab,
   sanitizeLayout,
   serializeLayout,
+  serializeTabDragPayload,
   setActivePane,
+  setActiveTabDrag,
   setSplitRatio,
   splitPane,
+  splitTabFromPane,
+  subagentTab,
   swapActiveWithNext,
   swapPanes,
   toggleZoom,
+  uniqueBrowserTab,
   workerDiffTab,
   workerDiffTabId,
   type LayoutNode,
@@ -797,5 +812,269 @@ describe('layout binary split-pane tree', () => {
     const cleaned = sanitizeLayout(invalidJson, new Set(), new Set());
     expect(cleaned).not.toBeNull();
     expect(listLeaves(cleaned!.root)[0].tabs).toEqual([]);
+  });
+
+  it('supports infinite recursive child-window splits inside a single TUI Screen', () => {
+    const sw = swarmTab('t1', 'Swarm');
+    const f1 = filesTab('/repo', 'Files 1');
+    const f2 = filesTab('/repo', 'Files 2');
+    const b1 = uniqueBrowserTab('bt-shared', 'Docs');
+    const b2 = uniqueBrowserTab('bt-shared', 'App Preview');
+
+    // Multiple simultaneous files & browser instances always have distinct IDs.
+    expect(f1.id).not.toBe(f2.id);
+    expect(b1.id).not.toBe(b2.id);
+    expect(b1.tabId).toBe('bt-shared');
+    expect(b2.tabId).toBe('bt-shared');
+    expect(browserTab('bt-x', 'A', 'inst-1').id).toBe('browser:bt-x#inst-1');
+    expect(browserTab('bt-x', 'B', 'inst-2').id).toBe('browser:bt-x#inst-2');
+    expect(browserTab('bt-x', 'Plain').id).toBe('browser:bt-x');
+
+    // Chat + Swarm
+    let chatSwarm = createInitialLayout('t1');
+    chatSwarm = splitPane(chatSwarm, 'p1', 'horizontal', { tab: sw });
+    assertTreeInvariants(chatSwarm);
+    expect(listLeaves(chatSwarm.root)).toHaveLength(2);
+    expect(getLayoutOwner(chatSwarm)).toEqual({ kind: 'thread', threadId: 't1' });
+
+    // Chat + Files
+    let chatFiles = createInitialLayout('t1');
+    chatFiles = splitPane(chatFiles, 'p1', 'horizontal', { tab: f1 });
+    assertTreeInvariants(chatFiles);
+    expect(listLeaves(chatFiles.root)).toHaveLength(2);
+    expect(chatFiles.tabsById?.[f1.id]).toEqual(f1);
+
+    // Chat + Swarm + Browser + Browser + Files (5 nested H/V splits)
+    let state = createInitialLayout('t1');
+    state = splitPane(state, 'p1', 'horizontal', { tab: sw });
+    const swarmPaneId = state.activePaneId;
+    state = splitPane(state, swarmPaneId, 'vertical', { tab: b1 });
+    const b1PaneId = state.activePaneId;
+    state = splitPane(state, b1PaneId, 'horizontal', { tab: b2 });
+    const b2PaneId = state.activePaneId;
+    state = splitPane(state, 'p1', 'vertical', { tab: f2 });
+    assertTreeInvariants(state);
+    expect(listLeaves(state.root)).toHaveLength(5);
+    expect(state.tabsById?.[sw.id]).toEqual(sw);
+    expect(state.tabsById?.[b1.id]).toEqual(b1);
+    expect(state.tabsById?.[b2.id]).toEqual(b2);
+    expect(state.tabsById?.[f2.id]).toEqual(f2);
+    expect(findLeaf(state.root, b1PaneId)?.tabs).toEqual([b1.id]);
+    expect(findLeaf(state.root, b2PaneId)?.tabs).toEqual([b2.id]);
+    expect(listLayoutTabs(state)).toHaveLength(5);
+
+    // Serialize + sanitize roundtrip preserves every independent browser & files instance.
+    const restored = sanitizeLayout(serializeLayout(state), new Set(['t1']), new Set());
+    expect(restored).not.toBeNull();
+    assertTreeInvariants(restored!);
+    expect(listLeaves(restored!.root)).toHaveLength(5);
+    expect(restored!.tabsById?.[b1.id]).toEqual(b1);
+    expect(restored!.tabsById?.[b2.id]).toEqual(b2);
+    expect(restored!.tabsById?.[f2.id]).toEqual(f2);
+    expect(restored!.tabsById?.[sw.id]).toEqual(sw);
+  });
+
+  it('moveTabToPane and splitTabFromPane move/split tabs while preserving tabsById and collapsing emptied panes', () => {
+    const sw = swarmTab('t1', 'Swarm');
+    const fl = filesTab('/repo', 'Explorer');
+    const br = uniqueBrowserTab('bt-1', 'Preview');
+    const sa = subagentTab('t1', 'sa-1', 'Researcher');
+    const ldg = ledgerTab('/repo', 'main', 3, '#003');
+    const diff = workerDiffTab('/repo', '002', 'w002');
+
+    let state = createInitialLayout('t1');
+    for (const tab of [sw, fl, br, sa, ldg, diff]) {
+      state = openTabInPane(state, 'p1', tab);
+    }
+    assertTreeInvariants(state);
+
+    // Splitting a lone tab onto itself is a no-op.
+    const single = createInitialLayout('t1');
+    expect(moveTabToPane(single, 'p1', 't1', 'p1', 'right')).toBe(single);
+    expect(moveTabToPane(single, 'p1', 't1', 'p1', 'left')).toBe(single);
+    expect(moveTabToPane(single, 'p1', 't1', 'p1', 'top')).toBe(single);
+    expect(moveTabToPane(single, 'p1', 't1', 'p1', 'bottom')).toBe(single);
+
+    // Center drop onto same pane just activates tab.
+    state = moveTabToPane(state, 'p1', sw.id, 'p1', 'center');
+    expect(getActiveTab(state)).toEqual(sw);
+
+    // Pop child tabs out into left/right/top/bottom splits.
+    state = moveTabToPane(state, 'p1', fl.id, 'p1', 'right');
+    const flPaneId = state.activePaneId;
+    assertTreeInvariants(state);
+    expect(findLeaf(state.root, 'p1')?.tabs).not.toContain(fl.id);
+    expect(findLeaf(state.root, flPaneId)?.tabs).toEqual([fl.id]);
+    expect(state.tabsById?.[fl.id]).toEqual(fl);
+
+    state = moveTabToPane(state, 'p1', br.id, flPaneId, 'bottom');
+    const brPaneId = state.activePaneId;
+    state = moveTabToPane(state, 'p1', sa.id, 'p1', 'left');
+    const saPaneId = state.activePaneId;
+    state = moveTabToPane(state, 'p1', ldg.id, brPaneId, 'top');
+    const ldgPaneId = state.activePaneId;
+    assertTreeInvariants(state);
+    expect(listLeaves(state.root)).toHaveLength(5);
+
+    // All metadata preserved in tabsById across moves/splits.
+    expect(state.tabsById?.[sw.id]).toEqual(sw);
+    expect(state.tabsById?.[fl.id]).toEqual(fl);
+    expect(state.tabsById?.[br.id]).toEqual(br);
+    expect(state.tabsById?.[sa.id]).toEqual(sa);
+    expect(state.tabsById?.[ldg.id]).toEqual(ldg);
+    expect(state.tabsById?.[diff.id]).toEqual(diff);
+
+    // Center move of lone tab collapses source pane cleanly.
+    state = moveTabToPane(state, ldgPaneId, ldg.id, saPaneId, 'center');
+    assertTreeInvariants(state);
+    expect(listLeaves(state.root)).toHaveLength(4);
+    expect(findLeaf(state.root, ldgPaneId)).toBeNull();
+    expect(findLeaf(state.root, saPaneId)?.tabs).toEqual([sa.id, ldg.id]);
+    expect(findLeaf(state.root, saPaneId)?.activeTabId).toBe(ldg.id);
+    expect(state.activePaneId).toBe(saPaneId);
+
+    // Edge move of lone tab collapses source pane and creates new split at target.
+    state = moveTabToPane(state, brPaneId, br.id, flPaneId, 'right');
+    assertTreeInvariants(state);
+    expect(listLeaves(state.root)).toHaveLength(4);
+    expect(findLeaf(state.root, brPaneId)).toBeNull();
+    expect(getActiveTab(state)).toEqual(br);
+    expect(state.tabsById?.[br.id]).toEqual(br);
+
+    // Invalid source/target/tab returns state unchanged.
+    expect(moveTabToPane(state, 'missing', br.id, flPaneId, 'center')).toBe(state);
+    expect(moveTabToPane(state, flPaneId, 'missing', saPaneId, 'right')).toBe(state);
+
+    // splitTabFromPane pops tab right/down when pane.tabs.length > 1.
+    let splitTest = createInitialLayout('t1');
+    splitTest = openTabInPane(splitTest, 'p1', sw);
+    splitTest = openTabInPane(splitTest, 'p1', diff);
+    splitTest = splitTabFromPane(splitTest, 'p1', diff.id, 'horizontal');
+    assertTreeInvariants(splitTest);
+    expect(listLeaves(splitTest.root)).toHaveLength(2);
+    expect(findLeaf(splitTest.root, 'p1')?.tabs).toEqual(['t1', sw.id]);
+    expect(getActiveTab(splitTest)).toEqual(diff);
+
+    // Vertical split pops tab down.
+    splitTest = splitTabFromPane(splitTest, 'p1', sw.id, 'vertical');
+    assertTreeInvariants(splitTest);
+    expect(listLeaves(splitTest.root)).toHaveLength(3);
+    expect(findLeaf(splitTest.root, 'p1')?.tabs).toEqual(['t1']);
+    expect(getActiveTab(splitTest)).toEqual(sw);
+
+    // When pane has only 1 tab, splitTabFromPane opens a fresh empty split pane.
+    splitTest = splitTabFromPane(splitTest, 'p1', 't1', 'horizontal');
+    assertTreeInvariants(splitTest);
+    expect(listLeaves(splitTest.root)).toHaveLength(4);
+    expect(getActivePane(splitTest).tabs).toEqual([]);
+    expect(findLeaf(splitTest.root, 'p1')?.tabs).toEqual(['t1']);
+  });
+
+  it('serializes, parses, and tracks in-memory pane-tab drag payloads', () => {
+    expect(PANE_TAB_DRAG_MIME).toBe('application/x-apex-pane-tab');
+    expect(getActiveTabDrag()).toBeNull();
+
+    const payload = { screenId: 'tab-2', sourcePaneId: 'p3', tabId: 'browser:b1#1' };
+    setActiveTabDrag(payload);
+    expect(getActiveTabDrag()).toEqual(payload);
+    expect(getActiveTabDrag()).not.toBe(payload);
+    setActiveTabDrag(null);
+    expect(getActiveTabDrag()).toBeNull();
+
+    const raw = serializeTabDragPayload(payload);
+    expect(parseTabDragPayload(raw)).toEqual(payload);
+    expect(parseTabDragPayload('')).toBeNull();
+    expect(parseTabDragPayload('{bad json')).toBeNull();
+    expect(parseTabDragPayload(JSON.stringify({ screenId: '', sourcePaneId: 'p1', tabId: 't1' }))).toBeNull();
+    expect(parseTabDragPayload(JSON.stringify({ screenId: 'tab-1', sourcePaneId: '  ', tabId: 't1' }))).toBeNull();
+    expect(parseTabDragPayload(JSON.stringify({ screenId: 'tab-1', sourcePaneId: 'p1', tabId: 42 }))).toBeNull();
+  });
+
+  it('classifies child window kinds, resolves layout owners, and enforces single-owner layouts', () => {
+    expect(isChildWindowKind('thread')).toBe(false);
+    expect(isStandaloneChildOnlyKind('thread')).toBe(false);
+    for (const kind of ['files', 'browser', 'swarm', 'ledger', 'worker-diff'] as const) {
+      expect(isChildWindowKind(kind)).toBe(true);
+      expect(isStandaloneChildOnlyKind(kind)).toBe(true);
+    }
+    expect(isChildWindowKind('subagent')).toBe(true);
+    expect(isStandaloneChildOnlyKind('subagent')).toBe(false);
+
+    // 1. Multiple unrelated threads -> keeps primary (active) thread + its children + allowed child threads.
+    const sw1 = swarmTab('t1', 'Swarm 1');
+    const sw2 = swarmTab('t2', 'Swarm 2');
+    const sa1 = subagentTab('t1', 'sa-1', 'Sub 1');
+    const sa2 = subagentTab('t2', 'sa-2', 'Sub 2');
+    const fl = filesTab('/repo', 'Files');
+    const br = uniqueBrowserTab('bt-1', 'Browser');
+
+    let multi = createInitialLayout('t1');
+    multi = openTabInPane(multi, 'p1', sw1);
+    multi = openTabInPane(multi, 'p1', sa1);
+    multi = openTabInPane(multi, 'p1', fl);
+    multi = openTabInPane(multi, 'p1', br);
+    multi = splitPane(multi, 'p1', 'horizontal', { threadId: 't2' });
+    const p2 = multi.activePaneId;
+    multi = openTabInPane(multi, p2, sw2);
+    multi = openTabInPane(multi, p2, sa2);
+    multi = openThreadInPane(multi, p2, 't-child');
+    multi = activateTab(multi, 'p1', 't1');
+
+    expect(getLayoutOwner(multi)).toEqual({ kind: 'thread', threadId: 't1' });
+    expect(getLayoutOwnerThreadId(multi)).toBe('t1');
+
+    const enforced = enforceSingleOwnerLayout(multi, new Set(['t-child']));
+    assertTreeInvariants(enforced);
+    const allIds = listLayoutTabs(enforced).map((entry) => entry.tab.id);
+    expect(allIds).toContain('t1');
+    expect(allIds).toContain('t-child');
+    expect(allIds).toContain(sw1.id);
+    expect(allIds).toContain(sa1.id);
+    expect(allIds).toContain(fl.id);
+    expect(allIds).toContain(br.id);
+    expect(allIds).not.toContain('t2');
+    expect(allIds).not.toContain(sw2.id);
+    expect(allIds).not.toContain(sa2.id);
+
+    // 2. Standalone child-only layout resets to an empty single leaf.
+    let childOnly = createInitialLayout();
+    childOnly = openTabInPane(childOnly, 'p1', fl);
+    childOnly = splitPane(childOnly, 'p1', 'horizontal', { tab: br });
+    expect(getLayoutOwner(childOnly)).toBeNull();
+    expect(getLayoutOwnerThreadId(childOnly)).toBeNull();
+
+    const reset = enforceSingleOwnerLayout(childOnly);
+    assertTreeInvariants(reset);
+    expect(reset.root.kind).toBe('leaf');
+    expect(listLeaves(reset.root)[0].tabs).toEqual([]);
+    expect(reset.tabsById).toEqual({});
+    expect(enforceSingleOwnerLayout(reset)).toBe(reset);
+
+    // 3. Standalone subagent Screen keeps its own files/browser windows, drops unrelated subagents & swarms.
+    let saScreen = createInitialLayout();
+    saScreen = openTabInPane(saScreen, 'p1', sa1);
+    saScreen = splitPane(saScreen, 'p1', 'horizontal', { tab: fl });
+    saScreen = splitPane(saScreen, 'p1', 'vertical', { tab: br });
+    saScreen = openTabInPane(saScreen, 'p1', sa2);
+    saScreen = openTabInPane(saScreen, 'p1', sw1);
+    saScreen = activateTab(saScreen, 'p1', sa1.id);
+
+    expect(getLayoutOwner(saScreen)).toEqual({
+      kind: 'subagent',
+      parentThreadId: 't1',
+      subagentId: 'sa-1',
+      tabId: sa1.id,
+      label: 'Sub 1',
+    });
+    expect(getLayoutOwnerThreadId(saScreen)).toBeNull();
+
+    const enforcedSa = enforceSingleOwnerLayout(saScreen);
+    assertTreeInvariants(enforcedSa);
+    const saIds = listLayoutTabs(enforcedSa).map((entry) => entry.tab.id);
+    expect(saIds).toContain(sa1.id);
+    expect(saIds).toContain(fl.id);
+    expect(saIds).toContain(br.id);
+    expect(saIds).not.toContain(sa2.id);
+    expect(saIds).not.toContain(sw1.id);
   });
 });

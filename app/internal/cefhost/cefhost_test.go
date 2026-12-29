@@ -31,7 +31,10 @@ func TestStubHostSafeDefaults(t *testing.T) {
 	if IsAvailable() {
 		t.Skip("running with -tags cef; skipping stub-only check")
 	}
-	h := New(Callbacks{})
+	h := New(Callbacks{
+		OnLoadError:               func(tabID string, errorCode int, errorText, failedURL string) {},
+		OnRenderProcessTerminated: func(tabID string, status int, reason string) {},
+	})
 	if err := h.Run(Config{}); err == nil {
 		t.Fatal("expected stub Run to return error")
 	}
@@ -43,6 +46,12 @@ func TestStubHostSafeDefaults(t *testing.T) {
 	}
 	if err := h.SyncEmbeddedBounds("tab1", "main", 0, 0, 100, 100, true); err == nil {
 		t.Fatal("expected stub SyncEmbeddedBounds to return error")
+	}
+	if _, err := h.InspectOverlay("tab1"); err == nil {
+		t.Fatal("expected stub InspectOverlay to return error")
+	}
+	if _, err := h.TestNativeInput("main", "tab1", "click", 10, 10, ""); err == nil {
+		t.Fatal("expected stub TestNativeInput to return error")
 	}
 	h.SetAllZoom(1.2)
 	h.Quit()

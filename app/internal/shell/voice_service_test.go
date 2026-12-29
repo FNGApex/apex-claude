@@ -116,8 +116,37 @@ func TestVoiceServiceStatusConfigTranscribeAndShutdown(t *testing.T) {
 	if nilSt := nilSvc.Status(); nilSt.LastError == "" {
 		t.Fatalf("expected nil VoiceService.Status to report unavailable, got %+v", nilSt)
 	}
+	if nilReady := nilSvc.CheckCaptureReady(); nilReady.Ready || nilReady.Error == "" {
+		t.Fatalf("expected nil VoiceService.CheckCaptureReady to report unavailable, got %+v", nilReady)
+	}
 	if err := nilSvc.ServiceShutdown(); err != nil {
 		t.Fatalf("nil ServiceShutdown error: %v", err)
+	}
+}
+
+func TestVoiceServiceCheckCaptureReady(t *testing.T) {
+	mgr := voice.NewManager(
+		t.TempDir(),
+		nil,
+		voice.WithLookPath(func(string) (string, error) { return "", exec.ErrNotFound }),
+	)
+	svc := NewVoiceService(mgr)
+	t.Cleanup(func() { _ = svc.ServiceShutdown() })
+
+	if st := svc.CheckCaptureReady(); !st.Ready {
+		t.Fatalf("default CheckCaptureReady = %+v, want Ready", st)
+	}
+
+	svc.SetBundleIntegrityChecker(func() RuntimeBundleStatus {
+		return RuntimeBundleStatus{
+			Ready:       false,
+			Error:       BundleMovedOrDeletedMessage,
+			MissingPath: "/Applications/ApexCode.app/Contents/Frameworks/ApexCode Helper.app/Contents/MacOS/ApexCode Helper",
+		}
+	})
+	st := svc.CheckCaptureReady()
+	if st.Ready || st.Error != BundleMovedOrDeletedMessage || st.MissingPath == "" {
+		t.Fatalf("missing bundle CheckCaptureReady = %+v, want error %q", st, BundleMovedOrDeletedMessage)
 	}
 }
 

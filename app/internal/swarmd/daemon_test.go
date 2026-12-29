@@ -1,0 +1,1256 @@
+package swarmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"apex/app/internal/acp"
+	"apex/internal/quota"
+	"apex/internal/reflection"
+	"apex/internal/swarm"
+)
+
+type fakeSession struct {
+	spec    MemberSpec
+	cb      SessionCallbacks
+	mu      sync.Mutex
+	prompts []string
+	closed  bool
+	prompt  func(ctx context.Context, text string) (string, error)
+}
+
+func (f *fakeSession) Prompt(ctx context.Context, text string) (string, error) {
+	f.mu.Lock()
+	f.prompts = append(f.prompts, text)
+	fn := f.prompt
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, text)
+	}
+	if f.cb.OnLog != nil {
+		f.cb.OnLog(MemberLogEntry{Kind: "message", Summary: "ack: " + text, Detail: "ack: " + text})
+	}
+	return "end_turn", nil
+}
+
+func (f *fakeSession) Cancel() error { return nil }
+
+func (f *fakeSession) Close() {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+}
+
+func (f *fakeSession) isClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+
+func (f *fakeSession) receivedPrompts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make([]string, len(f.prompts))
+	copy(cp, f.prompts)
+	return cp
+}
+
+type fakeFactory struct {
+	mu       sync.Mutex
+	sessions map[string]*fakeSession
+	starts   []MemberSpec
+	onPrompt func(spec MemberSpec, text string, cb SessionCallbacks) (string, error)
+}
+
+func newFakeFactory() *fakeFactory {
+	return &fakeFactory{
+		sessions: make(map[string]*fakeSession),
+	}
+}
+
+func (ff *fakeFactory) Start(_ context.Context, spec MemberSpec, cb SessionCallbacks) (MemberSession, error) {
+	fs := &fakeSession{
+		spec: spec,
+		cb:   cb,
+		prompt: func(ctx context.Context, text string) (string, error) {
+			ff.mu.Lock()
+			fn := ff.onPrompt
+			ff.mu.Unlock()
+			if fn != nil {
+				return fn(spec, text, cb)
+			}
+			if cb.OnLog != nil {
+				cb.OnLog(MemberLogEntry{Kind: "message", Summary: "handled " + truncateLog(text, 40), Detail: "diag-ok: " + text})
+			}
+			return "end_turn", nil
+		},
+	}
+	ff.mu.Lock()
+	ff.starts = append(ff.starts, spec)
+	ff.sessions[spec.Name] = fs
+	ff.mu.Unlock()
+	return fs, nil
+}
+
+func (ff *fakeFactory) get(name string) *fakeSession {
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+	return ff.sessions[name]
+}
+
+func (ff *fakeFactory) startedNames() []string {
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+	out := make([]string, len(ff.starts))
+	for i, s := range ff.starts {
+		out[i] = s.Name
+	}
+	return out
+}
+
+func initTestGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README.md")
+	run("commit", "-m", "initial")
+	return dir
+}
+
+func newTestDaemon(t *testing.T, ff *fakeFactory, extraOpts ...func(*Config)) (*Daemon, *swarm.Client, string) {
+	t.Helper()
+	stateDir := t.TempDir()
+	reflDir := filepath.Join(stateDir, "reflections")
+	cfg := Config{
+		StateDir:         stateDir,
+		ListenAddr:       "127.0.0.1:0",
+		Version:          "test-1.0",
+		WatchdogInterval: 50 * time.Millisecond,
+		SessionFactory:   ff,
+		WatchdogOptions: []swarm.WatchdogOption{
+			swarm.WithCPUCount(8),
+			swarm.WithProbes(
+				func() (float64, float64, float64) { return 1.0, 1.0, 1.0 },
+				func() (float64, float64) { return 24.0, 32.0 },
+				func(string) (float64, float64) { return 100.0, 500.0 },
+				func(string) (int, int, map[string]string) { return 0, 0, nil },
+			),
+		},
+		ReflectionStoreResolver: func(string) *reflection.Store {
+			return reflection.NewStore(reflDir)
+		},
+	}
+	for _, fn := range extraOpts {
+		fn(&cfg)
+	}
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("swarmd.New: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("swarmd.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	client := swarm.NewClient(d.Info())
+	return d, client, reflDir
+}
+
+func mcpCall(t *testing.T, mcpURL, token, method string, params any) (json.RawMessage, *mcpRPCError, int) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, mcpURL, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return raw, nil, resp.StatusCode
+	}
+	var env struct {
+		Result json.RawMessage `json:"result"`
+		Error  *mcpRPCError    `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode mcp resp %s: %v", raw, err)
+	}
+	return env.Result, env.Error, resp.StatusCode
+}
+
+func mcpCallTool(t *testing.T, mcpURL, token, name string, args any) mcpCallToolResult {
+	t.Helper()
+	raw, rpcErr, code := mcpCall(t, mcpURL, token, "tools/call", map[string]any{
+		"name":      name,
+		"arguments": args,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("mcp %s HTTP %d: %s", name, code, raw)
+	}
+	if rpcErr != nil {
+		t.Fatalf("mcp %s RPC error %d: %s", name, rpcErr.Code, rpcErr.Message)
+	}
+	var res mcpCallToolResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("decode tool result: %v (%s)", err, raw)
+	}
+	return res
+}
+
+func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestTUIDisconnectReconnectAndAuth(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	// Unauthenticated /rpc, /events, and /mcp must fail with 401.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/rpc"},
+		{http.MethodGet, "/events"},
+		{http.MethodPost, "/mcp"},
+	} {
+		req, _ := http.NewRequest(tc.method, d.URL()+tc.path, bytes.NewReader([]byte(`{}`)))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s %s without auth: got %d, want 401", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// Verify ping shape.
+	var ping map[string]any
+	if err := client.Call(context.Background(), "ping", nil, &ping); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if ok, _ := ping["ok"].(bool); !ok || ping["version"] != "test-1.0" {
+		t.Fatalf("unexpected ping: %#v", ping)
+	}
+
+	// First SSE client connects and receives swarm.updated on create.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	evCh1 := make(chan swarm.DaemonEvent, 16)
+	go func() {
+		_ = client.StreamEvents(ctx1, func(ev swarm.DaemonEvent) { evCh1 <- ev })
+	}()
+
+	// Wait briefly for SSE subscription registration.
+	time.Sleep(50 * time.Millisecond)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title": "Reconnect Test",
+	}, &snap); err != nil {
+		t.Fatalf("swarm.create: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, "first SSE client swarm.updated", func() bool {
+		select {
+		case ev := <-evCh1:
+			return ev.Type == "swarm.updated"
+		default:
+			return false
+		}
+	})
+
+	// Simulate TUI disconnect.
+	cancel1()
+	time.Sleep(30 * time.Millisecond)
+
+	// While TUI is disconnected, swarm-orch reports a HITL completion update via MCP.
+	soTok, ok := d.Runner().MemberToken(snap.SwarmID, "swarm-orch")
+	if !ok {
+		t.Fatal("missing swarm-orch token")
+	}
+	res := mcpCallTool(t, d.MCPURL(), soTok, "swarm_report_hitl", map[string]any{
+		"kind":    swarm.HITLKindCompleted,
+		"summary": "Delivered offline",
+		"body":    "All checks passed while TUI was away",
+	})
+	if res.IsError {
+		t.Fatalf("swarm_report_hitl failed: %+v", res)
+	}
+
+	// Second SSE client reconnects and drains persisted inbox.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	var (
+		mu2     sync.Mutex
+		events2 []string
+	)
+	go func() {
+		_ = client.StreamEvents(ctx2, func(ev swarm.DaemonEvent) {
+			mu2.Lock()
+			events2 = append(events2, ev.Type)
+			mu2.Unlock()
+		})
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	var pending []swarm.HITLMessage
+	if err := client.Call(context.Background(), "swarm.hitl", map[string]any{
+		"swarmId": snap.SwarmID,
+	}, &pending); err != nil {
+		t.Fatalf("swarm.hitl: %v", err)
+	}
+	if len(pending) != 1 || pending[0].Summary != "Delivered offline" || pending[0].Delivered {
+		t.Fatalf("unexpected pending HITL inbox: %+v", pending)
+	}
+
+	if err := client.Call(context.Background(), "swarm.hitl.ack", map[string]any{
+		"swarmId": snap.SwarmID,
+		"upToSeq": pending[0].Seq,
+	}, nil); err != nil {
+		t.Fatalf("swarm.hitl.ack: %v", err)
+	}
+
+	pending = nil
+	if err := client.Call(context.Background(), "swarm.hitl", map[string]any{
+		"swarmId": snap.SwarmID,
+	}, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected empty pending inbox after ack, got %+v", pending)
+	}
+
+	// Confirm second SSE client receives live swarm.hitl & watchdog.updated events.
+	_ = mcpCallTool(t, d.MCPURL(), soTok, "swarm_report_hitl", map[string]any{
+		"kind":    swarm.HITLKindUpdate,
+		"summary": "Live update after reconnect",
+	})
+	waitFor(t, 2*time.Second, "second SSE client receives swarm.hitl", func() bool {
+		mu2.Lock()
+		defer mu2.Unlock()
+		return slices.Contains(events2, "swarm.hitl") && slices.Contains(events2, "watchdog.updated")
+	})
+}
+
+func TestFullFiveTierHandshakeAndRBAC(t *testing.T) {
+	repoDir := initTestGitRepo(t)
+	ff := newFakeFactory()
+	d, client, reflDir := newTestDaemon(t, ff)
+
+	// 1. Create swarm with autoStart (default true) -> seeds swarm-orch, hw-watchdog (lazy), merge-<repo>.
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":     "Five Tier Handshake",
+		"repoPaths": []string{repoDir},
+	}, &snap); err != nil {
+		t.Fatalf("swarm.create: %v", err)
+	}
+	var resolverName string
+	hasOrch, hasWD := false, false
+	for _, m := range snap.Members {
+		switch m.Role {
+		case swarm.RoleSwarmOrchestrator:
+			hasOrch = true
+		case swarm.RoleHardwareWatchdog:
+			hasWD = true
+		case swarm.RoleMergeResolver:
+			resolverName = m.Name
+		}
+	}
+	if !hasOrch || !hasWD || resolverName == "" {
+		t.Fatalf("expected seeded swarm-orch, hw-watchdog, and merge-resolver; got %+v", snap.Members)
+	}
+	if slices.Contains(ff.startedNames(), "hw-watchdog") {
+		t.Fatal("hw-watchdog must stay lazy (not started) on swarm.create")
+	}
+
+	// Also verify swarm.create result decodes into SwarmMeta (cmd/apex/swarm.go compatibility).
+	var metaCompat swarm.SwarmMeta
+	rawSnap, _ := json.Marshal(snap)
+	if err := json.Unmarshal(rawSnap, &metaCompat); err != nil || metaCompat.SwarmID != snap.SwarmID || !metaCompat.Live {
+		t.Fatalf("SwarmSnapshot must be JSON-compatible with SwarmMeta: err=%v meta=%+v", err, metaCompat)
+	}
+
+	// 2. HITL submits request -> creates FeatureTask and wakes swarm-orch.
+	var ft swarm.FeatureTask
+	if err := client.Call(context.Background(), "swarm.request", map[string]any{
+		"swarmId":  snap.SwarmID,
+		"prompt":   "Add persistent telemetry endpoint",
+		"repoPath": repoDir,
+		"tier":     "deep",
+	}, &ft); err != nil {
+		t.Fatalf("swarm.request: %v", err)
+	}
+	waitFor(t, 2*time.Second, "swarm-orch woken by swarm.request", func() bool {
+		fs := ff.get("swarm-orch")
+		return fs != nil && len(fs.receivedPrompts()) > 0
+	})
+	if slices.Contains(ff.startedNames(), "hw-watchdog") {
+		t.Fatal("hw-watchdog must remain lazy during swarm.request")
+	}
+
+	// 3. Swarm Orchestrator spawns Feature Orchestrator (mainline comb worktree).
+	soTok, _ := d.Runner().MemberToken(snap.SwarmID, "swarm-orch")
+	foRes := mcpCallTool(t, d.MCPURL(), soTok, "swarm_member_add", map[string]any{
+		"name":      "fo-" + ft.ID,
+		"role":      swarm.RoleFeatureOrchestrator,
+		"brief":     "Own " + ft.ID,
+		"repoPath":  repoDir,
+		"featureId": ft.ID,
+	})
+	if foRes.IsError {
+		t.Fatalf("swarm-orch spawn feature-orchestrator failed: %+v", foRes)
+	}
+	var foMember swarm.Member
+	_ = json.Unmarshal([]byte(foRes.Content[0].Text), &foMember)
+	if foMember.Branch != "swarm/"+ft.ID {
+		t.Fatalf("expected feature branch swarm/%s, got %q", ft.ID, foMember.Branch)
+	}
+	foTok, _ := d.Runner().MemberToken(snap.SwarmID, foMember.Name)
+
+	// Feature orchestrator MUST NOT be allowed to spawn non-worker roles.
+	denyRole := mcpCallTool(t, d.MCPURL(), foTok, "swarm_member_add", map[string]any{
+		"name":  "rogue-mr",
+		"role":  swarm.RoleMergeResolver,
+		"brief": "should fail",
+	})
+	if !denyRole.IsError || !strings.Contains(strings.ToLower(denyRole.Content[0].Text), "permission denied") {
+		t.Fatalf("expected feature-orchestrator spawning merge-resolver to be denied, got %+v", denyRole)
+	}
+
+	// 4. Feature Orchestrator spawns Swarm Worker (isolated worktree).
+	wRes := mcpCallTool(t, d.MCPURL(), foTok, "swarm_member_add", map[string]any{
+		"name":     "w-impl",
+		"role":     swarm.RoleSwarmWorker,
+		"brief":    "Implement endpoint",
+		"repoPath": repoDir,
+	})
+	if wRes.IsError {
+		t.Fatalf("feature-orchestrator spawn worker failed: %+v", wRes)
+	}
+	var wMember swarm.Member
+	_ = json.Unmarshal([]byte(wRes.Content[0].Text), &wMember)
+	if wMember.WorktreePath == "" || wMember.WorktreePath == repoDir {
+		t.Fatalf("expected isolated git worktree for worker, got %q", wMember.WorktreePath)
+	}
+	if _, err := os.Stat(wMember.WorktreePath); err != nil {
+		t.Fatalf("worker worktree does not exist: %v", err)
+	}
+	wTok, _ := d.Runner().MemberToken(snap.SwarmID, "w-impl")
+
+	// 5. Verify STRICT server-side MCP RBAC for swarm-worker in BOTH tools/list and tools/call.
+	listRaw, rpcErr, _ := mcpCall(t, d.MCPURL(), wTok, "tools/list", map[string]any{})
+	if rpcErr != nil {
+		t.Fatalf("worker tools/list: %+v", rpcErr)
+	}
+	var listResp struct {
+		Tools []mcpToolDef `json:"tools"`
+	}
+	if err := json.Unmarshal(listRaw, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	gotTools := make([]string, len(listResp.Tools))
+	for i, td := range listResp.Tools {
+		gotTools[i] = td.Name
+	}
+	slices.Sort(gotTools)
+	wantCommon := append([]string(nil), commonMCPTools...)
+	slices.Sort(wantCommon)
+	if !slices.Equal(gotTools, wantCommon) {
+		t.Fatalf("worker tools/list = %v, want strictly common %v", gotTools, wantCommon)
+	}
+
+	forbiddenForWorker := []struct {
+		name string
+		args map[string]any
+	}{
+		{"swarm_member_add", map[string]any{"name": "x", "role": swarm.RoleSwarmWorker, "brief": "no"}},
+		{"swarm_member_retire", map[string]any{"name": "swarm-orch"}},
+		{"swarm_spawn_subagent", map[string]any{"brief": "no subagents"}},
+		{"swarm_feature_create", map[string]any{"title": "no"}},
+		{"swarm_merge_submit", map[string]any{"featureId": ft.ID}},
+		{"swarm_merge_verdict", map[string]any{"mrId": "mr-001", "status": "approved", "reason": "no"}},
+		{"swarm_watchdog_decide", map[string]any{"requestId": "hw-001", "status": "approved"}},
+		{"swarm_report_hitl", map[string]any{"summary": "no"}},
+	}
+	for _, tc := range forbiddenForWorker {
+		denied := mcpCallTool(t, d.MCPURL(), wTok, tc.name, tc.args)
+		if !denied.IsError || !strings.Contains(strings.ToLower(denied.Content[0].Text), "permission denied") {
+			t.Fatalf("worker calling %s MUST be denied, got %+v", tc.name, denied)
+		}
+	}
+
+	// 6. Worker writes reflection, posts completion mentioning @fo, and retires (worktree cleaned up, swarm stays live!).
+	reflRes := mcpCallTool(t, d.MCPURL(), wTok, "swarm_reflect", map[string]any{
+		"summary":          "Implemented endpoint cleanly",
+		"wentRight":        []string{"isolated worktree worked"},
+		"toolingProposals": []string{"auto-format board summaries"},
+	})
+	if reflRes.IsError {
+		t.Fatalf("worker swarm_reflect failed: %+v", reflRes)
+	}
+	postRes := mcpCallTool(t, d.MCPURL(), wTok, "swarm_post", map[string]any{
+		"text": "@" + foMember.Name + " slice complete",
+	})
+	if postRes.IsError {
+		t.Fatalf("worker swarm_post failed: %+v", postRes)
+	}
+
+	var retired swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.retire", map[string]any{
+		"swarmId":    snap.SwarmID,
+		"name":       "w-impl",
+		"reflection": "Worker sign-off summary",
+	}, &retired); err != nil {
+		t.Fatalf("swarm.member.retire: %v", err)
+	}
+	if !retired.Killed {
+		t.Fatalf("expected retired worker killed=true")
+	}
+	if _, err := os.Stat(wMember.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected managed worker worktree to be removed, stat err=%v", err)
+	}
+
+	// Verify swarm is still live (elastic!).
+	var midSnap swarm.SwarmSnapshot
+	_ = client.Call(context.Background(), "swarm.get", map[string]any{"swarmId": snap.SwarmID}, &midSnap)
+	if !midSnap.Live {
+		t.Fatal("retiring a worker must NEVER auto-conclude the swarm")
+	}
+
+	// 7. Feature Orchestrator submits MR -> wakes Merge Resolver.
+	mrRes := mcpCallTool(t, d.MCPURL(), foTok, "swarm_merge_submit", map[string]any{
+		"featureId":  ft.ID,
+		"branch":     foMember.Branch,
+		"baseBranch": "main",
+	})
+	if mrRes.IsError {
+		t.Fatalf("swarm_merge_submit failed: %+v", mrRes)
+	}
+	var mr swarm.MergeRequest
+	_ = json.Unmarshal([]byte(mrRes.Content[0].Text), &mr)
+	if mr.Status != swarm.MergeStatusReviewing || mr.ResolverName != resolverName {
+		t.Fatalf("unexpected MR state: %+v (want resolver %s)", mr, resolverName)
+	}
+	waitFor(t, 2*time.Second, "merge resolver woken", func() bool {
+		fs := ff.get(resolverName)
+		return fs != nil && len(fs.receivedPrompts()) > 0
+	})
+
+	// 8. Merge Resolver spawns diagnostic subagent (ALLOWED!) and renders approved verdict.
+	mrTok, _ := d.Runner().MemberToken(snap.SwarmID, resolverName)
+	diagRes := mcpCallTool(t, d.MCPURL(), mrTok, "swarm_spawn_subagent", map[string]any{
+		"brief": "check CI conflict status",
+	})
+	if diagRes.IsError {
+		t.Fatalf("merge-resolver swarm_spawn_subagent MUST be allowed, got %+v", diagRes)
+	}
+	if !strings.Contains(diagRes.Content[0].Text, "diag-ok") {
+		t.Fatalf("unexpected diagnostic subagent response: %+v", diagRes)
+	}
+
+	verdRes := mcpCallTool(t, d.MCPURL(), mrTok, "swarm_merge_verdict", map[string]any{
+		"mrId":        mr.ID,
+		"status":      swarm.MergeStatusApproved,
+		"reason":      "tests & precommit green",
+		"mergeCommit": "abc123def",
+	})
+	if verdRes.IsError {
+		t.Fatalf("swarm_merge_verdict failed: %+v", verdRes)
+	}
+
+	// 9. Feature Orchestrator closes task + writes reflection -> wakes Swarm Orchestrator.
+	foRefl := mcpCallTool(t, d.MCPURL(), foTok, "swarm_reflect", map[string]any{
+		"summary": "Feature merged smoothly",
+	})
+	if foRefl.IsError {
+		t.Fatalf("feature-orchestrator swarm_reflect failed: %+v", foRefl)
+	}
+	var foReflEntry reflection.Reflection
+	_ = json.Unmarshal([]byte(foRefl.Content[0].Text), &foReflEntry)
+
+	compRes := mcpCallTool(t, d.MCPURL(), foTok, "swarm_feature_complete", map[string]any{
+		"featureId":    ft.ID,
+		"summary":      "Telemetry endpoint merged",
+		"reflectionId": foReflEntry.ID,
+	})
+	if compRes.IsError {
+		t.Fatalf("swarm_feature_complete failed: %+v", compRes)
+	}
+
+	// 10. Swarm Orchestrator reports summary to HITL.
+	hitlRes := mcpCallTool(t, d.MCPURL(), soTok, "swarm_report_hitl", map[string]any{
+		"kind":      swarm.HITLKindCompleted,
+		"featureId": ft.ID,
+		"summary":   "Telemetry endpoint ready on main",
+	})
+	if hitlRes.IsError {
+		t.Fatalf("swarm_report_hitl failed: %+v", hitlRes)
+	}
+
+	// Verify swarm stays live (elastic!), reflections persisted LF-only.
+	var finalSnap swarm.SwarmSnapshot
+	_ = client.Call(context.Background(), "swarm.get", map[string]any{"swarmId": snap.SwarmID}, &finalSnap)
+	if !finalSnap.Live {
+		t.Fatal("swarm must stay live after feature completion (elastic lifecycle)")
+	}
+	if len(finalSnap.Features) != 1 || finalSnap.Features[0].Status != swarm.FeatureStatusCompleted {
+		t.Fatalf("expected completed feature, got %+v", finalSnap.Features)
+	}
+	entries, err := os.ReadDir(reflDir)
+	if err != nil || len(entries) < 2 {
+		t.Fatalf("expected >= 2 reflections in %s, err=%v count=%d", reflDir, err, len(entries))
+	}
+	for _, e := range entries {
+		data, _ := os.ReadFile(filepath.Join(reflDir, e.Name()))
+		if bytes.Contains(data, []byte("\r")) {
+			t.Fatalf("reflection %s contains CRLF/CR", e.Name())
+		}
+	}
+}
+
+func TestHardwareWatchdogThrottlingAndToolRBAC(t *testing.T) {
+	repoDir := initTestGitRepo(t)
+	ff := newFakeFactory()
+	var (
+		ramMu   sync.Mutex
+		freeRAM = 1.0 // 97% used -> THROTTLED!
+	)
+	d, client, _ := newTestDaemon(t, ff, func(cfg *Config) {
+		cfg.WatchdogOptions = []swarm.WatchdogOption{
+			swarm.WithCPUCount(8),
+			swarm.WithProbes(
+				func() (float64, float64, float64) { return 1.0, 1.0, 1.0 },
+				func() (float64, float64) {
+					ramMu.Lock()
+					defer ramMu.Unlock()
+					return freeRAM, 32.0
+				},
+				func(string) (float64, float64) { return 100.0, 500.0 },
+				func(string) (int, int, map[string]string) { return 0, 0, nil },
+			),
+		}
+	})
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":     "Watchdog Test",
+		"repoPaths": []string{repoDir},
+	}, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt to spawn a worktree worker while RAM is throttled -> MUST fail!
+	err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId":  snap.SwarmID,
+		"name":     "w-throttled",
+		"role":     swarm.RoleSwarmWorker,
+		"brief":    "should be blocked",
+		"repoPath": repoDir,
+	}, nil)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "watchdog denied") {
+		t.Fatalf("expected watchdog admission denial under RAM pressure, got %v", err)
+	}
+
+	// Recover RAM headroom -> worker spawns cleanly.
+	ramMu.Lock()
+	freeRAM = 24.0
+	ramMu.Unlock()
+
+	var w swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId":  snap.SwarmID,
+		"name":     "w-ok",
+		"role":     swarm.RoleSwarmWorker,
+		"brief":    "request gpu wrapper",
+		"repoPath": repoDir,
+	}, &w); err != nil {
+		t.Fatalf("expected worker spawn after recovery, got %v", err)
+	}
+
+	// Worker requests hardware tool via MCP -> wakes hw-watchdog lazily!
+	wTok, _ := d.Runner().MemberToken(snap.SwarmID, "w-ok")
+	reqRes := mcpCallTool(t, d.MCPURL(), wTok, "swarm_hardware_request", map[string]any{
+		"toolName": "gpu-bench-wrapper",
+		"purpose":  "serialized benchmark run",
+		"pool":     "gpu",
+	})
+	if reqRes.IsError {
+		t.Fatalf("swarm_hardware_request failed: %+v", reqRes)
+	}
+	var hwReq swarm.HardwareToolRequest
+	_ = json.Unmarshal([]byte(reqRes.Content[0].Text), &hwReq)
+
+	waitFor(t, 2*time.Second, "hw-watchdog lazily woken on tool request", func() bool {
+		fs := ff.get("hw-watchdog")
+		return fs != nil && len(fs.receivedPrompts()) > 0
+	})
+
+	// Non-watchdog roles MUST be denied approval via RPC.
+	for _, role := range []string{swarm.RoleSwarmWorker, swarm.RoleFeatureOrchestrator, swarm.RoleMergeResolver, swarm.RoleSwarmOrchestrator} {
+		err := client.Call(context.Background(), "watchdog.tool.decide", map[string]any{
+			"swarmId":   snap.SwarmID,
+			"requestId": hwReq.ID,
+			"actorRole": role,
+			"status":    swarm.ToolRequestApproved,
+		}, nil)
+		if err == nil {
+			t.Fatalf("role %s MUST NOT be permitted to approve hardware tool requests", role)
+		}
+	}
+
+	// hw-watchdog approves via MCP.
+	wdTok, _ := d.Runner().MemberToken(snap.SwarmID, "hw-watchdog")
+	decRes := mcpCallTool(t, d.MCPURL(), wdTok, "swarm_watchdog_decide", map[string]any{
+		"requestId": hwReq.ID,
+		"status":    swarm.ToolRequestApproved,
+		"note":      "wrapper verified safe",
+	})
+	if decRes.IsError {
+		t.Fatalf("hw-watchdog approval failed: %+v", decRes)
+	}
+	var decided swarm.HardwareToolRequest
+	_ = json.Unmarshal([]byte(decRes.Content[0].Text), &decided)
+	if decided.Status != swarm.ToolRequestApproved {
+		t.Fatalf("expected approved, got %+v", decided)
+	}
+}
+
+func TestQuotaTierFailoverAnd429Feedback(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	// Record 429 cooldown on claude/sonnet and claude/opus.
+	// Per TOS isolation, quota routing MUST stay strictly within the requested provider (claude)
+	// and never silently swap to agy/codex.
+	d.Quota().RecordRateLimit(quota.HarnessClaude, quota.DefaultAccountID, "sonnet", 5*time.Minute, "429 rate limit")
+	d.Quota().RecordRateLimit(quota.HarnessClaude, quota.DefaultAccountID, "opus", 5*time.Minute, "429 overloaded")
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":            "Per-Provider Quota",
+		"preferredHarness": "claude",
+	}, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdWorker swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-std",
+		"role":    swarm.RoleSwarmWorker,
+		"tier":    "standard",
+		"brief":   "run standard task",
+	}, &stdWorker); err != nil {
+		t.Fatal(err)
+	}
+	if stdWorker.Harness != quota.HarnessClaude || quota.NormalizeModelFamily(stdWorker.Harness, stdWorker.Model) != "sonnet" {
+		t.Fatalf("expected standard member to stay strictly on claude/sonnet (no cross-provider swap), got %s/%s", stdWorker.Harness, stdWorker.Model)
+	}
+
+	// Explicit security tier on claude MUST resolve to fable (not mythos).
+	var secMember swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "fo-sec",
+		"role":    swarm.RoleFeatureOrchestrator,
+		"tier":    "security",
+		"brief":   "run security review",
+	}, &secMember); err != nil {
+		t.Fatal(err)
+	}
+	if secMember.Harness != quota.HarnessClaude || quota.NormalizeModelFamily(secMember.Harness, secMember.Model) != "fable" {
+		t.Fatalf("expected claude security -> fable, got %s/%s", secMember.Harness, secMember.Model)
+	}
+
+	// Explicit agy harness stays on agy/neon for deep tier.
+	var deepAgy swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "fo-deep",
+		"role":    swarm.RoleFeatureOrchestrator,
+		"harness": "agy",
+		"tier":    "deep",
+		"brief":   "run deep task on agy",
+	}, &deepAgy); err != nil {
+		t.Fatal(err)
+	}
+	if deepAgy.Harness != quota.HarnessAgy || quota.NormalizeModelFamily(deepAgy.Harness, deepAgy.Model) != "neon" {
+		t.Fatalf("expected agy deep -> agy/neon, got %s/%s", deepAgy.Harness, deepAgy.Model)
+	}
+
+	// Verify 429 error returned by session Prompt automatically feeds back into quota.Store cooldown.
+	ff.mu.Lock()
+	ff.onPrompt = func(spec MemberSpec, _ string, _ SessionCallbacks) (string, error) {
+		if spec.Name == "w-rate" {
+			return "", errors.New("HTTP 429: too many requests / rate limit exceeded")
+		}
+		return "end_turn", nil
+	}
+	ff.mu.Unlock()
+
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-rate",
+		"role":    swarm.RoleSwarmWorker,
+		"harness": "codex",
+		"model":   "default",
+		"brief":   "trigger 429",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 2*time.Second, "codex cooldown recorded from prompt 429 error", func() bool {
+		qs := d.Quota().Snapshot()
+		for _, a := range qs.Accounts {
+			if a.Harness == quota.HarnessCodex && a.Status == quota.StatusCooldown {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestExplicitConcludeStopsSessionsPreservesHistory(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, reflDir := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title": "Conclude Test",
+	}, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	var w swarm.Member
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-run",
+		"role":    swarm.RoleSwarmWorker,
+		"brief":   "active work",
+	}, &w); err != nil {
+		t.Fatal(err)
+	}
+	wTok, ok := d.Runner().MemberToken(snap.SwarmID, "w-run")
+	if !ok {
+		t.Fatal("missing worker token")
+	}
+
+	if err := client.Call(context.Background(), "swarm.post", map[string]any{
+		"swarmId": snap.SwarmID,
+		"agent":   "hitl",
+		"text":    "Final milestone reached",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a sign-off reflection before concluding.
+	var reflEntry reflection.Reflection
+	if err := client.Call(context.Background(), "reflection.write", map[string]any{
+		"entry": reflection.Reflection{
+			SwarmID:   snap.SwarmID,
+			Role:      reflection.RoleSwarmOrchestrator,
+			AgentName: "swarm-orch",
+			Summary:   "Concluding cleanly",
+		},
+	}, &reflEntry); err != nil {
+		t.Fatal(err)
+	}
+
+	var meta swarm.SwarmMeta
+	if err := client.Call(context.Background(), "swarm.conclude", map[string]any{
+		"swarmId":      snap.SwarmID,
+		"reflectionId": reflEntry.ID,
+	}, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.Live || meta.ConcludedAt == "" || meta.ReflectionID != reflEntry.ID {
+		t.Fatalf("unexpected concluded meta: %+v", meta)
+	}
+
+	fs := ff.get("w-run")
+	if fs == nil || !fs.isClosed() {
+		t.Fatal("expected active member session to be closed on swarm.conclude")
+	}
+
+	// Revoked MCP token must now return 401.
+	_, _, code := mcpCall(t, d.MCPURL(), wTok, "tools/list", map[string]any{})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected revoked token after conclude to return 401, got %d", code)
+	}
+
+	// Board history and reflections remain intact.
+	var posts []swarm.BoardPost
+	if err := client.Call(context.Background(), "swarm.board", map[string]any{
+		"swarmId": snap.SwarmID,
+	}, &posts); err != nil {
+		t.Fatal(err)
+	}
+	if len(posts) != 1 || posts[0].Text != "Final milestone reached" {
+		t.Fatalf("expected board history preserved, got %+v", posts)
+	}
+	var refls []reflection.Reflection
+	if err := client.Call(context.Background(), "reflection.list", map[string]any{
+		"swarmId": snap.SwarmID,
+	}, &refls); err != nil {
+		t.Fatal(err)
+	}
+	if len(refls) != 1 || refls[0].ID != reflEntry.ID {
+		t.Fatalf("expected reflection preserved in %s, got %+v", reflDir, refls)
+	}
+}
+
+func TestMCPToolsCallAcceptsMetaAndRolePreambleInjectedOnce(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title": "Meta & Preamble Test",
+	}, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-meta",
+		"role":    swarm.RoleSwarmWorker,
+		"brief":   "first turn task",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 2*time.Second, "worker receives first prompt", func() bool {
+		fs := ff.get("w-meta")
+		return fs != nil && len(fs.receivedPrompts()) >= 1
+	})
+
+	// Second wake should NOT repeat the <apex_swarm_role> preamble.
+	if err := d.Runner().WakeMember(snap.SwarmID, "w-meta", "follow-up ping"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "worker receives second prompt", func() bool {
+		fs := ff.get("w-meta")
+		return fs != nil && len(fs.receivedPrompts()) >= 2
+	})
+
+	prompts := ff.get("w-meta").receivedPrompts()
+	if !strings.Contains(prompts[0], "<apex_swarm_role>") || !strings.Contains(prompts[0], "first turn task") {
+		t.Fatalf("expected first prompt to contain role preamble and brief, got: %q", prompts[0])
+	}
+	if strings.Contains(prompts[1], "<apex_swarm_role>") || prompts[1] != "follow-up ping" {
+		t.Fatalf("expected second prompt to omit role preamble, got: %q", prompts[1])
+	}
+
+	// MCP tools/call with standard MCP 2025 _meta field must succeed.
+	tok, ok := d.Runner().MemberToken(snap.SwarmID, "w-meta")
+	if !ok {
+		t.Fatal("missing worker token")
+	}
+	res, rpcErr, code := mcpCall(t, d.MCPURL(), tok, "tools/call", map[string]any{
+		"name":      "swarm_status",
+		"arguments": map[string]any{},
+		"_meta":     map[string]any{"progressToken": "p-swarm-1"},
+	})
+	if code != http.StatusOK || rpcErr != nil {
+		t.Fatalf("expected tools/call with _meta to succeed, got code=%d err=%+v res=%s", code, rpcErr, string(res))
+	}
+}
+
+func TestMatchSwarmConfigOptionValue(t *testing.T) {
+	opt := &acp.ConfigOption{
+		ID:       "model",
+		Category: "model",
+		Options: []acp.ConfigOptionValue{
+			{Value: "MODEL_NEON_HIGH", Name: "Gemini Neon (High)"},
+			{Value: "MODEL_HELIUM_LOW", Name: "Gemini Helium (Low)"},
+		},
+	}
+	if got := matchSwarmConfigOptionValue(opt, "Gemini Neon (High)"); got != "MODEL_NEON_HIGH" {
+		t.Fatalf("expected MODEL_NEON_HIGH, got %q", got)
+	}
+	if got := matchSwarmConfigOptionValue(opt, "Gemini Helium (Medium)"); got != "MODEL_HELIUM_LOW" {
+		t.Fatalf("expected base fallback MODEL_HELIUM_LOW, got %q", got)
+	}
+}
+
+func TestLazyMembersDefaultMentionsOnly(t *testing.T) {
+	repoDir := initTestGitRepo(t)
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title":     "Lazy MentionsOnly Test",
+		"repoPaths": []string{repoDir},
+	}, &snap); err != nil {
+		t.Fatalf("swarm.create: %v", err)
+	}
+
+	var resolverName string
+	foundOrch, foundWD := false, false
+	for _, m := range snap.Members {
+		switch m.Role {
+		case swarm.RoleSwarmOrchestrator:
+			foundOrch = true
+			if !m.MentionsOnly {
+				t.Fatalf("seeded %s must default to MentionsOnly=true, got %+v", m.Name, m)
+			}
+		case swarm.RoleHardwareWatchdog:
+			foundWD = true
+			if !m.MentionsOnly {
+				t.Fatalf("seeded %s must default to MentionsOnly=true, got %+v", m.Name, m)
+			}
+		case swarm.RoleMergeResolver:
+			resolverName = m.Name
+			if !m.MentionsOnly {
+				t.Fatalf("seeded %s must default to MentionsOnly=true, got %+v", m.Name, m)
+			}
+		}
+	}
+	if !foundOrch || !foundWD || resolverName == "" {
+		t.Fatalf("expected swarm-orch, hw-watchdog, and merge-* members; got %+v", snap.Members)
+	}
+
+	// Verify RegisterLazyMember directly creates new lazy member with MentionsOnly=true
+	// and returns existing non-killed members untouched.
+	extra, created, err := d.Runner().RegisterLazyMember(snap.SwarmID, "merge-extra", swarm.RoleMergeResolver, repoDir, "")
+	if err != nil {
+		t.Fatalf("RegisterLazyMember(merge-extra): %v", err)
+	}
+	if !created || !extra.MentionsOnly {
+		t.Fatalf("expected newly seeded merge-extra with created=true and MentionsOnly=true, got created=%v member=%+v", created, extra)
+	}
+	if _, err := d.Store().SetMemberWait(snap.SwarmID, "merge-extra", 2, false); err != nil {
+		t.Fatalf("SetMemberWait(merge-extra): %v", err)
+	}
+	existing, created, err := d.Runner().RegisterLazyMember(snap.SwarmID, "merge-extra", swarm.RoleMergeResolver, repoDir, "")
+	if err != nil {
+		t.Fatalf("RegisterLazyMember existing: %v", err)
+	}
+	if created || existing.MentionsOnly || existing.WaitSince != 2 {
+		t.Fatalf("expected existing merge-extra returned as-is (created=false, MentionsOnly=false, WaitSince=2), got created=%v member=%+v", created, existing)
+	}
+
+	// A non-mentioned board post must NOT wake idle hw-watchdog or merge-*.
+	var postRes swarm.PostResult
+	if err := client.Call(context.Background(), "swarm.post", map[string]any{
+		"swarmId": snap.SwarmID,
+		"agent":   "hitl",
+		"text":    "general progress update without mentions",
+	}, &postRes); err != nil {
+		t.Fatalf("swarm.post non-mentioned: %v", err)
+	}
+	for _, idleName := range []string{"swarm-orch", "hw-watchdog", resolverName} {
+		if slices.Contains(postRes.WakeTargets, idleName) {
+			t.Fatalf("non-mentioned post must not wake %s, got wakeTargets=%v", idleName, postRes.WakeTargets)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	for _, idleName := range []string{"swarm-orch", "hw-watchdog", resolverName} {
+		if slices.Contains(ff.startedNames(), idleName) {
+			t.Fatalf("non-mentioned post must not start idle %s, started=%v", idleName, ff.startedNames())
+		}
+	}
+
+	// An explicit @hw-watchdog mention MUST still wake hw-watchdog.
+	var mentionRes swarm.PostResult
+	if err := client.Call(context.Background(), "swarm.post", map[string]any{
+		"swarmId": snap.SwarmID,
+		"agent":   "hitl",
+		"text":    "@hw-watchdog please check status",
+	}, &mentionRes); err != nil {
+		t.Fatalf("swarm.post mentioned: %v", err)
+	}
+	if !slices.Contains(mentionRes.WakeTargets, "hw-watchdog") {
+		t.Fatalf("expected @hw-watchdog in wakeTargets, got %v", mentionRes.WakeTargets)
+	}
+	waitFor(t, 2*time.Second, "hw-watchdog woken by explicit mention", func() bool {
+		fs := ff.get("hw-watchdog")
+		return fs != nil && len(fs.receivedPrompts()) > 0
+	})
+}
+
+func TestSwarmWaitMidTurnPreservesWorkingState(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseMu sync.Mutex
+
+	ff := newFakeFactory()
+	ff.onPrompt = func(spec MemberSpec, _ string, _ SessionCallbacks) (string, error) {
+		if spec.Name == "w-busy" {
+			entered <- struct{}{}
+			releaseMu.Lock()
+			ch := release
+			releaseMu.Unlock()
+			<-ch
+		}
+		return "end_turn", nil
+	}
+	d, client, _ := newTestDaemon(t, ff)
+
+	var snap swarm.SwarmSnapshot
+	if err := client.Call(context.Background(), "swarm.create", map[string]any{
+		"title": "Mid-Turn Wait Test",
+	}, &snap); err != nil {
+		t.Fatalf("swarm.create: %v", err)
+	}
+
+	if d.Runner().IsMemberBusy(snap.SwarmID, "no-such-member") {
+		t.Fatal("expected IsMemberBusy=false for unknown member")
+	}
+
+	if err := client.Call(context.Background(), "swarm.member.add", map[string]any{
+		"swarmId": snap.SwarmID,
+		"name":    "w-busy",
+		"role":    swarm.RoleSwarmWorker,
+		"brief":   "hold turn open",
+	}, nil); err != nil {
+		t.Fatalf("swarm.member.add: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for w-busy to enter prompt")
+	}
+	waitFor(t, 2*time.Second, "w-busy marked busy and working", func() bool {
+		if !d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") {
+			return false
+		}
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return m != nil && m.State == swarm.MemberStateWorking
+	})
+
+	tok, ok := d.Runner().MemberToken(snap.SwarmID, "w-busy")
+	if !ok {
+		t.Fatal("missing w-busy token")
+	}
+
+	// Mid-turn swarm_wait (mentionsOnly omitted -> default true) must record WaitSince/MentionsOnly/LastReadSeq
+	// while keeping State == working.
+	res := mcpCallTool(t, d.MCPURL(), tok, "swarm_wait", map[string]any{
+		"since": 5,
+	})
+	if res.IsError {
+		t.Fatalf("mid-turn swarm_wait failed: %+v", res)
+	}
+	var midResp swarm.Member
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &midResp); err != nil {
+		t.Fatalf("decode swarm_wait response: %v", err)
+	}
+	if midResp.State != swarm.MemberStateWorking || midResp.WaitSince != 5 || !midResp.MentionsOnly || midResp.LastReadSeq != 5 {
+		t.Fatalf("unexpected mid-turn swarm_wait member: %+v", midResp)
+	}
+	storedMid := d.lookupMember(snap.SwarmID, "w-busy")
+	if storedMid == nil || storedMid.State != swarm.MemberStateWorking || storedMid.WaitSince != 5 || !storedMid.MentionsOnly || storedMid.LastReadSeq != 5 {
+		t.Fatalf("unexpected stored mid-turn member: %+v", storedMid)
+	}
+
+	// Release the first turn -> runDeliveryLoop transitions working -> waiting while keeping WaitSince/MentionsOnly intact.
+	close(release)
+	waitFor(t, 2*time.Second, "w-busy transitions to waiting after turn end", func() bool {
+		if d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") {
+			return false
+		}
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return m != nil && m.State == swarm.MemberStateWaiting
+	})
+	afterTurn1 := d.lookupMember(snap.SwarmID, "w-busy")
+	if afterTurn1 == nil || afterTurn1.State != swarm.MemberStateWaiting || afterTurn1.WaitSince != 5 || !afterTurn1.MentionsOnly || afterTurn1.LastReadSeq != 5 {
+		t.Fatalf("expected WaitSince=5, MentionsOnly=true, LastReadSeq=5 preserved after turn completion, got %+v", afterTurn1)
+	}
+
+	// Second turn: verify negative since clamping and explicit mentionsOnly=false while busy.
+	releaseMu.Lock()
+	release = make(chan struct{})
+	release2 := release
+	releaseMu.Unlock()
+
+	if err := d.Runner().WakeMember(snap.SwarmID, "w-busy", "second turn"); err != nil {
+		t.Fatalf("WakeMember: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for w-busy second turn")
+	}
+	waitFor(t, 2*time.Second, "w-busy working on second turn", func() bool {
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") && m != nil && m.State == swarm.MemberStateWorking
+	})
+
+	res2 := mcpCallTool(t, d.MCPURL(), tok, "swarm_wait", map[string]any{
+		"since":        -3,
+		"mentionsOnly": false,
+	})
+	if res2.IsError {
+		t.Fatalf("second mid-turn swarm_wait failed: %+v", res2)
+	}
+	storedMid2 := d.lookupMember(snap.SwarmID, "w-busy")
+	if storedMid2 == nil || storedMid2.State != swarm.MemberStateWorking || storedMid2.WaitSince != 0 || storedMid2.MentionsOnly || storedMid2.LastReadSeq != 5 {
+		t.Fatalf("unexpected second stored mid-turn member: %+v", storedMid2)
+	}
+
+	close(release2)
+	waitFor(t, 2*time.Second, "w-busy waiting after second turn", func() bool {
+		m := d.lookupMember(snap.SwarmID, "w-busy")
+		return !d.Runner().IsMemberBusy(snap.SwarmID, "w-busy") && m != nil && m.State == swarm.MemberStateWaiting
+	})
+	afterTurn2 := d.lookupMember(snap.SwarmID, "w-busy")
+	if afterTurn2 == nil || afterTurn2.State != swarm.MemberStateWaiting || afterTurn2.WaitSince != 0 || afterTurn2.MentionsOnly || afterTurn2.LastReadSeq != 5 {
+		t.Fatalf("expected WaitSince=0, MentionsOnly=false, LastReadSeq=5 preserved after second turn, got %+v", afterTurn2)
+	}
+}

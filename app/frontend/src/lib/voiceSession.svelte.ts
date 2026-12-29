@@ -34,6 +34,7 @@ export interface VoiceOwnerRegistration {
   getContext: () => SpacePTTContext;
   getHoldDelayMs?: () => number;
   isLivePreviewEnabled?: () => boolean;
+  beforeStart?: () => Promise<void> | void;
   transcribe: (req: PTTTranscribeRequest) => Promise<PTTTranscribeResponse>;
   createCapture?: () => VoiceAudioCaptureLike;
   previewIntervalMs?: number;
@@ -90,6 +91,7 @@ let runLastPreview = '';
 // Captured from the starting owner so background recording/transcribing continues
 // seamlessly even after the originating component unmounts.
 let runTranscribe: ((req: PTTTranscribeRequest) => Promise<PTTTranscribeResponse>) | null = null;
+let runBeforeStart: (() => Promise<void> | void) | undefined;
 let runIsLivePreviewEnabled: (() => boolean) | undefined;
 let runGetHoldDelayMs: (() => number) | undefined;
 let runGetContext: (() => SpacePTTContext) | null = null;
@@ -237,6 +239,7 @@ function createControllerForOwner(ownerId: string, owner: VoiceOwnerRegistration
   runErrorHandled = false;
   runLastPreview = '';
   runTranscribe = owner.transcribe;
+  runBeforeStart = owner.beforeStart;
   runIsLivePreviewEnabled = owner.isLivePreviewEnabled;
   runGetHoldDelayMs = owner.getHoldDelayMs;
   runGetContext = owner.getContext;
@@ -260,6 +263,13 @@ function createControllerForOwner(ownerId: string, owner: VoiceOwnerRegistration
       const current = owners.get(ownerId);
       if (current) return current.getContext();
       return runGetContext ? runGetContext() : { voiceEnabled: true };
+    },
+    beforeStart: async () => {
+      const current = owners.get(ownerId);
+      const fn = current?.beforeStart ?? runBeforeStart;
+      if (fn) {
+        await fn();
+      }
     },
     transcribe: async (req) => {
       const current = owners.get(ownerId);

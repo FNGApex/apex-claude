@@ -76,6 +76,7 @@ function Stop-ProcessesInDir {
 
   if ($stoppedIds.Count -gt 0) {
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    $stillRunning = $true
     while ([DateTime]::UtcNow -lt $deadline) {
       $stillRunning = $false
       foreach ($procId in $stoppedIds) {
@@ -86,6 +87,10 @@ function Stop-ProcessesInDir {
       }
       if (-not $stillRunning) { break }
       Start-Sleep -Milliseconds 150
+    }
+    if ($stillRunning) {
+      [Console]::Error.WriteLine("uninstall-apexcode: error: $Dir still has running processes after 5s; quit the app before removing it")
+      exit 1
     }
     Start-Sleep -Milliseconds 250
   }

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"apex/app/internal/browser"
 	"apex/app/internal/mcpbroker"
 )
 
@@ -41,6 +42,19 @@ type CanaryHooksManifest struct {
 // JSExecutor is optionally implemented by the native window host so Canary hooks can run scripted UI checks.
 type JSExecutor interface {
 	ExecJS(windowID, script string) error
+}
+
+// OverlayInspector is optionally implemented by the native CEF host to inspect
+// embedded browser overlay controllers and platform native windows.
+type OverlayInspector interface {
+	InspectOverlay(tabID string) (map[string]any, error)
+}
+
+// NativeTestController is optionally implemented by the native CEF host for live
+// Canary overlay/window/input verification without touching OS cursor or other apps.
+type NativeTestController interface {
+	TestNativeInput(windowID, tabID, kind string, x, y int, text string) (map[string]any, error)
+	SetWindowBounds(windowID string, x, y, width, height int, hasPos bool) error
 }
 
 // CanaryHooksConfig wires the live ApexCode subsystems into the Canary automation & external MCP server.
@@ -297,6 +311,7 @@ func (h *CanaryHooks) statePayload() map[string]any {
 	if h.cfg.Browser != nil {
 		payload["browserStatus"] = h.cfg.Browser.GetBrowserStatus()
 		payload["browserTabs"] = h.cfg.Browser.ListTabs()
+		payload["browserTelemetry"] = h.cfg.Browser.GetBrowserTelemetry()
 	}
 	return payload
 }
@@ -479,6 +494,253 @@ func (h *CanaryHooks) executeAction(ctx context.Context, action string, raw json
 		}
 		return map[string]any{"executed": true, "windowId": winID}, nil
 
+	case "browser_open":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			URL      string `json:"url"`
+			Profile  string `json:"profile"`
+			OpenPane *bool  `json:"openPane"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		openPane := true
+		if req.OpenPane != nil {
+			openPane = *req.OpenPane
+		}
+		return h.cfg.Browser.OpenTabWithOptions(req.URL, req.Profile, openPane)
+
+	case "browser_close":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := h.cfg.Browser.CloseTab(req.TabID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "closed": true}, nil
+
+	case "browser_navigate":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID  string `json:"tabId"`
+			Action string `json:"action"`
+			URL    string `json:"url"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.Navigate(req.TabID, req.Action, req.URL)
+
+	case "browser_set_mode":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+			Mode  string `json:"mode"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.SetInputMode(req.TabID, req.Mode)
+
+	case "browser_resume":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.ResumeAgent(req.TabID)
+
+	case "browser_focus":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID   string `json:"tabId"`
+			Visible *bool  `json:"visible"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		visible := true
+		if req.Visible != nil {
+			visible = *req.Visible
+		}
+		if err := h.cfg.Browser.SetNativeWindowVisible(req.TabID, visible); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "visible": visible}, nil
+
+	case "browser_human_input":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID      string   `json:"tabId"`
+			Kind       string   `json:"kind"`
+			X          float64  `json:"x"`
+			Y          float64  `json:"y"`
+			Button     string   `json:"button"`
+			ClickCount int      `json:"clickCount"`
+			Modifiers  []string `json:"modifiers"`
+			Text       string   `json:"text"`
+			Key        string   `json:"key"`
+			DeltaX     float64  `json:"deltaX"`
+			DeltaY     float64  `json:"deltaY"`
+			NodeID     uint64   `json:"nodeId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		ev := browser.TrustedInputEvent{
+			Kind:       req.Kind,
+			X:          req.X,
+			Y:          req.Y,
+			Button:     req.Button,
+			ClickCount: req.ClickCount,
+			Modifiers:  req.Modifiers,
+			Text:       req.Text,
+			Key:        req.Key,
+			DeltaX:     req.DeltaX,
+			DeltaY:     req.DeltaY,
+			NodeID:     req.NodeID,
+		}
+		if err := h.cfg.Browser.DispatchHumanInput(req.TabID, ev); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "kind": req.Kind}, nil
+
+	case "browser_telemetry":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		return h.cfg.Browser.GetBrowserTelemetry(), nil
+
+	case "browser_errors":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+			Limit int    `json:"limit"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return h.cfg.Browser.GetBrowserErrorLogs(req.TabID, req.Limit), nil
+
+	case "browser_reset_telemetry":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		if err := h.cfg.Browser.ResetBrowserTelemetry(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "browser_clear_errors":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		if err := h.cfg.Browser.ClearBrowserErrorLogs(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "browser_export_diagnostics":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		return h.cfg.Browser.ExportBrowserDiagnostics()
+
+	case "browser_sync_bounds":
+		if h.cfg.Browser == nil {
+			return nil, errors.New("browser manager unavailable")
+		}
+		var req struct {
+			TabID    string `json:"tabId"`
+			WindowID string `json:"windowId"`
+			X        int    `json:"x"`
+			Y        int    `json:"y"`
+			Width    int    `json:"width"`
+			Height   int    `json:"height"`
+			Visible  bool   `json:"visible"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := h.cfg.Browser.SyncEmbeddedBounds(req.TabID, req.WindowID, req.X, req.Y, req.Width, req.Height, req.Visible); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "tabId": req.TabID, "visible": req.Visible}, nil
+
+	case "browser_overlay_inspect":
+		inspector, ok := h.cfg.JSExec.(OverlayInspector)
+		if !ok || inspector == nil {
+			return nil, errors.New("overlay inspector unavailable")
+		}
+		var req struct {
+			TabID string `json:"tabId"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return inspector.InspectOverlay(strings.TrimSpace(req.TabID))
+
+	case "window_set_bounds":
+		ctrl, ok := h.cfg.JSExec.(NativeTestController)
+		if !ok || ctrl == nil {
+			return nil, errors.New("native test controller unavailable")
+		}
+		var req struct {
+			WindowID string `json:"windowId"`
+			X        int    `json:"x"`
+			Y        int    `json:"y"`
+			Width    int    `json:"width"`
+			Height   int    `json:"height"`
+			HasPos   bool   `json:"hasPos"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		if err := ctrl.SetWindowBounds(strings.TrimSpace(req.WindowID), req.X, req.Y, req.Width, req.Height, req.HasPos); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "browser_native_input":
+		ctrl, ok := h.cfg.JSExec.(NativeTestController)
+		if !ok || ctrl == nil {
+			return nil, errors.New("native test controller unavailable")
+		}
+		var req struct {
+			WindowID string `json:"windowId"`
+			TabID    string `json:"tabId"`
+			Kind     string `json:"kind"`
+			X        int    `json:"x"`
+			Y        int    `json:"y"`
+			Text     string `json:"text"`
+		}
+		if err := decodeCanaryArgs(raw, &req); err != nil {
+			return nil, err
+		}
+		return ctrl.TestNativeInput(strings.TrimSpace(req.WindowID), strings.TrimSpace(req.TabID), strings.TrimSpace(req.Kind), req.X, req.Y, req.Text)
+
 	case "quit":
 		if h.cfg.Quit != nil {
 			go func() {
@@ -514,6 +776,9 @@ func (h *CanaryHooks) applySettingsPatch(args mcpbroker.ConfigureSettingsArgs) (
 	}
 	if args.DefaultHarness != nil {
 		next.DefaultHarness = strings.TrimSpace(*args.DefaultHarness)
+	}
+	if args.LeftSidebarWidth != nil {
+		next.LeftSidebarWidth = *args.LeftSidebarWidth
 	}
 	if args.LeftSidebarCollapsed != nil {
 		next.LeftSidebarCollapsed = *args.LeftSidebarCollapsed
@@ -745,7 +1010,7 @@ func canaryMCPTools() []map[string]any {
 	return []map[string]any{
 		{"name": "canary_health", "description": "Check live ApexCode Canary health, PID, uptime, window and thread counts.", "inputSchema": obj(map[string]any{})},
 		{"name": "canary_get_state", "description": "Read full live ApexCode Canary state (prefs, workspaces, windows, threads, MCP servers, harnesses).", "inputSchema": obj(map[string]any{})},
-		{"name": "canary_configure_settings", "description": "Patch ApexCode Canary UI preferences live.", "inputSchema": obj(map[string]any{"theme": map[string]any{"type": "string"}, "fontSize": map[string]any{"type": "integer"}, "uiScale": map[string]any{"type": "number"}, "leftSidebarCollapsed": map[string]any{"type": "boolean"}, "rightSidebarCollapsed": map[string]any{"type": "boolean"}})},
+		{"name": "canary_configure_settings", "description": "Patch ApexCode Canary UI preferences live.", "inputSchema": obj(map[string]any{"theme": map[string]any{"type": "string"}, "fontSize": map[string]any{"type": "integer"}, "uiScale": map[string]any{"type": "number"}, "leftSidebarWidth": map[string]any{"type": "integer"}, "leftSidebarCollapsed": map[string]any{"type": "boolean"}, "rightSidebarCollapsed": map[string]any{"type": "boolean"}})},
 		{"name": "canary_manage_window", "description": "Control Canary windows or active workspace (spawn_secondary, focus_window, close_window, detach_thread, redock_thread, set_active_workspace).", "inputSchema": obj(map[string]any{"action": map[string]any{"type": "string"}, "windowId": map[string]any{"type": "string"}, "threadId": map[string]any{"type": "string"}, "workspaceId": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}}, "action")},
 		{"name": "canary_manage_mcp_servers", "description": "List, save, toggle, or delete global MCP servers in Canary.", "inputSchema": obj(map[string]any{"action": map[string]any{"type": "string"}, "id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "transport": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}, "command": map[string]any{"type": "string"}, "url": map[string]any{"type": "string"}}, "action")},
 		{"name": "canary_open_file", "description": "Open a local file or directory in an ApexCode Canary File Browser tab (mode: tab | split).", "inputSchema": obj(map[string]any{"path": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}}, "path")},

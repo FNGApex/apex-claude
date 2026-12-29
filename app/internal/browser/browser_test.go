@@ -1051,3 +1051,15 @@ func TestValidateChromiumURLAndLenientIP(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractFocusRect(t *testing.T) {
+	if x, y, ok := extractFocusRect(map[string]any{"x": 120.5, "y": 240.0, "width": 80.0, "height": 32.0}); !ok || x != 120.5 || y != 240.0 {
+		t.Fatalf("expected valid rect (120.5, 240), got (%v, %v, %v)", x, y, ok)
+	}
+	if _, _, ok := extractFocusRect(map[string]any{"x": 10.0, "y": 20.0, "width": 0.0, "height": 32.0}); ok {
+		t.Fatal("expected zero-width rect to be rejected")
+	}
+	if _, _, ok := extractFocusRect(nil); ok {
+		t.Fatal("expected nil rect to be rejected")
+	}
+}

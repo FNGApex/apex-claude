@@ -34,6 +34,7 @@ type Skill struct {
 	Tags        []string `json:"tags"`
 	Triggers    []string `json:"triggers"`
 	Tier        string   `json:"tier,omitempty"`
+	Swarm       bool     `json:"swarm,omitempty"`
 	Inputs      []string `json:"inputs"`
 	Outputs     []string `json:"outputs"`
 	Verify      []string `json:"verify"`
@@ -139,6 +140,9 @@ func load(root layout.Root, rank int, dir string) (*Skill, error) {
 		s.Kind = "skill"
 	}
 	s.Tier = scalar(fm, "tier")
+	if v, ok := fm.get("swarm"); ok && !v.isList && strings.EqualFold(strings.TrimSpace(v.s), "true") {
+		s.Swarm = true
+	}
 	s.Tags = list(fm, "tags", " ,")
 	if len(s.Tags) == 0 && s.Domain != "" {
 		s.Tags = strings.Split(s.Domain, "/")
@@ -298,6 +302,18 @@ func Check(s *Skill) []string {
 	}
 	if v, ok := fm.get("tier"); ok && !slices.Contains(Tiers, v.s) {
 		bad = append(bad, fmt.Sprintf("tier %q must be one of %s", v.s, strings.Join(Tiers, ", ")))
+	}
+	if v, ok := fm.get("swarm"); ok {
+		if v.isList {
+			bad = append(bad, "swarm must be true or false")
+		} else {
+			sv := strings.ToLower(strings.TrimSpace(v.s))
+			if sv != "true" && sv != "false" {
+				bad = append(bad, fmt.Sprintf("swarm %q must be true or false", v.s))
+			} else if sv == "true" && s.Kind != "orchestrator" {
+				bad = append(bad, fmt.Sprintf("swarm: true is only allowed on kind \"orchestrator\" (got %q)", s.Kind))
+			}
+		}
 	}
 	return bad
 }

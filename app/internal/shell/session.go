@@ -21,6 +21,7 @@ import (
 	"apex/app/internal/mcpbroker"
 	"apex/internal/config"
 	"apex/internal/sandbox"
+	"apex/internal/swarm"
 )
 
 // Thread registry errors; the frontend sees their messages as promise rejections.
@@ -86,6 +87,8 @@ type SessionManager struct {
 	vault             *VaultManager    // guarded by regMu; nil when vault unavailable
 	browser           *BrowserManager  // guarded by regMu; nil when browser unavailable
 	env               *envexec.Manager // guarded by regMu; nil when env manager unavailable
+	usage             *UsageService    // guarded by regMu; nil when usage tracking unavailable
+	swarmSvc          *SwarmService    // guarded by regMu; nil when persistent swarm bridge unavailable
 	store             *StateStore      // guarded by regMu; nil for memory-only
 	archiveEnabled    atomic.Bool      // true when a disk-backed StateStore is attached (lock-free read in newThread)
 	mcpStore          *MCPStore       // guarded by regMu; global MCP servers injected into all ACP sessions
@@ -315,7 +318,6 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 			t.accountID = strings.TrimSpace(lt.Meta.AccountID)
 			t.requestedModel = strings.TrimSpace(lt.Meta.RequestedModel)
 			t.effort = NormalizeEffort(lt.Meta.Effort)
-			t.ultracode = lt.Meta.Ultracode
 			if mStr := strings.TrimSpace(lt.Meta.Model); mStr != "" {
 				t.model = mStr
 			} else if t.requestedModel != "" {
@@ -668,6 +670,157 @@ func (m *SessionManager) SetEnvManager(e *envexec.Manager) {
 	m.regMu.Lock()
 	m.env = e
 	m.regMu.Unlock()
+}
+
+// SetUsageService attaches the cross-provider usage & quota service so ACP usage updates and rate-limit errors are recorded.
+func (m *SessionManager) SetUsageService(u *UsageService) {
+	m.regMu.Lock()
+	m.usage = u
+	m.regMu.Unlock()
+}
+
+// SetSwarmService attaches the persistent apex-swarmd bridge service and wires back-channel HITL notifications.
+func (m *SessionManager) SetSwarmService(s *SwarmService) {
+	m.regMu.Lock()
+	m.swarmSvc = s
+	m.regMu.Unlock()
+	if s != nil {
+		s.SetSessionManager(m)
+	}
+}
+
+func (m *SessionManager) usageService() *UsageService {
+	m.regMu.RLock()
+	u := m.usage
+	m.regMu.RUnlock()
+	return u
+}
+
+func (m *SessionManager) swarmService() *SwarmService {
+	m.regMu.RLock()
+	s := m.swarmSvc
+	m.regMu.RUnlock()
+	return s
+}
+
+func formatSwarmHITLPrompt(msg swarm.HITLMessage) string {
+	var b strings.Builder
+	b.WriteString("[Swarm HITL Message]\n")
+	fmt.Fprintf(&b, "Swarm: %s\n", msg.SwarmID)
+	fmt.Fprintf(&b, "Kind: %s\n", msg.Kind)
+	fmt.Fprintf(&b, "From: %s\n", msg.From)
+	if fid := strings.TrimSpace(msg.FeatureID); fid != "" {
+		fmt.Fprintf(&b, "Feature: %s\n", fid)
+	}
+	if msg.Seq > 0 {
+		fmt.Fprintf(&b, "Seq: %d\n", msg.Seq)
+	}
+	if summary := strings.TrimSpace(msg.Summary); summary != "" {
+		fmt.Fprintf(&b, "Summary: %s\n", summary)
+	}
+	if body := strings.TrimSpace(msg.Body); body != "" {
+		fmt.Fprintf(&b, "\n%s", body)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m *SessionManager) postSwarmHITLNotice(rootThreadID string, msg swarm.HITLMessage) bool {
+	t, err := m.get(rootThreadID)
+	if err != nil {
+		return false
+	}
+	label := msg.Summary
+	if label == "" {
+		label = msg.Body
+	}
+	if label == "" {
+		label = msg.Kind
+	}
+	text := fmt.Sprintf("Swarm %s [%s from %s]: %s", msg.SwarmID, msg.Kind, msg.From, label)
+	summary := msg.Summary
+	if summary == "" {
+		summary = label
+	}
+	ev := SessionEvent{
+		Kind:           EvSystem,
+		Message:        text,
+		SwarmID:        msg.SwarmID,
+		SwarmFrom:      msg.From,
+		SwarmKind:      msg.Kind,
+		SwarmFeatureID: msg.FeatureID,
+		SwarmSummary:   summary,
+		SwarmBody:      msg.Body,
+	}
+	qt := queuedTurn{prompt: formatSwarmHITLPrompt(msg), autoReport: false}
+
+	_, _, dErr := t.deliverIncoming(ev, qt)
+	if dErr == nil {
+		return true
+	}
+	if errors.Is(dErr, ErrThreadClosed) {
+		return false
+	}
+	if errors.Is(dErr, ErrNoSession) {
+		t.mu.Lock()
+		resumable := !t.closed && !t.archived && t.harness != "" && t.lastSessionID != "" && t.cwd != ""
+		wsID := t.workspaceID
+		t.mu.Unlock()
+
+		if resumable {
+			canResume := false
+			m.regMu.RLock()
+			if !m.closed && (wsID == "" || !m.relocating[wsID]) {
+				m.starts.Add(1)
+				canResume = true
+			}
+			m.regMu.RUnlock()
+
+			if canResume {
+				p, rErr := t.beginResume()
+				if rErr == nil {
+					_, _, qErr := t.deliverIncoming(ev, qt)
+					recorded := qErr == nil
+					if qErr != nil && !errors.Is(qErr, ErrThreadClosed) {
+						t.update(func() []SessionEvent {
+							if t.closed {
+								return nil
+							}
+							recorded = true
+							return []SessionEvent{ev}
+						})
+					}
+					go func() {
+						defer m.starts.Done()
+						_, _ = t.finish(p)
+					}()
+					return recorded
+				}
+				m.starts.Done()
+				if errors.Is(rErr, ErrThreadClosed) {
+					return false
+				}
+				if errors.Is(rErr, ErrSessionActive) {
+					_, _, retryErr := t.deliverIncoming(ev, qt)
+					if retryErr == nil {
+						return true
+					}
+					if errors.Is(retryErr, ErrThreadClosed) {
+						return false
+					}
+				}
+			}
+		}
+	}
+
+	recorded := false
+	t.update(func() []SessionEvent {
+		if t.closed {
+			return nil
+		}
+		recorded = true
+		return []SessionEvent{ev}
+	})
+	return recorded
 }
 
 func (m *SessionManager) envManager() *envexec.Manager {
@@ -1082,7 +1235,6 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 	t.userRenamed = (titleSource == TitleSourceUser)
 	t.setAccountID(req.AccountID)
 	t.setModelAndEffort(req.Model, req.Effort)
-	t.setUltracode(req.Ultracode)
 	m.threads[t.id] = t
 	m.order = append(m.order, t)
 	m.starts.Add(1)
@@ -1303,12 +1455,52 @@ func (m *SessionManager) SendPromptWithFiles(id, text string, files []string) er
 	return t.SendPromptWithFiles(text, files)
 }
 
-// SubmitPrompt sends a prompt immediately when idle, or queues/steers/interrupts according to mode when busy.
+// SubmitPrompt sends a prompt immediately when idle, queues/steers/interrupts when busy, or transparently
+// auto-resumes a stopped/errored thread (preserving scrollback and sessionId) and runs the prompt as soon as
+// the session is ready.
 func (m *SessionManager) SubmitPrompt(id, text string, files []string, mode PromptDeliveryMode) (SubmitPromptResult, error) {
 	t, err := m.get(id)
 	if err != nil {
 		return SubmitPromptResult{}, err
 	}
+	if strings.TrimSpace(text) == "" {
+		return SubmitPromptResult{}, ErrEmptyPrompt
+	}
+	if _, modeErr := normalizeDeliveryMode(mode); modeErr != nil {
+		return SubmitPromptResult{}, modeErr
+	}
+
+	info := t.info()
+	if !info.Archived && (info.State == StateStopped || info.State == StateError) {
+		m.regMu.RLock()
+		if m.closed {
+			m.regMu.RUnlock()
+			return SubmitPromptResult{}, ErrShuttingDown
+		}
+		if t.workspaceID != "" && m.relocating[t.workspaceID] {
+			m.regMu.RUnlock()
+			return SubmitPromptResult{}, fmt.Errorf("%w: workspace is being relocated", ErrWorkspaceInUse)
+		}
+		m.starts.Add(1)
+		m.regMu.RUnlock()
+
+		p, rErr := t.beginResume()
+		if rErr == nil {
+			// Enqueue while StateStarting BEFORE finish(p) launches so there is zero race with
+			// fast start completion or failure; finish(p) immediately pops promptQueue as firstTurn.
+			res, sErr := t.SubmitPrompt(text, files, mode)
+			go func() {
+				defer m.starts.Done()
+				_, _ = t.finish(p)
+			}()
+			return res, sErr
+		}
+		m.starts.Done()
+		if !errors.Is(rErr, ErrSessionActive) {
+			return SubmitPromptResult{}, rErr
+		}
+	}
+
 	return t.SubmitPrompt(text, files, mode)
 }
 
@@ -1418,25 +1610,6 @@ func (m *SessionManager) SetConfigOption(id, configID, value string) error {
 		return err
 	}
 	return t.SetConfigOption(context.Background(), configID, value)
-}
-
-// SetUltracode toggles Claude Ultracode mode on a thread, persisting the change and updating the roster.
-func (m *SessionManager) SetUltracode(id string, enabled bool) error {
-	t, err := m.get(id)
-	if err != nil {
-		return err
-	}
-	if err := t.SetUltracode(context.Background(), enabled); err != nil {
-		return err
-	}
-	m.regMu.RLock()
-	st := m.store
-	m.regMu.RUnlock()
-	if st != nil {
-		st.MarkThreadsDirty()
-	}
-	m.emitRoster()
-	return nil
 }
 
 // ClearEvents empties a thread's history.
@@ -1638,10 +1811,11 @@ func (m *SessionManager) RemoveWorkspace(id string) error {
 	return err
 }
 
-// StartIdleReaper starts a background goroutine that periodically stops idle ACP subprocesses whose last activity is
-// older than idleTimeout. Passing idleTimeout <= 0 is a no-op. Shutdown stops the reaper cleanly.
+// StartIdleReaper starts a background goroutine that periodically prunes expired archived threads and, when
+// idleTimeout > 0, stops idle ACP subprocesses whose last activity is older than idleTimeout. Passing both
+// idleTimeout <= 0 and checkInterval <= 0 is a no-op. Shutdown stops the goroutine cleanly.
 func (m *SessionManager) StartIdleReaper(idleTimeout, checkInterval time.Duration) {
-	if idleTimeout <= 0 {
+	if idleTimeout <= 0 && checkInterval <= 0 {
 		return
 	}
 	if checkInterval <= 0 {
@@ -1671,7 +1845,9 @@ func (m *SessionManager) StartIdleReaper(idleTimeout, checkInterval time.Duratio
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				m.ReapIdle(idleTimeout)
+				if idleTimeout > 0 {
+					m.ReapIdle(idleTimeout)
+				}
 				if now := m.now().UTC(); now.Sub(lastPrune) >= archivePruneInterval {
 					lastPrune = now
 					m.PruneExpiredArchivedThreads()
@@ -1826,9 +2002,6 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 		}
 		reqModel, reqEffort := t.getModelAndEffort()
 		cfg, _, _ = ApplyModelAndEffort(cfg, reqModel, reqEffort)
-		if t.getUltracode() && cfg.ID == "claude" {
-			cfg.Env = append(slices.Clone(cfg.Env), "APEXCODE_CLAUDE_ULTRACODE=1")
-		}
 		// Only inject host vault shell env directly for local non-sandboxed workspaces.
 		// Non-local and local sandboxed workspaces receive vaultShellEnv via envexec.PrepareACPLaunch
 		// so guest forwarding and sandbox.BuildScrubbedEnv handle env scrubbing cleanly.
@@ -1984,6 +2157,16 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 	t.revokeBrowserMCP = m.revokeBrowserMCPToken
 	t.onTurnDone = m.onThreadTurnDone
 	t.onSwarmHint = m.NotifySwarmHint
+	t.onUsage = func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64) {
+		if u := m.usageService(); u != nil {
+			u.RecordUsage(harness, accountID, model, inputTok, outputTok, costUSD)
+		}
+	}
+	t.onRateLimit = func(harness, accountID, model string, retryAfter time.Duration, reason string) {
+		if u := m.usageService(); u != nil {
+			u.RecordRateLimit(harness, accountID, model, retryAfter, reason)
+		}
+	}
 	t.commsPreamble = m.commsInstructions
 	t.autoApprovePermissions = m.autoApprovePermissions
 	return t

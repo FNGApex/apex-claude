@@ -90,6 +90,9 @@ func TestHarnessManagerInstallAndMultiAccountIsolation(t *testing.T) {
 		!strings.Contains(workEnv, "ANTHROPIC_API_KEY=sk-ant-work-secret") {
 		t.Fatalf("Work env missing isolation/entrypoint/key:\n%s", workEnv)
 	}
+	if strings.Contains(workEnv, "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS") {
+		t.Fatalf("Work env must not set CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS:\n%s", workEnv)
+	}
 
 	defCfg, err := mgr.ResolveLaunch("claude", defaultAcc.ID)
 	if err != nil {

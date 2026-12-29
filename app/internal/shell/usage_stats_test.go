@@ -87,7 +87,7 @@ func TestUsageSnapshotAggregationAndTimeSeries(t *testing.T) {
 		{ThreadID: "t3", Seq: 2, Timestamp: t3Time, Kind: EvTurnComplete, StopReason: "end_turn"},
 	})
 
-	svc := NewUsageService(stateDir, nil, nil)
+	svc := NewUsageStatsService(stateDir, nil, nil)
 	svc.now = func() time.Time { return now }
 
 	// 1. Check 24h window (hourly granularity, 24 buckets, only t1 included).
@@ -182,7 +182,7 @@ func TestUsageLiveSessionReconcilesACPUsageAndCost(t *testing.T) {
 	sm.order = append(sm.order, th)
 	sm.regMu.Unlock()
 
-	svc := NewUsageService("", sm, nil)
+	svc := NewUsageStatsService("", sm, nil)
 	svc.now = func() time.Time { return now }
 
 	snap := svc.GetUsageSnapshot(7)
@@ -230,7 +230,7 @@ func TestUsageBudgetPersistenceAndRemainingQuota(t *testing.T) {
 	sm.order = append(sm.order, th)
 	sm.regMu.Unlock()
 
-	svc := NewUsageService(stateDir, sm, nil)
+	svc := NewUsageStatsService(stateDir, sm, nil)
 	svc.now = func() time.Time { return now }
 
 	// Validation errors.
@@ -267,8 +267,8 @@ func TestUsageBudgetPersistenceAndRemainingQuota(t *testing.T) {
 		t.Fatalf("claude quota = (used=%.1f%%, rem=%d, remPct=%.1f%%), want (80.0%%, 20000, 20.0%%)", claude.UsedPercent, claude.RemainingTokens, claude.RemainingPercent)
 	}
 
-	// Verify persistence on disk by constructing a brand-new UsageService pointing at the same stateDir.
-	svc2 := NewUsageService(stateDir, sm, nil)
+	// Verify persistence on disk by constructing a brand-new UsageStatsService pointing at the same stateDir.
+	svc2 := NewUsageStatsService(stateDir, sm, nil)
 	svc2.now = func() time.Time { return now }
 	snap2 := svc2.GetUsageSnapshot(7)
 	b, ok := snap2.Budgets["claude"]

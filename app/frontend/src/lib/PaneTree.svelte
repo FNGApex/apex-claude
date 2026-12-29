@@ -7,7 +7,9 @@
     type DropZone,
     type LayoutNode,
     type PaneTab,
+    type ScreenOwner,
     type SplitDirection,
+    type SubagentPaneTab,
   } from './layout';
   import Pane from './Pane.svelte';
   import PaneTree from './PaneTree.svelte';
@@ -30,6 +32,9 @@
   interface Props {
     node: LayoutNode;
     tabsById: Record<string, PaneTab>;
+    screenId?: string;
+    screenOwner?: ScreenOwner | null;
+    screenTabs?: Array<{ paneId: string; tab: PaneTab }>;
     activePaneId: string;
     hotkeysEnabled?: boolean;
     zoomedPaneId: string | null;
@@ -62,7 +67,18 @@
     onResizeSplit: (splitId: string, ratio: number) => void;
     onSwapPane: (paneId: string) => void;
     onToggleZoom: (paneId: string) => void;
-    onDropThread: (paneId: string, threadId: string, zone: DropZone) => void;
+    onDropThread?: (paneId: string, threadId: string, zone: DropZone) => void;
+    onDropTab?: (sourcePaneId: string, tabId: string, targetPaneId: string, zone: DropZone) => void;
+    onSplitTab?: (paneId: string, tabId: string, direction: SplitDirection) => void;
+    onMoveTabToPane?: (sourcePaneId: string, tabId: string, targetPaneId: string) => void;
+    onOpenSubagentInOwnScreen?: (tab: SubagentPaneTab) => void;
+    onOpenNativeSubagentInPane?: (
+      paneId: string,
+      parentThreadId: string,
+      subagentId: string,
+      label?: string,
+    ) => void;
+    onOpenChildThreadInPane?: (paneId: string, threadId: string) => void;
     onUpdateSession: (threadId: string, updater: (state: SessionState) => SessionState) => void;
     onResumeThread: (threadId: string) => Promise<void>;
     onRestartThread: (threadId: string) => Promise<void>;
@@ -95,6 +111,9 @@
   let {
     node,
     tabsById,
+    screenId = 'screen-1',
+    screenOwner = null,
+    screenTabs = [],
     activePaneId,
     hotkeysEnabled = true,
     zoomedPaneId,
@@ -128,6 +147,12 @@
     onSwapPane,
     onToggleZoom,
     onDropThread,
+    onDropTab,
+    onSplitTab,
+    onMoveTabToPane,
+    onOpenSubagentInOwnScreen,
+    onOpenNativeSubagentInPane,
+    onOpenChildThreadInPane,
     onUpdateSession,
     onResumeThread,
     onRestartThread,
@@ -226,6 +251,9 @@
   <Pane
     pane={zoomedLeaf}
     {tabsById}
+    {screenId}
+    {screenOwner}
+    {screenTabs}
     isActive={zoomedLeaf.id === activePaneId}
     {hotkeysEnabled}
     isZoomed={true}
@@ -260,6 +288,12 @@
     onSwap={onSwapPane}
     {onToggleZoom}
     {onDropThread}
+    {onDropTab}
+    {onSplitTab}
+    {onMoveTabToPane}
+    {onOpenSubagentInOwnScreen}
+    {onOpenNativeSubagentInPane}
+    {onOpenChildThreadInPane}
     {onUpdateSession}
     {onResumeThread}
     {onRestartThread}
@@ -287,6 +321,9 @@
   <Pane
     pane={node}
     {tabsById}
+    {screenId}
+    {screenOwner}
+    {screenTabs}
     isActive={node.id === activePaneId}
     {hotkeysEnabled}
     isZoomed={zoomedPaneId === node.id}
@@ -321,6 +358,12 @@
     onSwap={onSwapPane}
     {onToggleZoom}
     {onDropThread}
+    {onDropTab}
+    {onSplitTab}
+    {onMoveTabToPane}
+    {onOpenSubagentInOwnScreen}
+    {onOpenNativeSubagentInPane}
+    {onOpenChildThreadInPane}
     {onUpdateSession}
     {onResumeThread}
     {onRestartThread}
@@ -358,6 +401,9 @@
       <PaneTree
         node={node.first}
         {tabsById}
+        {screenId}
+        {screenOwner}
+        {screenTabs}
         {activePaneId}
         {hotkeysEnabled}
         zoomedPaneId={null}
@@ -391,6 +437,12 @@
         {onSwapPane}
         {onToggleZoom}
         {onDropThread}
+        {onDropTab}
+        {onSplitTab}
+        {onMoveTabToPane}
+        {onOpenSubagentInOwnScreen}
+        {onOpenNativeSubagentInPane}
+        {onOpenChildThreadInPane}
         {onUpdateSession}
         {onResumeThread}
         {onRestartThread}
@@ -440,6 +492,9 @@
       <PaneTree
         node={node.second}
         {tabsById}
+        {screenId}
+        {screenOwner}
+        {screenTabs}
         {activePaneId}
         {hotkeysEnabled}
         zoomedPaneId={null}
@@ -473,6 +528,12 @@
         {onSwapPane}
         {onToggleZoom}
         {onDropThread}
+        {onDropTab}
+        {onSplitTab}
+        {onMoveTabToPane}
+        {onOpenSubagentInOwnScreen}
+        {onOpenNativeSubagentInPane}
+        {onOpenChildThreadInPane}
         {onUpdateSession}
         {onResumeThread}
         {onRestartThread}

@@ -909,6 +909,90 @@ func TestSandboxAndHelperConfigValidation(t *testing.T) {
 	}
 }
 
+func TestOrchestrationConfigValidation(t *testing.T) {
+	enabled := true
+	failover := false
+
+	okCfg := &Config{
+		Version: CurrentVersion,
+		Orchestration: &OrchestrationConfig{
+			Mode:                 OrchestrationSwarm,
+			MaxParallelFeatures:  4,
+			MaxWorkersPerFeature: 4,
+			Watchdog: &WatchdogConfig{
+				MinFreeDiskGB: 10.5,
+				MaxRAMPercent: 85.0,
+				MaxLoadPerCPU: 2.5,
+			},
+			QuotaRouting: &QuotaRoutingConfig{
+				Enabled:         &enabled,
+				PreferHarness:   "agy",
+				FailoverEnabled: &failover,
+			},
+		},
+	}
+	parsed, err := Parse(mustJSON(t, okCfg))
+	if err != nil {
+		t.Fatalf("valid orchestration config rejected: %v", err)
+	}
+	if parsed.Orchestration == nil || parsed.Orchestration.Mode != OrchestrationSwarm ||
+		parsed.Orchestration.MaxParallelFeatures != 4 || parsed.Orchestration.MaxWorkersPerFeature != 4 {
+		t.Fatalf("orchestration round-trip mismatch: %+v", parsed.Orchestration)
+	}
+	if parsed.Orchestration.Watchdog == nil || parsed.Orchestration.Watchdog.MinFreeDiskGB != 10.5 ||
+		parsed.Orchestration.Watchdog.MaxRAMPercent != 85.0 || parsed.Orchestration.Watchdog.MaxLoadPerCPU != 2.5 {
+		t.Fatalf("watchdog round-trip mismatch: %+v", parsed.Orchestration.Watchdog)
+	}
+	if parsed.Orchestration.QuotaRouting == nil || parsed.Orchestration.QuotaRouting.PreferHarness != "agy" ||
+		parsed.Orchestration.QuotaRouting.Enabled == nil || !*parsed.Orchestration.QuotaRouting.Enabled ||
+		parsed.Orchestration.QuotaRouting.FailoverEnabled == nil || *parsed.Orchestration.QuotaRouting.FailoverEnabled {
+		t.Fatalf("quotaRouting round-trip mismatch: %+v", parsed.Orchestration.QuotaRouting)
+	}
+
+	if !ValidOrchestrationMode("") || !ValidOrchestrationMode(OrchestrationDirect) || !ValidOrchestrationMode(OrchestrationSwarm) || ValidOrchestrationMode("mesh") {
+		t.Fatal("ValidOrchestrationMode mismatch")
+	}
+
+	// Empty mode (default opt-in direct) and direct mode both pass.
+	for _, m := range []string{"", OrchestrationDirect, OrchestrationSwarm} {
+		cfg := &Config{Version: CurrentVersion, Orchestration: &OrchestrationConfig{Mode: m}}
+		if _, err := Parse(mustJSON(t, cfg)); err != nil {
+			t.Errorf("mode %q should be valid: %v", m, err)
+		}
+	}
+
+	// Zero-value and max boundary (16) pass.
+	boundCfg := &Config{Version: CurrentVersion, Orchestration: &OrchestrationConfig{MaxParallelFeatures: 16, MaxWorkersPerFeature: 16}}
+	if _, err := Parse(mustJSON(t, boundCfg)); err != nil {
+		t.Fatalf("boundary 16 rejected: %v", err)
+	}
+
+	badConfigs := []struct {
+		name string
+		orch *OrchestrationConfig
+	}{
+		{"bad mode", &OrchestrationConfig{Mode: "auto"}},
+		{"negative parallel features", &OrchestrationConfig{MaxParallelFeatures: -1}},
+		{"too many parallel features", &OrchestrationConfig{MaxParallelFeatures: 17}},
+		{"negative workers per feature", &OrchestrationConfig{MaxWorkersPerFeature: -1}},
+		{"too many workers per feature", &OrchestrationConfig{MaxWorkersPerFeature: 17}},
+		{"negative minFreeDiskGb", &OrchestrationConfig{Watchdog: &WatchdogConfig{MinFreeDiskGB: -1}}},
+		{"negative maxRamPercent", &OrchestrationConfig{Watchdog: &WatchdogConfig{MaxRAMPercent: -0.1}}},
+		{"over 100 maxRamPercent", &OrchestrationConfig{Watchdog: &WatchdogConfig{MaxRAMPercent: 101}}},
+		{"negative maxLoadPerCpu", &OrchestrationConfig{Watchdog: &WatchdogConfig{MaxLoadPerCPU: -0.5}}},
+		{"bad preferHarness", &OrchestrationConfig{QuotaRouting: &QuotaRoutingConfig{PreferHarness: "gemini"}}},
+		{"control char preferHarness", &OrchestrationConfig{QuotaRouting: &QuotaRoutingConfig{PreferHarness: "claude\n"}}},
+	}
+	for _, tc := range badConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Version: CurrentVersion, Orchestration: tc.orch}
+			if _, err := Parse(mustJSON(t, cfg)); !errors.Is(err, exit.Corrupt) {
+				t.Fatalf("Parse(%s) err = %v, want exit.Corrupt", tc.name, err)
+			}
+		})
+	}
+}
+
 func writeFile(t *testing.T, p, content string, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

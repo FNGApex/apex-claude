@@ -21,6 +21,14 @@ const (
 	EventOpenFile = "ui:open-file"
 	// EventEnvironmentChanged broadcasts updated envexec.Status after environment lifecycle transitions.
 	EventEnvironmentChanged = envexec.EventEnvironmentChanged
+	// EventSwarmChanged broadcasts updated swarm.SwarmSnapshot payloads from apex-swarmd.
+	EventSwarmChanged = "swarm:changed"
+	// EventSwarmWatchdog broadcasts updated swarm.HardwareSnapshot telemetry from apex-swarmd.
+	EventSwarmWatchdog = "swarm:watchdog"
+	// EventSwarmHITL broadcasts new swarm.HITLMessage notifications from apex-swarmd.
+	EventSwarmHITL = "swarm:hitl"
+	// EventUsageChanged broadcasts updated quota.UsageSnapshot payloads from UsageService.
+	EventUsageChanged = "usage:changed"
 )
 
 // OpenFileEvent instructs the frontend to open a local file or directory inside a File Browser tab.
@@ -189,7 +197,6 @@ type SessionEvent struct {
 	Harness           string             `json:"harness,omitempty"`
 	Model             string             `json:"model,omitempty"`
 	Effort            string             `json:"effort,omitempty"`
-	Ultracode         bool               `json:"ultracode,omitempty"`
 	Branch            string             `json:"branch,omitempty"`
 	Cwd               string             `json:"cwd,omitempty"`
 	EnvTarget         string             `json:"envTarget,omitempty"`
@@ -251,6 +258,14 @@ type SessionEvent struct {
 
 	// system, error
 	Message string `json:"message,omitempty"`
+
+	// system swarm HITL metadata
+	SwarmID        string `json:"swarmId,omitempty"`
+	SwarmFrom      string `json:"swarmFrom,omitempty"`
+	SwarmKind      string `json:"swarmKind,omitempty"`
+	SwarmFeatureID string `json:"swarmFeatureId,omitempty"`
+	SwarmSummary   string `json:"swarmSummary,omitempty"`
+	SwarmBody      string `json:"swarmBody,omitempty"`
 }
 
 // PermissionRequest is a pending session/request_permission, as snapshot.pendingPermissions lists it.
@@ -280,7 +295,6 @@ type SessionSnapshot struct {
 	AccountID          string              `json:"accountId,omitempty"`
 	Model              string              `json:"model"`
 	Effort             string              `json:"effort,omitempty"`
-	Ultracode          bool                `json:"ultracode,omitempty"`
 	Branch             string              `json:"branch"`
 	Cwd                string              `json:"cwd"`
 	EnvTarget          string              `json:"envTarget,omitempty"`
@@ -331,7 +345,6 @@ type CreateThreadRequest struct {
 	AccountID   string `json:"accountId,omitempty"`
 	Model       string `json:"model,omitempty"`
 	Effort      string `json:"effort,omitempty"`
-	Ultracode   bool   `json:"ultracode,omitempty"`
 	Title       string `json:"title,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
 }
@@ -358,7 +371,6 @@ type ThreadInfo struct {
 	SessionID      string      `json:"sessionId"`
 	Model          string      `json:"model"`
 	Effort         string      `json:"effort,omitempty"`
-	Ultracode      bool        `json:"ultracode,omitempty"`
 	Error          string      `json:"error"`
 	Recovering     bool        `json:"recovering,omitempty"`
 	CrashCount     int         `json:"crashCount,omitempty"`
@@ -575,6 +587,8 @@ func eventBytes(ev SessionEvent) int {
 		len(ev.StopReason) +
 		len(ev.A2AFrom) + len(ev.A2AFromThreadID) + len(ev.A2ATo) + len(ev.A2AToThreadID) +
 		len(ev.A2ADirection) + len(ev.A2ASummary) + len(ev.A2ABody) +
+		len(ev.SwarmID) + len(ev.SwarmFrom) + len(ev.SwarmKind) +
+		len(ev.SwarmFeatureID) + len(ev.SwarmSummary) + len(ev.SwarmBody) +
 		len(ev.Message)
 	if ev.Content != nil {
 		for _, c := range *ev.Content {
@@ -649,6 +663,7 @@ func clampEventToBytes(ev *SessionEvent, maxBytes int) bool {
 	trimTailUTF8(&ev.Text)
 	trimTailUTF8(&ev.Message)
 	trimTailUTF8(&ev.A2ABody)
+	trimTailUTF8(&ev.SwarmBody)
 
 	if eventBytes(*ev) > maxBytes && ev.Content != nil {
 		items := make([]ToolContent, len(*ev.Content))

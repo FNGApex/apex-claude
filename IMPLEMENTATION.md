@@ -15,12 +15,12 @@ repository `README.md` and Apex ledger.
 ## Architecture Overview
 
 ApexCode embeds the Svelte 5 TUI frontend (`app/frontend/dist`) inside a custom Go + CEF C-API binary (`app/main.go`,
-`app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c`) and exposes all 8 typed Go services over
+`app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c`) and exposes all 11 typed Go services over
 an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 
 | Service / Package | Path | Responsibility |
 |---|---|---|
-| Go + CEF C-API Host | `app/main.go`, `app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c` | Runtime `dlopen`/`LoadLibraryA` CEF 156 host (zero C++ wrapper), CEF Views multi-window shell, native `CefOverlayController` embedded Chromium panes, OS menus & folder picker, silent `APEXCODE_BACKGROUND=1` mode |
+| Go + CEF C-API Host | `app/main.go`, `app/cefhost_adapter.go`, `app/internal/cefhost/`, `app/cmd/cef-helper/main.c` | Runtime `dlopen`/`LoadLibraryA` CEF 156 host (zero C++ wrapper), CEF Views multi-window shell, native `CefOverlayController` embedded Chromium panes, child-launch logging & missing-helper/rate-limit circuit breaker (`on_before_child_process_launch`), OS menus & folder picker, silent `APEXCODE_BACKGROUND=1` mode |
 | Loopback RPC & Events | `app/internal/rpcserver/` | Loopback-only (`127.0.0.1:0`) 256-bit Bearer-authenticated `/rpc` reflection dispatcher and `/events` WebSocket broadcaster with DNS-rebinding and iframe guards |
 | ACP Transport & Client | `app/internal/acp/` | JSON-RPC 2.0 over stdio, process lifecycle, session streaming, permissions, slash commands |
 | Managed Harnesses & Auth | `app/internal/shell/harnesses.go` | User-approved harness installs, isolated multi-account profiles, official per-provider auth & probes |
@@ -34,6 +34,8 @@ an authenticated loopback HTTP/WebSocket RPC server (`app/internal/rpcserver/`):
 | Apex Integration & MCP | `app/internal/shell/apex.go`, `apex_config.go`, `apexwatch.go`, `mcp.go` | Live `.apex/` (or offloaded) ledger/worker/skill inspection, static config RPCs, watcher fingerprinting, and local MCP broker |
 | Credential Vault & Dual MCP | `app/internal/vault/`, `app/internal/vaultmcp/`, `app/internal/shell/vault_service.go` | AES-256-GCM + OS Keychain 4-type vault (`secret`, `password`, `auth_code` TOTP, host-only `ssh_key`), echo scrubbing, scoped internal `ResolveEnvCredential`, audit log, and togglable internal/external `apexcode-vault` MCP |
 | Chromium Agentic Browser & MCP | `app/internal/browser/`, `app/internal/browsermcp/`, `app/internal/shell/browser_service.go` | Pure-Go browser control plane (`ChromiumCEFDriver` in-pane via CEF Views + in-process CDP, plus optional `ChromiumCDPDriver`/`GeckoBiDiDriver` fallbacks), 5-layer zero-leak Vault autofill, CAPTCHA handoff, DevTools, and 12-tool `apexcode-browser` MCP |
+| Persistent Cross-ACP Swarm Daemon & Bridge | `internal/swarm/`, `internal/reflection/`, `app/cmd/apex-swarmd/`, `app/internal/swarmd/`, `app/internal/shell/swarmd_bridge.go` | TUI-agnostic standalone daemon (`apex-swarmd`, zero CEF/GUI deps), 5-tier worktree topology with strict server-side MCP RBAC, deterministic + on-demand Hardware Watchdog, sequential per-repo DevOps Merge Resolver, buffered HITL inbox across reconnects, `SwarmService` RPC/SSE bridge, and sign-off reflection ledger |
+| Per-ACP Usage Limits & Capability Tiers | `internal/quota/`, `cmd/apex/quota.go`, `app/internal/shell/usage_service.go` | Live per-`(harness, accountId, modelFamily)` 5-hour & weekly probes (`agy usage --json`, Claude OAuth + macOS Keychain, Codex OAuth), ACP `usage_update`/429 cooldown ingestion, soft budgets, strictly same-provider tier/account selection (`SelectForTier`), and `UsageService` RPC |
 
 ---
 
@@ -48,11 +50,11 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `--gemini-dir`), passes the same flags to `agy acp --stdio` (injecting `GEMINI_API_KEY` alongside
   `ANTIGRAVITY_API_KEY` for BYOK accounts), and probes `<accDir>/antigravity-cli/cache/acp-auth-state.json` (`methodId`).
 - **Claude Code (`claude`):** Managed `@anthropic-ai/claude-agent-sdk` install paired with the embedded
-  `claude_sdk_acp.mjs` ACP bridge (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, `APEXCODE_CLAUDE_ULTRACODE`, live SDK
-  model discovery, live `configOptions` for `model`/`thought_level`/`mode`/`ultracode` via `session/set_config_option`
-  and `session/set_model`, and SDK subagent streaming); isolates via `CLAUDE_CONFIG_DIR`, signs in with `claude auth
-  login` (or `npx -y @anthropic-ai/claude-code auth login`), and probes `claude auth status` JSON (detecting macOS
-  Keychain-backed OAuth logins) with `.credentials.json` fallback.
+  `claude_sdk_acp.mjs` ACP bridge (live SDK model discovery, live `configOptions` for `model`/`thought_level`/`mode`
+  via `session/set_config_option` and `session/set_model`, and SDK subagent streaming; native Claude Ultracode and
+  experimental Agent Teams flags removed in favor of ApexCode's persistent cross-ACP swarm daemon); isolates via
+  `CLAUDE_CONFIG_DIR`, signs in with `claude auth login` (or `npx -y @anthropic-ai/claude-code auth login`), and probes
+  `claude auth status` JSON (detecting macOS Keychain-backed OAuth logins) with `.credentials.json` fallback.
 - **Codex (`codex`):** Managed `@agentclientprotocol/codex-acp` npm install; isolates via `CODEX_HOME`, signs in with
   `codex login` (or `npx -y @openai/codex login`), and probes `$CODEX_HOME/auth.json` plus `codex login status`.
 - **Ambient API key & session env isolation (`acp/env.go`, `main.go`, `acp/client.go`, `acp/health.go`, `harnesses.go`, `claude_sdk_acp.mjs`):**
@@ -75,20 +77,20 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   fold effort-level variants (e.g. `gemini-helium-high`, `Gemini 4 Neon (Medium)`) into one base model entry with its
   discovered `efforts: []string` list, track ACP drift automatically, and emit `models:changed`. Designed so
   `/apex-init` can later consume it for `tiers.md` while accepting ACP drift.
-- **Live ACP Config, Slash Commands, Ultracode, Antigravity `/swarm` & `@file` Attachments (`session_config.go`, `agy_swarm.go`, `prompt_files.go`, `SwarmPane.svelte`):**
-  Applies requested model/effort/ultracode via ACP `session/set_config_option` (with `session/set_model` fallback) on
-  session start while keeping auto-approve bypass mode (`session/set_mode`) in sync; exposes live
-  `SetMode`/`SetModel`/`SetConfigOption`/`SetUltracode` controls, `/mode`/`/model`/`/effort`/`/ultracode`/`/swarm` and
-  `available_commands_update` forwarding; reads and watches native Google Antigravity `/swarm` state under
-  `<appData>/brain/<sessionId>/.system_generated/swarm/` (`swarm.json`, `members.json`, `plan.json`, `board.jsonl`,
-  worker `transcript.jsonl`, and validated `Screenshot:` files) via `GetAgySwarm`/`ListAgySwarms`/`GetAgySwarmMemberLog`,
-  instant `agy` ACP tool-call watcher nudges (`NotifySwarmHint`), and `swarm:changed` to auto-open a per-thread
-  `[SWARM]` in-TUI tab (`SwarmPane`: **Overview**, **Board**, **Members**, **Graph**) beside the owning thread tab and
-  update the `ChatCanvas` live status row; tracks `usage_update` cost, permission-prompt diffs, and workspace-scoped
+- **Live ACP Config, Slash Commands, Unified Swarms & `@file` Attachments (`session_config.go`, `agy_swarm.go`, `swarmd_bridge.go`, `prompt_files.go`, `SwarmPane.svelte`):**
+  Applies requested model/effort via ACP `session/set_config_option` (with `session/set_model` fallback) on session
+  start while keeping auto-approve bypass mode (`session/set_mode`) in sync; exposes live
+  `SetMode`/`SetModel`/`SetConfigOption` controls, `/mode`/`/model`/`/effort`/`/swarm`/`/improve` and
+  `available_commands_update` forwarding; serves both persistent cross-ACP swarms (`apex-swarmd` via `SwarmService`)
+  and native Google Antigravity `/swarm` state under `<appData>/brain/<sessionId>/.system_generated/swarm/`
+  (`GetAgySwarm`/`ListAgySwarms`/`GetAgySwarmMemberLog`, instant `agy` ACP tool-call watcher nudges, `swarm:changed`)
+  inside one unified `SwarmPane` (**Overview**, **Board**, **Members**, **Graph**); feeds `usage_update` deltas and 429
+  rate-limit errors into `UsageService` (`usage_limits.json`); and supports permission-prompt diffs and workspace-scoped
   `ListThreadFiles` / `SendPromptWithFiles` (`resource` / `resource_link` blocks with inline text fallback when
   `embeddedContext` is unsupported).
 - **Per-ACP TUI Defaults, Directory Defaults & Themes (`UIPrefs`):** Persists theme (`dark-tui`, `midnight-black`, `high-contrast`,
   `tokyo-night`, `gruvbox-dark`, `nord`, `catppuccin-mocha`, `light-tui`, `solarized-light`), font size, UI scale,
+  `leftSidebarWidth` (`180`–`480` px, default `240` px for the persistent drag-resizable thread-selection sidebar),
   `defaultProjectsDir` (used by `CloneWorkspace` and onboarding when no parent dir is supplied), `defaultOffloadRoot`
   (used to suggest per-project offload targets during onboarding), and per-harness default model, default effort, thought
   visibility, tool-call auto-expand toggles, and per-ACP `midRunDelivery` (`queue` 1-by-1 FIFO vs `steer` immediate
@@ -96,8 +98,10 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   refcounted by `inFlightPrompts` with permission-wait safety and queue fallback, or MCP `<user_steer_nudge>` on
   non-steering harnesses, with persisted `steer_read` receipt events showing sent/read timestamps on steered user
   turns; plus keybind-only `Ctrl/Cmd+Enter` Interrupt clearing the full thread backlog) in
-  `ui_state.json` (`Settings → General` / `Settings → TUI`). Chat panes use a full-width left-aligned inline TUI
-  composer (`ChatCanvas.svelte`) with empty prompt box, persistent 100-command history (`drafts.ts`), `↑`-arrow editing
+  `ui_state.json` (`Settings → General` / `Settings → TUI`). Chat panes use minimal chrome (`minimalChrome={true}` in
+  `Pane.svelte`), flat separator-separated TUI message/tool rows without card chrome or distracting focus highlights
+  (`ChatCanvas.svelte`, `CollapsibleBlock.svelte`, `tuiNav.ts`), and a full-width left-aligned inline TUI
+  composer with empty prompt box, persistent 100-command history (`drafts.ts`), `↑`-arrow editing
   of queued prompts, and red-highlighted `!` shell mode (`shell_cmd.go` / `SessionService.RunShellCommand`) executing
   commands in the thread's
   current working directory into auto-expanded inline stream blocks without mutating ACP turn state. Both
@@ -149,8 +153,9 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   minified hover-unwrap file rail on narrow panes, `#L...` line-range highlighting, XSS-safe inline chat file links and
   media (`ChatMarkdown.svelte` + `markdown.ts`, opening clicked links in a companion right-side pane via
   `openFileInRightPane`), the built-in `open_file` MCP tool (`ui:open-file`), `Ctrl+Space` local voice PTT
-  (`voice.ts`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
-  `settings:navigate`, `SettingsShell.svelte`) alongside the Screen / Pane / Subtab model (`layout.ts`, `tabs.ts`),
+  (`voice.ts`, guarded by `VoiceService.CheckCaptureReady` / `RuntimeBundleMonitor` in `runtime_integrity.go` so moved
+  or deleted bundles show an error instead of launching `audio.mojom.AudioService`), dedicated singleton native Settings window (`KindSettings`, `AppService.OpenSettingsWindow`,
+  `settings:navigate`, `SettingsShell.svelte`, merging the **Apex** Ledger/Workers/Skills + Workspace controls and opening Ledger/Worker Diff tabs back in the main window via `AppService.OpenMainPane` / `main:open-pane`) alongside the single persistent drag-resizable thread sidebar, single-owner Screen / infinite child-window split model (`layout.ts`, `tabs.ts`, `WindowPicker.svelte`, intra-screen drag/drop, no standalone aux screens or cross-TUI screen splits), top-tab bouncing left↔right working lights and top-bar Swarm indicator (`Pane.svelte`, `MainShell.svelte`), phone-style 75%-width chat alignment with top-right timestamps on normal & steer messages, editable mid-turn steer queueing (`ArrowUp` queue-before-history priority), guarded composer auto-focus on TUI return (`tuiNav.ts`), and custom **A2A** and **Swarm** bubbles (`messages.ts`, `MessageBubble.svelte`, structured HITL `SessionEvent` metadata with parent-thread `deliverIncoming` auto-wakeup & reconnect deduplication, plus persisted menu zoom, radial Core-Hub Swarm Graph with free pan/zoom camera & auto-pruning of finished features, per-agent Board, and compact expandable HITL Inbox in `SwarmPane.svelte`),
   persistent per-session projectless threads (`CreateThreadRequest.Scratch`, stored under `<stateDir>/projectless/<threadId>`), and macOS `.app` `os.Getwd() == "/"` workspace pruning
   on `AttachStore`.
 
@@ -178,9 +183,11 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   in the background reaper (every `6h`), while preserving any persisted `projectless/<threadId>` folders; active threads
   are never auto-pruned. `CloseThread` permanently deletes a thread and its transcript archive while preserving its
   projectless directory on disk.
-- **Idle subprocess reaping:** `SessionManager.StartIdleReaper` / `ReapIdle` stops idle ACP subprocesses after
-  `$APEXCODE_IDLE_TIMEOUT` (default `30m`, `0` to disable) while retaining scrollback and `lastSessionID` for seamless
-  resume.
+- **Idle subprocess reaping & transparent auto-resume:** `SessionManager.StartIdleReaper` runs 6-month archived-thread
+  pruning in the background and optionally stops idle ACP subprocesses after `$APEXCODE_IDLE_TIMEOUT` (default `0` /
+  disabled so live sessions stay warm in the background). Sending any prompt to a stopped or errored thread via
+  `SessionManager.SubmitPrompt` transparently auto-resumes (`session/load` with `session/new` fallback, preserving
+  scrollback) and runs the prompt immediately with no manual Resume UI.
 
 ### 5. Encrypted Credential Vault & Dual MCP (`internal/vault/`, `internal/vaultmcp/`, `vault_service.go`, `VaultPane.svelte`)
 - **Encrypted Store (`<stateDir>/vault.enc`):** Pure Go stdlib AES-256-GCM envelope (fresh random 12-byte nonce per write + AAD, atomic `0600`) with master key in macOS Keychain (`dev.apex.apexcode.vault.{active|canary}`), Windows DPAPI, or Linux `secret-tool`/`0600` fallback, plus a 500-entry `vault_audit.jsonl` audit log.
@@ -192,10 +199,10 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
 - **Togglable Internal + External `apexcode-vault` MCP:** Loopback-only (`127.0.0.1`) Streamable HTTP MCP server exposing `vault_list`, `vault_run`, `vault_http`, `vault_get_auth_code`, `vault_get_password`, and `vault_describe_for_domain` with constant-time Bearer auth and isolated internal per-thread tokens vs rotatable external client token (configured under **Settings → MCP** and **Settings → Vault**; persisted in `vault_mcp.json`).
 
 ### 6. Embedded Chromium Agentic Browser & Dual MCP (`internal/browser/`, `internal/browsermcp/`, `browser_service.go`, `BrowserPane.svelte`, `internal/cefhost/`)
-- **Native In-Pane Chromium (`ChromiumCEFDriver`) + External Fallbacks:** Pure-Go control plane behind the 14-method `EngineDriver` seam + `EmbeddedController` (`SyncEmbeddedBounds`, `ToggleDevTools`), defaulting to **`ChromiumCEFDriver`** inside ApexCode's CEF 156 host (real native `CefBrowserView` mounted directly inside `BrowserPane` via `CefWindow::AddOverlayView(..., CEF_DOCKING_MODE_CUSTOM, 1)`, driven over in-process `SendDevToolsMessage` with zero open CDP TCP ports and isolated per-profile `CefRequestContext`s). Retains **`ChromiumCDPDriver`** (headless/external Chromium over CDP), optional **`GeckoBiDiDriver`**, and **`MockEngineDriver`** for fast `-race` tests.
+- **Native In-Pane Chromium (`ChromiumCEFDriver`) + External Fallbacks:** Pure-Go control plane behind the 14-method `EngineDriver` seam + `EmbeddedController` (`SyncEmbeddedBounds`, `ToggleDevTools`), defaulting to **`ChromiumCEFDriver`** inside ApexCode's CEF 156 host (real native Chromium mounted directly inside `BrowserPane` via native macOS `NSView` subview hosting in `platform_darwin.m` / `CefOverlayController` on other platforms so sibling TUI panes never lose input focus, driven over in-process `SendDevToolsMessage` with zero open CDP TCP ports and isolated per-profile `CefRequestContext`s). Retains **`ChromiumCDPDriver`** (headless/external Chromium over CDP), optional **`GeckoBiDiDriver`**, and **`MockEngineDriver`** for fast `-race` tests.
 - **5-Layer Zero-Leak Vault Autofill, C-Level Network Guard & Anti-CAPTCHA Handoff:** Dual-layer SSRF + RPC-port isolation blocking embedded web tabs from reaching the shell's loopback RPC port (`127.0.0.1:<rpcPort>`, `*.localhost`, non-canonical IPv4, IPv6 loopback/mapped/compat/zone IDs) at **both** C-level `CefResourceRequestHandler::on_before_resource_load` / `on_before_browse` AND CDP `Fetch.enable`; authoritative origin & `securityOrigin` verification (`Page.getFrameTree`, rejecting `CSP: sandbox`/opaque/cross-origin frames and non-loopback HTTP); `Store.ResolveLoginForAutofill` (`allowAgentRead == false`); closure-encapsulated V8 isolated world (`Page.createIsolatedWorld`, `grantUniveralAccess: false`) with private `WeakSet` taint tracking + non-configurable `.value` getter and wrapped `FormData` redaction; fail-closed pure-Go PNG bbox masking (`#111318`) on `CaptureScreenshot`/`browser_screenshot`; single-pass multi-encoding output scrubbing; popup blocking (`on_before_popup`); and automated CAPTCHA/Turnstile/WebAuthn detection transitioning tabs to `awaiting_human`.
 - **Togglable Internal + External `apexcode-browser` MCP (`browser_mcp.json`, default external port `18791`):** 12 tools (`browser_open`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_scroll`, `browser_screenshot`, `browser_console`, `browser_network`, `browser_eval`, `browser_fill_login`, `browser_fill_auth_code`) with per-thread ACP session injection and live **Settings → MCP** controls (`auto`/`cef`/`chromium`/`gecko`, legacy `servo` auto-migrated to `auto`).
-- **Native In-Pane Browser UI (`BrowserPane.svelte`):** Renders a native `.native-browser-slot` synchronized in DIP coordinates via `ResizeObserver` (`SyncEmbeddedBounds`), with synchronous zero-frame `visible: false` suppression whenever modals, popovers, dropdowns, context menus, sidebar peeks, or split drags are active; compact top chrome bar (Back/Forward/Reload, live URL/security lock, `Chromium` badge, Agent/Human toggle, 1-click blind Vault login/2FA popover & origin chips, 1-click native Chromium **DevTools**, and collapsible **Inspector** drawer for **DOM Refs** / **Network** / **Console** / on-demand redacted **Snapshot**); retains the Control Center fallback when using external Chromium/Gecko.
+- **Native In-Pane Browser UI & Diagnostics (`BrowserPane.svelte`, `internal/browser/diagnostics.go`):** Renders a native `.native-browser-slot` synchronized in DIP coordinates via `ResizeObserver` (`SyncEmbeddedBounds`), with synchronous zero-frame `visible: false` suppression whenever modals, popovers, dropdowns, context menus, sidebar peeks, or split drags are active; compact top chrome bar (Back/Forward/Reload, live URL/security lock, `Chromium` badge, Agent/Human toggle, 1-click blind Vault login/2FA popover & origin chips, 1-click native Chromium **DevTools**, and collapsible **Inspector** + **Diagnostics** drawer displaying live per-mode `agentic`/`human` action & latency telemetry persisted in `<stateDir>/browser/telemetry.json` and secret-scrubbed structured error logs in `<stateDir>/browser/errors.jsonl`, plus reset/export); retains the Control Center fallback when using external Chromium/Gecko.
 
 ### 7. Secure WSL, Tart & VM Project Environments (`internal/config/mount.go`, `cmd/apex/env.go`, `app/internal/envexec/`, `app/internal/shell/env_service.go`)
 - **Static Config & Mount Boundaries (`internal/config` + `apex env`):** Extends v1 `EnvironmentConfig` with
@@ -261,7 +268,33 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   confines `launch_thread`/`send_message`/`open_file` to the caller's workspace, refuses non-local `delegate_worker`,
   and confines projectless `cwd`).
 
-### 9. Packaging & Platform Support
+### 9. Persistent Cross-ACP Swarms, Quota Routing & Reflections (`internal/{swarm,quota,reflection}/`, `app/cmd/apex-swarmd/`, `app/internal/swarmd/`, `app/internal/shell/{swarmd_bridge.go,usage_service.go}`)
+- **Standalone Persistent Daemon (`apex-swarmd`):** Pure-Go (`CGO_ENABLED=0`), TUI-agnostic helper bundled in
+  `Contents/Resources/helpers/apex-swarmd` (`make app-swarmd`). Writes `0600` loopback discovery metadata at
+  `<stateDir>/swarmd.json`, serves Bearer-authenticated JSON-RPC 2.0 (`POST /rpc`), SSE (`GET /events`), and a
+  per-member-authenticated Streamable HTTP MCP server (`POST /mcp`). `SwarmService.ServiceShutdown()` cancels only the
+  local SSE bridge and never kills `apex-swarmd`, so swarms continue running across TUI restarts and buffer HITL updates
+  in `<stateDir>/swarms/<swarmId>/hitl_inbox.jsonl`.
+- **5-Tier Worktree Topology & Server-Side RBAC:** Enforces `RoleCapabilities` on both `tools/list` and `tools/call`:
+  HITL Thread ↔ HA Swarm Orchestrator (`swarm-orch`) ↔ MA Feature Orchestrator combs (`swarm/<featureId>`) + sequential
+  per-repo DevOps Merge Resolver (subagents permitted, exclusive `swarm_merge_verdict`) + deterministic/on-demand
+  Hardware Watchdog (zero-cgo CPU/RAM/disk/lease admission control + exclusive `swarm_watchdog_decide`) + Swarm Workers
+  (`swarm/<featureId>--<worker>` worktrees, strictly forbidden from subagents or swarm management). Elastic swarms never
+  auto-conclude when workers finish; opt-in per orchestrator via `metadata.swarm: true` or `.apex/config.json`
+  `orchestration.mode: "swarm"`. Native Antigravity (`agy`) swarms remain intact; Claude Ultracode / Agent Teams and
+  Codex native swarm hooks are removed.
+- **Per-ACP Usage-Limit Tracking (`internal/quota`, `UsageService`, `apex quota`):** Tracks live 5-hour and weekly
+  headroom per `(harness, accountId, modelFamily)` via live `agy usage --json`, Claude OAuth (+ macOS Keychain
+  fallback), and Codex OAuth probes, ACP `usage_update` deltas, 429 cooldown windows, and optional soft token/cost
+  budgets; selects accounts/models strictly within one provider (no cross-provider pooling; Claude `security` uses
+  `fable`) and surfaces live 5h/weekly limits in a configurable bottom-right Threads sidebar widget
+  (`UIPrefs.usageDisplay`) and under **Settings → Models**.
+- **Sign-Off Self-Reflections & Improvement Cycles (`internal/reflection`, `apex reflect`, `/improve`, `skills/improve-cycle`):**
+  Stores structured LF-only Markdown+YAML reflections under `<state>/reflections/` (isolated from `.apex/ledger/`) when
+  workers finish, features close, or swarms conclude, staying tucked away (`pending`) until the operator triggers an
+  Improvement Cycle (`/improve` or `apex reflect digest|consume`).
+
+### 10. Packaging & Platform Support
 - macOS builds target **Apple Silicon (`darwin/arm64`) only** (`Makefile`, `app/build/darwin/Taskfile.yml`,
   `.github/workflows/release-apexcode.yml`, `scripts/install.sh --with-app`).
 - Ad-hoc code-signed `.app` bundle and `.dmg` produced via `make app-package-darwin`.

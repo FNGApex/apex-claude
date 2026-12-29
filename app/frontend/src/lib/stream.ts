@@ -86,12 +86,22 @@ export interface PlanBlock {
   timestamp?: string;
 }
 
+export interface SwarmSystemMeta {
+  swarmId?: string;
+  from?: string;
+  kind?: string;
+  featureId?: string;
+  summary?: string;
+  body?: string;
+}
+
 export interface SystemBlock {
   id: string;
   kind: 'system';
   message: string;
   level: 'info' | 'warn' | 'error';
   timestamp?: string;
+  swarm?: SwarmSystemMeta;
 }
 
 export type CollapsibleStreamBlock = ThoughtBlock | ToolCallBlock | DiffBlock | A2AMessageBlock;
@@ -145,7 +155,6 @@ export interface SessionState {
   costAmount: number;
   costCurrency: string;
   error: string;
-  ultracode: boolean;
   recovering: boolean;
   crashCount: number;
   lastSeq: number;
@@ -441,7 +450,6 @@ export function createInitialSessionState(): SessionState {
     costAmount: 0,
     costCurrency: '',
     error: '',
-    ultracode: false,
     recovering: false,
     crashCount: 0,
     lastSeq: 0,
@@ -487,6 +495,15 @@ export function estimateBlockChars(block: StreamBlock): number {
       break;
     case 'system':
       chars = block.message.length;
+      if (block.swarm) {
+        chars +=
+          (block.swarm.swarmId?.length ?? 0) +
+          (block.swarm.from?.length ?? 0) +
+          (block.swarm.kind?.length ?? 0) +
+          (block.swarm.featureId?.length ?? 0) +
+          (block.swarm.summary?.length ?? 0) +
+          (block.swarm.body?.length ?? 0);
+      }
       break;
     case 'plan':
       for (const entry of block.entries) {
@@ -862,6 +879,40 @@ function applyToolEvent(blocks: StreamBlock[], ev: SessionEvent): StreamBlock[] 
   return nextBlocks;
 }
 
+function normalizeQueuedPrompts(
+  incoming: QueuedPromptItem[] | undefined,
+  previous: QueuedPromptItem[],
+  eventTimestamp?: string,
+): QueuedPromptItem[] {
+  if (!incoming || incoming.length === 0) {
+    return [];
+  }
+  const prevById = new Map<string, string>();
+  for (const item of previous) {
+    if (item.id && item.queuedAt?.trim()) {
+      prevById.set(item.id, item.queuedAt);
+    }
+  }
+  const stamp = eventTimestamp?.trim() ? eventTimestamp : undefined;
+  return incoming.map((item) => {
+    if (item.queuedAt?.trim()) {
+      return item;
+    }
+    const prevQueuedAt = item.id ? prevById.get(item.id) : undefined;
+    if (prevQueuedAt) {
+      return { ...item, queuedAt: prevQueuedAt };
+    }
+    if (stamp) {
+      return { ...item, queuedAt: stamp };
+    }
+    if (item.queuedAt !== undefined) {
+      const { queuedAt: _empty, ...rest } = item;
+      return rest;
+    }
+    return item;
+  });
+}
+
 export interface ApplyEventOptions {
   /**
    * True while replaying `snapshot.events` during hydration.
@@ -963,11 +1014,10 @@ export function applySessionEvent(
             : next.costAmount,
         costCurrency: ev.costCurrency ?? next.costCurrency,
         error: ev.error ?? '',
-        ultracode: Boolean(ev.ultracode),
         recovering: Boolean(ev.recovering),
         crashCount: normalizeCrashCount(ev.crashCount),
         pendingPermissions: nextPending,
-        queuedPrompts: ev.queuedPrompts ?? [],
+        queuedPrompts: normalizeQueuedPrompts(ev.queuedPrompts, next.queuedPrompts, ev.timestamp),
         activeToolCount: normalizeTokenCount(ev.activeToolCount),
         queuePaused: Boolean(ev.queuePaused),
         hasEarlierHistory:
@@ -1167,6 +1217,14 @@ export function applySessionEvent(
       if (!message) {
         return next;
       }
+      const hasSwarm = Boolean(
+        ev.swarmId ||
+          ev.swarmFrom ||
+          ev.swarmKind ||
+          ev.swarmFeatureId ||
+          ev.swarmSummary ||
+          ev.swarmBody,
+      );
       const block: SystemBlock = {
         id: `sys:${ev.seq}`,
         kind: 'system',
@@ -1174,6 +1232,16 @@ export function applySessionEvent(
         level: 'info',
         timestamp: ev.timestamp,
       };
+      if (hasSwarm) {
+        block.swarm = {
+          ...(ev.swarmId ? { swarmId: ev.swarmId } : {}),
+          ...(ev.swarmFrom ? { from: ev.swarmFrom } : {}),
+          ...(ev.swarmKind ? { kind: ev.swarmKind } : {}),
+          ...(ev.swarmFeatureId ? { featureId: ev.swarmFeatureId } : {}),
+          ...(ev.swarmSummary ? { summary: ev.swarmSummary } : {}),
+          ...(ev.swarmBody ? { body: ev.swarmBody } : {}),
+        };
+      }
       return cap({
         ...next,
         blocks: [...next.blocks, block],
@@ -1255,7 +1323,6 @@ export function hydrateSnapshot(
         : 0,
     costCurrency: snapshot.costCurrency ?? '',
     error: snapshot.error,
-    ultracode: Boolean(snapshot.ultracode),
     recovering: Boolean(snapshot.recovering),
     crashCount: normalizeCrashCount(snapshot.crashCount),
     lastSeq: 0,

@@ -12,7 +12,7 @@ import type { AgentInfo, ManagedHarnessStatus, UITheme } from './types';
 export type SettingsTab =
   | 'general'
   | 'tui'
-  | 'sidebars'
+  | 'apex'
   | 'models'
   | 'voice'
   | 'vault'
@@ -22,7 +22,7 @@ export type SettingsTab =
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   'general',
   'tui',
-  'sidebars',
+  'apex',
   'models',
   'voice',
   'vault',

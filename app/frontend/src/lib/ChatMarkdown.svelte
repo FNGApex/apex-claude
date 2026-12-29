@@ -633,16 +633,16 @@
   .prose-block {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
     font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif);
     font-size: calc(var(--tui-font-size, 13px) * 1.05);
-    line-height: 1.62;
+    line-height: 1.6;
     color: var(--fg);
     word-break: break-word;
   }
 
   .prose-gap {
-    height: 6px;
+    height: 4px;
     flex-shrink: 0;
   }
 
@@ -696,7 +696,7 @@
   .prose-hr {
     width: 100%;
     height: 1px;
-    margin: 8px 0;
+    margin: 6px 0;
     border: 0;
     background: var(--border, color-mix(in srgb, var(--fg) 14%, transparent));
   }
@@ -706,9 +706,9 @@
     width: 100%;
     max-width: 100%;
     overflow-x: auto;
-    margin: 6px 0;
+    margin: 4px 0;
     border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 70%, transparent));
-    border-radius: var(--radius-md, 8px);
+    border-radius: var(--radius-sm, 6px);
     background: color-mix(in srgb, var(--bg-elevated) 55%, var(--bg));
   }
 
@@ -717,13 +717,13 @@
     min-width: 100%;
     border-collapse: collapse;
     font-size: 0.94em;
-    line-height: 1.48;
+    line-height: 1.45;
     font-variant-numeric: tabular-nums;
   }
 
   .prose-table th,
   .prose-table td {
-    padding: 7px 12px;
+    padding: 5px 10px;
     text-align: left;
     vertical-align: top;
     border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
@@ -754,15 +754,15 @@
 
   /* GitHub / Gemini callout alerts */
   .prose-callout {
-    margin: 6px 0;
-    padding: 8px 12px;
+    margin: 4px 0;
+    padding: 6px 10px;
     border-radius: var(--radius-sm, 6px);
     border: 1px solid var(--border-subtle, var(--border));
     border-left-width: 3px;
     background: color-mix(in srgb, var(--bg-elevated) 70%, var(--bg));
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
   }
 
   .prose-callout.callout-note {
@@ -965,10 +965,16 @@
   .md-img-btn:focus-visible,
   .md-pdf-card:focus-visible,
   .md-media-fallback:focus-visible,
-  .md-media-open:focus-visible,
+  .md-media-open:focus-visible {
+    outline: none;
+    box-shadow: none;
+    border-color: var(--accent);
+  }
+
   .md-ext-link:focus-visible {
     outline: none;
-    box-shadow: var(--ring, 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent));
+    box-shadow: none;
+    text-decoration-color: var(--accent);
   }
 
   .md-file-icon {

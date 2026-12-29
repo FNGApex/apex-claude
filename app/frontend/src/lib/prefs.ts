@@ -3,9 +3,60 @@ import type {
   SidebarPlacement,
   SidebarSectionId,
   SidebarSide,
+  ThreadsUsagePrefs,
   UIPrefs,
   UITheme,
 } from './types';
+
+export const USAGE_HARNESS_IDS = ['agy', 'claude', 'codex'] as const;
+
+export function normalizeThreadsUsagePrefs(raw: unknown): ThreadsUsagePrefs | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const src = raw as Record<string, unknown>;
+  const out: ThreadsUsagePrefs = {};
+  if (typeof src.enabled === 'boolean') {
+    out.enabled = src.enabled;
+  }
+  if (typeof src.show5h === 'boolean') {
+    out.show5h = src.show5h;
+  }
+  if (typeof src.showWeekly === 'boolean') {
+    out.showWeekly = src.showWeekly;
+  }
+  if (Array.isArray(src.harnesses)) {
+    const allowed = new Set<string>(USAGE_HARNESS_IDS);
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of src.harnesses) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim().toLowerCase();
+      if (allowed.has(id) && !seen.has(id)) {
+        seen.add(id);
+        list.push(id);
+      }
+    }
+    if (list.length > 0) {
+      out.harnesses = list;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function resolveThreadsUsagePrefs(raw?: ThreadsUsagePrefs): {
+  enabled: boolean;
+  show5h: boolean;
+  showWeekly: boolean;
+  harnesses: string[];
+} {
+  return {
+    enabled: raw?.enabled !== false,
+    show5h: raw?.show5h !== false,
+    showWeekly: raw?.showWeekly !== false,
+    harnesses: raw?.harnesses && raw.harnesses.length > 0 ? [...raw.harnesses] : [...USAGE_HARNESS_IDS],
+  };
+}
 
 export const SIDEBAR_SECTIONS: readonly SidebarSectionId[] = [
   'workspaces',
@@ -56,6 +107,10 @@ export const MAX_FONT_SIZE = 18;
 export const DEFAULT_UI_SCALE = 1;
 export const MIN_UI_SCALE = 0.75;
 export const MAX_UI_SCALE = 2.5;
+
+export const DEFAULT_LEFT_SIDEBAR_WIDTH = 240;
+export const MIN_LEFT_SIDEBAR_WIDTH = 180;
+export const MAX_LEFT_SIDEBAR_WIDTH = 480;
 export const UI_SCALE_STEPS: readonly number[] = [
   0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.25, 2.5,
 ] as const;
@@ -147,6 +202,14 @@ export function clampUIScale(value: unknown): number {
   return Math.max(MIN_UI_SCALE, Math.min(MAX_UI_SCALE, rounded));
 }
 
+export function clampLeftSidebarWidth(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_LEFT_SIDEBAR_WIDTH;
+  }
+  const rounded = Math.round(value);
+  return Math.max(MIN_LEFT_SIDEBAR_WIDTH, Math.min(MAX_LEFT_SIDEBAR_WIDTH, rounded));
+}
+
 export function stepUIScale(current: number, direction: 1 | -1): number {
   const cur = clampUIScale(current);
   if (direction > 0) {
@@ -172,6 +235,7 @@ export function defaultUIPrefs(): UIPrefs {
     uiScale: DEFAULT_UI_SCALE,
     showSystemLogs: false,
     defaultHarness: '',
+    leftSidebarWidth: DEFAULT_LEFT_SIDEBAR_WIDTH,
     leftSidebarCollapsed: false,
     rightSidebarCollapsed: false,
     sidebarPlacement: defaultSidebarPlacement(),
@@ -200,9 +264,6 @@ export function normalizeACPPrefs(raw: unknown): Record<string, ACPUIPrefs> | un
     if (src.autoExpandTools === true) {
       entry.autoExpandTools = true;
     }
-    if (src.ultracode === true) {
-      entry.ultracode = true;
-    }
     if (src.midRunDelivery === 'queue' || src.midRunDelivery === 'steer') {
       entry.midRunDelivery = src.midRunDelivery;
     }
@@ -219,12 +280,14 @@ export function normalizeUIPrefsValue(raw: unknown): UIPrefs {
   }
   const src = raw as Record<string, unknown>;
   const acpPrefs = normalizeACPPrefs(src.acpPrefs);
+  const usageDisplay = normalizeThreadsUsagePrefs(src.usageDisplay);
   const out: UIPrefs = {
     theme: isUITheme(src.theme) ? src.theme : DEFAULT_THEME,
     fontSize: clampFontSize(src.fontSize),
     uiScale: clampUIScale(src.uiScale),
     showSystemLogs: Boolean(src.showSystemLogs),
     defaultHarness: typeof src.defaultHarness === 'string' ? src.defaultHarness.trim() : '',
+    leftSidebarWidth: clampLeftSidebarWidth(src.leftSidebarWidth),
     leftSidebarCollapsed: Boolean(src.leftSidebarCollapsed),
     rightSidebarCollapsed: Boolean(src.rightSidebarCollapsed),
     sidebarPlacement: normalizeSidebarPlacement(src.sidebarPlacement),
@@ -237,6 +300,9 @@ export function normalizeUIPrefsValue(raw: unknown): UIPrefs {
   }
   if (acpPrefs) {
     out.acpPrefs = acpPrefs;
+  }
+  if (usageDisplay) {
+    out.usageDisplay = usageDisplay;
   }
   return out;
 }

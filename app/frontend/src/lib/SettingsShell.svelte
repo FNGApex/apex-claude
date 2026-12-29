@@ -31,6 +31,16 @@
 
   function mapSettingsTab(raw?: string): SettingsTab {
     const key = (raw ?? '').trim().toLowerCase();
+    if (
+      key === 'ledger' ||
+      key === 'workers' ||
+      key === 'skills' ||
+      key === 'workspaces' ||
+      key === 'apex'
+    ) {
+      return 'apex';
+    }
+    if (key === 'sidebars') return 'general';
     if (key === 'harnesses') return 'models';
     if (key === 'browser') return 'mcp';
     if ((SETTINGS_TABS as readonly string[]).includes(key)) {
@@ -60,6 +70,14 @@
     uiPrefs = normalized;
     applyUIPrefsToDocument(normalized);
     void client.saveUIPrefs(normalized).catch((err) => {
+      error = formatError(err);
+    });
+  }
+
+  function handleSelectWorkspace(id: string): void {
+    if (!id) return;
+    activeWorkspaceId = id;
+    void client.setActiveWorkspace(id).catch((err) => {
       error = formatError(err);
     });
   }
@@ -237,6 +255,7 @@
       {workspaces}
       {activeWorkspaceId}
       tabRequest={settingsTabRequest}
+      onSelectWorkspace={handleSelectWorkspace}
       onUpdatePrefs={handleUpdateUIPrefs}
       onClose={() => void handleClose()}
     />

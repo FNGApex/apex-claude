@@ -303,3 +303,93 @@ func TestIdleSubprocessReaper(t *testing.T) {
 		t.Fatalf("expected t2 still idle, got %q", snap2.State)
 	}
 }
+
+func TestSubmitPromptAutoResumesStoppedThread(t *testing.T) {
+	wsRoot := t.TempDir()
+	rec := &recorder{}
+	ws := NewWorkspaceRegistry(rec)
+	ws.branch = func(string) string { return "main" }
+	wEntry, err := ws.Add(AddWorkspaceRequest{Name: "repo", Roots: []string{wsRoot}})
+	if err != nil {
+		t.Fatalf("add workspace: %v", err)
+	}
+
+	sm := NewSessionManager(rec, ws)
+	sm.lookup = testLifecycleLookup
+	sm.branch = func(string) string { return "main" }
+	defer sm.Shutdown()
+
+	th, err := sm.CreateThread(CreateThreadRequest{WorkspaceID: wEntry.ID, Harness: "fake"})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	waitThreadState(t, sm, th.ThreadID, StateIdle)
+
+	if _, err := sm.SubmitPrompt(th.ThreadID, "turn one", nil, PromptDeliverySoft); err != nil {
+		t.Fatalf("first prompt: %v", err)
+	}
+	waitThreadState(t, sm, th.ThreadID, StateIdle)
+
+	// Stop the thread (simulating app restart or background idle reap).
+	if err := sm.StopThread(th.ThreadID); err != nil {
+		t.Fatalf("StopThread: %v", err)
+	}
+	waitThreadState(t, sm, th.ThreadID, StateStopped)
+
+	// Submitting to a stopped thread must transparently auto-resume, preserve scrollback, and run the prompt.
+	res, err := sm.SubmitPrompt(th.ThreadID, "after stop", nil, PromptDeliverySoft)
+	if err != nil {
+		t.Fatalf("SubmitPrompt on stopped thread failed: %v", err)
+	}
+	if res.Delivery != "queued" && res.Delivery != "sent" {
+		t.Fatalf("unexpected delivery %q", res.Delivery)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, sErr := sm.Snapshot(th.ThreadID)
+		if sErr == nil && snap.State == StateIdle {
+			var sawTurn1, sawAfterStop bool
+			for _, ev := range snap.Events {
+				if ev.Kind == EvUserMessage && ev.Text == "turn one" {
+					sawTurn1 = true
+				}
+				if ev.Kind == EvUserMessage && ev.Text == "after stop" {
+					sawAfterStop = true
+				}
+			}
+			if sawTurn1 && sawAfterStop {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	snap, err := sm.Snapshot(th.ThreadID)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.State != StateIdle {
+		t.Fatalf("expected resumed thread to reach idle, got %q (err=%q)", snap.State, snap.Error)
+	}
+	var sawTurn1, sawAfterStop bool
+	for _, ev := range snap.Events {
+		if ev.Kind == EvUserMessage && ev.Text == "turn one" {
+			sawTurn1 = true
+		}
+		if ev.Kind == EvUserMessage && ev.Text == "after stop" {
+			sawAfterStop = true
+		}
+	}
+	if !sawTurn1 || !sawAfterStop {
+		t.Fatalf("scrollback/prompt missing after auto-resume: turn1=%v afterStop=%v", sawTurn1, sawAfterStop)
+	}
+
+	// Archived threads must still refuse SubmitPrompt (never silently unarchive/resume).
+	if err := sm.ArchiveThread(th.ThreadID); err != nil {
+		t.Fatalf("ArchiveThread: %v", err)
+	}
+	if _, err := sm.SubmitPrompt(th.ThreadID, "should fail", nil, PromptDeliverySoft); !errors.Is(err, ErrThreadArchived) {
+		t.Fatalf("expected ErrThreadArchived for archived thread, got %v", err)
+	}
+}

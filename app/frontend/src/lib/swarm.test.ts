@@ -1,12 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import {
+  SWARM_ZOOM_DEFAULT,
+  SWARM_ZOOM_MAX,
+  SWARM_ZOOM_MIN,
+  SWARM_ZOOM_STEP,
+  SWARM_ZOOM_STORAGE_KEY,
   buildAgySwarmCommand,
   buildSwarmGraph,
+  clampSwarmZoom,
   filterSwarmPosts,
+  formatElapsedTurn,
+  formatSwarmIndicatorStatus,
+  formatSwarmMemberBadge,
+  formatWorkingTabTitle,
+  isApexSwarmSnapshot,
+  isCrossAcpSwarmIntent,
   isSwarmBoardCommand,
+  isSwarmWorking,
+  isThreadWorkingState,
   latestPostSnippet,
+  loadSwarmZoom,
+  nonHealthyQuotaAccounts,
+  normalizeApexSwarm,
+  normalizeUnifiedSwarm,
+  resolveSwarmTabWorkingCount,
+  resolveThreadSwarm,
+  saveSwarmZoom,
+  shouldShowContextBar,
+  stepSwarmZoom,
+  swarmHarnessBadge,
+  swarmPostDirection,
+  swarmRoleGroupTitle,
+  swarmRoleLabel,
+  swarmRoleTone,
+  worstQuotaStatus,
 } from './swarm';
-import type { AgySwarmPost, AgySwarmSnapshot } from './types';
+import type { AgySwarmPost, AgySwarmSnapshot, ApexSwarmSnapshot } from './types';
 
 function makeSnapshot(overrides: Partial<AgySwarmSnapshot> = {}): AgySwarmSnapshot {
   return {
@@ -221,5 +250,714 @@ describe('latestPostSnippet', () => {
     expect(res!.snippet.includes('\n')).toBe(false);
     expect(res!.snippet.length).toBe(96);
     expect(res!.snippet.endsWith('…')).toBe(true);
+  });
+});
+
+describe('cross-ACP apex-swarmd helpers', () => {
+  const apexSnap: ApexSwarmSnapshot = {
+    swarmId: 'sw-apex-1',
+    title: 'Cross-ACP Build',
+    backend: 'apex-swarmd',
+    rootThreadId: 't-hitl-1',
+    repoPaths: ['/repo/a'],
+    createdAt: '2026-12-28T10:00:00Z',
+    live: true,
+    elastic: true,
+    workingCount: 2,
+    waitingCount: 1,
+    stoppedCount: 0,
+    killedCount: 0,
+    postCount: 2,
+    members: [
+      {
+        name: 'swarm-orch',
+        role: 'swarm-orchestrator',
+        availability: 'high',
+        harness: 'claude',
+        model: 'opus',
+        tier: 'deep',
+        state: 'waiting',
+        killed: false,
+      },
+      {
+        name: 'feat-auth',
+        role: 'feature-orchestrator',
+        availability: 'medium',
+        harness: 'agy',
+        model: 'Gemini Helium (High)',
+        tier: 'standard',
+        branch: 'swarm/feat-auth',
+        state: 'working',
+        killed: false,
+      },
+      {
+        name: 'merge-repo-a',
+        role: 'merge-resolver',
+        availability: 'high',
+        harness: 'codex',
+        model: 'default',
+        state: 'working',
+        killed: false,
+      },
+    ],
+    posts: [
+      {
+        seq: 1,
+        agent: 'swarm-orch',
+        text: 'Launch auth feature',
+        kind: 'brief',
+        mentions: ['feat-auth'],
+      },
+      {
+        seq: 2,
+        agent: 'feat-auth',
+        text: 'Submitted PR to merge queue',
+        mentions: ['merge-repo-a', 'swarm-orch'],
+      },
+    ],
+    features: [
+      {
+        id: 'feat-1',
+        title: 'Auth refactor',
+        prompt: 'Implement OAuth PKCE',
+        repoPath: '/repo/a',
+        branch: 'swarm/feat-1',
+        orchestratorName: 'feat-auth',
+        workerNames: ['w1'],
+        status: 'in_merge_review',
+        mergeRequestId: 'mr-1',
+        createdAt: '2026-12-28T10:01:00Z',
+        updatedAt: '2026-12-28T10:05:00Z',
+      },
+    ],
+    mergeQueue: [
+      {
+        id: 'mr-1',
+        featureId: 'feat-1',
+        repoPath: '/repo/a',
+        branch: 'swarm/feat-1',
+        baseBranch: 'main',
+        submittedBy: 'feat-auth',
+        resolverName: 'merge-repo-a',
+        status: 'reviewing',
+        createdAt: '2026-12-28T10:05:00Z',
+        updatedAt: '2026-12-28T10:05:00Z',
+      },
+    ],
+    pendingHitlCount: 1,
+    reflectionCount: 2,
+  };
+
+  it('distinguishes and normalizes ApexSwarmSnapshot vs AgySwarmSnapshot', () => {
+    expect(isApexSwarmSnapshot(apexSnap)).toBe(true);
+    expect(isApexSwarmSnapshot(makeSnapshot())).toBe(false);
+
+    const norm = normalizeApexSwarm(apexSnap);
+    expect(norm.key).toBe('apex:sw-apex-1');
+    expect(norm.kind).toBe('apex');
+    expect(norm.elastic).toBe(true);
+    expect(norm.features).toHaveLength(1);
+    expect(norm.mergeQueue).toHaveLength(1);
+    expect(norm.members[1]?.branch).toBe('swarm/feat-auth');
+
+    const normAgy = normalizeUnifiedSwarm(makeSnapshot());
+    expect(normAgy.kind).toBe('agy');
+    expect(normAgy.key).toBe('agy:t-coord');
+  });
+
+  it('builds graph and extracts latest snippet cleanly for ApexSwarmSnapshot', () => {
+    const graph = buildSwarmGraph(apexSnap);
+    expect(graph.maxSeq).toBe(2);
+    expect(graph.nodes).toHaveLength(3);
+    expect(graph.edges).toHaveLength(3);
+    expect(latestPostSnippet(apexSnap)).toEqual({
+      seq: 2,
+      agent: 'feat-auth',
+      snippet: 'Submitted PR to merge queue',
+    });
+
+    // When swarm-orch appears in posts without an explicit members entry, role is inferred as swarm-orchestrator.
+    const inferred = buildSwarmGraph({ ...apexSnap, members: [] });
+    expect(inferred.nodes.find((n) => n.name === 'swarm-orch')?.role).toBe('swarm-orchestrator');
+  });
+
+  it('routes cross-ACP swarm intents across harnesses and --apex flag', () => {
+    expect(isCrossAcpSwarmIntent('build api', 'agy', false)).toEqual({
+      useApex: false,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+    expect(isCrossAcpSwarmIntent('--apex build api', 'agy', false)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: true,
+    });
+    expect(isCrossAcpSwarmIntent('build api', 'agy', true)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+    expect(isCrossAcpSwarmIntent('build api', 'claude', false)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+    expect(isCrossAcpSwarmIntent('build api', 'codex', false)).toEqual({
+      useApex: true,
+      cleanGoal: 'build api',
+      forced: false,
+    });
+  });
+
+  it('formats swarm role pills, group titles, tones, and harness badges', () => {
+    expect(swarmRoleLabel('swarm-orchestrator')).toBe('Swarm Orch');
+    expect(swarmRoleLabel('feature-orchestrator')).toBe('Feature');
+    expect(swarmRoleLabel('merge-resolver')).toBe('Merge');
+    expect(swarmRoleLabel('hardware-watchdog')).toBe('Watchdog');
+    expect(swarmRoleLabel('swarm-worker')).toBe('Worker');
+    expect(swarmRoleLabel('hitl')).toBe('HITL');
+
+    expect(swarmRoleGroupTitle('swarm-orchestrator')).toBe('Swarm Orchestrator');
+    expect(swarmRoleGroupTitle('feature-orchestrator')).toBe('Feature Orchestrators');
+    expect(swarmRoleGroupTitle('merge-resolver')).toBe('Merge Resolvers');
+    expect(swarmRoleGroupTitle('hardware-watchdog')).toBe('Hardware Watchdog');
+    expect(swarmRoleGroupTitle('swarm-worker')).toBe('Workers');
+
+    expect(swarmRoleTone('swarm-orchestrator')).toBe('accent');
+    expect(swarmRoleTone('merge-resolver')).toBe('ok');
+    expect(swarmRoleTone('hardware-watchdog')).toBe('warn');
+    expect(swarmRoleTone('swarm-worker')).toBe('muted');
+
+    expect(swarmHarnessBadge('agy')).toBe('[AGY]');
+    expect(swarmHarnessBadge('claude')).toBe('[CLD]');
+    expect(swarmHarnessBadge('codex')).toBe('[CDX]');
+    expect(swarmHarnessBadge('')).toBe('');
+  });
+
+  it('identifies non-healthy quota accounts and worst status', () => {
+    expect(nonHealthyQuotaAccounts(null)).toEqual([]);
+    const nonHealthy = nonHealthyQuotaAccounts({
+      updatedAt: '2026-12-28T10:00:00Z',
+      accounts: [
+        {
+          harness: 'claude',
+          accountId: 'default',
+          modelFamily: 'sonnet',
+          inputTokens: 100,
+          outputTokens: 50,
+          totalTokens: 150,
+          costUsd: 0.01,
+          turnCount: 1,
+          headroom: 0.9,
+          status: 'healthy',
+        },
+        {
+          harness: 'agy',
+          accountId: 'default',
+          modelFamily: 'neon',
+          inputTokens: 500,
+          outputTokens: 100,
+          totalTokens: 600,
+          costUsd: 0.05,
+          turnCount: 2,
+          headroom: 0.2,
+          status: 'constrained',
+        },
+        {
+          harness: 'claude',
+          accountId: 'work',
+          modelFamily: 'opus',
+          inputTokens: 1000,
+          outputTokens: 200,
+          totalTokens: 1200,
+          costUsd: 0.2,
+          turnCount: 3,
+          headroom: 0,
+          status: 'cooldown',
+        },
+      ],
+    });
+    expect(nonHealthy).toHaveLength(2);
+    expect(worstQuotaStatus(nonHealthy)).toBe('cooldown');
+    expect(worstQuotaStatus([nonHealthy[0]])).toBe('constrained');
+  });
+});
+
+describe('swarmPostDirection', () => {
+  it('marks HITL/operator/user/human agents as outgoing (case-insensitive) and swarm members as incoming', () => {
+    expect(swarmPostDirection('hitl')).toBe('outgoing');
+    expect(swarmPostDirection('HITL')).toBe('outgoing');
+    expect(swarmPostDirection('  Operator  ')).toBe('outgoing');
+    expect(swarmPostDirection('user')).toBe('outgoing');
+    expect(swarmPostDirection('Human')).toBe('outgoing');
+
+    expect(swarmPostDirection('coordinator')).toBe('incoming');
+    expect(swarmPostDirection('swarm-orchestrator')).toBe('incoming');
+    expect(swarmPostDirection('fo-feat-001')).toBe('incoming');
+    expect(swarmPostDirection('w-swarm-pane')).toBe('incoming');
+    expect(swarmPostDirection('hardware-watchdog')).toBe('incoming');
+    expect(swarmPostDirection('merge-resolver')).toBe('incoming');
+    expect(swarmPostDirection('')).toBe('incoming');
+  });
+});
+
+describe('formatSwarmMemberBadge', () => {
+  it('formats role, combines distinct kind, falls back to kind, and handles missing members', () => {
+    expect(formatSwarmMemberBadge({ role: 'coordinator', harness: 'agy' })).toBe('coordinator');
+    expect(formatSwarmMemberBadge({ role: 'feature-orchestrator', harness: 'claude' })).toBe(
+      'feature-orchestrator',
+    );
+    expect(formatSwarmMemberBadge({ role: 'swarm-worker', harness: 'codex' }, 'brief')).toBe(
+      'swarm-worker · brief',
+    );
+    expect(formatSwarmMemberBadge({ role: 'coordinator', harness: 'agy' }, 'coordinator')).toBe(
+      'coordinator',
+    );
+    expect(formatSwarmMemberBadge(undefined, 'brief')).toBe('brief');
+    expect(formatSwarmMemberBadge(undefined, 'needs_approval')).toBe('needs approval');
+    expect(formatSwarmMemberBadge({ role: '  ', harness: 'agy' }, 'update')).toBe('update');
+    expect(formatSwarmMemberBadge(undefined)).toBeUndefined();
+    expect(formatSwarmMemberBadge({ role: '', harness: 'agy' }, '')).toBeUndefined();
+  });
+});
+
+function makeApexSnapshot(overrides: Partial<ApexSwarmSnapshot> = {}): ApexSwarmSnapshot {
+  return {
+    swarmId: 'sw-apex-1',
+    title: 'Cross-ACP Build',
+    backend: 'apex-swarmd',
+    rootThreadId: 't-root',
+    repoPaths: ['/repo/a'],
+    createdAt: '2026-12-28T10:00:00Z',
+    live: true,
+    elastic: true,
+    workingCount: 1,
+    waitingCount: 1,
+    stoppedCount: 0,
+    killedCount: 0,
+    postCount: 1,
+    members: [
+      {
+        name: 'swarm-orch',
+        role: 'swarm-orchestrator',
+        harness: 'claude',
+        model: 'opus',
+        state: 'waiting',
+        killed: false,
+      },
+    ],
+    posts: [{ seq: 1, agent: 'swarm-orch', text: 'hello' }],
+    features: [],
+    mergeQueue: [],
+    pendingHitlCount: 0,
+    reflectionCount: 0,
+    ...overrides,
+  };
+}
+
+describe('resolveThreadSwarm', () => {
+  it('returns null for empty threadId or empty non-live apex stub', () => {
+    const emptyStub = makeApexSnapshot({
+      swarmId: 'sw-empty',
+      live: false,
+      postCount: 0,
+      members: [],
+      posts: [],
+    });
+    const noIdStub = makeApexSnapshot({ swarmId: '', live: true });
+    expect(resolveThreadSwarm('', { sw: makeApexSnapshot() }, {})).toBeNull();
+    expect(resolveThreadSwarm('t-root', { sw: emptyStub }, {})).toBeNull();
+    expect(resolveThreadSwarm('t-root', { sw: noIdStub }, {})).toBeNull();
+  });
+
+  it('prefers apex swarm over agy swarm and matches by rootThreadId or swarmId', () => {
+    const apex = makeApexSnapshot({ swarmId: 'sw-a', rootThreadId: 't-1' });
+    const agy = makeSnapshot({ threadId: 't-1', swarmId: 'agy-1', live: true });
+    expect(resolveThreadSwarm('t-1', { 'sw-a': apex }, { 't-1': agy })).toBe(apex);
+    expect(resolveThreadSwarm('sw-a', { 'sw-a': apex }, { 'sw-a': agy })).toBe(apex);
+  });
+
+  it('picks live apex swarm over stopped and newest createdAt among ties', () => {
+    const stoppedNewer = makeApexSnapshot({
+      swarmId: 'sw-stopped',
+      rootThreadId: 't-1',
+      live: false,
+      createdAt: '2026-12-28T12:00:00Z',
+    });
+    const liveOlder = makeApexSnapshot({
+      swarmId: 'sw-live-old',
+      rootThreadId: 't-1',
+      live: true,
+      createdAt: '2026-12-28T09:00:00Z',
+    });
+    expect(
+      resolveThreadSwarm('t-1', { a: stoppedNewer, b: liveOlder }, {}),
+    ).toBe(liveOlder);
+
+    const liveNewer = makeApexSnapshot({
+      swarmId: 'sw-live-new',
+      rootThreadId: 't-1',
+      live: true,
+      createdAt: '2026-12-28T11:00:00Z',
+    });
+    expect(
+      resolveThreadSwarm('t-1', { a: liveOlder, b: liveNewer, c: stoppedNewer }, {}),
+    ).toBe(liveNewer);
+
+    const stoppedOlder = makeApexSnapshot({
+      swarmId: 'sw-stopped-old',
+      rootThreadId: 't-1',
+      live: false,
+      createdAt: '2026-12-28T08:00:00Z',
+    });
+    expect(
+      resolveThreadSwarm('t-1', { a: stoppedOlder, b: stoppedNewer }, {}),
+    ).toBe(stoppedNewer);
+  });
+
+  it('falls back to agy swarm respecting harness, exists, and liveOnlyAgy options', () => {
+    const liveAgy = makeSnapshot({ threadId: 't-agy', exists: true, live: true });
+    const killedAgy = makeSnapshot({
+      threadId: 't-dead',
+      exists: true,
+      live: false,
+      workingCount: 2,
+    });
+    const missingAgy = makeSnapshot({ threadId: 't-miss', exists: false, live: true });
+
+    expect(resolveThreadSwarm('t-agy', {}, { 't-agy': liveAgy })).toBe(liveAgy);
+    expect(resolveThreadSwarm('t-agy', {}, { 't-agy': liveAgy }, { harness: 'agy' })).toBe(liveAgy);
+    expect(resolveThreadSwarm('t-agy', {}, { 't-agy': liveAgy }, { harness: 'claude' })).toBeNull();
+    expect(resolveThreadSwarm('t-agy', {}, { 't-agy': liveAgy }, { harness: 'codex' })).toBeNull();
+    expect(resolveThreadSwarm('t-miss', {}, { 't-miss': missingAgy })).toBeNull();
+    expect(resolveThreadSwarm('t-dead', {}, { 't-dead': killedAgy })).toBeNull();
+    expect(
+      resolveThreadSwarm('t-dead', {}, { 't-dead': killedAgy }, { liveOnlyAgy: false }),
+    ).toBe(killedAgy);
+    expect(
+      resolveThreadSwarm('t-miss', {}, { 't-miss': missingAgy }, { liveOnlyAgy: false }),
+    ).toBeNull();
+  });
+});
+
+describe('isSwarmWorking', () => {
+  it('returns true only for live existing swarms with workingCount > 0', () => {
+    expect(isSwarmWorking(null)).toBe(false);
+    expect(isSwarmWorking(undefined)).toBe(false);
+    expect(isSwarmWorking(makeApexSnapshot({ live: true, workingCount: 2 }))).toBe(true);
+    expect(isSwarmWorking(makeApexSnapshot({ live: true, workingCount: 0 }))).toBe(false);
+    expect(isSwarmWorking(makeApexSnapshot({ live: false, workingCount: 2 }))).toBe(false);
+    expect(isSwarmWorking(makeSnapshot({ exists: true, live: true, workingCount: 1 }))).toBe(true);
+    expect(isSwarmWorking(makeSnapshot({ exists: true, live: true, workingCount: 0 }))).toBe(false);
+    expect(isSwarmWorking(makeSnapshot({ exists: true, live: false, workingCount: 3 }))).toBe(false);
+    expect(isSwarmWorking(makeSnapshot({ exists: false, live: true, workingCount: 2 }))).toBe(false);
+  });
+});
+
+describe('resolveSwarmTabWorkingCount', () => {
+  it('scopes to matching apex swarm by rootThreadId or swarmId and falls back to live AGY', () => {
+    const apexLive = makeApexSnapshot({
+      swarmId: 'sw-1',
+      rootThreadId: 't-1',
+      live: true,
+      workingCount: 3,
+      createdAt: '2026-12-28T10:00:00Z',
+    });
+    const apexLiveTie = makeApexSnapshot({
+      swarmId: 'sw-1b',
+      rootThreadId: 't-1',
+      live: true,
+      workingCount: 4,
+      createdAt: '2026-12-28T09:00:00Z',
+    });
+    const apexDead = makeApexSnapshot({
+      swarmId: 'sw-dead',
+      rootThreadId: 't-2',
+      live: false,
+      workingCount: 5,
+    });
+    const agyLive = makeSnapshot({ threadId: 't-2', exists: true, live: true, workingCount: 2 });
+    const agyDead = makeSnapshot({ threadId: 't-3', exists: true, live: false, workingCount: 4 });
+
+    expect(
+      resolveSwarmTabWorkingCount('t-1', { a: apexLive, b: apexLiveTie }, {}),
+    ).toBe(4);
+    expect(resolveSwarmTabWorkingCount('sw-1', { a: apexLive }, {})).toBe(3);
+    expect(
+      resolveSwarmTabWorkingCount('t-2', { d: apexDead }, { 't-2': agyLive }),
+    ).toBe(2);
+    expect(resolveSwarmTabWorkingCount('t-3', {}, { 't-3': agyDead })).toBe(0);
+    expect(resolveSwarmTabWorkingCount('t-missing', { a: apexLive }, { 't-2': agyLive })).toBe(0);
+
+    const apexZeroLive = makeApexSnapshot({
+      swarmId: 'sw-zero',
+      rootThreadId: 't-zero',
+      live: true,
+      workingCount: 0,
+    });
+    expect(
+      resolveSwarmTabWorkingCount(
+        't-zero',
+        { z: apexZeroLive },
+        { 't-zero': makeSnapshot({ threadId: 't-zero', exists: true, live: true, workingCount: 2 }) },
+      ),
+    ).toBe(0);
+  });
+
+  it('sums live apex and AGY swarms without double-counting shared rootThreadId', () => {
+    const apex1 = makeApexSnapshot({
+      swarmId: 'sw-1',
+      rootThreadId: 't-shared',
+      live: true,
+      workingCount: 2,
+    });
+    const apex2 = makeApexSnapshot({
+      swarmId: 'sw-2',
+      rootThreadId: 't-apex-only',
+      live: true,
+      workingCount: 3,
+    });
+    const apexDead = makeApexSnapshot({
+      swarmId: 'sw-dead',
+      rootThreadId: 't-dead',
+      live: false,
+      workingCount: 9,
+    });
+    const agyShared = makeSnapshot({
+      threadId: 't-shared',
+      exists: true,
+      live: true,
+      workingCount: 7,
+    });
+    const agyOnly = makeSnapshot({
+      threadId: 't-agy-only',
+      exists: true,
+      live: true,
+      workingCount: 1,
+    });
+    const agyDead = makeSnapshot({
+      threadId: 't-agy-dead',
+      exists: true,
+      live: false,
+      workingCount: 5,
+    });
+    const agyMissing = makeSnapshot({
+      threadId: 't-agy-missing',
+      exists: false,
+      live: true,
+      workingCount: 4,
+    });
+
+    expect(
+      resolveSwarmTabWorkingCount(
+        undefined,
+        { a: apex1, b: apex2, c: apexDead },
+        {
+          't-shared': agyShared,
+          't-agy-only': agyOnly,
+          't-agy-dead': agyDead,
+          't-agy-missing': agyMissing,
+        },
+      ),
+    ).toBe(6);
+  });
+});
+
+describe('formatSwarmIndicatorStatus', () => {
+  it('formats working, waiting, member counts, and idle states', () => {
+    expect(formatSwarmIndicatorStatus(makeApexSnapshot({ live: true, workingCount: 2, waitingCount: 1 }))).toBe(
+      '2 working',
+    );
+    expect(formatSwarmIndicatorStatus(makeApexSnapshot({ live: true, workingCount: 0, waitingCount: 3 }))).toBe(
+      '3 waiting',
+    );
+    expect(formatSwarmIndicatorStatus(makeApexSnapshot({ live: true, workingCount: 0, waitingCount: 0 }))).toBe(
+      'waiting',
+    );
+    expect(
+      formatSwarmIndicatorStatus(
+        makeApexSnapshot({
+          live: false,
+          workingCount: 2,
+          waitingCount: 1,
+          members: [
+            { name: 'w1', role: 'swarm-worker', model: 'x', state: 'stopped', killed: false },
+          ],
+        }),
+      ),
+    ).toBe('1 member');
+    expect(
+      formatSwarmIndicatorStatus(
+        makeSnapshot({
+          live: false,
+          workingCount: 0,
+          waitingCount: 0,
+        }),
+      ),
+    ).toBe('3 members');
+    expect(
+      formatSwarmIndicatorStatus(
+        makeApexSnapshot({ live: false, workingCount: 0, waitingCount: 0, members: [] }),
+      ),
+    ).toBe('idle');
+  });
+});
+
+describe('shouldShowContextBar', () => {
+  it('covers all boolean combinations', () => {
+    expect(shouldShowContextBar({ isWorker: false, subagentCount: 0, hasSwarm: false })).toBe(false);
+    expect(shouldShowContextBar({ isWorker: true, subagentCount: 0, hasSwarm: false })).toBe(true);
+    expect(shouldShowContextBar({ isWorker: false, subagentCount: 1, hasSwarm: false })).toBe(true);
+    expect(shouldShowContextBar({ isWorker: false, subagentCount: 0, hasSwarm: true })).toBe(true);
+    expect(shouldShowContextBar({ isWorker: true, subagentCount: 2, hasSwarm: false })).toBe(true);
+    expect(shouldShowContextBar({ isWorker: true, subagentCount: 0, hasSwarm: true })).toBe(true);
+    expect(shouldShowContextBar({ isWorker: false, subagentCount: 2, hasSwarm: true })).toBe(true);
+    expect(shouldShowContextBar({ isWorker: true, subagentCount: 2, hasSwarm: true })).toBe(true);
+  });
+});
+
+describe('isThreadWorkingState', () => {
+  it('returns true only for non-recovering running or starting states', () => {
+    expect(isThreadWorkingState('running', false)).toBe(true);
+    expect(isThreadWorkingState('starting', false)).toBe(true);
+    expect(isThreadWorkingState('running')).toBe(true);
+    expect(isThreadWorkingState('running', true)).toBe(false);
+    expect(isThreadWorkingState('starting', true)).toBe(false);
+    expect(isThreadWorkingState('idle', false)).toBe(false);
+    expect(isThreadWorkingState('waiting-permission', false)).toBe(false);
+    expect(isThreadWorkingState('stopped', false)).toBe(false);
+    expect(isThreadWorkingState('error', false)).toBe(false);
+    expect(isThreadWorkingState(undefined, false)).toBe(false);
+  });
+});
+
+describe('formatElapsedTurn and formatWorkingTabTitle', () => {
+  it('formats elapsed durations cleanly', () => {
+    expect(formatElapsedTurn(-5)).toBe('0s');
+    expect(formatElapsedTurn(Number.NaN)).toBe('0s');
+    expect(formatElapsedTurn(0)).toBe('0s');
+    expect(formatElapsedTurn(42.9)).toBe('42s');
+    expect(formatElapsedTurn(60)).toBe('1:00');
+    expect(formatElapsedTurn(125)).toBe('2:05');
+  });
+
+  it('formats tooltips for recovering, reconnecting, starting, approval, running tools, and idle', () => {
+    expect(formatWorkingTabTitle({ runState: 'idle' })).toBe('');
+    expect(formatWorkingTabTitle({})).toBe('');
+    expect(formatWorkingTabTitle({ runState: 'starting', recovering: true })).toBe('Reconnecting…');
+    expect(formatWorkingTabTitle({ runState: 'running', recovering: true })).toBe('Recovering…');
+    expect(formatWorkingTabTitle({ runState: 'starting' })).toBe('Starting session…');
+    expect(formatWorkingTabTitle({ runState: 'waiting-permission' })).toBe('Waiting for approval…');
+    expect(formatWorkingTabTitle({ runState: 'running' })).toBe('Working…');
+    expect(formatWorkingTabTitle({ runState: 'running', activeToolCount: 1 })).toBe('Running 1 tool…');
+    expect(
+      formatWorkingTabTitle({ runState: 'running', activeToolCount: 1, activeToolTitle: 'Read file' }),
+    ).toBe('Running Read file…');
+    expect(
+      formatWorkingTabTitle({ runState: 'running', activeToolCount: 3 }),
+    ).toBe('Running 3 tools…');
+    expect(
+      formatWorkingTabTitle({
+        runState: 'running',
+        activeToolCount: 2,
+        activeToolTitle: 'Run tests',
+        elapsedSec: 65,
+      }),
+    ).toBe('Running 2 tools · Run tests · 1:05');
+
+    const longTool = 'a'.repeat(60);
+    expect(
+      formatWorkingTabTitle({
+        runState: 'running',
+        activeToolCount: 1,
+        activeToolTitle: longTool,
+        elapsedSec: 12,
+      }),
+    ).toBe(`Running ${'a'.repeat(43)}… · 12s`);
+  });
+});
+
+describe('swarm zoom helpers', () => {
+  it('exports expected zoom constants', () => {
+    expect(SWARM_ZOOM_MIN).toBe(0.7);
+    expect(SWARM_ZOOM_MAX).toBe(1.5);
+    expect(SWARM_ZOOM_STEP).toBe(0.1);
+    expect(SWARM_ZOOM_DEFAULT).toBe(1);
+    expect(SWARM_ZOOM_STORAGE_KEY).toBe('apexcode.swarm.zoom');
+  });
+
+  it('clamps, rounds to 2 decimals, and handles non-finite inputs', () => {
+    expect(clampSwarmZoom(1)).toBe(1);
+    expect(clampSwarmZoom(0.7)).toBe(0.7);
+    expect(clampSwarmZoom(1.5)).toBe(1.5);
+    expect(clampSwarmZoom(0.5)).toBe(0.7);
+    expect(clampSwarmZoom(2.1)).toBe(1.5);
+    expect(clampSwarmZoom(1.124)).toBe(1.12);
+    expect(clampSwarmZoom(1.126)).toBe(1.13);
+    expect(clampSwarmZoom(Number.NaN)).toBe(1);
+    expect(clampSwarmZoom(Number.POSITIVE_INFINITY)).toBe(1);
+    expect(clampSwarmZoom(Number.NEGATIVE_INFINITY)).toBe(1);
+  });
+
+  it('steps zoom cleanly without floating-point drift and respects 70%-150% bounds', () => {
+    expect(stepSwarmZoom(1.0, 0.1)).toBe(1.1);
+    expect(stepSwarmZoom(1.1, 0.1)).toBe(1.2);
+    expect(stepSwarmZoom(1.2, -0.1)).toBe(1.1);
+    expect(stepSwarmZoom(0.7, 0.1)).toBe(0.8);
+    expect(stepSwarmZoom(0.8, 0.1)).toBe(0.9);
+    expect(stepSwarmZoom(1.4, 0.1)).toBe(1.5);
+    expect(stepSwarmZoom(1.5, 0.1)).toBe(1.5);
+    expect(stepSwarmZoom(0.7, -0.1)).toBe(0.7);
+    expect(stepSwarmZoom(Number.NaN, 0.1)).toBe(1.1);
+    expect(stepSwarmZoom(1.2, Number.NaN)).toBe(1.2);
+  });
+
+  it('loads and saves zoom safely across valid, invalid, missing, and throwing storage', () => {
+    const data = new Map<string, string>();
+    const memoryStorage = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        data.set(key, value);
+      },
+    };
+
+    expect(loadSwarmZoom(null)).toBe(1);
+    expect(loadSwarmZoom(memoryStorage)).toBe(1);
+
+    saveSwarmZoom(1.3, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('1.3');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1.3);
+
+    saveSwarmZoom(9, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('1.5');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1.5);
+
+    saveSwarmZoom(0.2, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('0.7');
+    expect(loadSwarmZoom(memoryStorage)).toBe(0.7);
+
+    saveSwarmZoom(Number.NaN, memoryStorage);
+    expect(data.get(SWARM_ZOOM_STORAGE_KEY)).toBe('1');
+
+    data.set(SWARM_ZOOM_STORAGE_KEY, 'not-a-number');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1);
+
+    data.set(SWARM_ZOOM_STORAGE_KEY, '2.4');
+    expect(loadSwarmZoom(memoryStorage)).toBe(1.5);
+
+    data.set(SWARM_ZOOM_STORAGE_KEY, '0.1');
+    expect(loadSwarmZoom(memoryStorage)).toBe(0.7);
+
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('security error');
+      },
+      setItem: () => {
+        throw new Error('quota exceeded');
+      },
+    };
+    expect(loadSwarmZoom(throwingStorage)).toBe(1);
+    expect(() => saveSwarmZoom(1.2, throwingStorage)).not.toThrow();
+    expect(() => saveSwarmZoom(1.2, null)).not.toThrow();
   });
 });

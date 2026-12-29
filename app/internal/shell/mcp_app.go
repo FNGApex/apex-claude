@@ -156,6 +156,9 @@ func (m *SessionManager) ConfigureSettings(_ context.Context, callerThreadID str
 	if args.DefaultHarness != nil {
 		next.DefaultHarness = strings.TrimSpace(*args.DefaultHarness)
 	}
+	if args.LeftSidebarWidth != nil {
+		next.LeftSidebarWidth = *args.LeftSidebarWidth
+	}
 	if args.LeftSidebarCollapsed != nil {
 		next.LeftSidebarCollapsed = *args.LeftSidebarCollapsed
 	}

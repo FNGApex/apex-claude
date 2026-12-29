@@ -373,6 +373,37 @@ func (h *Host) SendDevToolsMessage(tabID string, rawJSON []byte) error {
 	return nil
 }
 
+// InspectOverlay returns a JSON snapshot of the CEF overlay controller, hosting shell window,
+// and platform native window hierarchy (e.g. macOS NSWindow / childWindows / keyWindow).
+func (h *Host) InspectOverlay(tabID string) (string, error) {
+	cTab := C.CString(tabID)
+	defer C.free(unsafe.Pointer(cTab))
+	res := C.cefhost_inspect_overlay(cTab)
+	if res == nil {
+		return "", fmt.Errorf("failed to inspect overlay for tab %q", tabID)
+	}
+	defer C.free(unsafe.Pointer(res))
+	return C.GoString(res), nil
+}
+
+// TestNativeInput dispatches a native platform test event (click, type, invalidate_layout) on TID_UI.
+func (h *Host) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (string, error) {
+	cWin := C.CString(windowID)
+	cTab := C.CString(tabID)
+	cKind := C.CString(kind)
+	cText := C.CString(text)
+	defer C.free(unsafe.Pointer(cWin))
+	defer C.free(unsafe.Pointer(cTab))
+	defer C.free(unsafe.Pointer(cKind))
+	defer C.free(unsafe.Pointer(cText))
+	res := C.cefhost_test_native_input(cWin, cTab, cKind, C.int(x), C.int(y), cText)
+	if res == nil {
+		return "", fmt.Errorf("failed to dispatch native test input %q", kind)
+	}
+	defer C.free(unsafe.Pointer(res))
+	return C.GoString(res), nil
+}
+
 //export goCEFOnStarted
 func goCEFOnStarted() {
 	cb := currentCallbacks()
@@ -454,4 +485,59 @@ func goCEFLog(msg *C.char) {
 		return
 	}
 	log.Printf("apexcode: %s", text)
+}
+
+//export goCEFOnLoadError
+func goCEFOnLoadError(tabID *C.char, errorCode C.int, errorText, failedURL *C.char) {
+	id := C.GoString(tabID)
+	code := int(errorCode)
+	errStr := C.GoString(errorText)
+	urlStr := C.GoString(failedURL)
+	cb := currentCallbacks()
+	if cb.OnLoadError != nil {
+		go cb.OnLoadError(id, code, errStr, urlStr)
+	}
+}
+
+//export goCEFOnRenderProcessTerminated
+func goCEFOnRenderProcessTerminated(tabID *C.char, status C.int, reason *C.char) {
+	id := C.GoString(tabID)
+	st := int(status)
+	r := C.GoString(reason)
+	cb := currentCallbacks()
+	if cb.OnRenderProcessTerminated != nil {
+		go cb.OnRenderProcessTerminated(id, st, r)
+	}
+}
+
+func resetChildLaunchTrackerForTest() {
+	C.cefhost_reset_child_launch_tracker()
+}
+
+func evalChildLaunchForTest(nowMS int64, ptype, subtype string, exists bool) (tripped bool, reason string, count int) {
+	cType := C.CString(ptype)
+	cSub := C.CString(subtype)
+	defer C.free(unsafe.Pointer(cType))
+	defer C.free(unsafe.Pointer(cSub))
+
+	var buf [64]C.char
+	var cnt C.int
+	ex := C.int(0)
+	if exists {
+		ex = 1
+	}
+	res := C.cefhost_eval_child_launch(C.int64_t(nowMS), cType, cSub, ex, &buf[0], C.size_t(len(buf)), &cnt)
+	return res != 0, C.GoString(&buf[0]), int(cnt)
+}
+
+func shouldShowEmbeddedOnFocusForTest(hasBounds bool, w, h int, bgMode bool) bool {
+	hb := C.int(0)
+	if hasBounds {
+		hb = 1
+	}
+	bg := C.int(0)
+	if bgMode {
+		bg = 1
+	}
+	return C.cefhost_should_show_embedded_on_focus(hb, C.int(w), C.int(h), bg) != 0
 }

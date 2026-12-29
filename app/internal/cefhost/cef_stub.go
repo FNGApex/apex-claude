@@ -82,3 +82,11 @@ func (h *Host) ToggleDevTools(tabID string) error { return errUnavailable }
 
 // SendDevToolsMessage returns errUnavailable on the stub Host.
 func (h *Host) SendDevToolsMessage(tabID string, rawJSON []byte) error { return errUnavailable }
+
+// InspectOverlay returns errUnavailable on the stub Host.
+func (h *Host) InspectOverlay(tabID string) (string, error) { return "", errUnavailable }
+
+// TestNativeInput returns errUnavailable on the stub Host.
+func (h *Host) TestNativeInput(windowID, tabID, kind string, x, y int, text string) (string, error) {
+	return "", errUnavailable
+}

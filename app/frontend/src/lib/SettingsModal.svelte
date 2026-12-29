@@ -1,9 +1,12 @@
 <script lang="ts">
+  import ApexDrawers from './ApexDrawers.svelte';
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect from './ApexSelect.svelte';
+  import ProjectOnboardingModal from './ProjectOnboardingModal.svelte';
   import VaultPane from './VaultPane.svelte';
   import { formatError, type BackendClient, type HarnessUpdateInfo } from './backend';
   import { copyTextToClipboard } from './clipboard';
+  import { swarmHarnessBadge } from './swarm';
   import {
     buildExternalMCPConfigSnippet,
     maskBearerToken,
@@ -15,25 +18,28 @@
     effortsForModel,
     modelsForHarness,
   } from './models';
+  import type { ProjectModalMode, ProjectModalTab } from './onboarding';
   import {
     clampFontSize,
+    clampLeftSidebarWidth,
     clampUIScale,
     DEFAULT_FONT_SIZE,
+    DEFAULT_LEFT_SIDEBAR_WIDTH,
     DEFAULT_UI_SCALE,
-    defaultSidebarPlacement,
     formatUIScalePercent,
     MAX_FONT_SIZE,
+    MAX_LEFT_SIDEBAR_WIDTH,
     MAX_UI_SCALE,
     MIN_FONT_SIZE,
+    MIN_LEFT_SIDEBAR_WIDTH,
     MIN_UI_SCALE,
-    normalizeSidebarPlacement,
-    SIDEBAR_SECTION_LABELS,
-    SIDEBAR_SECTIONS,
+    resolveThreadsUsagePrefs,
     stepUIScale,
     UI_SCALE_PRESETS,
     UI_THEME_LABELS,
     UI_THEME_META,
     UI_THEMES,
+    USAGE_HARNESS_IDS,
   } from './prefs';
   import {
     buildSettingsCommandCompletions,
@@ -42,19 +48,23 @@
     type SettingsTab,
   } from './settingsCommands';
   import type {
+    AccountUsage,
     ACPUIPrefs,
     AgentInfo,
+    ApexChangedEvent,
     BrowserMCPConfig,
     BrowserMCPStatus,
+    ProviderTier,
+    ThreadsUsagePrefs,
     GlobalMCPServer,
     ManagedHarnessStatus,
     MCPTransport,
     ModelRepositorySnapshot,
+    OnboardProjectResult,
     ProviderModelCatalog,
-    SidebarSectionId,
-    SidebarSide,
     UIPrefs,
     UITheme,
+    UsageSnapshot,
     VaultMCPConfig,
     VaultMCPStatus,
     VoiceConfig,
@@ -71,9 +81,27 @@
     agents: AgentInfo[];
     workspaces?: Workspace[];
     activeWorkspaceId?: string;
+    usageSnapshot?: UsageSnapshot | null;
+    providerTiers?: ProviderTier[];
     tabRequest?: { tab: SettingsTab; seq: number } | null;
     onUpdatePrefs: (next: UIPrefs) => void;
     onClose: () => void;
+    onSelectWorkspace?: (id: string) => void;
+    onOpenLedger?: (
+      repoRoot: string,
+      agent: string,
+      itemId: number,
+      mode: 'active' | 'split',
+      label?: string,
+    ) => void;
+    onOpenWorkerDiff?: (
+      repoRoot: string,
+      workerId: string,
+      mode: 'active' | 'split',
+      label?: string,
+    ) => void;
+    onOpenOnboarding?: () => void;
+    onManageProject?: (ws: Workspace, tab?: ProjectModalTab) => void;
   }
 
   let {
@@ -85,9 +113,16 @@
     agents,
     workspaces = [],
     activeWorkspaceId = '',
+    usageSnapshot = null,
+    providerTiers = [],
     tabRequest = null,
     onUpdatePrefs,
     onClose,
+    onSelectWorkspace,
+    onOpenLedger,
+    onOpenWorkerDiff,
+    onOpenOnboarding,
+    onManageProject,
   }: Props = $props();
 
   type TuiSubTab = 'basic' | 'per-acp';
@@ -155,6 +190,146 @@
   let addingModelFor = $state<string | null>(null);
   let newModelId = $state('');
   let newModelName = $state('');
+
+  // Per-ACP usage limits & capability tiers state (Models tab)
+  let localUsageSnapshot = $state<UsageSnapshot | null>(null);
+  let localProviderTiers = $state<ProviderTier[]>([]);
+  let effectiveUsageSnapshot = $derived<UsageSnapshot | null>(
+    localUsageSnapshot ?? usageSnapshot ?? null,
+  );
+  let effectiveProviderTiers = $derived<ProviderTier[]>(
+    localProviderTiers.length > 0 ? localProviderTiers : providerTiers,
+  );
+  let resolvedUsageDisplay = $derived(resolveThreadsUsagePrefs(prefs.usageDisplay));
+
+  function updateUsageDisplay(patch: Partial<ThreadsUsagePrefs>): void {
+    const cur = resolvedUsageDisplay;
+    onUpdatePrefs({
+      ...prefs,
+      usageDisplay: {
+        enabled: patch.enabled ?? cur.enabled,
+        show5h: patch.show5h ?? cur.show5h,
+        showWeekly: patch.showWeekly ?? cur.showWeekly,
+        harnesses: patch.harnesses ?? cur.harnesses,
+      },
+    });
+  }
+
+  function toggleUsageDisplayHarness(harnessId: string): void {
+    const cur = resolvedUsageDisplay.harnesses;
+    const has = cur.includes(harnessId);
+    if (has && cur.length <= 1) return;
+    const next = has
+      ? cur.filter((h) => h !== harnessId)
+      : USAGE_HARNESS_IDS.filter((h) => cur.includes(h) || h === harnessId);
+    updateUsageDisplay({ harnesses: [...next] });
+  }
+  let usageRefreshing = $state(false);
+  let usageError = $state<string | null>(null);
+  let editingLimitKey = $state<string | null>(null);
+  let softTokenDraft = $state('');
+  let softCostDraft = $state('');
+  let limitBusyKey = $state<string | null>(null);
+
+  function usageAccountKey(acc: AccountUsage): string {
+    return `${acc.harness}:${acc.accountId}:${acc.modelFamily}`;
+  }
+
+  function formatCompactTokens(n: number): string {
+    if (!Number.isFinite(n) || n <= 0) return '0';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(Math.floor(n));
+  }
+
+  function formatUsageCost(usd: number): string {
+    if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+    return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+  }
+
+  function formatFamilyLabel(family: string, effort?: string): string {
+    const base = family ? family.charAt(0).toUpperCase() + family.slice(1) : 'Default';
+    return effort ? `${base} (${effort})` : base;
+  }
+
+  async function handleRefreshUsage(): Promise<void> {
+    if (usageRefreshing) return;
+    usageRefreshing = true;
+    usageError = null;
+    try {
+      const [snap, tiers] = await Promise.all([
+        client.refreshUsage(),
+        client.getProviderTiers().catch(() => localProviderTiers),
+      ]);
+      localUsageSnapshot = snap;
+      if (tiers.length > 0) {
+        localProviderTiers = tiers;
+      }
+    } catch (err) {
+      usageError = formatError(err);
+    } finally {
+      usageRefreshing = false;
+    }
+  }
+
+  function openSoftLimitEditor(acc: AccountUsage): void {
+    const key = usageAccountKey(acc);
+    if (editingLimitKey === key) {
+      editingLimitKey = null;
+      return;
+    }
+    editingLimitKey = key;
+    softTokenDraft = acc.softTokenLimit ? String(acc.softTokenLimit) : '';
+    softCostDraft = acc.softCostLimitUsd ? String(acc.softCostLimitUsd) : '';
+    usageError = null;
+  }
+
+  async function handleSaveSoftLimit(acc: AccountUsage): Promise<void> {
+    const key = usageAccountKey(acc);
+    if (limitBusyKey === key) return;
+    const rawTok = softTokenDraft.trim();
+    const rawCost = softCostDraft.trim();
+    const maxTokens = rawTok === '' ? 0 : Math.max(0, Math.floor(Number(rawTok)));
+    const maxCostUsd = rawCost === '' ? 0 : Math.max(0, Number(rawCost));
+    if (!Number.isFinite(maxTokens) || !Number.isFinite(maxCostUsd)) {
+      usageError = 'Enter valid non-negative numbers for token and cost soft limits.';
+      return;
+    }
+    limitBusyKey = key;
+    usageError = null;
+    try {
+      localUsageSnapshot = await client.setSoftLimit({
+        harness: acc.harness,
+        accountId: acc.accountId,
+        modelFamily: acc.modelFamily,
+        maxTokens,
+        maxCostUsd,
+      });
+      editingLimitKey = null;
+    } catch (err) {
+      usageError = formatError(err);
+    } finally {
+      limitBusyKey = null;
+    }
+  }
+
+  async function handleClearCooldown(acc: AccountUsage): Promise<void> {
+    const key = usageAccountKey(acc);
+    if (limitBusyKey === key) return;
+    limitBusyKey = key;
+    usageError = null;
+    try {
+      localUsageSnapshot = await client.clearCooldown({
+        harness: acc.harness,
+        accountId: acc.accountId,
+        modelFamily: acc.modelFamily,
+      });
+    } catch (err) {
+      usageError = formatError(err);
+    } finally {
+      limitBusyKey = null;
+    }
+  }
 
   // Global MCP server add/edit form state
   let mcpFormOpen = $state(false);
@@ -374,9 +549,278 @@
     }
   }
 
-  let placement = $derived(
-    normalizeSidebarPlacement(prefs.sidebarPlacement ?? defaultSidebarPlacement()),
+  // Apex tab & workspace management state
+  let localWorkspaces = $state<Workspace[] | null>(null);
+  let effectiveWorkspaces = $derived(localWorkspaces ?? workspaces);
+  let selectedApexWorkspaceId = $state('');
+  let lastSyncedPropWsId = '';
+  let apexRevision = $state(0);
+  let lastApexEvent = $state<ApexChangedEvent | null>(null);
+  let focusRefreshTick = $state(0);
+  let apexWorkspaceBusy = $state(false);
+  let apexWorkspaceError = $state<string | null>(null);
+
+  // Local ProjectOnboardingModal state (used when running standalone inside SettingsShell)
+  let localProjectModalOpen = $state(false);
+  let localProjectModalMode = $state<ProjectModalMode>('onboard');
+  let localProjectModalTab = $state<ProjectModalTab>('config');
+  let localProjectModalOpenSeq = $state(0);
+  let localProjectModalWorkspaceId = $state('');
+
+  let selectedApexWorkspace = $derived(
+    effectiveWorkspaces.find((w) => w.id === selectedApexWorkspaceId) ?? null,
   );
+  let localProjectModalWorkspace = $derived(
+    effectiveWorkspaces.find((w) => w.id === localProjectModalWorkspaceId) ?? null,
+  );
+
+  // Reset local workspace override when parent prop updates.
+  $effect(() => {
+    void workspaces;
+    localWorkspaces = null;
+  });
+
+  // Keep selectedApexWorkspaceId synced with activeWorkspaceId and valid workspaces.
+  $effect(() => {
+    const list = effectiveWorkspaces;
+    if (activeWorkspaceId && activeWorkspaceId !== lastSyncedPropWsId) {
+      lastSyncedPropWsId = activeWorkspaceId;
+      if (list.some((w) => w.id === activeWorkspaceId)) {
+        selectedApexWorkspaceId = activeWorkspaceId;
+        return;
+      }
+    }
+    if (selectedApexWorkspaceId && list.some((w) => w.id === selectedApexWorkspaceId)) {
+      return;
+    }
+    if (activeWorkspaceId && list.some((w) => w.id === activeWorkspaceId)) {
+      selectedApexWorkspaceId = activeWorkspaceId;
+    } else {
+      selectedApexWorkspaceId = list[0]?.id ?? '';
+    }
+  });
+
+  function workspaceKindLabel(ws: Workspace): string {
+    if (ws.kind === 'multi-repo') {
+      const count = ws.repos.length;
+      return count > 0 ? `multi-repo · ${count}` : 'multi-repo';
+    }
+    if (ws.kind === 'single-repo') return 'repo';
+    return 'folder';
+  }
+
+  async function refreshWorkspaces(): Promise<Workspace[]> {
+    try {
+      const list = await client.listWorkspaces();
+      localWorkspaces = list;
+      return list;
+    } catch {
+      return effectiveWorkspaces;
+    }
+  }
+
+  function handleSelectApexWorkspace(id: string): void {
+    if (!id) return;
+    selectedApexWorkspaceId = id;
+    apexWorkspaceError = null;
+    if (onSelectWorkspace) {
+      onSelectWorkspace(id);
+    } else {
+      void client.setActiveWorkspace(id).catch((err) => {
+        apexWorkspaceError = formatError(err);
+      });
+    }
+  }
+
+  async function handleAddWorkspaceFolder(): Promise<void> {
+    if (apexWorkspaceBusy) return;
+    apexWorkspaceBusy = true;
+    apexWorkspaceError = null;
+    try {
+      const picked = (await client.pickFolder('Select Workspace Folder')).trim();
+      if (!picked) return;
+      const created = await client.addWorkspace({ roots: [picked] });
+      await refreshWorkspaces();
+      handleSelectApexWorkspace(created.id);
+      const root = created.repos[0]?.path ?? created.roots[0] ?? '';
+      if (root) {
+        lastApexEvent = { repoPath: root, scope: 'all' };
+        apexRevision += 1;
+      }
+    } catch (err) {
+      apexWorkspaceError = formatError(err);
+    } finally {
+      apexWorkspaceBusy = false;
+    }
+  }
+
+  async function handleTogglePinWorkspace(): Promise<void> {
+    const ws = selectedApexWorkspace;
+    if (!ws || apexWorkspaceBusy) return;
+    apexWorkspaceBusy = true;
+    apexWorkspaceError = null;
+    try {
+      await client.pinWorkspace(ws.id, !ws.pinned);
+      await refreshWorkspaces();
+    } catch (err) {
+      apexWorkspaceError = formatError(err);
+    } finally {
+      apexWorkspaceBusy = false;
+    }
+  }
+
+  async function handleRemoveWorkspace(): Promise<void> {
+    const ws = selectedApexWorkspace;
+    if (!ws || apexWorkspaceBusy) return;
+    apexWorkspaceBusy = true;
+    apexWorkspaceError = null;
+    try {
+      await client.removeWorkspace(ws.id);
+      const remaining = await refreshWorkspaces();
+      const nextId = remaining[0]?.id ?? '';
+      if (nextId) {
+        handleSelectApexWorkspace(nextId);
+      } else {
+        selectedApexWorkspaceId = '';
+      }
+    } catch (err) {
+      apexWorkspaceError = formatError(err);
+    } finally {
+      apexWorkspaceBusy = false;
+    }
+  }
+
+  function ensureModelRepoLoaded(): void {
+    if (modelRepo !== null) return;
+    void client
+      .listModels()
+      .then((repo) => {
+        modelRepo = repo;
+      })
+      .catch(() => {});
+  }
+
+  function handleOpenOnboarding(): void {
+    if (onOpenOnboarding) {
+      onOpenOnboarding();
+      return;
+    }
+    apexWorkspaceError = null;
+    ensureModelRepoLoaded();
+    localProjectModalMode = 'onboard';
+    localProjectModalTab = 'config';
+    localProjectModalWorkspaceId = '';
+    localProjectModalOpenSeq += 1;
+    localProjectModalOpen = true;
+  }
+
+  function handleManageProject(ws: Workspace, tab: ProjectModalTab = 'config'): void {
+    if (onManageProject) {
+      onManageProject(ws, tab);
+      return;
+    }
+    apexWorkspaceError = null;
+    ensureModelRepoLoaded();
+    localProjectModalMode = 'manage';
+    localProjectModalTab = tab;
+    localProjectModalWorkspaceId = ws.id;
+    localProjectModalOpenSeq += 1;
+    localProjectModalOpen = true;
+  }
+
+  async function handleLocalOnboardingComplete(
+    result: OnboardProjectResult,
+    options?: { runInit: boolean; harness?: string; model?: string; effort?: string },
+  ): Promise<void> {
+    const ws = result.workspace;
+    await refreshWorkspaces();
+    handleSelectApexWorkspace(ws.id);
+    const root = result.root || ws.repos[0]?.path || ws.roots[0] || '';
+    if (root) {
+      lastApexEvent = { repoPath: root, scope: 'all' };
+      apexRevision += 1;
+    }
+    if (options?.runInit) {
+      const harness = options.harness || prefs.defaultHarness || agents[0]?.id || 'agy';
+      const resolvedModel =
+        options.model || defaultModelForHarness(harness, prefs.acpPrefs, modelRepo);
+      const resolvedEffort =
+        options.effort || defaultEffortForHarness(harness, prefs.acpPrefs, resolvedModel, modelRepo);
+      try {
+        const info = await client.createThread({
+          workspaceId: ws.id,
+          harness,
+          model: resolvedModel || undefined,
+          effort: resolvedEffort || undefined,
+        });
+        const prompt = result.apexInitPrompt || '/apex-init';
+        await client.submitPrompt(info.threadId, prompt, [], 'soft');
+        void client.focusWindow('main').catch(() => {});
+      } catch (err) {
+        apexWorkspaceError = formatError(err);
+      }
+    }
+  }
+
+  function handleLocalProjectUpdated(updatedWs?: Workspace): void {
+    void refreshWorkspaces();
+    const target = updatedWs ?? localProjectModalWorkspace ?? selectedApexWorkspace;
+    const root = target?.repos[0]?.path ?? target?.roots[0] ?? '';
+    if (root) {
+      lastApexEvent = { repoPath: root, scope: 'all' };
+      apexRevision += 1;
+    }
+  }
+
+  function handleApexOpenLedger(
+    repoRoot: string,
+    agent: string,
+    itemId: number,
+    mode: 'active' | 'split',
+    label?: string,
+  ): void {
+    if (onOpenLedger) {
+      onOpenLedger(repoRoot, agent, itemId, mode, label);
+      return;
+    }
+    error = null;
+    void client
+      .openMainPane({
+        kind: 'ledger',
+        repoPath: repoRoot,
+        agent,
+        itemId,
+        mode,
+        label,
+      })
+      .catch((err) => {
+        error = formatError(err);
+      });
+  }
+
+  function handleApexOpenWorkerDiff(
+    repoRoot: string,
+    workerId: string,
+    mode: 'active' | 'split',
+    label?: string,
+  ): void {
+    if (onOpenWorkerDiff) {
+      onOpenWorkerDiff(repoRoot, workerId, mode, label);
+      return;
+    }
+    error = null;
+    void client
+      .openMainPane({
+        kind: 'worker-diff',
+        repoPath: repoRoot,
+        workerId,
+        mode,
+        label,
+      })
+      .catch((err) => {
+        error = formatError(err);
+      });
+  }
 
   let catalogByHarness = $derived.by(() => {
     const map: Record<string, ProviderModelCatalog> = {};
@@ -554,13 +998,15 @@
       error = null;
     }
     try {
-      const [hList, mRepo, mcpList, vStatus, bStatus, vcStatus] = await Promise.all([
+      const [hList, mRepo, mcpList, vStatus, bStatus, vcStatus, uSnap, eqGroups] = await Promise.all([
         client.listHarnesses(),
         client.listModels(),
         client.listMCPServers().catch(() => [] as GlobalMCPServer[]),
         client.getVaultMCPStatus().catch(() => null),
         client.getBrowserMCPStatus().catch(() => null),
         client.getVoiceStatus().catch(() => null),
+        client.getUsageSnapshot().catch(() => null),
+        client.getProviderTiers().catch(() => [] as ProviderTier[]),
       ]);
       harnesses = hList;
       modelRepo = mRepo;
@@ -574,6 +1020,12 @@
       }
       if (vcStatus) {
         syncVoiceDrafts(vcStatus);
+      }
+      if (uSnap) {
+        localUsageSnapshot = uSnap;
+      }
+      if (eqGroups.length > 0) {
+        localProviderTiers = eqGroups;
       }
       hasLoaded = true;
     } catch (err) {
@@ -902,6 +1354,16 @@
     const offVoice = client.onVoiceStatus((st) => {
       syncVoiceDrafts(st);
     });
+    const offApex = client.onApexChanged((ev) => {
+      lastApexEvent = ev;
+      apexRevision += 1;
+    });
+    const offWorkspaces = client.onWorkspacesChanged((list) => {
+      localWorkspaces = list;
+    });
+    const offUsage = client.onUsageChanged((snap) => {
+      localUsageSnapshot = snap;
+    });
     return () => {
       offH();
       offM();
@@ -909,6 +1371,9 @@
       offVaultCfg();
       offBrowserCfg();
       offVoice();
+      offApex();
+      offWorkspaces();
+      offUsage();
       if (vaultCopyTimer) {
         clearTimeout(vaultCopyTimer);
         vaultCopyTimer = null;
@@ -920,11 +1385,12 @@
     };
   });
 
-  // Re-probe auth status automatically when returning from Terminal after interactive sign-in.
+  // Refresh live Apex drawers & re-probe auth status when returning focus to the Settings window.
   $effect(() => {
-    if (!open || activeTab !== 'models') return;
+    if (!open) return;
     const onFocus = (): void => {
-      if (!loading && !busyHarnessId) {
+      focusRefreshTick += 1;
+      if (activeTab === 'models' && !loading && !busyHarnessId) {
         void refreshHarnesses(true);
       }
     };
@@ -1096,7 +1562,8 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (!open) return;
+    if (!open || localProjectModalOpen) return;
+    if (event.defaultPrevented) return;
     if (embedded) {
       const activeEl = document.activeElement as HTMLElement | null;
       const insidePane = Boolean(modalEl && activeEl && modalEl.contains(activeEl));
@@ -1119,6 +1586,10 @@
       }
       if (addingModelFor) {
         addingModelFor = null;
+        return;
+      }
+      if (editingLimitKey) {
+        editingLimitKey = null;
         return;
       }
       if (activeTab === 'vault' && vaultPaneRef?.closeForm()) {
@@ -1164,6 +1635,9 @@
       if (active?.closest('.filter-bar') && activeTab === 'vault') {
         return;
       }
+      if (activeTab === 'apex' && active?.closest('[data-slot="apex-drawers"]')) {
+        return;
+      }
       event.preventDefault();
       const idx = SETTINGS_TABS.indexOf(activeTab);
       const next = SETTINGS_TABS[(idx + dir + SETTINGS_TABS.length) % SETTINGS_TABS.length];
@@ -1174,12 +1648,7 @@
     }
 
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      if (
-        active === cmdInputEl ||
-        tag === 'SELECT' ||
-        tag === 'TEXTAREA' ||
-        (tag === 'INPUT' && (active as HTMLInputElement).type === 'range')
-      ) {
+      if (isTextOrNative || active === cmdInputEl) {
         return;
       }
       if (!modalEl) return;
@@ -1214,15 +1683,6 @@
     onUpdatePrefs({ ...prefs, uiScale: clampUIScale(scale) });
   }
 
-  function moveSection(section: SidebarSectionId, side: SidebarSide): void {
-    onUpdatePrefs({
-      ...prefs,
-      sidebarPlacement: { ...placement, [section]: side },
-      leftSidebarCollapsed: side === 'left' ? false : prefs.leftSidebarCollapsed,
-      rightSidebarCollapsed: side === 'right' ? false : prefs.rightSidebarCollapsed,
-    });
-  }
-
   function getAcpPref(harnessId: string): ACPUIPrefs {
     return prefs.acpPrefs?.[harnessId] ?? {};
   }
@@ -1237,7 +1697,6 @@
       if (patch.showThoughts === true) delete merged.showThoughts;
     }
     if (!merged.autoExpandTools) delete merged.autoExpandTools;
-    if (!merged.ultracode) delete merged.ultracode;
 
     const nextMap: Record<string, ACPUIPrefs> = { ...prev };
     if (Object.keys(merged).length === 0) {
@@ -1431,7 +1890,7 @@
   const SETTINGS_TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
     general: { title: 'General', subtitle: 'Display scale, default harness, and project paths' },
     tui: { title: 'Appearance & TUI', subtitle: 'Color themes, typography, and per-ACP defaults' },
-    sidebars: { title: 'Sidebars', subtitle: 'Rail visibility and section placement' },
+    apex: { title: 'Apex', subtitle: 'Ledger, worktrees, skills, and project workspaces' },
     models: {
       title: 'Models & Providers',
       subtitle: 'Managed harnesses, accounts, and discovered models',
@@ -1540,25 +1999,16 @@
             <button
               type="button"
               role="tab"
-              data-tab="sidebars"
-              data-state={activeTab === 'sidebars' ? 'active' : 'inactive'}
-              aria-selected={activeTab === 'sidebars'}
-              class:selected={activeTab === 'sidebars'}
-              onclick={() => (activeTab = 'sidebars')}
+              data-tab="apex"
+              data-state={activeTab === 'apex' ? 'active' : 'inactive'}
+              aria-selected={activeTab === 'apex'}
+              class:selected={activeTab === 'apex'}
+              onclick={() => (activeTab = 'apex')}
             >
-              <svg class="nav-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <rect
-                  x="2"
-                  y="2.5"
-                  width="12"
-                  height="11"
-                  rx="2"
-                  stroke="currentColor"
-                  stroke-width="1.4"
-                />
-                <path d="M5.75 2.5v11M10.25 2.5v11" stroke="currentColor" stroke-width="1.4" />
-              </svg>
-              <span>Sidebars</span>
+              <span class="nav-icon" aria-hidden="true">
+                <ApexLogo variant="mark" accentCore={true} size={14} />
+              </span>
+              <span>Apex</span>
             </button>
 
             <button
@@ -1846,6 +2296,27 @@
                         </button>
                       </div>
                     </div>
+
+                    <div class="pref-row">
+                      <div class="pref-meta">
+                        <span class="pref-label">Left Sidebar Width</span>
+                        <span class="pref-desc">
+                          Drag the sidebar divider to resize ({MIN_LEFT_SIDEBAR_WIDTH}–{MAX_LEFT_SIDEBAR_WIDTH}px)
+                        </span>
+                      </div>
+                      <div class="control-row">
+                        <span class="mono-readout">{clampLeftSidebarWidth(prefs.leftSidebarWidth)}px</span>
+                        <button
+                          type="button"
+                          class="btn-ghost"
+                          disabled={clampLeftSidebarWidth(prefs.leftSidebarWidth) === DEFAULT_LEFT_SIDEBAR_WIDTH}
+                          onclick={() =>
+                            onUpdatePrefs({ ...prefs, leftSidebarWidth: DEFAULT_LEFT_SIDEBAR_WIDTH })}
+                        >
+                          Reset ({DEFAULT_LEFT_SIDEBAR_WIDTH}px)
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </section>
 
@@ -2124,6 +2595,22 @@
                           <span>{prefs.showSystemLogs ? 'All' : 'Errors only'}</span>
                         </button>
                       </div>
+
+                      <div class="pref-row">
+                        <div class="pref-meta">
+                          <span class="pref-label">Threads Usage Box</span>
+                          <span class="pref-desc">Show 5-hour and weekly ACP limits in the bottom-right of the Threads sidebar</span>
+                        </div>
+                        <button
+                          type="button"
+                          class="pill-toggle"
+                          class:selected={resolvedUsageDisplay.enabled}
+                          onclick={() => updateUsageDisplay({ enabled: !resolvedUsageDisplay.enabled })}
+                        >
+                          <span class="toggle-dot" aria-hidden="true"></span>
+                          <span>{resolvedUsageDisplay.enabled ? 'Shown' : 'Hidden'}</span>
+                        </button>
+                      </div>
                     </div>
                   </section>
                 {:else}
@@ -2239,24 +2726,6 @@
                                 <span>{cfg.autoExpandTools ? 'On' : 'Off'}</span>
                               </button>
                             </div>
-
-                            {#if agent.id === 'claude'}
-                              <div class="pref-row">
-                                <span class="pref-label">Ultracode (Default)</span>
-                                <button
-                                  type="button"
-                                  class="pill-toggle"
-                                  class:selected={Boolean(cfg.ultracode)}
-                                  onclick={() =>
-                                    updateAcpPref(agent.id, {
-                                      ultracode: !cfg.ultracode,
-                                    })}
-                                >
-                                  <span class="toggle-dot" aria-hidden="true"></span>
-                                  <span>{cfg.ultracode ? 'On' : 'Off'}</span>
-                                </button>
-                              </div>
-                            {/if}
                           </div>
                         </div>
                       {/each}
@@ -2264,81 +2733,118 @@
                   </section>
                 {/if}
               </div>
-            {:else if activeTab === 'sidebars'}
+            {:else if activeTab === 'apex'}
               <div class="body-inner">
                 <section class="section">
                   <div class="section-header">
-                    <h3 class="section-title">Sidebar Visibility</h3>
+                    <h3 class="section-title">Workspaces</h3>
                   </div>
 
-                  <div class="settings-card">
-                    <div class="pref-row">
-                      <div class="pref-meta">
-                        <span class="pref-label">Left Sidebar</span>
-                        <span class="pref-desc">Pin or collapse the primary left rail (⌘B / ⌘[)</span>
+                  <div class="settings-card apex-workspace-card" data-slot="apex-workspaces">
+                    <div class="apex-ws-row">
+                      <div class="apex-ws-select-wrap">
+                        <ApexSelect
+                          value={selectedApexWorkspaceId}
+                          ariaLabel="Active workspace"
+                          compact={true}
+                          fullWidth={true}
+                          disabled={effectiveWorkspaces.length === 0 || apexWorkspaceBusy}
+                          placeholder="No workspaces added yet"
+                          options={effectiveWorkspaces.map((ws) => ({
+                            value: ws.id,
+                            label: ws.pinned ? `★ ${ws.name}` : ws.name,
+                            detail: workspaceKindLabel(ws),
+                          }))}
+                          onChange={handleSelectApexWorkspace}
+                        />
                       </div>
-                      <button
-                        type="button"
-                        class="pill-toggle"
-                        class:selected={!prefs.leftSidebarCollapsed}
-                        onclick={() =>
-                          onUpdatePrefs({ ...prefs, leftSidebarCollapsed: !prefs.leftSidebarCollapsed })}
-                      >
-                        <span class="toggle-dot" aria-hidden="true"></span>
-                        <span>{prefs.leftSidebarCollapsed ? 'Hidden' : 'Visible'}</span>
-                      </button>
+
+                      <div class="apex-ws-actions">
+                        <button
+                          type="button"
+                          class="btn-secondary btn-sm"
+                          disabled={apexWorkspaceBusy}
+                          onclick={() => void handleAddWorkspaceFolder()}
+                        >
+                          + Add Folder
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-primary btn-sm"
+                          disabled={apexWorkspaceBusy}
+                          onclick={handleOpenOnboarding}
+                        >
+                          Guided Setup…
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-secondary btn-sm"
+                          disabled={!selectedApexWorkspace || apexWorkspaceBusy}
+                          onclick={() => {
+                            if (selectedApexWorkspace) {
+                              handleManageProject(selectedApexWorkspace, 'config');
+                            }
+                          }}
+                        >
+                          Manage…
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-sm"
+                          disabled={!selectedApexWorkspace || apexWorkspaceBusy}
+                          onclick={() => void handleTogglePinWorkspace()}
+                        >
+                          {selectedApexWorkspace?.pinned ? 'Unpin' : 'Pin'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-danger btn-sm"
+                          disabled={!selectedApexWorkspace || apexWorkspaceBusy}
+                          onclick={() => void handleRemoveWorkspace()}
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
 
-                    <div class="pref-row">
-                      <div class="pref-meta">
-                        <span class="pref-label">Right Sidebar</span>
-                        <span class="pref-desc">Pin or collapse the secondary right rail (⌘⇧B / ⌘])</span>
+                    {#if selectedApexWorkspace?.roots[0]}
+                      <div class="apex-ws-meta">
+                        <code class="apex-ws-path truncate" title={selectedApexWorkspace.roots[0]} translate="no">
+                          {selectedApexWorkspace.roots[0]}
+                        </code>
+                        <span class="meta-chip">{workspaceKindLabel(selectedApexWorkspace)}</span>
+                        {#if selectedApexWorkspace.pinned}
+                          <span class="meta-chip">Pinned</span>
+                        {/if}
                       </div>
-                      <button
-                        type="button"
-                        class="pill-toggle"
-                        class:selected={!prefs.rightSidebarCollapsed}
-                        onclick={() =>
-                          onUpdatePrefs({ ...prefs, rightSidebarCollapsed: !prefs.rightSidebarCollapsed })}
-                      >
-                        <span class="toggle-dot" aria-hidden="true"></span>
-                        <span>{prefs.rightSidebarCollapsed ? 'Hidden' : 'Visible'}</span>
-                      </button>
-                    </div>
+                    {/if}
+
+                    {#if apexWorkspaceError}
+                      <div class="apex-ws-error" role="alert">
+                        <span>{apexWorkspaceError}</span>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-sm"
+                          onclick={() => (apexWorkspaceError = null)}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                 </section>
 
-                <section class="section">
-                  <div class="section-header">
-                    <h3 class="section-title">Section Placement</h3>
-                    <p class="hint">Dock each workbench section on either the left or right rail.</p>
-                  </div>
-
-                  <div class="settings-card">
-                    {#each SIDEBAR_SECTIONS as sec (sec)}
-                      <div class="pref-row">
-                        <span class="pref-label">{SIDEBAR_SECTION_LABELS[sec]}</span>
-                        <div class="seg-track" role="group" aria-label={`${SIDEBAR_SECTION_LABELS[sec]} side`}>
-                          <button
-                            type="button"
-                            class="seg-item"
-                            class:selected={placement[sec] === 'left'}
-                            onclick={() => moveSection(sec, 'left')}
-                          >
-                            ← Left
-                          </button>
-                          <button
-                            type="button"
-                            class="seg-item"
-                            class:selected={placement[sec] === 'right'}
-                            onclick={() => moveSection(sec, 'right')}
-                          >
-                            Right →
-                          </button>
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
+                <section class="section apex-drawers-wrap">
+                  <ApexDrawers
+                    {client}
+                    activeWorkspace={selectedApexWorkspace}
+                    {apexRevision}
+                    {lastApexEvent}
+                    {focusRefreshTick}
+                    onOpenLedger={handleApexOpenLedger}
+                    onOpenWorkerDiff={handleApexOpenWorkerDiff}
+                    onManageProject={handleManageProject}
+                  />
                 </section>
               </div>
             {:else if activeTab === 'models'}
@@ -2730,6 +3236,255 @@
                     </ul>
                   {/if}
                 </section>
+
+                <section class="section" aria-label="Usage Limits and Threads Display">
+                  <div class="section-head-row">
+                    <div class="section-header">
+                      <h3 class="section-title">Usage Limits (5h &amp; Weekly)</h3>
+                      <p class="hint">
+                        Live per-ACP 5-hour and weekly quota windows, soft budgets, and cooldown status. Each provider stays isolated (no cross-provider pooling).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      disabled={usageRefreshing}
+                      onclick={() => void handleRefreshUsage()}
+                    >
+                      {usageRefreshing ? 'Refreshing…' : '↻ Refresh Usage'}
+                    </button>
+                  </div>
+
+                  {#if usageError}
+                    <div class="banner err-banner" role="alert">{usageError}</div>
+                  {/if}
+
+                  <div class="settings-card">
+                    <div class="quota-subhead">
+                      <span class="sub-section-title">Threads Box Usage Display</span>
+                      <button
+                        type="button"
+                        class="pill-toggle"
+                        class:selected={resolvedUsageDisplay.enabled}
+                        onclick={() => updateUsageDisplay({ enabled: !resolvedUsageDisplay.enabled })}
+                      >
+                        <span class="toggle-dot" aria-hidden="true"></span>
+                        <span>{resolvedUsageDisplay.enabled ? 'Shown' : 'Hidden'}</span>
+                      </button>
+                    </div>
+                    <div class="pref-row">
+                      <div class="pref-meta">
+                        <span class="pref-label">Windows</span>
+                        <span class="pref-desc">Choose which limit windows appear in the bottom-right of the Threads box</span>
+                      </div>
+                      <div class="btn-group">
+                        <button
+                          type="button"
+                          class="pill-toggle"
+                          class:selected={resolvedUsageDisplay.show5h}
+                          onclick={() => updateUsageDisplay({ show5h: !resolvedUsageDisplay.show5h })}
+                        >
+                          <span class="toggle-dot" aria-hidden="true"></span>
+                          <span>5-hour</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="pill-toggle"
+                          class:selected={resolvedUsageDisplay.showWeekly}
+                          onclick={() => updateUsageDisplay({ showWeekly: !resolvedUsageDisplay.showWeekly })}
+                        >
+                          <span class="toggle-dot" aria-hidden="true"></span>
+                          <span>Weekly</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div class="pref-row">
+                      <div class="pref-meta">
+                        <span class="pref-label">Displayed ACPs</span>
+                        <span class="pref-desc">Select which ACP providers to show in the Threads usage footer</span>
+                      </div>
+                      <div class="btn-group">
+                        {#each USAGE_HARNESS_IDS as hid (hid)}
+                          {@const active = resolvedUsageDisplay.harnesses.includes(hid)}
+                          <button
+                            type="button"
+                            class="pill-toggle"
+                            class:selected={active}
+                            onclick={() => toggleUsageDisplayHarness(hid)}
+                          >
+                            <span class="toggle-dot" aria-hidden="true"></span>
+                            <span translate="no">{swarmHarnessBadge(hid)}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="settings-card">
+                    <div class="quota-subhead">
+                      <span class="sub-section-title">Per-Provider Capability Tiers</span>
+                      <span class="meta-chip">{effectiveProviderTiers.length} tiers</span>
+                    </div>
+                    {#if effectiveProviderTiers.length === 0}
+                      <div class="quota-empty">No capability tiers loaded yet.</div>
+                    {:else}
+                      <div class="eq-table" role="table" aria-label="Per-provider capability tiers">
+                        {#each effectiveProviderTiers as grp (grp.tier)}
+                          <div class="eq-row" role="row">
+                            <span class="eq-tier" role="cell" translate="no">{grp.tier}</span>
+                            <div class="eq-members" role="cell">
+                              {#each grp.members as mem (`${mem.harness}:${mem.modelFamily}:${mem.effort ?? ''}`)}
+                                <span class="eq-chip" translate="no">
+                                  <span class="eq-harness">{swarmHarnessBadge(mem.harness)}</span>
+                                  <span>{formatFamilyLabel(mem.modelFamily, mem.effort)}</span>
+                                </span>
+                              {/each}
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+
+                  <div class="settings-card">
+                    <div class="quota-subhead">
+                      <span class="sub-section-title">Provider Headroom &amp; Limits</span>
+                      <span class="meta-chip">
+                        {(effectiveUsageSnapshot?.accounts ?? []).length} tracked
+                      </span>
+                    </div>
+                    {#if !effectiveUsageSnapshot || effectiveUsageSnapshot.accounts.length === 0}
+                      <div class="quota-empty">
+                        No provider usage recorded yet. Usage and rate-limit headroom populate automatically as sessions run or after Refresh Usage.
+                      </div>
+                    {:else}
+                      <ul class="quota-list">
+                        {#each effectiveUsageSnapshot.accounts as acc (usageAccountKey(acc))}
+                          {@const accKey = usageAccountKey(acc)}
+                          {@const headroomPct = Math.round(Math.max(0, Math.min(1, acc.headroom)) * 100)}
+                          {@const isEditing = editingLimitKey === accKey}
+                          {@const isBusy = limitBusyKey === accKey}
+                          <li class="quota-row">
+                            <div class="quota-row-top">
+                              <div class="quota-id-group">
+                                <span class="h-badge" translate="no">{swarmHarnessBadge(acc.harness)}</span>
+                                <span class="quota-name">
+                                  {acc.label || acc.accountId}
+                                </span>
+                                <span class="model-row-id" translate="no">{acc.modelFamily}</span>
+                                <span
+                                  class="status-pill"
+                                  class:pill-ok={acc.status === 'healthy'}
+                                  class:pill-warn={acc.status === 'constrained'}
+                                  class:pill-err={acc.status === 'throttled' || acc.status === 'cooldown'}
+                                >
+                                  {acc.status}
+                                </span>
+                              </div>
+                              <div class="btn-group">
+                                {#if acc.status === 'cooldown'}
+                                  <button
+                                    type="button"
+                                    class="btn-secondary btn-sm"
+                                    disabled={isBusy}
+                                    onclick={() => void handleClearCooldown(acc)}
+                                  >
+                                    {isBusy ? 'Clearing…' : 'Clear Cooldown'}
+                                  </button>
+                                {/if}
+                                <button
+                                  type="button"
+                                  class="btn-secondary btn-sm"
+                                  disabled={isBusy}
+                                  onclick={() => openSoftLimitEditor(acc)}
+                                >
+                                  {isEditing
+                                    ? 'Cancel'
+                                    : acc.softTokenLimit || acc.softCostLimitUsd
+                                      ? 'Edit Limit'
+                                      : 'Set Limit'}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div class="quota-bar-row">
+                              <div class="quota-bar-track" aria-label={`Headroom ${headroomPct}%`}>
+                                <div
+                                  class="quota-bar-fill"
+                                  class:tone-ok={acc.status === 'healthy'}
+                                  class:tone-warn={acc.status === 'constrained'}
+                                  class:tone-err={acc.status === 'throttled' || acc.status === 'cooldown'}
+                                  style="width: {headroomPct}%"
+                                ></div>
+                              </div>
+                              <span class="quota-pct mono-num">{headroomPct}% headroom</span>
+                            </div>
+
+                            <div class="quota-metrics">
+                              <span class="mono-num">{formatCompactTokens(acc.totalTokens)} tok</span>
+                              <span class="quota-sep" aria-hidden="true">·</span>
+                              <span class="mono-num">{formatUsageCost(acc.costUsd)}</span>
+                              <span class="quota-sep" aria-hidden="true">·</span>
+                              <span class="mono-num">{acc.turnCount} turns</span>
+                              {#if acc.windows && acc.windows.length > 0}
+                                {#each acc.windows as win (win.name)}
+                                  <span class="quota-sep" aria-hidden="true">·</span>
+                                  <span class="quota-win-chip mono-num" title={win.resetsAt ? `Resets at ${win.resetsAt}` : win.source}>
+                                    {win.name}: {Math.round(win.utilization * 100)}%
+                                  </span>
+                                {/each}
+                              {/if}
+                              {#if acc.softTokenLimit}
+                                <span class="quota-sep" aria-hidden="true">·</span>
+                                <span class="quota-limit-tag mono-num">cap {formatCompactTokens(acc.softTokenLimit)} tok</span>
+                              {/if}
+                              {#if acc.softCostLimitUsd}
+                                <span class="quota-sep" aria-hidden="true">·</span>
+                                <span class="quota-limit-tag mono-num">cap {formatUsageCost(acc.softCostLimitUsd)}</span>
+                              {/if}
+                              {#if acc.cooldownReason}
+                                <span class="quota-sep" aria-hidden="true">·</span>
+                                <span class="quota-cooldown-note">{acc.cooldownReason}</span>
+                              {/if}
+                            </div>
+
+                            {#if isEditing}
+                              <form
+                                class="inline-form quota-limit-form"
+                                onsubmit={(e) => {
+                                  e.preventDefault();
+                                  void handleSaveSoftLimit(acc);
+                                }}
+                              >
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="1000"
+                                  class="text-field"
+                                  aria-label="Soft token limit"
+                                  bind:value={softTokenDraft}
+                                  placeholder="Max tokens (0 = off)"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.5"
+                                  class="text-field"
+                                  aria-label="Soft USD cost limit"
+                                  bind:value={softCostDraft}
+                                  placeholder="Max USD (0 = off)"
+                                />
+                                <button type="submit" class="btn-primary btn-sm" disabled={isBusy}>
+                                  {isBusy ? 'Saving…' : 'Save Limit'}
+                                </button>
+                              </form>
+                            {/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                </section>
               </div>
             {:else if activeTab === 'voice'}
               <div class="body-inner">
@@ -3057,8 +3812,8 @@
               <VaultPane
                 bind:this={vaultPaneRef}
                 {client}
-                {workspaces}
-                {activeWorkspaceId}
+                workspaces={effectiveWorkspaces}
+                activeWorkspaceId={selectedApexWorkspaceId || activeWorkspaceId}
                 embedded={true}
                 onOpenSettings={() => (activeTab = 'mcp')}
               />
@@ -3700,13 +4455,11 @@
                     <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + D / ⇧D</kbd><span>Split pane right / down inside current Screen</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Shift + Tab</kbd><span>Cycle split panes in order (1 → 2 → 3)</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Ctrl + Tab / ⇧Tab</kbd><span>Next / previous Screen</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + [ / ]</kbd><span>Pin/unpin left / right sidebar</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + B / ⇧B</kbd><span>Pin/unpin left / right sidebar</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Ctrl + ~ / `</kbd><span>Open Quick Jump Console (windows, screens, panes, settings, threads)</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + K</kbd><span>Open Quick Jump Console</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + ,</kbd><span>Open Settings window</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + Space</kbd><span>Push-to-talk local Voice Mode (hold to speak, release to transcribe)</span></div>
-                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + Shift + Space</kbd><span>Push-to-talk local Voice Mode (alternate shortcut)</span></div>
+                    <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + ,</kbd><span>Open Settings window (incl. Apex)</span></div>
+                    <div class="shortcut-row"><kbd class="kbd-key">Ctrl + Space</kbd><span>Push-to-talk local Voice Mode (hold to speak, release to transcribe)</span></div>
+                    <div class="shortcut-row"><kbd class="kbd-key">Ctrl + Shift + Space</kbd><span>Push-to-talk local Voice Mode (alternate shortcut)</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Arrow keys / Tab</kbd><span>Spatial TUI element focus navigation across the shell</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">Alt + ← / →</kbd><span>Files browser Back / Forward history</span></div>
                     <div class="shortcut-row"><kbd class="kbd-key">⌘/Ctrl + Shift + O</kbd><span>Pop out / re-dock thread window</span></div>
@@ -3721,6 +4474,8 @@
 
                   <div class="settings-card shortcut-card">
                     <div class="shortcut-row"><code class="slash-key">/</code><span>Open ACP command &amp; custom skills menu</span></div>
+                    <div class="shortcut-row"><code class="slash-key">/swarm [task | --apex | board]</code><span>Start persistent cross-ACP or AGY swarm, or open Swarm Board</span></div>
+                    <div class="shortcut-row"><code class="slash-key">/improve [filter]</code><span>Run sign-off reflection Improvement Cycle</span></div>
                     <div class="shortcut-row"><code class="slash-key">/rename &lt;title&gt;</code><span>Rename thread &amp; window title</span></div>
                     <div class="shortcut-row"><code class="slash-key">/archive</code><span>Archive and settle chat session</span></div>
                     <div class="shortcut-row"><code class="slash-key">/detach · /redock</code><span>Pop out or re-dock thread window</span></div>
@@ -3767,6 +4522,24 @@
       </div>
     </div>
   </div>
+  {#if !onOpenOnboarding || !onManageProject}
+    <div class:local-onboarding-layer={localProjectModalOpen}>
+      <ProjectOnboardingModal
+        open={localProjectModalOpen}
+        mode={localProjectModalMode}
+        initialTab={localProjectModalTab}
+        openSeq={localProjectModalOpenSeq}
+        workspace={localProjectModalWorkspace}
+        {client}
+        {prefs}
+        {agents}
+        {modelRepo}
+        onClose={() => (localProjectModalOpen = false)}
+        onCompleteOnboarding={(res, opts) => void handleLocalOnboardingComplete(res, opts)}
+        onProjectUpdated={handleLocalProjectUpdated}
+      />
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -3925,9 +4698,87 @@
   }
 
   .nav-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
     flex-shrink: 0;
     color: var(--fg-dim);
     transition: color var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  /* Apex Tab Workspace Control Bar */
+  .apex-workspace-card {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .apex-ws-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+  }
+
+  .apex-ws-select-wrap {
+    flex: 1 1 220px;
+    min-width: 180px;
+  }
+
+  .apex-ws-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .apex-ws-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    min-width: 0;
+  }
+
+  .apex-ws-meta:last-child {
+    border-radius: 0 0 var(--radius-lg, 12px) var(--radius-lg, 12px);
+  }
+
+  .apex-ws-path {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .apex-ws-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    border-top: 1px solid color-mix(in srgb, var(--err) 28%, transparent);
+    background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+    color: var(--err);
+    font-size: 12px;
+    border-radius: 0 0 var(--radius-lg, 12px) var(--radius-lg, 12px);
+  }
+
+  .apex-drawers-wrap {
+    gap: 0;
+  }
+
+  .local-onboarding-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 950;
   }
 
   /* Right Main Pane */
@@ -5181,6 +6032,195 @@
   .chip-remove:hover {
     color: var(--err);
     background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  /* Usage Limits & Cross-Provider Routing */
+  .quota-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+  }
+
+  .quota-empty {
+    padding: 14px;
+    font-size: 12px;
+    color: var(--fg-muted);
+    line-height: 1.5;
+  }
+
+  .eq-table {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .eq-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .eq-row:last-child {
+    border-bottom: none;
+  }
+
+  .eq-tier {
+    min-width: 72px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    text-transform: lowercase;
+    flex-shrink: 0;
+  }
+
+  .eq-members {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .eq-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--fg);
+    padding: 2px 7px;
+    border-radius: var(--radius-xs, 4px);
+    background: var(--bg-subtle, color-mix(in srgb, var(--bg-elevated) 55%, var(--bg)));
+    border: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .eq-harness {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+
+  .eq-arrow {
+    color: var(--fg-dim);
+    font-size: 11px;
+  }
+
+  .quota-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .quota-row {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border-subtle, color-mix(in srgb, var(--border) 55%, transparent));
+  }
+
+  .quota-row:last-child {
+    border-bottom: none;
+  }
+
+  .quota-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .quota-id-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .quota-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .quota-bar-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .quota-bar-track {
+    flex: 1 1 auto;
+    height: 6px;
+    border-radius: var(--radius-pill, 999px);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    overflow: hidden;
+  }
+
+  .quota-bar-fill {
+    height: 100%;
+    border-radius: var(--radius-pill, 999px);
+    background: var(--ok);
+    transition: width var(--dur-fast, 120ms) var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .quota-bar-fill.tone-warn {
+    background: var(--warn);
+  }
+
+  .quota-bar-fill.tone-err {
+    background: var(--err);
+  }
+
+  .quota-pct {
+    font-size: 11px;
+    color: var(--fg-muted);
+    min-width: 82px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  .quota-metrics {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+
+  .quota-sep {
+    color: var(--fg-dim);
+    opacity: 0.6;
+  }
+
+  .quota-win-chip {
+    padding: 0 5px;
+    border-radius: var(--radius-xs, 4px);
+    background: var(--bg-active, color-mix(in srgb, var(--fg) 8%, transparent));
+    color: var(--fg);
+  }
+
+  .quota-limit-tag {
+    color: var(--accent);
+  }
+
+  .quota-cooldown-note {
+    color: var(--err);
+  }
+
+  .quota-limit-form {
+    padding-top: 4px;
   }
 
   /* Voice Mode */
