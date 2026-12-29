@@ -48,7 +48,8 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   intra-screen drag-and-drop between panes — keeping all tool windows inherited by one parent TUI with no cross-TUI
   screen splits), phone-conversation chat alignment (outgoing user bubbles right-aligned, incoming assistant/A2A/Swarm
   bubbles left-aligned, capped at 75% width, with top-right timestamps on normal and steer messages plus editable
-  mid-turn steers where `ArrowUp` pulls and removes queued/steered prompts before scrolling history) with custom **A2A**
+  mid-turn steers where `ArrowUp` pulls and removes queued/steered prompts before scrolling history, plus guarded
+  composer auto-focus when tabbing back into the TUI unless a keybind-swallowing element is selected) with custom **A2A**
   and **Swarm** message bubbles (`MessageBubble.svelte` + `messages.ts`), top-tab bouncing left↔right working lights and
   a top-bar Swarm indicator beside subagents (`Pane.svelte`, `MainShell.svelte`), a single persistent drag-resizable
   left sidebar focused exclusively on project-grouped **Thread Selection**, a dedicated singleton native **Settings**
@@ -70,9 +71,10 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   Hardware Watchdog + subagent-free Swarm Workers; elastic lifecycle that survives TUI disconnects and buffers HITL
   updates and auto-wakes the parent HITL agent thread via `deliverIncoming`; opt-in per orchestrator via
   `metadata.swarm: true` or `.apex/config.json` `orchestration.mode: "swarm"`) alongside native Google Antigravity
-  **`/swarm`** support inside one unified `SwarmPane` (**Overview** with Watchdog telemetry / Feature Combs / Merge
-  Queue / compact expandable HITL Inbox / Reflections, per-agent **Board** showing each message separately, **Members**
-  + transcript viewer, and expanding radial Core-Hub **Graph** + progressive timeline replay), `/swarm [task | --apex
+  **`/swarm`** support inside one unified `SwarmPane` (with persisted Swarm menu zoom, **Overview** with Watchdog
+  telemetry / Feature Combs / Merge Queue / compact expandable HITL Inbox / Reflections, per-agent **Board** showing
+  each message separately, **Members** + transcript viewer, and expanding radial Core-Hub **Graph** with free pan/zoom
+  camera, auto-pruning of finished features, and progressive timeline replay), `/swarm [task | --apex
   <task> | board]` and `/improve [filter]` (sign-off self-reflection Improvement Cycles) in `ChatCanvas`, encrypted
   **Credential Vault** under
   **Settings → Vault** (`VaultPane`, `/vault`) with 4
@@ -89,8 +91,8 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   macOS Seatbelt SBPL / Linux `bwrap` / Windows process-isolation sandboxes with `workspace`/`strict` & `allow`/`loopback`/`deny`
   network policies, 1-click SHA-256-verified remote bootstrap, authenticated framed JSON-RPC 2.0 over SSH/WSL stdio or TLS 1.3
   daemon, and strict MCP/Vault sandbox isolation), built-in native in-pane Chromium **Agentic Browser** (`BrowserPane`,
-  New Tab → **Browser** or `/browser [url]`, real native Chromium embedded directly inside split panes via CEF Views
-  `CefOverlayController` + in-process CDP with zero open TCP ports + 1-click native Chromium **DevTools** + Agent/Human
+  New Tab → **Browser** or `/browser [url]`, real native Chromium embedded directly inside split panes via native macOS
+  `NSView` subview hosting / CEF Views + in-process CDP with zero open TCP ports + 1-click native Chromium **DevTools** + Agent/Human
   mode + CAPTCHA/SSO handoff + 1-click blind Vault login/2FA autofill + collapsible DOM Refs/Network/Console, on-demand
   redacted Snapshot, and secret-scrubbed **Diagnostics** error log (`errors.jsonl`) & per-mode **Telemetry**
   (`telemetry.json`) drawer, backed by a pure-Go control plane with **`ChromiumCEFDriver`** plus optional external
