@@ -1,6 +1,8 @@
 package swarmd
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -132,6 +134,7 @@ type HostSessionManager struct {
 	factory  HostSessionFactory
 	mu       sync.Mutex
 	sessions map[string]*hostSessionState
+	loading  map[string]chan struct{}
 	closed   bool
 }
 
@@ -148,7 +151,7 @@ func NewHostSessionManager(d *Daemon, factory HostSessionFactory) *HostSessionMa
 		}
 		factory = f
 	}
-	return &HostSessionManager{d: d, factory: factory, sessions: make(map[string]*hostSessionState)}
+	return &HostSessionManager{d: d, factory: factory, sessions: make(map[string]*hostSessionState), loading: make(map[string]chan struct{})}
 }
 
 // Each swarm has its own FIFO. Only the drainer touches mutable state.
@@ -208,14 +211,29 @@ func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
 		return nil, errors.New("invalid host swarm id")
 	}
 	m.mu.Lock()
-	s, closed := m.sessions[id], m.closed
-	m.mu.Unlock()
-	if closed {
+	// A second restore must never repair a journal while its owner appends.
+	for m.loading[id] != nil {
+		ready := m.loading[id]
+		m.mu.Unlock()
+		<-ready
+		m.mu.Lock()
+	}
+	if m.closed {
+		m.mu.Unlock()
 		return nil, errors.New("host manager closed")
 	}
-	if s != nil {
+	if s := m.sessions[id]; s != nil {
+		m.mu.Unlock()
 		return s, nil
 	}
+	m.loading[id] = make(chan struct{})
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		close(m.loading[id])
+		delete(m.loading, id)
+		m.mu.Unlock()
+	}()
 	meta, err := m.d.store.LoadSwarm(id)
 	if err != nil {
 		return nil, err
@@ -223,7 +241,7 @@ func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
 	if !meta.Live || meta.SwarmID != id {
 		return nil, errors.New("host session requires a live swarm")
 	}
-	s = &hostSessionState{m: m, dir: m.d.store.SwarmDir(id), pending: make(map[string]chan acp.RequestPermissionResponse)}
+	s := &hostSessionState{m: m, dir: m.d.store.SwarmDir(id), pending: make(map[string]chan acp.RequestPermissionResponse)}
 	s.snap = swarm.HostSessionSnapshot{SwarmID: id, State: swarm.HostSessionStopped}
 	if len(meta.RepoPaths) > 0 {
 		s.snap.Cwd = meta.RepoPaths[0]
@@ -244,9 +262,6 @@ func (m *HostSessionManager) session(id string) (*hostSessionState, error) {
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("host manager closed")
-	}
-	if prior := m.sessions[id]; prior != nil {
-		return prior, nil
 	}
 	m.sessions[id] = s
 	return s, nil
@@ -287,7 +302,7 @@ func (s *hostSessionState) restore() error {
 	s.snap.PendingPermissions = []swarm.HostPendingPermission{}
 	s.snap.Lock = nil
 	s.snap.Events = []swarm.HostSessionEvent{}
-	file, err := os.Open(filepath.Join(s.dir, hostEventsFile))
+	file, err := os.OpenFile(filepath.Join(s.dir, hostEventsFile), os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -295,20 +310,39 @@ func (s *hostSessionState) restore() error {
 		return err
 	}
 	defer file.Close()
-	dec := json.NewDecoder(file)
+	reader := bufio.NewReader(file)
+	var offset, last int64
 	for {
-		var ev swarm.HostSessionEvent
-		err := dec.Decode(&ev)
-		if err == io.EOF {
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		if len(line) == 0 {
 			return nil
 		}
-		if err != nil {
-			return err
+		var ev swarm.HostSessionEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			// Only an interrupted last write may be discarded. Complete lines,
+			// malformed JSON and type errors must remain visible to the operator.
+			if readErr == io.EOF && json.NewDecoder(bytes.NewReader(line)).Decode(&ev) == io.ErrUnexpectedEOF {
+				return file.Truncate(offset)
+			}
+			return fmt.Errorf("host event at byte %d: %w", offset, err)
 		}
+		if ev.Seq <= last {
+			return fmt.Errorf("host event sequence %d after %d", ev.Seq, last)
+		}
+		offset += int64(len(line))
+		last = ev.Seq
 		s.history = append(s.history, ev)
-		s.snap.LastSeq = max(s.snap.LastSeq, ev.Seq)
+		s.snap.LastSeq = max(s.snap.LastSeq, last)
 		if ev.Kind == "usage" {
 			s.usage(ev)
+		}
+		if readErr == io.EOF {
+			// The JSON value made it to disk but its trailing newline did not.
+			_, err := file.WriteAt([]byte{'\n'}, offset)
+			return err
 		}
 	}
 }
