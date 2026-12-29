@@ -120,13 +120,17 @@ type Client struct {
 
 // NewClient constructs a Client from DaemonInfo.
 func NewClient(info DaemonInfo) *Client {
+	// A redirect can target another service on the same hostname, where
+	// net/http would otherwise forward the bearer token.
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{
 		info:    info,
 		baseURL: strings.TrimRight(strings.TrimSpace(info.URL), "/"),
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: noRedirect,
 		},
-		sseClient: &http.Client{},
+		sseClient: &http.Client{CheckRedirect: noRedirect},
 	}
 }
 
@@ -138,6 +142,75 @@ func (c *Client) Info() DaemonInfo {
 // Ping verifies the daemon is alive and accepting authenticated RPC calls.
 func (c *Client) Ping(ctx context.Context) error {
 	return c.Call(ctx, "ping", nil, nil)
+}
+
+// PingInfo asks for host metadata. Only method-not-found identifies an older
+// daemon. Authentication, transport and other RPC errors must reach the caller.
+func (c *Client) PingInfo(ctx context.Context) (HostInfo, error) {
+	var host HostInfo
+	err := c.Call(ctx, "host.info", nil, &host)
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+		// Legacy ping supplies version and PID. Fill discovery fields locally.
+		host = HostInfo{
+			URL: c.baseURL, StartedAt: c.info.StartedAt,
+			Version: c.info.Version, PID: c.info.PID,
+		}
+		err = c.Call(ctx, "ping", nil, &host)
+	}
+	if err != nil {
+		return HostInfo{}, err
+	}
+	return host, nil
+}
+
+// AcquireLock requests an exclusive attachment lease from the host.
+func (c *Client) AcquireLock(ctx context.Context, swarmID, clientID, clientLabel, sessionID string, ttlSec int, force bool) (SwarmLock, error) {
+	var lock SwarmLock
+	err := c.Call(ctx, "swarm.lock.acquire", map[string]any{
+		"swarmId": swarmID, "clientId": clientID, "clientLabel": clientLabel,
+		"sessionId": sessionID, "ttlSeconds": ttlSec, "force": force,
+	}, &lock)
+	return lock, err
+}
+
+// HeartbeatLock renews an attachment lease.
+func (c *Client) HeartbeatLock(ctx context.Context, swarmID, lockID, clientID string, ttlSec int) (SwarmLock, error) {
+	var lock SwarmLock
+	err := c.Call(ctx, "swarm.lock.heartbeat", map[string]any{
+		"swarmId": swarmID, "lockId": lockID, "clientId": clientID, "ttlSeconds": ttlSec,
+	}, &lock)
+	return lock, err
+}
+
+// ReleaseLock relinquishes an attachment lease.
+func (c *Client) ReleaseLock(ctx context.Context, swarmID, lockID, clientID string, force bool) error {
+	return c.Call(ctx, "swarm.lock.release", map[string]any{
+		"swarmId": swarmID, "lockId": lockID, "clientId": clientID, "force": force,
+	}, nil)
+}
+
+// GetLock returns the active lease, or nil when the swarm is unlocked.
+func (c *Client) GetLock(ctx context.Context, swarmID string) (*SwarmLock, error) {
+	var lock *SwarmLock
+	err := c.Call(ctx, "swarm.lock.status", map[string]string{"swarmId": swarmID}, &lock)
+	return lock, err
+}
+
+// SleepSwarm asks the host to suspend a live swarm.
+func (c *Client) SleepSwarm(ctx context.Context, swarmID, reason, lockID string) (SwarmMeta, error) {
+	var meta SwarmMeta
+	err := c.Call(ctx, "swarm.sleep", map[string]string{
+		"swarmId": swarmID, "reason": reason, "lockId": lockID,
+	}, &meta)
+	return meta, err
+}
+
+// WakeSwarm asks the host to resume a sleeping swarm.
+func (c *Client) WakeSwarm(ctx context.Context, swarmID, lockID string) (SwarmMeta, error) {
+	var meta SwarmMeta
+	err := c.Call(ctx, "swarm.wake", map[string]string{"swarmId": swarmID, "lockId": lockID}, &meta)
+	return meta, err
 }
 
 // Call invokes a JSON-RPC 2.0 method on POST <url>/rpc.
@@ -195,11 +268,20 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 // StreamEvents subscribes to GET <url>/events (SSE) and invokes onEvent for each
 // dispatched event until ctx is cancelled or the stream closes.
 func (c *Client) StreamEvents(ctx context.Context, onEvent func(DaemonEvent)) error {
+	return c.StreamEventsSince(ctx, "", onEvent)
+}
+
+// StreamEventsSince resumes a subscription after lastEventID. As with
+// StreamEvents, the caller decides when to reconnect after a disconnect.
+func (c *Client) StreamEventsSince(ctx context.Context, lastEventID string, onEvent func(DaemonEvent)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/events", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
 	if c.info.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.info.Token)
 	}
