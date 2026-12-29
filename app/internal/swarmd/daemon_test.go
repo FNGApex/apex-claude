@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -256,13 +257,27 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 }
 
 func TestLANHostDiscoveryAndLocalMCP(t *testing.T) {
-	for _, host := range []string{"0.0.0.0", "127.0.0.1", swarm.DetectLANIPv4()} {
-		if host == "" {
-			continue
-		}
-		t.Run(host, func(t *testing.T) {
+	// Every bind is loopback: anything else opens a firewall prompt on Windows.
+	// So Start's LAN derivation is not exercised here; the "lan" case only checks
+	// that configured LAN values are reported.
+	for _, tc := range []struct {
+		name, host, mode, advertise, wantMode, wantAdvertise string
+	}{
+		{name: "default", host: "127.0.0.1", wantMode: "local"},
+		// Not 127.0.0.1, so Start must add the local MCP listener.
+		{name: "explicit interface", host: "127.0.0.2", wantMode: "local"},
+		{name: "lan", host: "127.0.0.1", mode: "lan", advertise: "http://192.168.1.4:7777/",
+			wantMode: "lan", wantAdvertise: "http://192.168.1.4:7777"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.host == "127.0.0.2" && runtime.GOOS == "darwin" {
+				t.Skip("macOS does not assign 127.0.0.2 by default")
+			}
+			host, wantMode, advertise := tc.host, tc.wantMode, tc.wantAdvertise
 			d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) {
 				cfg.ListenAddr = net.JoinHostPort(host, "0")
+				cfg.NetworkMode = tc.mode
+				cfg.AdvertiseURL = tc.advertise
 				cfg.DefaultRepoPath = cfg.StateDir
 				cfg.HarnessesProvider = func() []map[string]any {
 					return []map[string]any{{"id": "fake"}}
@@ -272,17 +287,6 @@ func TestLANHostDiscoveryAndLocalMCP(t *testing.T) {
 			bound, port, err := net.SplitHostPort(info.ListenAddr)
 			if err != nil || bound != host || port == "0" {
 				t.Fatalf("listen address %q: %v", info.ListenAddr, err)
-			}
-			wantMode, advertise := "local", ""
-			if !net.ParseIP(host).IsLoopback() {
-				wantMode = "lan"
-				ip := host
-				if ip == "0.0.0.0" {
-					ip = swarm.DetectLANIPv4()
-				}
-				if ip != "" {
-					advertise = "http://" + net.JoinHostPort(ip, port)
-				}
 			}
 			if info.NetworkMode != wantMode || info.AdvertiseURL != advertise || info.Token == "" ||
 				info.PID != os.Getpid() || info.StartedAt == "" || info.HostName == "" ||
@@ -325,7 +329,7 @@ func TestLANHostDiscoveryAndLocalMCP(t *testing.T) {
 func TestDaemonPeerBoundaries(t *testing.T) {
 	for _, public := range []bool{false, true} {
 		d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) {
-			cfg.ListenAddr = "0.0.0.0:0"
+			cfg.ListenAddr = "127.0.0.1:0"
 			cfg.AllowPublic = public
 			cfg.NetworkMode = "tunnel"
 			cfg.AdvertiseURL = "https://example.test/path/"
