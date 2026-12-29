@@ -42,6 +42,7 @@ var (
 	pMinimizeWindow      *syscall.Proc
 	pToggleMaximize      *syscall.Proc
 	pSetWindowBounds     *syscall.Proc
+	pSetWindowMinSize    *syscall.Proc
 	pGetDisplays         *syscall.Proc
 	pSetAllZoomPtr       *syscall.Proc
 	pExecJS              *syscall.Proc
@@ -83,12 +84,13 @@ type cCefhostConfig struct {
 
 // cCefhostDisplay MUST match C struct cefhost_display_t in bridge.h byte-for-byte.
 type cCefhostDisplay struct {
-	id        int64
-	x         int32
-	y         int32
-	width     int32
-	height    int32
-	isPrimary int32
+	id                int64
+	x                 int32
+	y                 int32
+	width             int32
+	height            int32
+	isPrimary         int32
+	deviceScaleFactor float32
 }
 
 // cCefhostCallbacks MUST match C struct cefhost_callbacks_t in bridge.h byte-for-byte.
@@ -212,6 +214,7 @@ func ensureBridge() error {
 			{"cefhost_minimize_window", &pMinimizeWindow},
 			{"cefhost_toggle_maximize_window", &pToggleMaximize},
 			{"cefhost_set_window_bounds", &pSetWindowBounds},
+			{"cefhost_set_window_min_size", &pSetWindowMinSize},
 			{"cefhost_get_displays", &pGetDisplays},
 			{"cefhost_set_all_zoom_ptr", &pSetAllZoomPtr},
 			{"cefhost_exec_js", &pExecJS},
@@ -545,6 +548,21 @@ func (h *Host) SetWindowBounds(id string, bounds Rect, hasPos bool) error {
 	return nil
 }
 
+// SetWindowMinSize updates the window's minimum size in DIP on TID_UI, capped to its display's work area. A normal
+// (not minimized or maximized) window that is smaller grows to fit; no window is ever shrunk.
+func (h *Host) SetWindowMinSize(id string, minW, minH int) error {
+	if err := ensureBridge(); err != nil {
+		return err
+	}
+	cID := cStringBytes(id)
+	r1, _, _ := pSetWindowMinSize.Call(cStrPtr(cID), cInt(minW), cInt(minH))
+	runtime.KeepAlive(cID)
+	if int32(r1) != 0 {
+		return fmt.Errorf("failed to set minimum size for window %q", id)
+	}
+	return nil
+}
+
 // GetDisplays returns all connected displays' work areas in DIP coordinates.
 func (h *Host) GetDisplays() []Display {
 	if err := ensureBridge(); err != nil {
@@ -564,12 +582,13 @@ func (h *Host) GetDisplays() []Display {
 	out := make([]Display, 0, n)
 	for i := 0; i < n; i++ {
 		out = append(out, Display{
-			ID:      raw[i].id,
-			X:       int(raw[i].x),
-			Y:       int(raw[i].y),
-			Width:   int(raw[i].width),
-			Height:  int(raw[i].height),
-			Primary: raw[i].isPrimary != 0,
+			ID:          raw[i].id,
+			X:           int(raw[i].x),
+			Y:           int(raw[i].y),
+			Width:       int(raw[i].width),
+			Height:      int(raw[i].height),
+			Primary:     raw[i].isPrimary != 0,
+			ScaleFactor: float64(raw[i].deviceScaleFactor),
 		})
 	}
 	return out

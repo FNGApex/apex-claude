@@ -242,6 +242,17 @@ func (h *Host) SetWindowBounds(id string, bounds Rect, hasPos bool) error {
 	return nil
 }
 
+// SetWindowMinSize updates the window's minimum size in DIP on TID_UI, capped to its display's work area. A normal
+// (not minimized or maximized) window that is smaller grows to fit; no window is ever shrunk.
+func (h *Host) SetWindowMinSize(id string, minW, minH int) error {
+	cID := C.CString(id)
+	defer C.free(unsafe.Pointer(cID))
+	if C.cefhost_set_window_min_size(cID, C.int(minW), C.int(minH)) != 0 {
+		return fmt.Errorf("failed to set minimum size for window %q", id)
+	}
+	return nil
+}
+
 // GetDisplays returns all connected displays' work areas in DIP coordinates.
 func (h *Host) GetDisplays() []Display {
 	const maxDisplays = 16
@@ -253,12 +264,13 @@ func (h *Host) GetDisplays() []Display {
 	out := make([]Display, 0, n)
 	for i := 0; i < n; i++ {
 		out = append(out, Display{
-			ID:      int64(raw[i].id),
-			X:       int(raw[i].x),
-			Y:       int(raw[i].y),
-			Width:   int(raw[i].width),
-			Height:  int(raw[i].height),
-			Primary: raw[i].is_primary != 0,
+			ID:          int64(raw[i].id),
+			X:           int(raw[i].x),
+			Y:           int(raw[i].y),
+			Width:       int(raw[i].width),
+			Height:      int(raw[i].height),
+			Primary:     raw[i].is_primary != 0,
+			ScaleFactor: float64(raw[i].device_scale_factor),
 		})
 	}
 	return out
