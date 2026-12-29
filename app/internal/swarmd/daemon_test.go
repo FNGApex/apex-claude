@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -251,6 +253,435 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestLANHostDiscoveryAndLocalMCP(t *testing.T) {
+	for _, host := range []string{"0.0.0.0", "127.0.0.1", swarm.DetectLANIPv4()} {
+		if host == "" {
+			continue
+		}
+		t.Run(host, func(t *testing.T) {
+			d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) {
+				cfg.ListenAddr = net.JoinHostPort(host, "0")
+				cfg.DefaultRepoPath = cfg.StateDir
+				cfg.HarnessesProvider = func() []map[string]any {
+					return []map[string]any{{"id": "fake"}}
+				}
+			})
+			info := d.Info()
+			bound, port, err := net.SplitHostPort(info.ListenAddr)
+			if err != nil || bound != host || port == "0" {
+				t.Fatalf("listen address %q: %v", info.ListenAddr, err)
+			}
+			wantMode, advertise := "local", ""
+			if !net.ParseIP(host).IsLoopback() {
+				wantMode = "lan"
+				ip := host
+				if ip == "0.0.0.0" {
+					ip = swarm.DetectLANIPv4()
+				}
+				if ip != "" {
+					advertise = "http://" + net.JoinHostPort(ip, port)
+				}
+			}
+			if info.NetworkMode != wantMode || info.AdvertiseURL != advertise || info.Token == "" ||
+				info.PID != os.Getpid() || info.StartedAt == "" || info.HostName == "" ||
+				!slices.Equal(info.Capabilities, []string{"host-acp", "locks", "sleep-wake", "lan"}) {
+				t.Fatalf("host discovery mismatch: %q %q %v", info.NetworkMode, info.AdvertiseURL, info.Capabilities)
+			}
+			if want := "http://127.0.0.1:" + port + "/mcp"; d.MCPURL() != want {
+				t.Fatalf("MCPURL = %q, want %q", d.MCPURL(), want)
+			}
+			var sw swarm.SwarmSnapshot
+			if err := client.Call(t.Context(), "swarm.create", map[string]string{"title": "LAN"}, &sw); err != nil {
+				t.Fatal(err)
+			}
+			token, ok := d.runner.MemberToken(sw.SwarmID, defaultSwarmOrchName)
+			if !ok {
+				t.Fatal("missing member token")
+			}
+			if _, rpcErr, code := mcpCall(t, d.MCPURL(), token, "tools/list", nil); code != 200 || rpcErr != nil {
+				t.Fatalf("local MCP HTTP %d: %v", code, rpcErr)
+			}
+			got, err := client.PingInfo(t.Context())
+			if err != nil || got.NetworkMode != wantMode || got.AdvertiseURL != advertise ||
+				got.DefaultRepoPath != d.cfg.StateDir || got.SwarmCount != 1 || got.Watchdog == nil ||
+				got.URL != info.URL || got.HostName != info.HostName || got.OS == "" || got.Arch == "" ||
+				!slices.Equal(got.Capabilities, info.Capabilities) {
+				t.Fatalf("PingInfo = %+v, %v", got, err)
+			}
+			var raw json.RawMessage
+			if err := client.Call(t.Context(), "host.info", nil, &raw); err != nil || bytes.Contains(raw, []byte(info.Token)) {
+				t.Fatalf("host.info failed or exposed credentials: %v", err)
+			}
+			var harnesses []map[string]any
+			if err := client.Call(t.Context(), "host.harnesses", nil, &harnesses); err != nil || len(harnesses) != 1 || harnesses[0]["id"] != "fake" {
+				t.Fatalf("host.harnesses = %v, %v", harnesses, err)
+			}
+		})
+	}
+}
+
+func TestDaemonPeerBoundaries(t *testing.T) {
+	for _, public := range []bool{false, true} {
+		d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) {
+			cfg.ListenAddr = "0.0.0.0:0"
+			cfg.AllowPublic = public
+			cfg.NetworkMode = "tunnel"
+			cfg.AdvertiseURL = "https://example.test/path/"
+		})
+		if info := d.Info(); info.NetworkMode != "tunnel" || info.AdvertiseURL != "https://example.test/path" {
+			t.Fatalf("explicit tunnel settings: %s %s", info.NetworkMode, info.AdvertiseURL)
+		}
+		var sw swarm.SwarmSnapshot
+		if err := client.Call(t.Context(), "swarm.create", map[string]string{"title": "auth"}, &sw); err != nil {
+			t.Fatal(err)
+		}
+		member, ok := d.runner.MemberToken(sw.SwarmID, defaultSwarmOrchName)
+		if !ok {
+			t.Fatal("missing MCP token")
+		}
+		for _, peer := range []struct {
+			addr          string
+			private, loop bool
+		}{
+			{"127.0.0.1:1234", true, true}, {"[::1]:1234", true, true},
+			{"192.168.1.4:1234", true, false}, {"100.64.1.1:1234", true, false},
+			{"[fd00::1]:1234", true, false}, {"203.0.113.9:1234", false, false},
+		} {
+			for _, path := range []string{"/rpc", "/events", "/mcp"} {
+				method, token, want := http.MethodPost, d.Info().Token, http.StatusOK
+				if !peer.private && !public {
+					want = http.StatusForbidden
+				}
+				switch path {
+				case "/mcp":
+					method, token, want = http.MethodDelete, member, http.StatusNoContent
+					if !peer.loop {
+						want = http.StatusForbidden
+					}
+				case "/events":
+					method = http.MethodGet
+				}
+				req := httptest.NewRequest(method, d.URL()+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+				req.RemoteAddr = peer.addr
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("X-Forwarded-For", "127.0.0.1")
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel() // SSE writes its handshake then exits.
+				w := httptest.NewRecorder()
+				d.server.Handler.ServeHTTP(w, req.WithContext(ctx))
+				if w.Code != want {
+					t.Errorf("%s peer=%s allowPublic=%t: HTTP %d, want %d", path, peer.addr, public, w.Code, want)
+				}
+			}
+		}
+	}
+}
+
+func TestClientLockFencing(t *testing.T) {
+	d, client, _ := newTestDaemon(t, newFakeFactory())
+	ctx := t.Context()
+	const id = "locked"
+	if _, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{SwarmID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := client.GetLock(ctx, id); err != nil || lock != nil {
+		t.Fatalf("initial lock = %v, %v", lock, err)
+	}
+	events := make(chan sseMessage, 64)
+	d.sseMu.Lock()
+	d.sseClients[events] = struct{}{}
+	d.sseMu.Unlock()
+	first, err := client.AcquireLock(ctx, id, "one", "Laptop", "s1", 90, false)
+	if err != nil || first.ClientLabel != "Laptop" || first.SessionID != "s1" || first.TTLSeconds != 90 {
+		t.Fatalf("acquire: %+v, %v", first, err)
+	}
+	beat, err := client.HeartbeatLock(ctx, id, first.LockID, "one", 120)
+	if err != nil || beat.LockID != first.LockID || beat.TTLSeconds != 120 {
+		t.Fatalf("heartbeat: %+v, %v", beat, err)
+	}
+	assertLocked := func(method string, err error, secret string) {
+		t.Helper()
+		var rpcErr *swarm.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32001 {
+			t.Fatalf("%s: want lock conflict, got %v", method, err)
+		}
+		if strings.Contains(err.Error(), secret) || bytes.Contains(rpcErr.Data, []byte(secret)) || bytes.Contains(rpcErr.Data, []byte("lockId")) {
+			t.Fatalf("%s exposed lockId", method)
+		}
+	}
+	_, err = client.AcquireLock(ctx, id, "two", "", "", 60, false)
+	assertLocked("acquire", err, first.LockID)
+	var second swarm.SwarmLock
+	if err := client.Call(ctx, "swarm.lock.acquire", map[string]any{
+		"swarmId": id, "clientId": "two", "ttlSec": 73, "force": true,
+	}, &second); err != nil || second.TTLSeconds != 73 || second.FencingToken <= first.FencingToken || second.LockID == first.LockID {
+		t.Fatalf("takeover: %+v, %v", second, err)
+	}
+	if err := client.Call(ctx, "swarm.lock.heartbeat", map[string]any{
+		"swarmId": id, "clientId": "two", "lockId": second.LockID, "ttlSec": 99,
+	}, &beat); err != nil || beat.TTLSeconds != 99 {
+		t.Fatalf("legacy heartbeat: %+v, %v", beat, err)
+	}
+	if got, err := client.GetLock(ctx, id); err != nil || got == nil || *got != beat {
+		t.Fatalf("active lock: %+v, %v", got, err)
+	}
+	_, err = client.HeartbeatLock(ctx, id, first.LockID, "one", 90)
+	assertLocked("heartbeat", err, second.LockID)
+	assertLocked("release", client.ReleaseLock(ctx, id, first.LockID, "one", false), second.LockID)
+	if _, err := client.SleepSwarm(ctx, id, "quiet", second.LockID); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{
+		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
+		"swarm.conclude", "swarm.archive.checkpoint", "host.session.start", "host.session.prompt",
+		"host.session.cancel", "host.session.permission", "host.session.config", "host.session.stop",
+	} {
+		params := map[string]any{"swarmId": id, "text": "blocked", "prompt": "blocked", "afterSec": 3, "force": true}
+		assertLocked(method, client.Call(ctx, method, params, nil), second.LockID)
+		params["lockId"] = first.LockID
+		assertLocked(method, client.Call(ctx, method, params, nil), second.LockID)
+	}
+	if sw, err := d.store.LoadSwarm(id); err != nil || !sw.Live || sw.PowerState != swarm.PowerStateSleeping || len(sw.Features) != 0 || sw.AutoSleepAfterSec != 0 {
+		t.Fatalf("rejected calls mutated swarm: %+v, %v", sw, err)
+	}
+	if _, rpcErr := d.dispatchHITL(ctx, "swarm.wake", json.RawMessage(`{"swarmId":"locked"}`)); rpcErr != nil {
+		t.Fatalf("trusted wake: %v", rpcErr)
+	}
+	if _, rpcErr := d.dispatchHITL(ctx, "swarm.lock.release", json.RawMessage(`{"swarmId":"locked","force":true}`)); rpcErr == nil {
+		t.Fatal("HITL can change a client lease")
+	}
+	if err := client.Call(ctx, "swarm.post", map[string]string{"swarmId": id, "text": "accepted", "lockId": second.LockID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ReleaseLock(ctx, id, second.LockID, "two", false); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := client.GetLock(ctx, id); err != nil || lock != nil {
+		t.Fatalf("released lock = %v, %v", lock, err)
+	}
+	if err := client.Call(ctx, "swarm.post", map[string]string{"swarmId": id, "text": "legacy"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if posts, err := d.store.ReadBoard(id, 0, 0, nil); err != nil || len(posts) != 2 || posts[0].Text != "accepted" || posts[1].Text != "legacy" {
+		t.Fatalf("posts: %v, %v", posts, err)
+	}
+	counts := map[string]int{}
+	for len(events) > 0 {
+		counts[(<-events).typ]++
+	}
+	if counts["swarm.lock.changed"] != 3 || counts["swarm.power"] != 2 || counts["swarm.updated"] < 5 {
+		t.Fatalf("events: %v", counts)
+	}
+}
+
+func TestLockExpiryRPC(t *testing.T) {
+	d, err := New(Config{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{SwarmID: "expired"}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the persisted lease before starting the listener, without a TTL sleep.
+	lock, err := d.store.AcquireLock("expired", "old", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.ExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	data, err := json.Marshal(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.store.SwarmDir("expired"), "lock.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	client := swarm.NewClient(d.Info())
+	if active, err := client.GetLock(t.Context(), "expired"); active != nil || err != nil {
+		t.Fatalf("expired lock: %+v, %v", active, err)
+	}
+	var conflict *swarm.RPCError
+	if _, err := client.HeartbeatLock(t.Context(), "expired", lock.LockID, "old", 60); !errors.As(err, &conflict) || conflict.Code != -32001 {
+		t.Fatalf("expired heartbeat: %v", err)
+	}
+	if next, err := client.AcquireLock(t.Context(), "expired", "new", "", "", 60, false); err != nil || next.FencingToken <= lock.FencingToken {
+		t.Fatalf("new lease: %v, %v", next, err)
+	}
+}
+
+func TestClientPowerLifecycleAndTakeover(t *testing.T) {
+	ff := newFakeFactory()
+	d, client, _ := newTestDaemon(t, ff)
+	ctx := t.Context()
+	const id = "power"
+	for _, name := range []string{id, "other"} {
+		if _, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{SwarmID: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := initTestGitRepo(t)
+	var worker swarm.Member
+	if err := client.Call(ctx, "swarm.member.add", map[string]any{
+		"swarmId": id, "role": swarm.RoleSwarmWorker, "name": "worker", "repoPath": repo,
+	}, &worker); err != nil {
+		t.Fatal(err)
+	}
+	session := ff.get(worker.Name)
+	if session == nil || worker.WorktreePath == "" || worker.WorktreePath == repo {
+		t.Fatalf("missing session or worktree: %+v", worker)
+	}
+	lock, err := client.AcquireLock(ctx, id, "owner", "", "", 60, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta swarm.SwarmMeta
+	if err := client.Call(ctx, "swarm.autosleep.set", map[string]any{
+		"swarmId": id, "afterSec": 3600, "lockId": lock.LockID,
+	}, &meta); err != nil || meta.AutoSleepAfterSec != 3600 {
+		t.Fatalf("set auto-sleep: %+v, %v", meta, err)
+	}
+	// Hold Close in the middle of a sleep. Takeover must wait for this
+	// swarm's entire transition, while an unrelated swarm stays available.
+	session.mu.Lock()
+	unblock := sync.OnceFunc(session.mu.Unlock)
+	defer unblock()
+	slept := make(chan error, 1)
+	go func() {
+		asleep, err := client.SleepSwarm(ctx, id, "pause", lock.LockID)
+		if err == nil && (asleep.PowerState != swarm.PowerStateSleeping || asleep.SleepReason != "pause") {
+			err = fmt.Errorf("sleep: %+v", asleep)
+		}
+		slept <- err
+	}()
+	waitFor(t, 3*time.Second, "member token revocation", func() bool {
+		_, ok := d.runner.MemberToken(id, worker.Name)
+		return !ok
+	})
+	if mu := &d.mutationsFor(id).operation; mu.TryLock() {
+		mu.Unlock()
+		t.Fatal("sleep released the fence before stopping the member")
+	}
+	taken := make(chan error, 1)
+	go func() {
+		_, err := client.AcquireLock(ctx, id, "next", "", "", 60, true)
+		taken <- err
+	}()
+	// A permission reply must still reach validation while startup or
+	// shutdown holds the operation mutex and takeover is waiting.
+	permissionCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var conflict *swarm.RPCError
+	err = client.Call(permissionCtx, "host.session.permission", map[string]string{"swarmId": id}, nil)
+	if !errors.As(err, &conflict) || conflict.Code != -32001 {
+		t.Fatalf("permission blocked or unfenced: %v", err)
+	}
+	if _, err := client.AcquireLock(ctx, "other", "owner", "", "", 60, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-taken:
+		t.Fatalf("takeover returned during sleep: %v", err)
+	default:
+	}
+	unblock()
+	if err := <-slept; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-taken; err != nil {
+		t.Fatal(err)
+	}
+	if m := d.lookupMember(id, worker.Name); !session.isClosed() || m == nil || m.State != swarm.MemberStateStopped {
+		t.Fatalf("member not suspended: %+v", m)
+	}
+	if _, err := os.Stat(filepath.Join(worker.WorktreePath, "README.md")); err != nil {
+		t.Fatalf("worktree not preserved: %v", err)
+	}
+	next, err := client.GetLock(ctx, id)
+	if err != nil || next == nil || next.ClientID != "next" {
+		t.Fatalf("takeover: %+v, %v", next, err)
+	}
+	if woke, err := client.WakeSwarm(ctx, id, next.LockID); err != nil || woke.PowerState != swarm.PowerStateAwake || woke.SleepReason != "" {
+		t.Fatalf("wake: %+v, %v", woke, err)
+	}
+	if m := d.lookupMember(id, worker.Name); m == nil || m.State != swarm.MemberStateWaiting {
+		t.Fatalf("member not waiting: %+v", m)
+	}
+	if _, err := client.SleepSwarm(ctx, id, "again", next.LockID); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Call(ctx, "swarm.request", map[string]string{
+		"swarmId": id, "lockId": next.LockID, "prompt": "wake the swarm",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, "request auto-wake", func() bool {
+		s := ff.get(defaultSwarmOrchName)
+		return s != nil && len(s.receivedPrompts()) != 0
+	})
+	if sw, err := d.store.LoadSwarm(id); err != nil || sw.PowerState != swarm.PowerStateAwake || len(sw.Features) != 1 {
+		t.Fatalf("auto-wake: %+v, %v", sw, err)
+	}
+}
+
+func TestWatchdogIdleAutoSleep(t *testing.T) {
+	d, err := New(Config{StateDir: t.TempDir(), DefaultAutoSleep: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for _, id := range []string{"idle", "working", "feature", "override", "recent", "short"} {
+		meta, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{SwarmID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id != "recent" {
+			meta.LastActivityAt = time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
+			if id == "short" {
+				meta.LastActivityAt = time.Now().Add(-10 * time.Second).UTC().Format(time.RFC3339Nano)
+			}
+			raw, err := json.Marshal(meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d.store.SwarmDir(id), "swarm.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := d.store.AddMember("working", swarm.Member{Name: "busy", Role: swarm.RoleSwarmWorker, State: swarm.MemberStateWorking}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.store.CreateFeature("feature", swarm.CreateFeatureOpts{Title: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.store.SetAutoSleep("override", 3600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.store.SetAutoSleep("short", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.store.AcquireLock("idle", "attached", "", "", 60, false); err != nil {
+		t.Fatal(err)
+	}
+	d.tickWatchdog()
+	for _, id := range []string{"idle", "working", "feature", "override", "recent", "short"} {
+		sw, err := d.store.LoadSwarm(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "idle" || id == "short" {
+			if sw.PowerState != swarm.PowerStateSleeping || sw.SleepReason != "idle auto-sleep" {
+				t.Errorf("%s did not auto-sleep: %+v", id, sw)
+			}
+		} else if sw.PowerState != swarm.PowerStateAwake {
+			t.Errorf("%s unexpectedly slept", id)
+		}
+	}
 }
 
 func TestTUIDisconnectReconnectAndAuth(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,13 @@ var (
 type Config struct {
 	StateDir                string
 	ListenAddr              string
+	AdvertiseURL            string
+	NetworkMode             string
+	AllowPublic             bool
+	DefaultAutoSleep        time.Duration
+	DefaultRepoPath         string
+	HarnessesProvider       func() []map[string]any
+	HostSessionFactory      HostSessionFactory
 	Token                   string
 	Version                 string
 	WatchdogInterval        time.Duration
@@ -64,11 +72,13 @@ type sseMessage struct {
 
 // Daemon is the standalone persistent cross-ACP Swarm host.
 type Daemon struct {
-	cfg      Config
-	store    *swarm.Store
-	quota    *quota.Store
-	watchdog *swarm.Watchdog
-	runner   *Runner
+	cfg          Config
+	store        *swarm.Store
+	quota        *quota.Store
+	watchdog     *swarm.Watchdog
+	runner       *Runner
+	hostSessions *HostSessionManager
+	mutations    sync.Map // swarm ID -> *swarmMutations
 
 	tokenHash [32]byte
 	startedAt string
@@ -101,6 +111,13 @@ func New(cfg Config) (*Daemon, error) {
 	cfg.StateDir = filepath.Clean(cfg.StateDir)
 	if strings.TrimSpace(cfg.ListenAddr) == "" {
 		cfg.ListenAddr = defaultListenAddr
+	}
+	if cfg.AdvertiseURL != "" {
+		base, err := swarm.ValidateHostURL(cfg.AdvertiseURL)
+		if err != nil {
+			return nil, err
+		}
+		cfg.AdvertiseURL = base
 	}
 	if strings.TrimSpace(cfg.Token) == "" {
 		cfg.Token = generateToken()
@@ -146,6 +163,7 @@ func New(cfg Config) (*Daemon, error) {
 	d.runner.onQuotaChanged = func() {
 		d.broadcast("quota.updated", d.quota.Snapshot())
 	}
+	d.hostSessions = NewHostSessionManager(d, cfg.HostSessionFactory)
 	qs.OnChange(func(snap quota.UsageSnapshot) {
 		d.broadcast("quota.updated", snap)
 	})
@@ -161,13 +179,54 @@ func (d *Daemon) Start(_ context.Context) error {
 	}
 	// Migrate any legacy concluded swarms left in <stateDir>/swarms/ into <stateDir>/swarms-archive/.
 	_, _ = d.store.ArchiveStaleConcluded()
-	ln, err := net.Listen("tcp", d.cfg.ListenAddr)
+	// Bind wildcards in their requested address family. In particular, a
+	// tcp listener on 0.0.0.0 may otherwise report a dual-stack [::] address.
+	network := "tcp"
+	switch host, _, _ := net.SplitHostPort(d.cfg.ListenAddr); host {
+	case "", "0.0.0.0":
+		network = "tcp4"
+	case "::":
+		network = "tcp6"
+	}
+	ln, err := net.Listen(network, d.cfg.ListenAddr)
 	if err != nil {
 		d.started.Store(false)
 		return err
 	}
+	addr := ln.Addr().(*net.TCPAddr)
+	port := strconv.Itoa(addr.Port)
+	local := net.JoinHostPort("127.0.0.1", port)
+	listeners := []net.Listener{ln}
+	// An explicit interface (or IPv6-only wildcard) doesn't cover IPv4
+	// loopback. Serve local ACP clients on the same port in that case.
+	if addr.IP.Equal(net.IPv6loopback) {
+		local = addr.String()
+	} else if !addr.IP.Equal(net.IPv4zero) && !addr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		loop, err := net.Listen("tcp4", local)
+		if err != nil {
+			_ = ln.Close()
+			d.started.Store(false)
+			return fmt.Errorf("swarmd: bind local MCP listener: %w", err)
+		}
+		listeners = append(listeners, loop)
+	}
 	d.listener = ln
-	d.url = "http://" + ln.Addr().String()
+	d.url = "http://" + local
+	if d.cfg.NetworkMode == "" {
+		d.cfg.NetworkMode = "local"
+		if !addr.IP.IsLoopback() {
+			d.cfg.NetworkMode = "lan"
+		}
+	}
+	if d.cfg.AdvertiseURL == "" && !addr.IP.IsLoopback() {
+		if !addr.IP.IsUnspecified() {
+			d.cfg.AdvertiseURL = "http://" + addr.String()
+		} else if addr.IP.To4() != nil {
+			if ip := swarm.DetectLANIPv4(); ip != "" {
+				d.cfg.AdvertiseURL = "http://" + net.JoinHostPort(ip, port)
+			}
+		}
+	}
 	d.startedAt = time.Now().UTC().Format(time.RFC3339)
 
 	mux := http.NewServeMux()
@@ -180,11 +239,9 @@ func (d *Daemon) Start(_ context.Context) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		_ = d.server.Serve(ln)
-	}()
+	for _, listener := range listeners {
+		d.wg.Go(func() { _ = d.server.Serve(listener) })
+	}
 
 	d.wg.Add(1)
 	go d.runWatchdogLoop()
@@ -194,12 +251,22 @@ func (d *Daemon) Start(_ context.Context) error {
 
 // Info returns the DaemonInfo suitable for writing to <stateDir>/swarmd.json.
 func (d *Daemon) Info() swarm.DaemonInfo {
+	host, _ := os.Hostname()
+	listen := d.cfg.ListenAddr
+	if d.listener != nil {
+		listen = d.listener.Addr().String()
+	}
 	return swarm.DaemonInfo{
-		PID:       os.Getpid(),
-		URL:       d.url,
-		Token:     d.cfg.Token,
-		Version:   d.cfg.Version,
-		StartedAt: d.startedAt,
+		HostName:     host,
+		ListenAddr:   listen,
+		NetworkMode:  d.cfg.NetworkMode,
+		AdvertiseURL: d.cfg.AdvertiseURL,
+		Capabilities: []string{"host-acp", "locks", "sleep-wake", "lan"},
+		PID:          os.Getpid(),
+		URL:          d.url,
+		Token:        d.cfg.Token,
+		Version:      d.cfg.Version,
+		StartedAt:    d.startedAt,
 	}
 }
 
@@ -245,8 +312,9 @@ func (d *Daemon) Close() error {
 			err = d.server.Shutdown(shutCtx)
 			cancel()
 		}
-		d.runner.StopAll()
 		d.wg.Wait()
+		d.hostSessions.Close()
+		d.runner.StopAll()
 	})
 	return err
 }
@@ -284,11 +352,58 @@ func (d *Daemon) tickWatchdog() {
 			}
 			_, _ = d.watchdogFor(sw.SwarmID).PersistSnapshot(repoPath)
 			if sw.WorkingCount == 0 && !hasActiveFeatures(sw.Features) {
+				if d.idleForSleep(sw) {
+					d.autoSleep(sw.SwarmID)
+					continue
+				}
 				d.maybeAutoArchiveWave(sw.SwarmID)
 			}
 		}
 	}
 	d.broadcast("watchdog.updated", snap)
+}
+
+// Permission replies can unblock a pending session start. Lease changes
+// exclude both kinds of mutation, always taking operation first so a queued
+// takeover cannot block the permission reply needed to finish startup.
+type swarmMutations struct {
+	operation  sync.Mutex
+	permission sync.Mutex
+}
+
+func (d *Daemon) mutationsFor(id string) *swarmMutations {
+	// Account for case-insensitive swarm directories on Windows.
+	key := strings.ToLower(strings.TrimRight(id, "."))
+	mu, _ := d.mutations.LoadOrStore(key, new(swarmMutations))
+	return mu.(*swarmMutations)
+}
+
+func (d *Daemon) idleForSleep(sw swarm.SwarmSnapshot) bool {
+	if !sw.Live || sw.PowerState != swarm.PowerStateAwake || sw.WorkingCount != 0 || hasActiveFeatures(sw.Features) {
+		return false
+	}
+	last, err := time.Parse(time.RFC3339Nano, sw.LastActivityAt)
+	if err != nil {
+		return false
+	}
+	idle := time.Since(last)
+	if sw.AutoSleepAfterSec > 0 {
+		return idle/time.Second >= time.Duration(sw.AutoSleepAfterSec)
+	}
+	return d.cfg.DefaultAutoSleep > 0 && idle >= d.cfg.DefaultAutoSleep
+}
+
+func (d *Daemon) autoSleep(id string) {
+	// An intervening request may have made the watchdog snapshot stale.
+	mu := &d.mutationsFor(id).operation
+	if !mu.TryLock() {
+		return
+	}
+	defer mu.Unlock()
+	sw, err := d.store.LoadSwarm(id)
+	if err == nil && d.idleForSleep(sw) && !d.hostSessions.Busy(id) {
+		_, _ = d.sleepSwarmInternal(id, "idle auto-sleep")
+	}
 }
 
 func (d *Daemon) watchdogFor(swarmID string) *swarm.Watchdog {
@@ -383,6 +498,10 @@ func (d *Daemon) emitSwarmUpdated(swarmID string) {
 }
 
 func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if !d.cfg.AllowPublic && !swarm.IsPrivateRemoteAddr(r.RemoteAddr) {
+		writeHTTPJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden peer"})
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -458,6 +577,7 @@ type daemonRPCRequest struct {
 type daemonRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 type daemonRPCResponse struct {
@@ -468,6 +588,10 @@ type daemonRPCResponse struct {
 }
 
 func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
+	if !d.cfg.AllowPublic && !swarm.IsPrivateRemoteAddr(r.RemoteAddr) {
+		writeHTTPJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden peer"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -517,6 +641,42 @@ func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.RawMessage) (any, *daemonRPCError) {
+	return d.dispatch(ctx, method, rawParams, false)
+}
+
+// dispatchHITL is only for the loopback MCP handler after it authenticates a
+// host HITL token and injects its swarm ID. An attachment is a client lease,
+// so the host can continue operating while an attached client holds it.
+func (d *Daemon) dispatchHITL(ctx context.Context, method string, raw json.RawMessage) (any, *daemonRPCError) {
+	switch method {
+	case "swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.conclude",
+		"swarm.get", "swarm.board", "quota.status", "quota.select":
+		return d.dispatch(ctx, method, raw, true)
+	default:
+		return nil, &daemonRPCError{Code: -32601, Message: "method not available to HITL"}
+	}
+}
+
+func appErr(err error) *daemonRPCError {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, swarm.ErrSwarmLocked) {
+		out := &daemonRPCError{Code: -32001, Message: err.Error()}
+		var conflict *swarm.LockedError
+		if errors.As(err, &conflict) {
+			l := conflict.Current
+			out.Data = map[string]any{
+				"swarmId": l.SwarmID, "clientId": l.ClientID,
+				"clientLabel": l.ClientLabel, "expiresAt": l.ExpiresAt,
+			}
+		}
+		return out
+	}
+	return &daemonRPCError{Code: -32000, Message: err.Error()}
+}
+
+func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.RawMessage, trustedHITL bool) (any, *daemonRPCError) {
 	unmarshalParams := func(dst any) *daemonRPCError {
 		trimmed := bytes.TrimSpace(rawParams)
 		if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -527,11 +687,156 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 		}
 		return nil
 	}
-	appErr := func(err error) *daemonRPCError {
-		return &daemonRPCError{Code: -32000, Message: err.Error()}
+	// Keep validation and all effects in the same critical section as
+	// takeover, renewal and release, even across calls into the runner.
+	var target struct {
+		SwarmID string `json:"swarmId"`
+		LockID  string `json:"lockId"`
+	}
+	var lockID *string // nil denotes an internal host operation
+	switch method {
+	case "swarm.lock.acquire", "swarm.lock.heartbeat", "swarm.lock.release",
+		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
+		"swarm.conclude", "swarm.archive.checkpoint",
+		"host.session.start", "host.session.prompt", "host.session.cancel",
+		"host.session.permission", "host.session.config", "host.session.stop":
+		if err := unmarshalParams(&target); err != nil {
+			return nil, err
+		}
+		if !swarm.IsSafeID(target.SwarmID) {
+			return nil, &daemonRPCError{Code: -32602, Message: "invalid swarmId"}
+		}
+		mu := d.mutationsFor(target.SwarmID)
+		leaseChange := strings.HasPrefix(method, "swarm.lock.")
+		if method != "host.session.permission" {
+			mu.operation.Lock()
+			defer mu.operation.Unlock()
+		}
+		if method == "host.session.permission" || leaseChange {
+			mu.permission.Lock()
+			defer mu.permission.Unlock()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, appErr(err)
+		}
+		if !trustedHITL && !leaseChange {
+			lockID = &target.LockID
+			if err := d.store.ValidateLock(target.SwarmID, *lockID); err != nil {
+				return nil, appErr(err)
+			}
+		}
 	}
 
 	switch method {
+	case "host.info":
+		swarms, err := d.store.ListSwarms()
+		if err != nil {
+			return nil, appErr(err)
+		}
+		info := d.Info()
+		wd := d.watchdog.Snapshot(d.cfg.DefaultRepoPath)
+		return swarm.HostInfo{
+			PID: info.PID, Version: info.Version, HostName: info.HostName,
+			OS: runtime.GOOS, Arch: runtime.GOARCH, StartedAt: info.StartedAt,
+			URL: info.URL, AdvertiseURL: info.AdvertiseURL, ListenAddr: info.ListenAddr,
+			NetworkMode: info.NetworkMode, Capabilities: info.Capabilities,
+			DefaultRepoPath: d.cfg.DefaultRepoPath, SwarmCount: len(swarms), Watchdog: &wd,
+		}, nil
+
+	case "host.harnesses":
+		if d.cfg.HarnessesProvider != nil {
+			if harnesses := d.cfg.HarnessesProvider(); harnesses != nil {
+				return harnesses, nil
+			}
+		}
+		return []map[string]any{}, nil
+
+	case "host.session.start", "host.session.snapshot", "host.session.prompt", "host.session.cancel",
+		"host.session.permission", "host.session.config", "host.session.stop":
+		if method == "host.session.prompt" || method == "host.session.start" {
+			sw, err := d.store.LoadSwarm(target.SwarmID)
+			if err != nil {
+				return nil, appErr(err)
+			}
+			if sw.Live && sw.PowerState == swarm.PowerStateSleeping {
+				// The manager owns session resume and the wakeTriggered result.
+				if _, err := d.wakeSwarm(sw.SwarmID, lockID, false); err != nil {
+					return nil, appErr(err)
+				}
+			}
+		}
+		result, err := d.hostSessions.RPC(ctx, method, rawParams)
+		return result, appErr(err)
+
+	case "swarm.lock.status":
+		if err := unmarshalParams(&target); err != nil {
+			return nil, err
+		}
+		l, err := d.store.GetLock(target.SwarmID)
+		return l, appErr(err)
+
+	case "swarm.lock.acquire", "swarm.lock.heartbeat", "swarm.lock.release":
+		var p struct {
+			ClientID    string `json:"clientId"`
+			ClientLabel string `json:"clientLabel"`
+			SessionID   string `json:"sessionId"`
+			TTLSeconds  *int   `json:"ttlSeconds"`
+			TTLSec      int    `json:"ttlSec"`
+			Force       bool   `json:"force"`
+		}
+		if err := unmarshalParams(&p); err != nil {
+			return nil, err
+		}
+		if p.TTLSeconds != nil {
+			p.TTLSec = *p.TTLSeconds
+		}
+		id := target.SwarmID
+		if method == "swarm.lock.heartbeat" {
+			l, err := d.store.HeartbeatLock(id, target.LockID, p.ClientID, p.TTLSec)
+			return l, appErr(err)
+		}
+		var lock *swarm.SwarmLock
+		if method == "swarm.lock.acquire" {
+			l, err := d.store.AcquireLock(id, p.ClientID, p.ClientLabel, p.SessionID, p.TTLSec, p.Force)
+			if err != nil {
+				return nil, appErr(err)
+			}
+			lock = &l
+		} else if err := d.store.ReleaseLock(id, target.LockID, p.ClientID, p.Force); err != nil {
+			return nil, appErr(err)
+		}
+		d.broadcast("swarm.lock.changed", map[string]any{"swarmId": id, "lock": lock})
+		d.emitSwarmUpdated(id)
+		if lock != nil {
+			return *lock, nil
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "swarm.sleep", "swarm.wake", "swarm.autosleep.set":
+		var p struct {
+			Reason           string `json:"reason"`
+			StartHostSession bool   `json:"startHostSession"`
+			AfterSec         int    `json:"afterSec"`
+		}
+		if err := unmarshalParams(&p); err != nil {
+			return nil, err
+		}
+		id := target.SwarmID
+		switch method {
+		case "swarm.sleep":
+			meta, err := d.sleepSwarm(id, p.Reason, lockID)
+			return meta, appErr(err)
+		case "swarm.wake":
+			meta, err := d.wakeSwarm(id, lockID, p.StartHostSession || d.hostSessions.ShouldResume(id))
+			return meta, appErr(err)
+		default:
+			meta, err := d.store.SetAutoSleep(id, p.AfterSec)
+			if err == nil {
+				d.emitSwarmUpdated(id)
+			}
+			return meta, appErr(err)
+		}
+
 	case "ping":
 		return map[string]any{
 			"ok":      true,
@@ -654,6 +959,11 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 		if err != nil {
 			return nil, appErr(err)
 		}
+		if snap.Live && snap.PowerState == swarm.PowerStateSleeping {
+			if _, err := d.wakeSwarm(p.SwarmID, lockID, d.hostSessions.ShouldResume(p.SwarmID)); err != nil {
+				return nil, appErr(err)
+			}
+		}
 		repoPath := strings.TrimSpace(p.RepoPath)
 		if repoPath == "" && len(snap.RepoPaths) > 0 {
 			repoPath = snap.RepoPaths[0]
@@ -687,6 +997,7 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 		if err != nil {
 			return nil, appErr(err)
 		}
+		_ = d.store.TouchSwarmActivity(p.SwarmID)
 		d.broadcast("swarm.board", postRes)
 		d.emitSwarmUpdated(p.SwarmID)
 
@@ -888,12 +1199,17 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
 		}
+		stopParams, _ := json.Marshal(map[string]string{"swarmId": p.SwarmID})
+		if _, err := d.hostSessions.RPC(ctx, "host.session.stop", stopParams); err != nil {
+			return nil, appErr(err)
+		}
 		logs := d.runner.SnapshotSwarmLogs(p.SwarmID)
 		d.runner.StopSwarm(p.SwarmID)
 		meta, err := d.store.ConcludeSwarmWithLogs(p.SwarmID, p.ReflectionID, logs)
 		if err != nil {
 			return nil, appErr(err)
 		}
+		d.runner.ForgetSwarm(p.SwarmID)
 		d.emitSwarmUpdated(p.SwarmID)
 		d.broadcast("swarm.archived", meta)
 		return meta, nil
@@ -1092,6 +1408,51 @@ func (d *Daemon) dispatchRPC(ctx context.Context, method string, rawParams json.
 
 // --- Shared orchestration helpers ---
 
+func (d *Daemon) sleepSwarmInternal(id, reason string) (swarm.SwarmMeta, error) {
+	return d.sleepSwarm(id, reason, nil)
+}
+
+// Callers hold the swarm mutation mutex. Persist the fenced transition before
+// tearing down runtimes so a rejected write can't stop a live session.
+func (d *Daemon) sleepSwarm(id, reason string, lockID *string) (swarm.SwarmMeta, error) {
+	var meta swarm.SwarmMeta
+	var err error
+	if lockID == nil {
+		meta, err = d.store.SleepSwarm(id, reason)
+	} else {
+		meta, err = d.store.SleepSwarmWithLock(id, reason, *lockID)
+	}
+	if err != nil {
+		return meta, err
+	}
+	d.runner.StopSwarm(id)
+	err = d.hostSessions.Sleep(id, reason)
+	d.broadcast("swarm.power", meta)
+	d.emitSwarmUpdated(id)
+	return meta, err
+}
+
+func (d *Daemon) wakeSwarm(id string, lockID *string, resumeHost bool) (swarm.SwarmMeta, error) {
+	meta, err := d.store.MarkSwarmWaking(id)
+	if err != nil {
+		return meta, err
+	}
+	if lockID == nil {
+		meta, err = d.store.WakeSwarm(id)
+	} else {
+		meta, err = d.store.WakeSwarmWithLock(id, *lockID)
+	}
+	if err != nil {
+		return meta, err
+	}
+	if resumeHost {
+		err = d.hostSessions.Wake(id)
+	}
+	d.broadcast("swarm.power", meta)
+	d.emitSwarmUpdated(id)
+	return meta, err
+}
+
 func (d *Daemon) ensureCoreMembers(swarmID string, repoPaths []string, preferredHarness string) error {
 	if _, _, err := d.runner.RegisterLazyMember(swarmID, defaultSwarmOrchName, swarm.RoleSwarmOrchestrator, firstNonEmpty(repoPaths), preferredHarness); err != nil {
 		return err
@@ -1149,6 +1510,7 @@ func (d *Daemon) postAndWake(swarmID, agent, text, channel string) (swarm.PostRe
 	if err != nil {
 		return swarm.PostResult{}, err
 	}
+	_ = d.store.TouchSwarmActivity(swarmID)
 	d.broadcast("swarm.board", res)
 	d.emitSwarmUpdated(swarmID)
 
