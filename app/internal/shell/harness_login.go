@@ -620,6 +620,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	}
 	_, err = os.Stat(filepath.Join(t.accDir, t.spec.files[0]))
 	replaced := err == nil
+	backups := l.m.loginBackups(t.harness, lg.st.AccountID) // of earlier sign-ins that could not be undone
 	p := loginPromotion{m: l.m, t: t, account: lg.st.AccountID}
 	msg = ""
 	if err := p.promote(staged); err != nil {
@@ -639,7 +640,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 		}
 		return swarm.HarnessLoginFailed, msg
 	}
-	for _, dir := range l.m.loginBackups(t.harness, lg.st.AccountID) { // also of earlier sign-ins that could not be undone
+	for _, dir := range append(backups, p.backup) {
 		l.discard(dir)
 	}
 	if replaced {

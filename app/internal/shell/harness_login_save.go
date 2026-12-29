@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -218,18 +217,31 @@ func isLogin(harnessID string, data []byte) bool {
 	return false
 }
 
-// What the harnesses' credentials files have in them besides credentials.
-var (
-	loginSections = []string{"tokens", "token", "claudeAiOauth", "entries"}
-	loginMetadata = []string{
-		"account_id", "auth_method", "auth_mode", "email", "expires_in", "expiresAt", "expiry", "id_token_email", "last_refresh",
-		"rateLimitTier", "scopes", "subscriptionType", "token_type", "version",
-	}
-)
+// credentialKeys are the known keys of the credentials files, by the section that they are in, and whether each holds a
+// credential. The keys of grok's logins and of vibe's entries can be anything, so those are not here.
+var credentialKeys = map[string]map[string]map[string]bool{
+	"codex": {
+		"":       {"OPENAI_API_KEY": true, "auth_mode": false, "last_refresh": false},
+		"tokens": {"access_token": true, "refresh_token": true, "id_token": true, "account_id": false},
+	},
+	"claude": {
+		"claudeAiOauth": {
+			"accessToken": true, "refreshToken": true, "expiresAt": false, "scopes": false, "subscriptionType": false, "rateLimitTier": false,
+		},
+	},
+	"agy": {
+		"":      {"auth_method": false, "id_token_email": false},
+		"token": {"access_token": true, "refresh_token": true, "token_type": false, "expiry": false, "expires_in": false},
+	},
+	"vibe": {
+		"":        {"version": false},
+		"entries": {},
+	},
+}
 
 // blankLogin reports whether data is a credentials file whose credentials are all empty. For anything that is not
 // understood completely it returns false.
-func blankLogin(data []byte) bool {
+func blankLogin(harnessID string, data []byte) bool {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return true
 	}
@@ -237,16 +249,27 @@ func blankLogin(data []byte) bool {
 	if err != nil {
 		return false
 	}
-	for key, value := range file {
-		empty := string(value) == "null" || string(value) == `""`
-		switch {
-		case empty, slices.Contains(loginMetadata, key):
-		case slices.Contains(loginSections, key) && blankLogin(value):
-		default: // also a credential that is not empty
+	sections := credentialKeys[harnessID]
+	blank := func(section string, fields map[string]json.RawMessage) bool {
+		for key, value := range fields {
+			credential, known := sections[section][key]
+			if !known || credential && string(value) != "null" && string(value) != `""` {
+				return false
+			}
+		}
+		return true
+	}
+	for section := range sections {
+		value, ok := file[section]
+		if section == "" || !ok {
+			continue
+		}
+		if fields, err := jsonObject(value); string(value) != "null" && (err != nil || !blank(section, fields)) {
 			return false
 		}
+		delete(file, section)
 	}
-	return true
+	return blank("", file)
 }
 
 // loginPromotion moves a new login into an account, and can undo that.
@@ -353,7 +376,7 @@ func (p *loginPromotion) undo() error {
 	}
 	var errs []error
 	for i, f := range p.changes { // the credentials first: if they were changed, the other files belong to them
-		err := f.restore(func(got []byte) bool { return i > 0 || !blankLogin(got) })
+		err := f.restore(func(got []byte) bool { return i > 0 || isLogin(p.t.harness, got) || !blankLogin(p.t.harness, got) })
 		errs = append(errs, err)
 		if i == 0 && errors.Is(err, errLoginFilesChanged) {
 			break

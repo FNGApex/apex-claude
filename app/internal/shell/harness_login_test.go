@@ -1522,15 +1522,24 @@ func TestHarnessLoginChecksWhatItSaves(t *testing.T) {
 }
 
 func TestBlankLogin(t *testing.T) {
-	for data, want := range map[string]bool{
-		"": true, " \n": true, "{}": true, `{"version":1,"entries":{}}`: true,
-		`{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"","refresh_token":""},"last_refresh":"2026-12-29T21:57:05.6468276Z"}`: true,
-		`{"claudeAiOauth":{"accessToken":"","expiresAt":1798000000000,"scopes":["user:inference"]}}`:                                                  true,
-		`{"OPENAI_API_KEY":"k"}`: false, `{"tokens":{"access_token":"","refresh_token":"r"}}`: false, `{"entries":{"vibe":"x"}}`: false,
-		`{"https://auth.x.ai::client":{"key":"k"}}`: false, `{"tokens":{"access_token":"","new_kind":"x"}}`: false, "null": false, "[]": false, "x": false,
+	for harness, files := range map[string]map[string]bool{
+		"codex": {
+			`{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"","refresh_token":""},"last_refresh":"2026-12-29T21:57:05.6468276Z"}`: true,
+			`{"tokens":null}`: true, `{"OPENAI_API_KEY":"k"}`: false, `{"tokens":{"access_token":"","refresh_token":"r"}}`: false,
+			`{"tokens":{"access_token":"","new_kind":"x"}}`: false, `{"tokens":"x"}`: false, `{"new_kind":null}`: false, `{"access_token":""}`: false,
+		},
+		"claude": {`{"claudeAiOauth":{"accessToken":"","expiresAt":1798000000000,"scopes":["user:inference"]}}`: true, `{"claudeAiOauth":{"accessToken":"a"}}`: false},
+		"agy":    {`{"token":{"access_token":"","token_type":"Bearer"},"auth_method":"consumer"}`: true, `{"token":{"refresh_token":"r"}}`: false},
+		"vibe":   {`{"version":1,"entries":{}}`: true, `{"version":1,"entries":{"email":"x"}}`: false, `{"version":1,"entries":{"email":""}}`: false},
+		"grok":   {`{"email":{"key":"k","refresh_token":"r"}}`: false, `{"https://auth.x.ai::client":{"key":"k"}}`: false},
 	} {
-		if got := blankLogin([]byte(data)); got != want {
-			t.Errorf("%s: %v", data, got)
+		for data, want := range map[string]bool{"": true, " \n": true, "{}": true, "null": false, "[]": false, "x": false} {
+			files[data] = want
+		}
+		for data, want := range files {
+			if got := blankLogin(harness, []byte(data)); got != want {
+				t.Errorf("%s %s: %v", harness, data, got)
+			}
 		}
 	}
 }
