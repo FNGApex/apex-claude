@@ -135,6 +135,7 @@ type thread struct {
 	onSwarmHint    func()                                        // called when an agy tool call hints at swarm activity; nil for none
 	onUsage        func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64)
 	onRateLimit    func(harness, accountID, model string, retryAfter time.Duration, reason string)
+	onLimits       func(harness, accountID string, limits []acp.AccountLimit)
 	prepareLaunch  func(ctx context.Context, agent acp.AgentConfig, hostCwd string) (envexec.LaunchSpec, error)
 	remoteBranch   func(ctx context.Context, guestCwd string) string
 	remoteFiles    func(ctx context.Context, guestCwd, query string, limit int) ([]FileMatch, bool, error)
@@ -2745,6 +2746,15 @@ func (t *thread) dispatchPromptSteerBatch(
 
 // onUpdate records a session/update from the client of generation gen.
 func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
+	if n.Update.Kind == acp.UpdateAccountLimits {
+		t.mu.Lock()
+		current, harness, accountID := t.gen == gen, t.harness, t.accountID
+		t.mu.Unlock()
+		if current && t.onLimits != nil {
+			t.onLimits(harness, accountID, n.Update.AccountLimits)
+		}
+		return
+	}
 	var (
 		agentTitle        string
 		swarmHint         bool

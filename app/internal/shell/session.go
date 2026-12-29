@@ -2265,6 +2265,11 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 			u.RecordRateLimit(harness, accountID, model, retryAfter, reason)
 		}
 	}
+	t.onLimits = func(harness, accountID string, limits []acp.AccountLimit) {
+		if u := m.usageService(); u != nil {
+			u.RecordAccountLimits(harness, accountID, limits)
+		}
+	}
 	t.commsPreamble = m.commsInstructions
 	t.autoApprovePermissions = m.autoApprovePermissions
 	return t

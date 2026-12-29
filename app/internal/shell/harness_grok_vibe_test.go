@@ -61,6 +61,7 @@ func (f *fakeInstaller) run(_ context.Context, name string, args ...string) ([]b
 		}
 		return nil, errors.Join(
 			write(filepath.Join(venv, venvBinDir(), "vibe-acp"+exe), ""),
+			write(filepath.Join(venv, venvBinDir(), "vibe-app-server"+exe), ""),
 			os.MkdirAll(filepath.Join(site, "mistral_vibe-"+f.vibeVersion+".dist-info"), 0o755),
 		)
 	}
@@ -129,6 +130,9 @@ func TestGrokLaunchIsolatesAccounts(t *testing.T) {
 }
 
 func TestVibeInstallLaunchAndUpdate(t *testing.T) {
+	if _, err := acp.Resolve("node", acp.FallbackDirs()); err != nil {
+		t.Skip("node not found")
+	}
 	m, f := newFakeInstallManager(t)
 	st, err := m.InstallHarness(context.Background(), "vibe", "")
 	if err != nil {
@@ -155,8 +159,12 @@ func TestVibeInstallLaunchAndUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(filepath.Base(cfg.Command), "vibe-acp") || len(cfg.Args) != 0 {
-		t.Errorf("launch = %s %v", cfg.Command, cfg.Args)
+	if !strings.HasPrefix(filepath.Base(cfg.Command), "node") || len(cfg.Args) != 2 ||
+		filepath.Base(cfg.Args[0]) != "vibe-app-server-acp.mjs" || !strings.HasPrefix(filepath.Base(cfg.Args[1]), "vibe-app-server") {
+		t.Errorf("launch = %s %v, want the bridge over vibe-app-server", cfg.Command, cfg.Args)
+	}
+	if script, err := os.ReadFile(cfg.Args[0]); err != nil || string(script) != string(vibeBridgeScript) {
+		t.Errorf("the bridge was not written: %v", err)
 	}
 	// The process env comes before the machine-wide keyring in Vibe, so a saved key needs no switch.
 	for key, want := range map[string]string{"VIBE_HOME": work.ConfigDir, "MISTRAL_API_KEY": "mistral-work", "VIBE_AUTH_MECHANISM": "api_key"} {
@@ -213,6 +221,12 @@ func TestVibeInstallWithoutUV(t *testing.T) {
 	_, err := NewHarnessManager(t.TempDir(), nil).InstallHarness(context.Background(), "vibe", "")
 	if err == nil || !strings.Contains(err.Error(), "uv not found") || !strings.Contains(err.Error(), "https://docs.astral.sh/uv/") {
 		t.Errorf("install without uv = %v, want a message that says how to get it", err)
+	}
+}
+
+func TestVibeWithoutAppServerSaysSo(t *testing.T) {
+	if _, _, err := vibeBridgeLaunch(t.TempDir()); !errors.Is(err, ErrHarnessNotInstalled) {
+		t.Errorf("err = %v, want ErrHarnessNotInstalled", err)
 	}
 }
 

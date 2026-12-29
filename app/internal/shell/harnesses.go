@@ -630,7 +630,7 @@ func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
 		if spec.installKind == "claude-sdk" {
 			installSummary = fmt.Sprintf("npm install --prefix %q %s + Claude Agent SDK ACP bridge", dir, spec.npmPackage)
 		} else if spec.installKind == "uv" {
-			installSummary = fmt.Sprintf("uv venv --python %s %q, then uv pip install %s into it (needs uv; downloads Python %s if missing)",
+			installSummary = fmt.Sprintf("uv venv --python %s %q, then uv pip install %s into it + ApexCode's bridge to vibe-app-server (needs uv; downloads Python %s if missing)",
 				uvPythonVersion, uvVenvDir(dir), spec.pyPackage, uvPythonVersion)
 		} else if spec.installKind == "binary" {
 			targetBin := filepath.Join(dir, spec.binRelPath)
@@ -1256,6 +1256,12 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	}
 	args := append([]string(nil), spec.defaultArgs...)
 	args = append(args, accountArgs(spec.id, accDir)...)
+	if spec.id == "vibe" {
+		var err error
+		if binPath, args, err = vibeBridgeLaunch(m.installDir(spec.id)); err != nil {
+			return acp.AgentConfig{}, err
+		}
+	}
 	return acp.AgentConfig{
 		ID:      spec.id,
 		Name:    spec.name,
