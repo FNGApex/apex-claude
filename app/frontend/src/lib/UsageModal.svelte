@@ -330,7 +330,7 @@
               <span class="kpi-label">Estimated Cost</span>
               <strong class="kpi-value mono">{formatCost(snapshot?.totalEstimatedCostUsd ?? 0)}</strong>
               <span class="kpi-meta">
-                ACP reported + token pricing{models.some(isCostUnknown) ? ', without unpriced models' : ''}
+                {models.some(isCostUnknown) ? 'Without unpriced models' : 'ACP reported + token pricing'}
               </span>
             </div>
             <div class="kpi-card">
