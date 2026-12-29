@@ -341,19 +341,24 @@ func TestAskQuestionUnavailableToSubagentsAndWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitThreadTurns(t, m, rec, sub.ThreadID, 1)
-	snap, _ := m.Snapshot(sub.ThreadID)
-	if tools := lastAgentChunk(snap); !strings.Contains(tools, "list_sessions") || strings.Contains(tools, "ask_question") {
-		t.Fatalf("subagent tools = %q", tools)
+	// refused checks the tool list of the handshake that ends turn n, then a call made anyway.
+	refused := func(n int) {
+		t.Helper()
+		waitThreadTurns(t, m, rec, sub.ThreadID, n)
+		snap, _ := m.Snapshot(sub.ThreadID)
+		if tools := lastAgentChunk(snap); !strings.Contains(tools, "list_sessions") || strings.Contains(tools, "ask_question") {
+			t.Fatalf("turn %d: tools = %q", n, tools)
+		}
+		if err := m.SendPrompt(sub.ThreadID, mcpPrompt("ask_question", askArgs("one"))); err != nil {
+			t.Fatal(err)
+		}
+		waitThreadTurns(t, m, rec, sub.ThreadID, n+1)
+		snap, _ = m.Snapshot(sub.ThreadID)
+		if text := lastAgentChunk(snap); !strings.Contains(text, "only available to top-level threads") {
+			t.Fatalf("turn %d: call = %q", n+1, text)
+		}
 	}
-	if err := m.SendPrompt(sub.ThreadID, mcpPrompt("ask_question", askArgs("one"))); err != nil {
-		t.Fatal(err)
-	}
-	waitThreadTurns(t, m, rec, sub.ThreadID, 2)
-	snap, _ = m.Snapshot(sub.ThreadID)
-	if text := lastAgentChunk(snap); !strings.Contains(text, "only available to top-level threads") {
-		t.Fatalf("subagent call = %q", text)
-	}
+	refused(1)
 	if !m.CanAskQuestion(parent) || m.CanAskQuestion(sub.ThreadID) || m.CanAskQuestion("nope") {
 		t.Fatal("CanAskQuestion is wrong")
 	}
@@ -361,6 +366,7 @@ func TestAskQuestionUnavailableToSubagentsAndWorkers(t *testing.T) {
 		t.Fatalf("direct subagent call = %v", err)
 	}
 
+	// The same over MCP for a worker, here without a parent so that only its role can refuse it.
 	worker, err := m.get(sub.ThreadID)
 	if err != nil {
 		t.Fatal(err)
@@ -368,7 +374,11 @@ func TestAskQuestionUnavailableToSubagentsAndWorkers(t *testing.T) {
 	worker.mu.Lock()
 	worker.role, worker.parentThreadID = RoleWorker, ""
 	worker.mu.Unlock()
-	if m.CanAskQuestion(sub.ThreadID) {
-		t.Fatal("a worker without a parent can ask")
+	if err := m.SendPrompt(sub.ThreadID, acptest.PromptMCPHandshake); err != nil {
+		t.Fatal(err)
+	}
+	refused(3)
+	if _, err := m.AskQuestion(context.Background(), sub.ThreadID, askArgs("one")); !errors.Is(err, ErrCannotAskQuestion) {
+		t.Fatalf("direct worker call = %v", err)
 	}
 }
