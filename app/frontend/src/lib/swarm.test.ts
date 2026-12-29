@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   SWARM_ZOOM_DEFAULT,
   SWARM_ZOOM_MAX,
@@ -9,11 +9,13 @@ import {
   buildSwarmGraph,
   clampSwarmZoom,
   filterSwarmPosts,
+  formatAutoSleepLabel,
   formatElapsedTurn,
   formatSwarmIndicatorStatus,
   formatSwarmMemberBadge,
   formatWorkingTabTitle,
   hasLiveSwarmForThread,
+  hostModeLabel,
   isApexSwarmSnapshot,
   isCrossAcpSwarmIntent,
   isSwarmBoardCommand,
@@ -30,10 +32,13 @@ import {
   shouldShowContextBar,
   stepSwarmZoom,
   swarmHarnessBadge,
+  swarmLockState,
   swarmPostDirection,
+  swarmPowerLabel,
   swarmRoleGroupTitle,
   swarmRoleLabel,
   swarmRoleTone,
+  validateSwarmHostInput,
   worstQuotaStatus,
 } from './swarm';
 import type { AgySwarmPost, AgySwarmSnapshot, ApexSwarmSnapshot } from './types';
@@ -555,6 +560,88 @@ function makeApexSnapshot(overrides: Partial<ApexSwarmSnapshot> = {}): ApexSwarm
     ...overrides,
   };
 }
+
+describe('swarm hosts and power', () => {
+  const lock = {
+    lockId: 'l1', swarmId: 's1', clientId: 'c1', clientLabel: 'Desk',
+    acquiredAt: '2026-01-01T00:00:00Z', heartbeatAt: '2026-01-01T00:00:05Z',
+    expiresAt: '2026-01-01T00:01:05Z', ttlSeconds: 60, fencingToken: 3,
+  };
+
+  it('preserves host, power and lock metadata without inferring power for archived or AGY swarms', () => {
+    const fields = {
+      hostId: 'remote', hostName: 'Desk', powerState: 'sleeping' as const,
+      sleepingAt: lock.heartbeatAt, lastActivityAt: lock.acquiredAt, sleepReason: 'idle',
+      autoSleepAfterSec: 0, hostSessionId: 'session', lock,
+    };
+    expect(normalizeUnifiedSwarm(makeApexSnapshot(fields))).toMatchObject(fields);
+    expect(normalizeApexSwarm(makeApexSnapshot({ lock: null }))).toMatchObject({
+      powerState: 'awake', lock: null,
+    });
+    expect(normalizeApexSwarm(makeApexSnapshot({ live: false })).powerState).toBeUndefined();
+    expect(normalizeUnifiedSwarm(makeSnapshot()).powerState).toBeUndefined();
+  });
+
+  it('labels power states and network modes with defaults for older snapshots', () => {
+    expect([swarmPowerLabel(), swarmPowerLabel('awake'), swarmPowerLabel('sleeping'), swarmPowerLabel('waking')])
+      .toEqual(['Awake', 'Awake', 'Sleeping', 'Waking']);
+    expect([hostModeLabel(), hostModeLabel('local'), hostModeLabel('lan'), hostModeLabel('tunnel')])
+      .toEqual(['Local', 'Local', 'LAN', 'Tunnel']);
+  });
+
+  it('distinguishes owner, another client and expiration at the exact deadline', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(lock.expiresAt) - 1);
+    try {
+      const unlocked = { status: 'unlocked', label: 'Unlocked', expired: false };
+      expect(swarmLockState(undefined)).toEqual(unlocked);
+      expect(swarmLockState(null, 'c1')).toEqual(unlocked);
+      expect(swarmLockState(lock, 'c1')).toEqual({
+        status: 'owned', label: 'Locked (You)', expired: false,
+      });
+      expect(swarmLockState(lock, 'c2')).toEqual({
+        status: 'other', label: 'Locked by Desk', expired: false,
+      });
+      expect(swarmLockState({ ...lock, clientLabel: ' ' }).label).toBe('Locked by c1');
+      expect(swarmLockState({ ...lock, expiresAt: 'bad' }).status).toBe('other');
+      clock.mockReturnValue(Date.parse(lock.expiresAt));
+      expect(swarmLockState(lock, 'c1')).toEqual({ ...unlocked, expired: true });
+      expect(swarmLockState(lock, 'c2')).toEqual({ ...unlocked, expired: true });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('formats auto-sleep durations without rounding away seconds', () => {
+    expect([undefined, 0, -1, NaN, Infinity, 45, 900, 1800, 3600, 5400, 7200].map(formatAutoSleepLabel))
+      .toEqual(['Off', 'Off', 'Off', 'Off', 'Off', '45s', '15m', '30m', '1h', '90m', '2h']);
+  });
+
+  const host = { name: 'Desk', url: 'http://192.168.1.5:48910', token: 'example' };
+
+  it('allows LAN, IPv6 and HTTPS tunnel hosts', () => {
+    expect(validateSwarmHostInput(host)).toBeNull();
+    expect(validateSwarmHostInput({ ...host, mode: 'lan', url: 'http://[::1]:8080' })).toBeNull();
+    expect(validateSwarmHostInput({
+      ...host, mode: 'tunnel', url: 'https://host.example/apex', defaultRepoPath: '/repo',
+    })).toBeNull();
+  });
+
+  it('requires a name, a single bearer token and a network host mode', () => {
+    expect(validateSwarmHostInput({ ...host, name: ' ' })).toMatch(/name/i);
+    expect(validateSwarmHostInput({ ...host, token: ' ' })).toMatch(/token/i);
+    expect(validateSwarmHostInput({ ...host, token: 'one two' })).toMatch(/token/i);
+    expect(validateSwarmHostInput({ ...host, mode: 'local' })).toMatch(/LAN/);
+  });
+
+  it.each([
+    '', 'localhost:48910', 'ftp://host', 'http:///host', 'https://', 'https://host:99999',
+    'https://a b', 'https://user:secret@host', 'http://host?token=secret', 'http://host/#hash',
+  ])('rejects invalid or credential-bearing host URL %s', (url) => {
+    const error = validateSwarmHostInput({ ...host, url });
+    expect(error).toMatch(/URL/);
+    expect(error).not.toContain('secret');
+  });
+});
 
 describe('resolveThreadSwarm', () => {
   it('returns null for empty threadId or empty non-live apex stub', () => {

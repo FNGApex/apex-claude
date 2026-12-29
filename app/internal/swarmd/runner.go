@@ -359,6 +359,7 @@ type memberRuntime struct {
 	token           string
 	tokenHash       [32]byte
 
+	startMu  sync.Mutex
 	mu       sync.Mutex
 	spec     MemberSpec
 	session  MemberSession
@@ -397,6 +398,10 @@ func newMemberRuntime(spec MemberSpec, managedWorktree bool) *memberRuntime {
 
 func (mr *memberRuntime) appendLog(entry MemberLogEntry) {
 	mr.mu.Lock()
+	if mr.stopped {
+		mr.mu.Unlock()
+		return
+	}
 	mr.logSeq++
 	entry.Seq = mr.logSeq
 	if entry.Time == "" {
@@ -496,6 +501,25 @@ func memberKey(swarmID, name string) string {
 	return swarmID + "\x00" + name
 }
 
+// IssueHITLToken binds a host session to one swarm without creating a member.
+// Each session has its own key, so a late revoke cannot invalidate its successor.
+func (r *Runner) IssueHITLToken(swarmID string) (token string, revoke func()) {
+	token = generateToken()
+	hash := sha256.Sum256([]byte(token))
+	key := memberKey(swarmID, "\x00hitl:"+hex.EncodeToString(hash[:]))
+	r.mu.Lock()
+	r.tokens[key] = tokenRecord{
+		hash:     hash,
+		identity: MemberIdentity{SwarmID: swarmID, MemberName: swarm.RoleHITL, Role: swarm.RoleHITL},
+	}
+	r.mu.Unlock()
+	return token, func() {
+		r.mu.Lock()
+		delete(r.tokens, key)
+		r.mu.Unlock()
+	}
+}
+
 // LookupToken validates a Bearer Authorization header in constant time against active member tokens.
 func (r *Runner) LookupToken(authHeader string) (MemberIdentity, bool) {
 	raw, ok := parseBearerToken(authHeader)
@@ -521,8 +545,9 @@ func (r *Runner) LookupToken(authHeader string) (MemberIdentity, bool) {
 func (r *Runner) MemberToken(swarmID, name string) (string, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	mr, ok := r.members[memberKey(swarmID, name)]
-	if !ok {
+	key := memberKey(swarmID, name)
+	mr, ok := r.members[key]
+	if _, active := r.tokens[key]; !ok || !active {
 		return "", false
 	}
 	return mr.token, true
@@ -679,7 +704,7 @@ func (r *Runner) resolveRouting(tier, preferredHarness, harness, accountID, mode
 // SpawnMember registers a member in the swarm store (applying quota routing and
 // Hardware Watchdog worktree admission) and launches its ACP session unless Lazy is true.
 func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.Member, error) {
-	if !swarm.ValidRole(opts.Role) {
+	if !swarm.ValidRole(opts.Role) || opts.Role == swarm.RoleHITL {
 		return swarm.Member{}, fmt.Errorf("invalid role %q", opts.Role)
 	}
 	repoPath := strings.TrimSpace(opts.RepoPath)
@@ -720,8 +745,19 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 		Task:         strings.TrimSpace(opts.Brief),
 	}
 
-	persisted, err := r.store.AddMember(opts.SwarmID, member)
+	// Serialize admission and registration with StopSwarm. Never hold the
+	// runner lock while launching a subprocess or preparing a worktree.
+	r.mu.Lock()
+	snap, err := r.store.LoadSwarm(opts.SwarmID)
+	if err == nil && (!snap.Live || snap.PowerState == swarm.PowerStateSleeping) {
+		err = errors.New("cannot spawn in a sleeping or concluded swarm")
+	}
+	var persisted swarm.Member
+	if err == nil {
+		persisted, err = r.store.AddMember(opts.SwarmID, member)
+	}
 	if err != nil {
+		r.mu.Unlock()
 		r.cleanupWorktree(repoPath, wtPath, managed)
 		return swarm.Member{}, err
 	}
@@ -751,12 +787,26 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 	mr := newMemberRuntime(spec, managed)
 	mr.spec.MCPToken = mr.token
 
-	r.registerRuntime(mr)
+	r.registerRuntimeLocked(mr)
+	r.mu.Unlock()
 
 	if !opts.Lazy {
 		if err := r.ensureStarted(ctx, mr); err != nil {
-			r.unregisterRuntime(mr.key)
+			// Sleep or retirement may have interrupted startup. Never remove
+			// a preserved worktree or unregister a replacement session.
+			r.mu.Lock()
+			if _, active := r.tokens[mr.key]; !active || r.members[mr.key] != mr {
+				r.mu.Unlock()
+				return swarm.Member{}, err
+			}
+			if snap, loadErr := r.store.LoadSwarm(opts.SwarmID); loadErr != nil || !snap.Live || snap.PowerState == swarm.PowerStateSleeping {
+				r.mu.Unlock()
+				return swarm.Member{}, err
+			}
+			delete(r.members, mr.key)
+			delete(r.tokens, mr.key)
 			_, _ = r.store.RetireMember(opts.SwarmID, persisted.Name, "")
+			r.mu.Unlock()
 			r.cleanupWorktree(repoPath, wtPath, managed)
 			return swarm.Member{}, err
 		}
@@ -801,56 +851,10 @@ func (r *Runner) RegisterLazyMember(swarmID, name, role, repoPath, preferredHarn
 // WakeMember delivers prompt to a waiting or busy member, lazily launching its ACP session
 // if the member was seeded lazily or recovered after daemon restart.
 func (r *Runner) WakeMember(swarmID, name, prompt string) error {
-	r.mu.RLock()
-	mr, ok := r.members[memberKey(swarmID, name)]
-	r.mu.RUnlock()
-
-	if !ok {
-		// Check if member exists on disk (e.g. daemon restart / pre-seeded store).
-		snap, err := r.store.LoadSwarm(swarmID)
-		if err != nil {
-			return err
-		}
-		var found *swarm.Member
-		for i := range snap.Members {
-			if snap.Members[i].Name == name {
-				cp := snap.Members[i]
-				found = &cp
-				break
-			}
-		}
-		if found == nil {
-			return fmt.Errorf("member %q not found in swarm %q", name, swarmID)
-		}
-		if found.Killed {
-			return fmt.Errorf("cannot wake killed member %q", name)
-		}
-		cwd := found.WorktreePath
-		if cwd == "" {
-			cwd = found.RepoPath
-		}
-		spec := MemberSpec{
-			SwarmID:      swarmID,
-			Name:         found.Name,
-			Role:         found.Role,
-			Brief:        found.Task,
-			Harness:      found.Harness,
-			AccountID:    found.AccountID,
-			Model:        found.Model,
-			Effort:       found.Effort,
-			Tier:         found.Tier,
-			RepoPath:     found.RepoPath,
-			FeatureID:    found.FeatureID,
-			Branch:       found.Branch,
-			WorktreePath: found.WorktreePath,
-			MCPURL:       r.mcpURL(),
-			Cwd:          cwd,
-		}
-		mr = newMemberRuntime(spec, false)
-		mr.spec.MCPToken = mr.token
-		r.registerRuntime(mr)
+	mr, err := r.runtimeForWake(swarmID, name)
+	if err != nil {
+		return err
 	}
-
 	if err := r.ensureStarted(context.Background(), mr); err != nil {
 		mr.appendLog(MemberLogEntry{
 			Kind:    "error",
@@ -858,13 +862,80 @@ func (r *Runner) WakeMember(swarmID, name, prompt string) error {
 			Detail:  err.Error(),
 			Status:  "failed",
 		})
-		_, _ = r.store.UpdateMemberState(swarmID, name, swarm.MemberStateStopped)
-		r.notifySwarm(swarmID)
+		r.updateRuntimeState(mr, swarm.MemberStateStopped)
 		return err
 	}
-
 	mr.enqueueWake(prompt)
 	return nil
+}
+
+// A delayed board wake must not resurrect a sleeping or archived swarm.
+// Registration and the power check share a lock with StopSwarm.
+func (r *Runner) runtimeForWake(swarmID, name string) (*memberRuntime, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	snap, err := r.store.LoadSwarm(swarmID)
+	if err != nil {
+		return nil, err
+	}
+	if !snap.Live || snap.PowerState == swarm.PowerStateSleeping {
+		return nil, errors.New("cannot wake a member of a sleeping or concluded swarm")
+	}
+	key := memberKey(swarmID, name)
+	var found *swarm.Member
+	for i := range snap.Members {
+		if snap.Members[i].Name == name {
+			found = &snap.Members[i]
+			break
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("member %q not found in swarm %q", name, swarmID)
+	}
+	if found.Killed || found.Role == swarm.RoleHITL {
+		return nil, fmt.Errorf("cannot wake member %q", name)
+	}
+	if found.State == swarm.MemberStateStopped {
+		// A failed lazy launch can leave a stopped member in an awake swarm.
+		if _, err := r.store.UpdateMemberState(swarmID, name, swarm.MemberStateWaiting); err != nil {
+			return nil, err
+		}
+	}
+	if _, active := r.tokens[key]; active {
+		return r.members[key], nil
+	}
+	cwd := found.WorktreePath
+	if cwd == "" {
+		cwd = found.RepoPath
+	}
+	spec := MemberSpec{
+		SwarmID:      swarmID,
+		Name:         found.Name,
+		Role:         found.Role,
+		Brief:        found.Task,
+		Harness:      found.Harness,
+		AccountID:    found.AccountID,
+		Model:        found.Model,
+		Effort:       found.Effort,
+		Tier:         found.Tier,
+		RepoPath:     found.RepoPath,
+		FeatureID:    found.FeatureID,
+		Branch:       found.Branch,
+		WorktreePath: found.WorktreePath,
+		MCPURL:       r.mcpURL(),
+		Cwd:          cwd,
+	}
+	mr := newMemberRuntime(spec, false)
+	mr.spec.MCPToken = mr.token
+	if prior := r.members[key]; prior != nil {
+		mr.managedWorktree = prior.managedWorktree
+		mr.logs = prior.getLogs(0)
+		if len(mr.logs) > 0 {
+			mr.logSeq = mr.logs[len(mr.logs)-1].Seq
+		}
+	}
+	r.registerRuntimeLocked(mr)
+	return mr, nil
 }
 
 // SpawnDiagnosticSubagent launches an ephemeral diagnostic child session on behalf of
@@ -952,20 +1023,46 @@ func (r *Runner) StopMember(swarmID, name string) {
 	r.cleanupWorktree(mr.repoPath, mr.worktreePath, mr.managedWorktree)
 }
 
-// StopSwarm stops all active members belonging to swarmID and revokes their tokens.
+// StopSwarm revokes all sessions but keeps member logs and worktree ownership
+// until the next wake, explicit retirement, or successful archival.
 func (r *Runner) StopSwarm(swarmID string) {
-	prefix := swarmID + "\x00"
+	r.stopSwarm(swarmID, false)
+}
+
+// ForgetSwarm releases the retained logs once the swarm has been archived.
+func (r *Runner) ForgetSwarm(swarmID string) {
+	r.stopSwarm(swarmID, true)
+}
+
+func (r *Runner) stopSwarm(swarmID string, forget bool) {
 	r.mu.Lock()
 	var toStop []*memberRuntime
 	for k, mr := range r.members {
-		if strings.HasPrefix(k, prefix) {
+		if mr.swarmID == swarmID {
 			toStop = append(toStop, mr)
-			delete(r.members, k)
+			if forget {
+				delete(r.members, k)
+			}
+		}
+	}
+	for k, rec := range r.tokens {
+		if rec.identity.SwarmID == swarmID {
 			delete(r.tokens, k)
 		}
 	}
 	r.mu.Unlock()
 
+	// An admission or retry already in progress when sleep was persisted can
+	// have written a waiting member between the store transition and revocation.
+	if !forget && len(toStop) != 0 {
+		if snap, err := r.store.LoadSwarm(swarmID); err == nil && snap.PowerState == swarm.PowerStateSleeping {
+			for _, m := range snap.Members {
+				if !m.Killed && m.State != swarm.MemberStateStopped {
+					_, _ = r.store.UpdateMemberState(swarmID, m.Name, swarm.MemberStateStopped)
+				}
+			}
+		}
+	}
 	for _, mr := range toStop {
 		r.stopRuntime(mr)
 	}
@@ -978,8 +1075,8 @@ func (r *Runner) StopAll() {
 	for k, mr := range r.members {
 		toStop = append(toStop, mr)
 		delete(r.members, k)
-		delete(r.tokens, k)
 	}
+	clear(r.tokens)
 	r.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -993,8 +1090,7 @@ func (r *Runner) StopAll() {
 	wg.Wait()
 }
 
-func (r *Runner) registerRuntime(mr *memberRuntime) {
-	r.mu.Lock()
+func (r *Runner) registerRuntimeLocked(mr *memberRuntime) {
 	r.members[mr.key] = mr
 	r.tokens[mr.key] = tokenRecord{
 		hash: mr.tokenHash,
@@ -1004,7 +1100,6 @@ func (r *Runner) registerRuntime(mr *memberRuntime) {
 			Role:       mr.role,
 		},
 	}
-	r.mu.Unlock()
 }
 
 func (r *Runner) unregisterRuntime(key string) *memberRuntime {
@@ -1016,7 +1111,43 @@ func (r *Runner) unregisterRuntime(key string) *memberRuntime {
 	return mr
 }
 
+func (r *Runner) runtimeActive(mr *memberRuntime) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, active := r.tokens[mr.key]
+	return active && r.members[mr.key] == mr
+}
+
+// Fence callbacks from old sessions against revocation and replacement.
+// The store mutation checks the member again under its own lock: sleep
+// may have already moved it to stopped before StopSwarm runs.
+func (r *Runner) updateRuntimeState(mr *memberRuntime, state string) bool {
+	r.mu.RLock()
+	if _, active := r.tokens[mr.key]; !active || r.members[mr.key] != mr {
+		r.mu.RUnlock()
+		return false
+	}
+	_, err := r.store.UpdateMember(mr.swarmID, mr.name, func(m *swarm.Member) error {
+		if m.Killed || (state == swarm.MemberStateWaiting && m.State != swarm.MemberStateWorking) ||
+			(state == swarm.MemberStateWorking && m.State == swarm.MemberStateStopped) {
+			return errors.New("member no longer active")
+		}
+		m.State = state
+		if state == swarm.MemberStateWorking {
+			m.WaitSince, m.MentionsOnly = 0, false
+		}
+		return nil
+	})
+	r.mu.RUnlock()
+	if err == nil {
+		r.notifySwarm(mr.swarmID)
+	}
+	return err == nil
+}
+
 func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
+	mr.startMu.Lock()
+	defer mr.startMu.Unlock()
 	mr.mu.Lock()
 	if mr.stopped {
 		mr.mu.Unlock()
@@ -1031,6 +1162,9 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 		spec.MCPURL = r.mcpURL()
 		mr.spec.MCPURL = spec.MCPURL
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	mr.cancelFn = cancel
 	mr.mu.Unlock()
 
 	cb := SessionCallbacks{
@@ -1038,12 +1172,18 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 			mr.appendLog(entry)
 		},
 		OnUsage: func(inTok, outTok int64, cost float64) {
+			if !r.runtimeActive(mr) {
+				return
+			}
 			r.quota.RecordUsage(spec.Harness, spec.AccountID, spec.Model, inTok, outTok, cost)
 			if r.onQuotaChanged != nil {
 				r.onQuotaChanged()
 			}
 		},
 		OnRateLimit: func(retryAfter time.Duration, reason string) {
+			if !r.runtimeActive(mr) {
+				return
+			}
 			r.quota.RecordRateLimit(spec.Harness, spec.AccountID, spec.Model, retryAfter, reason)
 			if r.onQuotaChanged != nil {
 				r.onQuotaChanged()
@@ -1064,25 +1204,22 @@ func (r *Runner) ensureStarted(ctx context.Context, mr *memberRuntime) error {
 					Detail:  detail,
 					Status:  "stopped",
 				})
-				_, _ = r.store.UpdateMemberState(mr.swarmID, mr.name, swarm.MemberStateStopped)
-				r.notifySwarm(mr.swarmID)
+				r.updateRuntimeState(mr, swarm.MemberStateStopped)
 			}
 		},
 	}
 
 	sess, err := r.factory.Start(ctx, spec, cb)
+	mr.mu.Lock()
+	mr.cancelFn = nil
 	if err != nil {
+		mr.mu.Unlock()
 		return err
 	}
-
-	mr.mu.Lock()
-	if mr.stopped || mr.started {
+	if mr.stopped {
 		mr.mu.Unlock()
 		sess.Close()
-		if mr.stopped {
-			return errors.New("member runtime stopped during startup")
-		}
-		return nil
+		return errors.New("member runtime stopped during startup")
 	}
 	mr.session = sess
 	mr.started = true
@@ -1126,8 +1263,14 @@ func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
 		mr.busy = true
 		mr.mu.Unlock()
 
-		_, _ = r.store.UpdateMemberState(mr.swarmID, mr.name, swarm.MemberStateWorking)
-		r.notifySwarm(mr.swarmID)
+		if !r.updateRuntimeState(mr, swarm.MemberStateWorking) {
+			cancel()
+			mr.mu.Lock()
+			mr.cancelFn = nil
+			mr.busy = false
+			mr.mu.Unlock()
+			continue
+		}
 
 		mr.appendLog(MemberLogEntry{
 			Kind:    "wake",
@@ -1148,6 +1291,9 @@ func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
 		mr.busy = false
 		stopped := mr.stopped
 		mr.mu.Unlock()
+		if stopped {
+			return
+		}
 
 		if err != nil {
 			if isRateLimitError(err) {
@@ -1167,18 +1313,7 @@ func (r *Runner) runDeliveryLoop(mr *memberRuntime) {
 			})
 		}
 
-		if !stopped {
-			// If member is still alive and didn't kill itself, park in waiting state so future @mentions wake it.
-			if snap, sErr := r.store.LoadSwarm(mr.swarmID); sErr == nil {
-				for _, m := range snap.Members {
-					if m.Name == mr.name && !m.Killed && m.State == swarm.MemberStateWorking {
-						_, _ = r.store.UpdateMemberState(mr.swarmID, mr.name, swarm.MemberStateWaiting)
-						r.notifySwarm(mr.swarmID)
-						break
-					}
-				}
-			}
-		}
+		r.updateRuntimeState(mr, swarm.MemberStateWaiting)
 	}
 }
 
@@ -1189,6 +1324,11 @@ func (r *Runner) stopRuntime(mr *memberRuntime) {
 		cancel := mr.cancelFn
 		sess := mr.session
 		started := mr.started
+		mr.session = nil
+		mr.busy = false
+		mr.pending = nil
+		mr.token = ""
+		mr.spec.MCPToken = ""
 		mr.mu.Unlock()
 
 		close(mr.stopCh)
@@ -1368,9 +1508,7 @@ func parseBearerToken(header string) (string, bool) {
 
 func generateToken() string {
 	b := make([]byte, tokenEntropyBytes)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
-	}
+	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
@@ -1509,17 +1647,17 @@ func formatRolePreamble(spec MemberSpec) string {
 		b.WriteString("Role protocol (High-Availability Swarm Orchestrator):\n")
 		b.WriteString("- Never edit project source files directly. Orchestrate via apex-swarmd MCP tools.\n")
 		b.WriteString("- On a new HITL feature request: inspect swarm_status, spawn a feature-orchestrator via swarm_member_add(name, role:\"feature-orchestrator\", featureId, repoPath, brief) with clear goal, scope, target base branch, and verification criteria, then post a brief status via swarm_post and park with swarm_wait(since, mentionsOnly:true).\n")
-		b.WriteString("- When a feature completes after merge approval: verify its summary & reflection ID, retire the feature-orchestrator via swarm_member_retire, and report concisely to the operator via swarm_report_hitl(title, body, featureId). Never auto-conclude the swarm.\n")
+		b.WriteString("- When a feature completes after merge approval: verify its summary & reflection ID, retire the feature-orchestrator via swarm_member_retire, and report concisely to the operator via swarm_report_hitl(kind, summary, body, featureId). Never auto-conclude the swarm.\n")
 	case swarm.RoleFeatureOrchestrator:
 		b.WriteString("Role protocol (Medium-Availability Feature Orchestrator):\n")
 		b.WriteString("- You own mainline comb branch " + spec.Branch + " in your worktree. Never merge directly into the repository's base branch.\n")
 		b.WriteString("- Inspect the repo read-only, partition work into disjoint file scopes, and spawn 1-3 swarm-worker members via swarm_member_add(name, role:\"swarm-worker\", featureId, repoPath, brief) with exact goal, owned files, and verification commands. Then park with swarm_wait(since, mentionsOnly:true).\n")
-		b.WriteString("- When workers report completion via @" + spec.Name + ", integrate their commits onto your comb branch (" + spec.Branch + "), run verification checks on the combined branch, retire finished workers via swarm_member_retire, and submit to the repo's Merge Resolver via swarm_merge_submit(featureId, repoPath, branch, baseBranch, summary).\n")
+		b.WriteString("- When workers report completion via @" + spec.Name + ", integrate their commits onto your comb branch (" + spec.Branch + "), run verification checks on the combined branch, retire finished workers via swarm_member_retire, and submit to the repo's Merge Resolver via swarm_merge_submit(featureId, repoPath, branch, baseBranch).\n")
 		b.WriteString("- On reject: dispatch a scoped fix and re-submit. On approve: write a sign-off reflection via swarm_reflect, call swarm_feature_complete(featureId, summary, reflectionId), notify @swarm-orch via swarm_post, and finish.\n")
 	case swarm.RoleMergeResolver:
 		b.WriteString("Role protocol (Sequential DevOps Repo Merge Resolver):\n")
 		b.WriteString("- Act strictly as a DevOps gatekeeper, never as a feature SWE. Process one merge request at a time.\n")
-		b.WriteString("- Verify clean mergeability, scope boundaries, and tests/build (use swarm_spawn_subagent for read-only diagnostics if needed). If clean and verified, perform a --no-ff merge into baseBranch in the main repository, then record your decision via swarm_merge_verdict(mrId, status:\"approve\"|\"reject\", reason, mergeCommit).\n")
+		b.WriteString("- Verify clean mergeability, scope boundaries, and tests/build (use swarm_spawn_subagent for read-only diagnostics if needed). If clean and verified, perform a --no-ff merge into baseBranch in the main repository, then record your decision via swarm_merge_verdict(mrId, status:\"approved\"|\"rejected\", reason, mergeCommit).\n")
 	case swarm.RoleSwarmWorker:
 		b.WriteString("Role protocol (Implementation Swarm Worker):\n")
 		b.WriteString("- Work strictly inside your assigned git worktree on branch " + spec.Branch + ". Never use subagents, never touch .apex/ state, and stay strictly within your assigned file scope.\n")

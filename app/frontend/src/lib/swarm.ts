@@ -1,6 +1,7 @@
 import { isOutgoingSwarmAgent } from './messages';
 import type {
   AccountUsage,
+  AddSwarmHostRequest,
   AgySwarmMemberState,
   AgySwarmPost,
   AgySwarmSnapshot,
@@ -10,7 +11,10 @@ import type {
   SwarmBoardPost,
   SwarmFeatureTask,
   SwarmHardwareSnapshot,
+  SwarmLock,
   SwarmMergeRequest,
+  SwarmNetworkMode,
+  SwarmPowerState,
   SwarmPlan,
   SwarmScreenshot,
   UsageSnapshot,
@@ -73,6 +77,15 @@ export interface NormalizedSwarmMember {
 }
 
 export interface NormalizedSwarmSnapshot {
+  hostId?: string;
+  hostName?: string;
+  powerState?: SwarmPowerState;
+  sleepingAt?: string;
+  sleepReason?: string;
+  lastActivityAt?: string;
+  autoSleepAfterSec?: number;
+  hostSessionId?: string;
+  lock?: SwarmLock | null;
   key: string;
   kind: 'apex' | 'agy';
   swarmId: string;
@@ -106,6 +119,59 @@ export interface CrossAcpSwarmIntent {
 }
 
 export type SwarmRoleTone = 'accent' | 'ok' | 'warn' | 'muted';
+
+export function swarmPowerLabel(state?: SwarmPowerState): string {
+  if (state === 'sleeping') return 'Sleeping';
+  if (state === 'waking') return 'Waking';
+  return 'Awake';
+}
+
+export function swarmLockState(
+  lock: SwarmLock | null | undefined,
+  localClientId?: string,
+): { status: 'unlocked' | 'owned' | 'other'; label: string; expired: boolean } {
+  const expired = !!lock && Date.parse(lock.expiresAt) <= Date.now();
+  if (!lock || expired) return { status: 'unlocked', label: 'Unlocked', expired };
+  if (localClientId && lock.clientId === localClientId) {
+    return { status: 'owned', label: 'Locked (You)', expired: false };
+  }
+  const holder = lock.clientLabel?.trim() || lock.clientId || 'another client';
+  return { status: 'other', label: `Locked by ${holder}`, expired: false };
+}
+
+export function formatAutoSleepLabel(afterSec?: number): string {
+  if (!afterSec || !Number.isFinite(afterSec) || afterSec < 1) return 'Off';
+  if (afterSec % 3600 === 0) return `${afterSec / 3600}h`;
+  if (afterSec % 60 === 0) return `${afterSec / 60}m`;
+  return `${afterSec}s`;
+}
+
+export function hostModeLabel(mode?: SwarmNetworkMode): string {
+  if (mode === 'lan') return 'LAN';
+  if (mode === 'tunnel') return 'Tunnel';
+  return 'Local';
+}
+
+export function validateSwarmHostInput(input: AddSwarmHostRequest): string | null {
+  if (!input.name.trim()) return 'Enter a host name.';
+  const url = input.url.trim();
+  if (!/^https?:\/\/[^/\\\s]/i.test(url) || /[\\\s]/.test(url)) {
+    return 'Enter an HTTP or HTTPS host URL.';
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password || /[?#]/.test(url)) {
+      return 'Remove credentials, query parameters and fragments from the host URL.';
+    }
+  } catch {
+    return 'Enter a valid host URL.';
+  }
+  if (!input.token.trim() || /\s/.test(input.token.trim())) return 'Enter a valid bearer token.';
+  if (input.mode !== undefined && input.mode !== 'lan' && input.mode !== 'tunnel') {
+    return 'Choose LAN or Tunnel for a networked host.';
+  }
+  return null;
+}
 
 /**
  * Type guard distinguishing a persistent cross-ACP `ApexSwarmSnapshot` from a native `AgySwarmSnapshot`.
@@ -150,6 +216,15 @@ export function normalizeApexSwarm(snap: ApexSwarmSnapshot): NormalizedSwarmSnap
   return {
     key: `apex:${snap.swarmId}`,
     kind: 'apex',
+    hostId: snap.hostId,
+    hostName: snap.hostName,
+    powerState: snap.powerState ?? (snap.live ? 'awake' : undefined),
+    sleepingAt: snap.sleepingAt,
+    sleepReason: snap.sleepReason,
+    lastActivityAt: snap.lastActivityAt,
+    autoSleepAfterSec: snap.autoSleepAfterSec,
+    hostSessionId: snap.hostSessionId,
+    lock: snap.lock,
     swarmId: snap.swarmId,
     threadId: snap.rootThreadId ?? '',
     title: snap.title || snap.swarmId || 'Apex Swarm',

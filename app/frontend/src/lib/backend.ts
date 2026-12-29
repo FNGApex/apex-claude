@@ -8,6 +8,7 @@ import type {
 } from './parity';
 import type {
   AccountUsage,
+  AddSwarmHostRequest,
   AddWorkspaceRequest,
   AgentInfo,
   AgentLedger,
@@ -25,6 +26,7 @@ import type {
   ApexRepoOverview,
   ApexSwarmMember,
   ApexSwarmSnapshot,
+  AttachHostSessionRequest,
   BoardAttentionItem,
   BoardSnapshot,
   BrowserActionCounts,
@@ -107,6 +109,7 @@ import type {
   LedgerItem,
   LedgerItemDetail,
   LedgerItemList,
+  LocalPairingInfo,
   MergeWorkerRequest,
   MergeWorkerResult,
   OffloadApexStateRequest,
@@ -162,9 +165,15 @@ import type {
   SwarmHardwareSnapshot,
   SwarmHardwareToolRequest,
   SwarmHITLMessage,
+  SwarmHostInfo,
+  SwarmHostProfile,
+  SwarmHostStatus,
+  SwarmLock,
   SwarmMergeRequest,
   SwarmMeta,
+  SwarmNetworkMode,
   SwarmPostResult,
+  SwarmPowerState,
   SwarmReflection,
   SwarmReflectionStats,
   TartVMInfo,
@@ -229,6 +238,21 @@ export const USAGE_STATS_SERVICE_FQN = 'apex/app/internal/shell.UsageStatsServic
 export const SWARM_METHODS = {
   daemonStatus: `${SWARM_SERVICE_FQN}.DaemonStatus`,
   ensureDaemon: `${SWARM_SERVICE_FQN}.EnsureDaemon`,
+  listHosts: `${SWARM_SERVICE_FQN}.ListHosts`,
+  addHost: `${SWARM_SERVICE_FQN}.AddHost`,
+  removeHost: `${SWARM_SERVICE_FQN}.RemoveHost`,
+  testHost: `${SWARM_SERVICE_FQN}.TestHost`,
+  getHostInfo: `${SWARM_SERVICE_FQN}.GetHostInfo`,
+  getLocalPairingInfo: `${SWARM_SERVICE_FQN}.GetLocalPairingInfo`,
+  listHostSwarms: `${SWARM_SERVICE_FQN}.ListHostSwarms`,
+  createSwarmOnHost: `${SWARM_SERVICE_FQN}.CreateSwarmOnHost`,
+  sleepSwarm: `${SWARM_SERVICE_FQN}.SleepSwarm`,
+  wakeSwarm: `${SWARM_SERVICE_FQN}.WakeSwarm`,
+  setAutoSleep: `${SWARM_SERVICE_FQN}.SetAutoSleep`,
+  acquireSwarmLock: `${SWARM_SERVICE_FQN}.AcquireSwarmLock`,
+  releaseSwarmLock: `${SWARM_SERVICE_FQN}.ReleaseSwarmLock`,
+  attachHostSession: `${SWARM_SERVICE_FQN}.AttachHostSession`,
+  detachHostSession: `${SWARM_SERVICE_FQN}.DetachHostSession`,
   listSwarms: `${SWARM_SERVICE_FQN}.ListSwarms`,
   listArchivedSwarms: `${SWARM_SERVICE_FQN}.ListArchivedSwarms`,
   getSwarm: `${SWARM_SERVICE_FQN}.GetSwarm`,
@@ -489,6 +513,7 @@ export const EVENT_PARITY_SECRET_REQUEST = 'parity:secret-request';
 
 export const EVENT_AGY_SWARM_CHANGED = 'swarm:changed';
 export const EVENT_SWARM_CHANGED = 'swarm:changed';
+export const EVENT_SWARM_HOSTS_CHANGED = 'swarm:hosts-changed';
 export const EVENT_SWARM_WATCHDOG = 'swarm:watchdog';
 export const EVENT_SWARM_HITL = 'swarm:hitl';
 export const EVENT_USAGE_CHANGED = 'usage:changed';
@@ -520,6 +545,7 @@ export const EVENTS = {
   modelsChanged: 'models:changed',
   mcpServersChanged: 'mcp:servers-changed',
   swarmChanged: EVENT_AGY_SWARM_CHANGED,
+  swarmHostsChanged: EVENT_SWARM_HOSTS_CHANGED,
   swarmWatchdog: EVENT_SWARM_WATCHDOG,
   swarmHitl: EVENT_SWARM_HITL,
   usageChanged: EVENT_USAGE_CHANGED,
@@ -885,6 +911,22 @@ export interface BackendClient {
   // SwarmService (Persistent Cross-ACP Swarm Orchestration via apex-swarmd)
   getSwarmDaemonStatus(): Promise<SwarmDaemonStatus>;
   ensureSwarmDaemon(): Promise<SwarmDaemonStatus>;
+  listHosts(): Promise<SwarmHostStatus[]>;
+  addHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus>;
+  removeHost(hostId: string): Promise<void>;
+  testHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus>;
+  getHostInfo(hostId: string): Promise<SwarmHostInfo>;
+  getLocalPairingInfo(): Promise<LocalPairingInfo>;
+  listHostSwarms(hostId: string): Promise<ApexSwarmSnapshot[]>;
+  createSwarmOnHost(hostId: string, req: CreateSwarmRequest): Promise<ApexSwarmSnapshot>;
+  sleepSwarm(hostId: string, swarmId: string): Promise<ApexSwarmSnapshot>;
+  wakeSwarm(hostId: string, swarmId: string): Promise<ApexSwarmSnapshot>;
+  setAutoSleep(hostId: string, swarmId: string, seconds: number): Promise<ApexSwarmSnapshot>;
+  acquireSwarmLock(hostId: string, swarmId: string, forceTakeover?: boolean): Promise<SwarmLock>;
+  releaseSwarmLock(hostId: string, swarmId: string): Promise<void>;
+  attachHostSession(req: AttachHostSessionRequest): Promise<SessionSnapshot>;
+  detachHostSession(threadId: string): Promise<void>;
+  onSwarmHostsChanged(handler: (hosts: SwarmHostStatus[]) => void): () => void;
   listApexSwarms(): Promise<ApexSwarmSnapshot[]>;
   listArchivedApexSwarms(): Promise<ApexSwarmSnapshot[]>;
   getApexSwarm(swarmId: string): Promise<ApexSwarmSnapshot>;
@@ -1144,6 +1186,7 @@ export function normalizeThreadInfo(raw: unknown): ThreadInfo | null {
     error: typeof candidate.error === 'string' ? candidate.error : '',
     createdAt: typeof candidate.createdAt === 'string' ? candidate.createdAt : '',
   };
+  applySwarmSessionFields(info, candidate);
   if (
     candidate.titleSource === 'default' ||
     candidate.titleSource === 'auto' ||
@@ -1386,7 +1429,8 @@ function normalizeQueuedPrompts(raw: unknown[]): QueuedPromptItem[] {
 }
 
 export function normalizeSessionSnapshot(raw: unknown): SessionSnapshot {
-  const src = isRecord(raw) ? raw : {};
+  const candidate = unwrapEventData(raw);
+  const src = isRecord(candidate) ? candidate : {};
   const snap: SessionSnapshot = {
     threadId: typeof src.threadId === 'string' ? src.threadId : '',
     workspaceId: typeof src.workspaceId === 'string' ? src.workspaceId : '',
@@ -1410,6 +1454,7 @@ export function normalizeSessionSnapshot(raw: unknown): SessionSnapshot {
           .filter((ev): ev is SessionEvent => ev !== null)
       : [],
   };
+  applySwarmSessionFields(snap, src);
   if (src.scratch === true) {
     snap.scratch = true;
   }
@@ -2572,6 +2617,111 @@ export function normalizeAgySwarmLogEntryList(raw: unknown): AgySwarmLogEntry[] 
 
 // --- SwarmService & UsageService normalizers ---
 
+function isSwarmNetworkMode(value: unknown): value is SwarmNetworkMode {
+  return value === 'local' || value === 'lan' || value === 'tunnel';
+}
+
+function isSwarmPowerState(value: unknown): value is SwarmPowerState {
+  return value === 'awake' || value === 'sleeping' || value === 'waking';
+}
+
+export function normalizeSwarmLock(raw: unknown): SwarmLock | null {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src) || !asString(src.lockId) || !asString(src.clientId) || !asString(src.swarmId)) {
+    return null;
+  }
+  const lock: SwarmLock = {
+    lockId: asString(src.lockId),
+    swarmId: asString(src.swarmId),
+    clientId: asString(src.clientId),
+    acquiredAt: asString(src.acquiredAt),
+    heartbeatAt: asString(src.heartbeatAt),
+    expiresAt: asString(src.expiresAt),
+    ttlSeconds: asNonNegInt(src.ttlSeconds),
+    fencingToken: asNonNegInt(src.fencingToken),
+  };
+  if (typeof src.clientLabel === 'string') lock.clientLabel = src.clientLabel;
+  if (typeof src.sessionId === 'string') lock.sessionId = src.sessionId;
+  return lock;
+}
+
+function applySwarmSessionFields(out: ThreadInfo | SessionSnapshot, src: Record<string, unknown>) {
+  for (const key of ['remoteHostId', 'remoteHostName', 'remoteSwarmId', 'lockHolderLabel'] as const) {
+    if (typeof src[key] === 'string') out[key] = src[key];
+  }
+  if (isSwarmNetworkMode(src.remoteNetworkMode)) out.remoteNetworkMode = src.remoteNetworkMode;
+  if (isSwarmPowerState(src.swarmPowerState)) out.swarmPowerState = src.swarmPowerState;
+  if (src.swarmLock !== undefined) out.swarmLock = normalizeSwarmLock(src.swarmLock);
+  if (typeof src.lockOwned === 'boolean') out.lockOwned = src.lockOwned;
+}
+
+export function normalizeSwarmHostInfo(raw: unknown): SwarmHostInfo {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const info: SwarmHostInfo = {
+    version: asString(rec.version),
+    pid: asNonNegInt(rec.pid),
+    swarmCount: asNonNegInt(rec.swarmCount),
+  };
+  for (const key of [
+    'hostName', 'os', 'arch', 'url', 'advertiseUrl', 'listenAddr', 'startedAt', 'defaultRepoPath',
+  ] as const) {
+    if (typeof rec[key] === 'string') info[key] = rec[key];
+  }
+  if (isSwarmNetworkMode(rec.networkMode)) info.networkMode = rec.networkMode;
+  if (Array.isArray(rec.capabilities)) info.capabilities = asStringArray(rec.capabilities);
+  if (rec.watchdog === null) info.watchdog = null;
+  else if (isRecord(rec.watchdog)) info.watchdog = normalizeSwarmHardwareSnapshot(rec.watchdog);
+  return info;
+}
+
+export function normalizeSwarmHostStatus(raw: unknown): SwarmHostStatus {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const p = isRecord(rec.profile) ? rec.profile : {};
+  // Keep bearer tokens out of profiles and host change events.
+  const profile: SwarmHostProfile = {
+    id: asString(p.id),
+    name: asString(p.name),
+    url: asString(p.url),
+    mode: isSwarmNetworkMode(p.mode) ? p.mode : p.id === 'local' ? 'local' : 'lan',
+  };
+  for (const key of ['defaultRepoPath', 'createdAt', 'lastSeenAt'] as const) {
+    if (typeof p[key] === 'string') profile[key] = p[key];
+  }
+  if (typeof p.hasToken === 'boolean') profile.hasToken = p.hasToken;
+  const status: SwarmHostStatus = {
+    profile,
+    connected: rec.connected === true,
+    swarmCount: asNonNegInt(rec.swarmCount),
+  };
+  if (rec.hostInfo === null) status.hostInfo = null;
+  else if (isRecord(rec.hostInfo)) status.hostInfo = normalizeSwarmHostInfo(rec.hostInfo);
+  if (typeof rec.error === 'string') status.error = rec.error;
+  return status;
+}
+
+function normalizeSwarmHostStatusList(raw: unknown): SwarmHostStatus[] {
+  if (!Array.isArray(raw)) return [];
+  const list = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
+  return list.map(normalizeSwarmHostStatus).filter((host) => host.profile.id);
+}
+
+export function normalizeLocalPairingInfo(raw: unknown): LocalPairingInfo {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const info: LocalPairingInfo = {
+    running: rec.running === true,
+    networkMode: isSwarmNetworkMode(rec.networkMode) ? rec.networkMode : 'local',
+    url: asString(rec.url),
+    token: asString(rec.token),
+  };
+  for (const key of ['advertiseUrl', 'listenAddr', 'hostName', 'commandHint'] as const) {
+    if (typeof rec[key] === 'string') info[key] = rec[key];
+  }
+  return info;
+}
+
 export function normalizeSwarmDaemonStatus(raw: unknown): SwarmDaemonStatus {
   const src = unwrapEventData(raw);
   const rec = isRecord(src) ? src : {};
@@ -2584,6 +2734,10 @@ export function normalizeSwarmDaemonStatus(raw: unknown): SwarmDaemonStatus {
   };
   if (typeof rec.error === 'string' && rec.error.length > 0) {
     out.error = rec.error;
+  }
+  if (isSwarmNetworkMode(rec.networkMode)) out.networkMode = rec.networkMode;
+  for (const key of ['clientId', 'hostName', 'advertiseUrl'] as const) {
+    if (typeof rec[key] === 'string') out[key] = rec[key];
   }
   return out;
 }
@@ -2862,6 +3016,16 @@ export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
     pendingHitlCount: Math.max(0, Math.floor(asNumber(rec.pendingHitlCount, 0))),
     reflectionCount: Math.max(0, Math.floor(asNumber(rec.reflectionCount, 0))),
   };
+  for (const key of [
+    'hostId', 'hostName', 'sleepingAt', 'sleepReason', 'lastActivityAt', 'hostSessionId',
+  ] as const) {
+    if (typeof rec[key] === 'string') snap[key] = rec[key];
+  }
+  if (isSwarmPowerState(rec.powerState)) snap.powerState = rec.powerState;
+  if (typeof rec.autoSleepAfterSec === 'number') {
+    snap.autoSleepAfterSec = asNonNegInt(rec.autoSleepAfterSec);
+  }
+  if (rec.lock !== undefined) snap.lock = normalizeSwarmLock(rec.lock);
   if (typeof rec.rootThreadId === 'string' && rec.rootThreadId) {
     snap.rootThreadId = rec.rootThreadId;
   }
@@ -6262,6 +6426,93 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeSwarmDaemonStatus(result);
     },
 
+    async listHosts(): Promise<SwarmHostStatus[]> {
+      const result = await adapter.callByName(SWARM_METHODS.listHosts);
+      return normalizeSwarmHostStatusList(result);
+    },
+
+    async addHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus> {
+      const result = await adapter.callByName(SWARM_METHODS.addHost, req);
+      return normalizeSwarmHostStatus(result);
+    },
+
+    async removeHost(hostId: string): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.removeHost, hostId);
+    },
+
+    async testHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus> {
+      const result = await adapter.callByName(SWARM_METHODS.testHost, req);
+      return normalizeSwarmHostStatus(result);
+    },
+
+    async getHostInfo(hostId: string): Promise<SwarmHostInfo> {
+      const result = await adapter.callByName(SWARM_METHODS.getHostInfo, hostId);
+      return normalizeSwarmHostInfo(result);
+    },
+
+    async getLocalPairingInfo(): Promise<LocalPairingInfo> {
+      const result = await adapter.callByName(SWARM_METHODS.getLocalPairingInfo);
+      return normalizeLocalPairingInfo(result);
+    },
+
+    async listHostSwarms(hostId: string): Promise<ApexSwarmSnapshot[]> {
+      const result = await adapter.callByName(SWARM_METHODS.listHostSwarms, hostId);
+      return normalizeApexSwarmSnapshotList(result);
+    },
+
+    async createSwarmOnHost(hostId: string, req: CreateSwarmRequest): Promise<ApexSwarmSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.createSwarmOnHost, hostId, req);
+      return normalizeApexSwarmSnapshot(result);
+    },
+
+    async sleepSwarm(hostId: string, swarmId: string): Promise<ApexSwarmSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.sleepSwarm, hostId, swarmId);
+      return normalizeApexSwarmSnapshot(result);
+    },
+
+    async wakeSwarm(hostId: string, swarmId: string): Promise<ApexSwarmSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.wakeSwarm, hostId, swarmId);
+      return normalizeApexSwarmSnapshot(result);
+    },
+
+    async setAutoSleep(hostId: string, swarmId: string, seconds: number): Promise<ApexSwarmSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.setAutoSleep, hostId, swarmId, seconds);
+      return normalizeApexSwarmSnapshot(result);
+    },
+
+    async acquireSwarmLock(hostId: string, swarmId: string, forceTakeover = false): Promise<SwarmLock> {
+      const result = await adapter.callByName(
+        SWARM_METHODS.acquireSwarmLock,
+        hostId,
+        swarmId,
+        forceTakeover,
+      );
+      const lock = normalizeSwarmLock(result);
+      if (!lock) throw new Error('Invalid swarm lock response');
+      return lock;
+    },
+
+    async releaseSwarmLock(hostId: string, swarmId: string): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.releaseSwarmLock, hostId, swarmId);
+    },
+
+    async attachHostSession(req: AttachHostSessionRequest): Promise<SessionSnapshot> {
+      const result = await adapter.callByName(SWARM_METHODS.attachHostSession, req);
+      const session = normalizeSessionSnapshot(result);
+      if (!session.threadId) throw new Error('Invalid host session response');
+      return session;
+    },
+
+    async detachHostSession(threadId: string): Promise<void> {
+      await adapter.callByName(SWARM_METHODS.detachHostSession, threadId);
+    },
+
+    onSwarmHostsChanged(handler: (hosts: SwarmHostStatus[]) => void): () => void {
+      return adapter.onEvent(EVENT_SWARM_HOSTS_CHANGED, (event) => {
+        if (Array.isArray(event.data)) handler(normalizeSwarmHostStatusList(event.data));
+      });
+    },
+
     async listApexSwarms(): Promise<ApexSwarmSnapshot[]> {
       const result = await adapter.callByName(SWARM_METHODS.listSwarms);
       return normalizeApexSwarmSnapshotList(result);
@@ -6464,7 +6715,7 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
 }
 
 /**
- * Creates a realistic in-memory demo/test RPC adapter for `EnvService` and workspace guest FS calls.
+ * In-memory adapter for previews and tests, including host, swarm and thread updates.
  */
 export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []): WailsAdapter {
   const listeners = new Map<string, Set<(event: { data: unknown }) => void>>();
@@ -6478,6 +6729,70 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
       cb({ data });
     }
   };
+  const clientId = 'mock-client';
+  const local: SwarmHostProfile = {
+    id: 'local', name: 'Local', url: 'http://127.0.0.1:0', mode: 'local',
+  };
+  const hosts = new Map([[local.id, local]]);
+  const swarms = new Map<string, ApexSwarmSnapshot>();
+  const sessions = new Map<string, SessionSnapshot>();
+  let nextId = 0;
+  let rosterVersion = 0;
+
+  function getHost(id: string): SwarmHostProfile {
+    const profile = hosts.get(id);
+    if (!profile) throw new Error('Unknown swarm host');
+    return profile;
+  }
+
+  function hostSwarms(id: string) {
+    return [...swarms.values()].filter((s) => s.hostId === id);
+  }
+
+  function hostStatus(profile: SwarmHostProfile): SwarmHostStatus {
+    const swarmCount = hostSwarms(profile.id).length;
+    const hostInfo: SwarmHostInfo = {
+      version: '0.1.0-mock', pid: 0, hostName: profile.name, url: profile.url,
+      networkMode: profile.mode, defaultRepoPath: profile.defaultRepoPath, swarmCount,
+    };
+    return { profile, connected: true, hostInfo, swarmCount };
+  }
+
+  const listHosts = () => [...hosts.values()].map(hostStatus);
+  const roster = () => ({ version: rosterVersion, threads: [...sessions.values()] });
+
+  function getHostSwarm(hostId: string, swarmId: string): ApexSwarmSnapshot {
+    const snap = swarms.get(swarmId);
+    if (!snap || snap.hostId !== hostId) throw new Error('Unknown host swarm');
+    return snap;
+  }
+
+  function acquireLock(snap: ApexSwarmSnapshot, force = false): SwarmLock {
+    if (snap.lock && snap.lock.clientId !== clientId && !force) {
+      throw new Error('Swarm is locked by another client');
+    }
+    const now = new Date();
+    return {
+      lockId: `lock-${++nextId}`, swarmId: snap.swarmId, clientId, clientLabel: 'Mock client',
+      sessionId: snap.hostSessionId, acquiredAt: now.toISOString(), heartbeatAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 3600000).toISOString(), ttlSeconds: 3600,
+      fencingToken: nextId,
+    };
+  }
+
+  function publishSwarm(snap: ApexSwarmSnapshot) {
+    const session = snap.rootThreadId && sessions.get(snap.rootThreadId);
+    if (session && session.remoteSwarmId === snap.swarmId) {
+      session.swarmPowerState = snap.powerState;
+      session.swarmLock = snap.lock;
+      session.lockOwned = snap.lock?.clientId === clientId;
+      session.lockHolderLabel = snap.lock?.clientLabel;
+      rosterVersion++;
+      emit(EVENTS.threadsChanged, roster());
+    }
+    emit(EVENT_SWARM_CHANGED, snap);
+  }
+
   const getOrDefault = (workspaceId: string): EnvironmentStatus => {
     const existing = statuses.get(workspaceId);
     if (existing) return existing;
@@ -6732,59 +7047,133 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         case SWARM_METHODS.daemonStatus:
         case SWARM_METHODS.ensureDaemon:
           return {
-            running: true,
-            url: 'http://127.0.0.1:0',
-            pid: 0,
-            version: '0.1.0-mock',
-            stateDir: '/tmp/apex-mock',
+            running: true, url: local.url, pid: 0, version: '0.1.0-mock',
+            stateDir: '/tmp/apex-mock', clientId, networkMode: local.mode, hostName: local.name,
           } satisfies SwarmDaemonStatus;
+        case SWARM_METHODS.getLocalPairingInfo:
+          return {
+            running: true, networkMode: local.mode, url: local.url, hostName: local.name,
+            token: 'mock-pairing-token', commandHint: 'apex-swarmd --lan',
+          } satisfies LocalPairingInfo;
+        case SWARM_METHODS.listHosts:
+          return listHosts();
+        case SWARM_METHODS.testHost:
+        case SWARM_METHODS.addHost: {
+          const req = args[0] as AddSwarmHostRequest;
+          const profile: SwarmHostProfile = {
+            id: `host-${++nextId}`, name: req.name, url: req.url, mode: req.mode ?? 'lan',
+            defaultRepoPath: req.defaultRepoPath, hasToken: !!req.token,
+          };
+          if (methodName === SWARM_METHODS.addHost) {
+            hosts.set(profile.id, profile);
+            emit(EVENT_SWARM_HOSTS_CHANGED, listHosts());
+          }
+          return hostStatus(profile);
+        }
+        case SWARM_METHODS.getHostInfo:
+          return hostStatus(getHost(String(args[0]))).hostInfo;
+        case SWARM_METHODS.removeHost: {
+          const id = String(args[0]);
+          if (id === local.id) throw new Error('Cannot remove the local host');
+          if ([...sessions.values()].some((s) => s.remoteHostId === id)) {
+            throw new Error('Detach host sessions before removing the host');
+          }
+          hosts.delete(id);
+          for (const snap of hostSwarms(id)) swarms.delete(snap.swarmId);
+          emit(EVENT_SWARM_HOSTS_CHANGED, listHosts());
+          return;
+        }
+        case SWARM_METHODS.listHostSwarms:
+          return hostSwarms(getHost(String(args[0])).id);
         case SWARM_METHODS.listSwarms:
+          return hostSwarms(local.id);
         case SWARM_METHODS.listArchivedSwarms:
           return [] satisfies ApexSwarmSnapshot[];
-        case SWARM_METHODS.getSwarm:
-          return {
-            swarmId: String(args[0] ?? 'sw-mock'),
-            title: 'Mock Swarm',
-            backend: 'apex-swarmd',
-            repoPaths: [],
-            live: true,
-            elastic: true,
-            workingCount: 0,
-            waitingCount: 0,
-            stoppedCount: 0,
-            killedCount: 0,
-            postCount: 0,
-            members: [],
-            posts: [],
-            features: [],
-            mergeQueue: [],
-            pendingHitlCount: 0,
-            reflectionCount: 0,
-          } satisfies ApexSwarmSnapshot;
-        case SWARM_METHODS.createSwarm: {
-          const req = (args[0] as CreateSwarmRequest | undefined) ?? { title: 'Swarm' };
-          return {
-            swarmId: `sw-${Date.now()}`,
-            title: req.title || 'Swarm',
-            backend: 'apex-swarmd',
-            rootThreadId: req.rootThreadId,
-            repoPaths: req.repoPaths ?? [],
-            createdAt: new Date().toISOString(),
-            live: true,
-            elastic: true,
-            workingCount: 0,
-            waitingCount: 0,
-            stoppedCount: 0,
-            killedCount: 0,
-            postCount: 0,
-            members: [],
-            posts: [],
-            features: [],
-            mergeQueue: [],
-            pendingHitlCount: 0,
-            reflectionCount: 0,
-          } satisfies ApexSwarmSnapshot;
+        case SWARM_METHODS.getSwarm: {
+          const swarmId = String(args[0] ?? 'sw-mock');
+          return swarms.get(swarmId) ?? normalizeApexSwarmSnapshot({
+            swarmId, title: 'Mock Swarm', live: true, elastic: true, hostId: local.id,
+          });
         }
+        case SWARM_METHODS.createSwarm:
+        case SWARM_METHODS.createSwarmOnHost: {
+          const onHost = methodName === SWARM_METHODS.createSwarmOnHost;
+          const host = onHost ? getHost(String(args[0])) : local;
+          const req = args[onHost ? 1 : 0] as CreateSwarmRequest;
+          const snap = normalizeApexSwarmSnapshot({
+            swarmId: `sw-${++nextId}`, title: req.title || 'Swarm', rootThreadId: req.rootThreadId,
+            repoPaths: req.repoPaths, createdAt: new Date().toISOString(), live: true, elastic: true,
+            hostId: host.id, hostName: host.name, powerState: 'awake', lock: null,
+          });
+          swarms.set(snap.swarmId, snap);
+          emit(EVENT_SWARM_HOSTS_CHANGED, listHosts());
+          return snap;
+        }
+        case SWARM_METHODS.sleepSwarm:
+        case SWARM_METHODS.wakeSwarm:
+        case SWARM_METHODS.setAutoSleep:
+        case SWARM_METHODS.acquireSwarmLock:
+        case SWARM_METHODS.releaseSwarmLock: {
+          const snap = getHostSwarm(String(args[0]), String(args[1]));
+          if (methodName === SWARM_METHODS.acquireSwarmLock) {
+            snap.lock = acquireLock(snap, args[2] === true);
+            publishSwarm(snap);
+            return snap.lock;
+          }
+          if (methodName === SWARM_METHODS.releaseSwarmLock) {
+            snap.lock = null;
+            publishSwarm(snap);
+            return;
+          }
+          if (methodName === SWARM_METHODS.setAutoSleep) {
+            snap.autoSleepAfterSec = asNonNegInt(args[2]);
+          } else {
+            const sleep = methodName === SWARM_METHODS.sleepSwarm;
+            snap.powerState = sleep ? 'sleeping' : 'awake';
+            snap.sleepingAt = sleep ? new Date().toISOString() : undefined;
+            snap.sleepReason = sleep ? 'manual' : undefined;
+          }
+          publishSwarm(snap);
+          return snap;
+        }
+        case SWARM_METHODS.attachHostSession: {
+          const req = args[0] as AttachHostSessionRequest;
+          const host = getHost(req.hostId);
+          const snap = getHostSwarm(host.id, req.swarmId);
+          const threadId = snap.rootThreadId || `thread-${snap.swarmId}`;
+          const sessionId = `session-${snap.swarmId}`;
+          snap.lock = { ...acquireLock(snap, req.forceTakeover), sessionId };
+          snap.rootThreadId = threadId;
+          snap.hostSessionId = sessionId;
+          const session = normalizeSessionSnapshot({
+            threadId, sessionId, title: req.title || snap.title, harness: req.harness,
+            model: req.model, effort: req.effort, cwd: req.cwd ?? snap.repoPaths[0],
+            remoteHostId: host.id, remoteHostName: host.name, remoteNetworkMode: host.mode,
+            remoteSwarmId: snap.swarmId,
+          });
+          sessions.set(threadId, session);
+          publishSwarm(snap);
+          return session;
+        }
+        case SWARM_METHODS.detachHostSession: {
+          const threadId = String(args[0]);
+          const session = sessions.get(threadId);
+          if (session?.remoteSwarmId && session.remoteHostId) {
+            const snap = getHostSwarm(session.remoteHostId, session.remoteSwarmId);
+            sessions.delete(threadId);
+            snap.lock = null;
+            snap.hostSessionId = undefined;
+            if (threadId === `thread-${snap.swarmId}`) snap.rootThreadId = undefined;
+            rosterVersion++;
+            emit(EVENTS.threadsChanged, roster());
+            publishSwarm(snap);
+          }
+          return;
+        }
+        case SESSION_METHODS.listThreads:
+          return roster();
+        case SESSION_METHODS.getThreadSnapshot:
+          return sessions.get(String(args[0]));
         case SWARM_METHODS.submitRequest: {
           const req = (args[0] as SubmitSwarmFeatureRequest | undefined) ?? {
             swarmId: 'sw-mock',
