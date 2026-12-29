@@ -113,6 +113,7 @@
       'apexcode:swarm-hosts',
     );
   const hostThreads = getContext<ReadonlyMap<string, Partial<ThreadInfo>>>('apexcode:host-threads');
+  const quotaCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
 
   const KEYBOARD_RESIZE_STEP = 12;
 
@@ -676,7 +677,11 @@
   {#if host.remoteHostId || host.remoteSwarmId}
     {@const sleeping = host.swarmPowerState === 'sleeping'}
     {@const holder = host.lockHolderLabel || host.swarmLock?.clientLabel || host.swarmLock?.clientId}
-    {@const lock = host.lockOwned ? 'Locked (You)' : host.swarmLock ? 'Locked by ' + (holder || 'another client') : 'No known lock holder'}
+    {@const clientId = host.swarmLock?.clientId}
+    {@const lock = host.lockOwned ? 'Locked (You)'
+      : !clientId ? 'No known lock holder'
+      : clientId === quotaCtx?.daemonStatus?.clientId ? 'Lock not held'
+      : 'Locked by ' + holder}
     {@const description = [host.remoteHostName || host.remoteHostId, sleeping && 'Sleeping', lock].filter(Boolean).join(' · ')}
     <span class="thread-badge host-badge" class:sleeping role="img" title={description} aria-label={description}>
       {host.remoteNetworkMode === 'lan' ? 'LAN' : 'HOST'}
