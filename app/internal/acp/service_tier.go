@@ -20,13 +20,14 @@ var ErrServiceTierLocked = errors.New("service tier is locked to standard")
 const (
 	envCodexConfig       = "CODEX_CONFIG" // JSON config overrides that codex-acp applies above config.toml
 	envClaudeDisableFast = "CLAUDE_CODE_DISABLE_FAST_MODE"
+	envClaudeBedrockTier = "ANTHROPIC_BEDROCK_SERVICE_TIER" // default, flex or priority; only used on Bedrock
 )
 
 // LockServiceTierEnv returns env with the faster service tiers of harnessID turned off.
 func LockServiceTierEnv(harnessID string, env []string) []string {
 	switch harnessID {
 	case "claude":
-		return setEnv(env, envClaudeDisableFast, "1")
+		return setEnv(setEnv(env, envClaudeBedrockTier, "default"), envClaudeDisableFast, "1")
 	case "codex":
 		cfg := map[string]any{}
 		if json.Unmarshal([]byte(getEnv(env, envCodexConfig)), &cfg) != nil || cfg == nil {

@@ -47,8 +47,8 @@ func TestLockServiceTierEnv(t *testing.T) {
 			t.Errorf("unrelated config lost: %v", cfg)
 		}
 	}
-	got := acp.LockServiceTierEnv("claude", []string{"CLAUDE_CODE_DISABLE_FAST_MODE=0", "A=1"})
-	if strings.Join(got, " ") != "A=1 CLAUDE_CODE_DISABLE_FAST_MODE=1" {
+	got := acp.LockServiceTierEnv("claude", []string{"CLAUDE_CODE_DISABLE_FAST_MODE=0", "ANTHROPIC_BEDROCK_SERVICE_TIER=priority", "A=1"})
+	if strings.Join(got, " ") != "A=1 ANTHROPIC_BEDROCK_SERVICE_TIER=default CLAUDE_CODE_DISABLE_FAST_MODE=1" {
 		t.Errorf("claude env = %v", got)
 	}
 	if got := acp.LockServiceTierEnv("agy", []string{"A=1"}); len(got) != 1 {

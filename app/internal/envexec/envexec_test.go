@@ -19,6 +19,7 @@ import (
 	"apex/app/internal/acp"
 	"apex/app/internal/vault"
 	"apex/internal/config"
+	"apex/internal/sandbox"
 )
 
 type recordedCall struct {
@@ -684,6 +685,30 @@ func TestGuestAgentsAreLockedToStandardServiceTier(t *testing.T) {
 			}
 			if args := strings.Join(launch.AgentConfig.Args, " "); !strings.Contains(args, want) {
 				t.Errorf("%s/%s: guest command lacks %s: %s", target.Target, id, want, args)
+			}
+		}
+	}
+}
+
+// The sandbox scrubs the environment of an agent. The service tier lock must get through.
+func TestServiceTierLockSurvivesEnvScrub(t *testing.T) {
+	for _, id := range []string{"claude", "codex"} {
+		lock := acp.LockServiceTierEnv(id, nil)
+		if len(lock) == 0 {
+			t.Fatalf("%s: no lock", id)
+		}
+		scrubbed := sandbox.BuildScrubbedEnv([]string{"PATH=/bin"}, nil, lock, "")
+		body, err := buildHelperRunAgentBody(config.EnvironmentConfig{}, acp.AgentConfig{ID: id}, "/work", lock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range lock {
+			name, _, _ := strings.Cut(entry, "=")
+			if !slices.Contains(scrubbed, entry) {
+				t.Errorf("%s: %s is scrubbed", id, name)
+			}
+			if !strings.Contains(body, name) {
+				t.Errorf("%s: helper does not pass %s: %s", id, name, body)
 			}
 		}
 	}
