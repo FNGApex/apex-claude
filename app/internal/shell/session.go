@@ -342,6 +342,7 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 			t.sessionID = ""
 			t.lastSessionID = lt.Meta.SessionID
 			t.parentThreadID = lt.Meta.ParentThreadID
+			t.agentStarted = lt.Meta.AgentStarted || t.parentThreadID != "" // older files lack the flag
 			t.workerID = lt.Meta.WorkerID
 			t.workerRepoPath = lt.Meta.WorkerRepoPath
 			t.workerSlug = lt.Meta.WorkerSlug

@@ -34,7 +34,8 @@ const (
 	EnvLoadSessionReplay = "APEX_ACPTEST_LOAD_REPLAY"    // "1": replay historical session/update frames during session/load
 	EnvLoadSessionFail   = "APEX_ACPTEST_LOAD_FAIL"      // "1": fail session/load with session expired (-32602)
 	EnvNewSessionID      = "APEX_ACPTEST_NEW_SESSION_ID" // custom sessionId returned by session/new
-	EnvCodexOptions      = "APEX_ACPTEST_CODEX_OPTIONS"  // "model,effort,tier": offer codex-acp's configOptions with these values
+	EnvCodexOptions      = "APEX_ACPTEST_CODEX_OPTIONS"  // "model,effort,tier": offer codex-acp's configOptions with these values, without the empty ones
+	EnvRejectOption      = "APEX_ACPTEST_REJECT_OPTION"  // a configId that session/set_config_option refuses with an error
 	EnvStuckOption       = "APEX_ACPTEST_STUCK_OPTION"   // a configId whose value session/set_config_option leaves as it is
 )
 
@@ -122,11 +123,17 @@ func (a *agent) configOptions() []any {
 		return map[string]any{"id": codexOptionIDs[i], "name": codexOptionIDs[i], "category": category, "type": "select",
 			"currentValue": cur[i], "options": opts}
 	}
-	return []any{
+	out := []any{}
+	for i, o := range []any{
 		option(0, "model", "gpt-6.3-astra", "gpt-6.2-astra"),
 		option(1, "thought_level", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
 		option(2, "speed", "off", "fast"),
+	} {
+		if cur[i] != "" {
+			out = append(out, o)
+		}
 	}
+	return out
 }
 
 type msg struct {
@@ -296,6 +303,10 @@ func (a *agent) handle(line []byte) {
 	case "session/set_config_option":
 		var p struct{ ConfigID, Value string }
 		_ = json.Unmarshal(m.Params, &p)
+		if p.ConfigID == os.Getenv(EnvRejectOption) {
+			a.replyError(m.ID, -32602, "rejected "+p.ConfigID)
+			return
+		}
 		if p.ConfigID != os.Getenv(EnvStuckOption) {
 			a.setCodexOption(p.ConfigID, p.Value)
 		}

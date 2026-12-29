@@ -3,11 +3,14 @@ package shell
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"apex/app/internal/acp"
 	"apex/app/internal/acp/acptest"
+	"apex/app/internal/mcpbroker"
 )
 
 func TestSplitModelAndEffort(t *testing.T) {
@@ -128,5 +131,187 @@ func TestCodexThreadStartsOnAstraHighStandard(t *testing.T) {
 	}
 	if err := th.SetConfigOption(context.Background(), "fast-mode", "fast"); !errors.Is(err, acp.ErrServiceTierLocked) {
 		t.Fatalf("SetConfigOption(fast) = %v", err)
+	}
+}
+
+// codexLookup runs codex as the fake agent, with the environment that env holds at each launch.
+func codexLookup(env *atomic.Pointer[[]string]) func(string) (acp.AgentConfig, error) {
+	return func(id string) (acp.AgentConfig, error) {
+		if id != "codex" {
+			return cp5Lookup(id)
+		}
+		return acp.AgentConfig{ID: "codex", Name: "Codex", Command: acptest.Command(), Args: acptest.Args(),
+			Env: acptest.Env(append([]string{acptest.EnvLoadSession + "=1"}, *env.Load()...)...)}, nil
+	}
+}
+
+const (
+	codexAccount = acptest.EnvCodexOptions + "=gpt-6.2-astra,medium,off" // what the account's config.toml selects
+	codexNotice  = "Codex settings not applied: "
+)
+
+// Ways in which a Codex session does not end up on the model and effort asked for, and what is reported.
+var codexFailures = []struct {
+	name string
+	env  []string
+	want string
+}{
+	{"model rejected", []string{codexAccount, acptest.EnvRejectOption + "=model"}, "model gpt-6.2-astra at effort high"},
+	{"effort rejected", []string{codexAccount, acptest.EnvRejectOption + "=reasoning_effort"}, "model gpt-6.3-astra at effort medium"},
+	{"model unchanged", []string{codexAccount, acptest.EnvStuckOption + "=model"}, "model gpt-6.2-astra at effort high"},
+	{"effort unchanged", []string{codexAccount, acptest.EnvStuckOption + "=reasoning_effort"}, "model gpt-6.3-astra at effort medium"},
+	{"no model option", []string{acptest.EnvCodexOptions + "=,high,off"}, "model unknown at effort high"},
+	{"no effort option", []string{acptest.EnvCodexOptions + "=gpt-6.3-astra,,off"}, "model gpt-6.3-astra at effort unknown"},
+	{"no options", nil, "model unknown at effort unknown"},
+}
+
+func TestAgentStartedCodexFailsUnlessSettingsApply(t *testing.T) {
+	m, _, _, _ := newCP5Env(t, initGitRepo(t, true))
+	var env atomic.Pointer[[]string]
+	m.lookup = codexLookup(&env)
+	parent := createThread(t, m, CreateThreadRequest{Harness: "fake"})
+	waitThreadState(t, m, parent.ThreadID, StateIdle)
+
+	launches := map[string]func() (string, error){
+		"launch_thread": func() (string, error) {
+			r, err := m.LaunchThread(t.Context(), parent.ThreadID, mcpbroker.LaunchThreadArgs{Harness: "codex", Prompt: acptest.PromptConfig})
+			return r.ThreadID, err
+		},
+		"spawn_subagent": func() (string, error) {
+			r, err := m.SpawnSubagent(t.Context(), parent.ThreadID, mcpbroker.SpawnSubagentArgs{Harness: "codex", Brief: acptest.PromptConfig})
+			return r.ThreadID, err
+		},
+		"delegate_worker": func() (string, error) {
+			r, err := m.DelegateWorker(t.Context(), parent.ThreadID, mcpbroker.DelegateWorkerArgs{Slug: "w", Harness: "codex", Brief: acptest.PromptConfig})
+			return r.ThreadID, err
+		},
+	}
+	for name, launch := range launches {
+		for _, tc := range codexFailures {
+			env.Store(&tc.env)
+			if id, err := launch(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s, %s: thread %q, error %v; want %q", name, tc.name, id, err, tc.want)
+			}
+		}
+		if n := len(m.ActiveThreadsForWorkspace("w1")); n != 1 {
+			t.Fatalf("%s: %d threads left, want only the parent", name, n)
+		}
+
+		// A thread that started well is held to the same rule when it starts again.
+		good := []string{codexAccount}
+		env.Store(&good)
+		id, err := launch()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		waitUntil(t, name+" turn", func() bool {
+			s, _ := m.Snapshot(id)
+			return s.State == StateIdle && strings.Contains(collectAgentText(s.Events), "gpt-6.3-astra,high,off")
+		})
+		for _, again := range []string{"resume", "restart", "prompt"} {
+			if err := m.StopThread(id); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := m.Snapshot(id)
+			env.Store(&codexFailures[0].env)
+			switch again {
+			case "resume":
+				_, err = m.ResumeThread(id)
+			case "restart":
+				_, err = m.RestartThread(id)
+			case "prompt":
+				_, err = m.SubmitPrompt(id, "hello", nil, "")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap := waitThreadState(t, m, id, StateError)
+			if !strings.Contains(snap.Error, codexFailures[0].want) {
+				t.Errorf("%s, %s: error %q", name, again, snap.Error)
+			}
+			if again != "restart" && collectAgentText(snap.Events) != collectAgentText(before.Events) {
+				t.Errorf("%s, %s: the agent got a prompt", name, again)
+			}
+		}
+		if err := m.CloseThread(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// What an agent reports or the operator picks during a session does not outlive it: a restart returns to the rule.
+func TestAgentStartedCodexReturnsToRule(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	env := atomic.Pointer[[]string]{}
+	env.Store(&[]string{codexAccount})
+	open := func() *SessionManager {
+		store := newStateStore(dir, t.Logf)
+		reg := NewWorkspaceRegistry(&recorder{})
+		reg.AttachStore(store)
+		if len(reg.List()) == 0 {
+			if _, err := reg.Add(AddWorkspaceRequest{Name: "ws", Roots: []string{t.TempDir()}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := NewSessionManager(&recorder{}, reg)
+		m.lookup = codexLookup(&env)
+		m.AttachStore(store)
+		t.Cleanup(m.Shutdown)
+		return m
+	}
+	m := open()
+	parent := createThread(t, m, CreateThreadRequest{Harness: "fake"})
+	waitThreadState(t, m, parent.ThreadID, StateIdle)
+	r, err := m.LaunchThread(t.Context(), parent.ThreadID, mcpbroker.LaunchThreadArgs{Harness: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, _ := m.get(r.ThreadID)
+	for id, v := range map[string]string{"model": "gpt-6.2-astra", "reasoning_effort": "persistent"} {
+		if err := th.SetConfigOption(t.Context(), id, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Shutdown()
+
+	m = open()
+	if _, err := m.ResumeThread(r.ThreadID); err != nil {
+		t.Fatal(err)
+	}
+	if s := waitThreadState(t, m, r.ThreadID, StateIdle); s.Model != "gpt-6.3-astra" || s.Effort != "xhigh" {
+		t.Fatalf("resumed on %s/%s", s.Model, s.Effort)
+	}
+}
+
+func TestOperatorStartedCodexReportsSettingsInUse(t *testing.T) {
+	m, _, _, _ := newCP5Env(t, initGitRepo(t, false))
+	var env atomic.Pointer[[]string]
+	m.lookup = codexLookup(&env)
+	notices := func(s SessionSnapshot) (out []string) {
+		for _, e := range s.Events {
+			if e.Kind == EvSystem && strings.HasPrefix(e.Message, codexNotice) {
+				out = append(out, e.Message)
+			}
+		}
+		return out
+	}
+	for _, tc := range codexFailures {
+		env.Store(&tc.env)
+		id := createThread(t, m, CreateThreadRequest{Harness: "codex"}).ThreadID
+		if got := notices(waitThreadState(t, m, id, StateIdle)); len(got) != 1 || !strings.Contains(got[0], tc.want) {
+			t.Errorf("%s: notices %q, want %q", tc.name, got, tc.want)
+		}
+		if err := m.SendPrompt(id, acptest.PromptConfig); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		if err := m.CloseThread(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The operator's own choice is not a failure.
+	env.Store(&[]string{codexAccount})
+	id := createThread(t, m, CreateThreadRequest{Harness: "codex", Model: "gpt-6.2-astra", Effort: "low"}).ThreadID
+	if s := waitThreadState(t, m, id, StateIdle); len(notices(s)) != 0 || s.Model != "gpt-6.2-astra" || s.Effort != "low" {
+		t.Errorf("runs on %s/%s with notices %q", s.Model, s.Effort, notices(s))
 	}
 }

@@ -408,6 +408,7 @@ type persistedThread struct {
 	Effort         string      `json:"effort,omitempty"`
 	Archived       bool        `json:"archived,omitempty"`
 	ArchivedAt     string      `json:"archivedAt,omitempty"`
+	AgentStarted   bool        `json:"agentStarted,omitempty"`
 	ParentThreadID string      `json:"parentThreadId,omitempty"`
 	WorkerID       string      `json:"workerId,omitempty"`
 	WorkerRepoPath string      `json:"workerRepoPath,omitempty"`
