@@ -12,12 +12,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const daemonInfoFile = "swarmd.json"
+const (
+	daemonInfoFile = "swarmd.json"
+
+	// maxRPCResponseBytes bounds the response Call reads.
+	maxRPCResponseBytes = 16 << 20
+)
+
+// RPCCodeLocked is the JSON-RPC error code apex-swarmd answers when a swarm's lock refuses a call.
+const RPCCodeLocked = -32001
 
 // DaemonInfoPath returns <stateDir>/swarmd.json.
 func DaemonInfoPath(stateDir string) string {
@@ -50,33 +60,37 @@ func WriteDaemonInfo(stateDir string, info DaemonInfo) error {
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".swarmd-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), DaemonInfoPath(dir))
+	return WriteFileAtomic(DaemonInfoPath(dir), append(data, '\n'))
 }
 
 // RemoveDaemonInfo deletes <stateDir>/swarmd.json if present.
 func RemoveDaemonInfo(stateDir string) error {
 	err := os.Remove(DaemonInfoPath(stateDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// RemoveDaemonInfoIf deletes <stateDir>/swarmd.json only while it names the daemon with this pid and token, so that a
+// daemon shutting down does not remove its successor's file. A missing file is success; one that cannot be read or
+// parsed is left in place and reported.
+func RemoveDaemonInfoIf(stateDir string, pid int, token string) error {
+	data, err := readFileRetry(DaemonInfoPath(stateDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var info DaemonInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		return fmt.Errorf("parse %s: %w", daemonInfoFile, err)
+	}
+	if info.PID != pid || info.Token != token {
+		return nil
+	}
+	err = retryFileOp(func() error { return os.Remove(DaemonInfoPath(stateDir)) })
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -116,6 +130,17 @@ type Client struct {
 	httpClient *http.Client
 	sseClient  *http.Client
 	nextID     atomic.Int64
+
+	leaseMu sync.Mutex
+	leases  map[leaseKey]grantedLease // the newest grant seen per swarm and client
+	deadIDs map[string]struct{}       // lock ids released or refused, which a late reply must not restore
+}
+
+type leaseKey struct{ swarmID, clientID string }
+
+type grantedLease struct {
+	lockID string
+	token  int64
 }
 
 // NewClient constructs a Client from DaemonInfo.
@@ -164,15 +189,29 @@ func (c *Client) PingInfo(ctx context.Context) (HostInfo, error) {
 	return host, nil
 }
 
-// AcquireLock requests an exclusive attachment lease from the host.
+// AcquireLock requests an exclusive attachment lease from the host. When this Client already holds the swarm's lease
+// for clientID, it presents that lock id, which renews the lease.
 func (c *Client) AcquireLock(ctx context.Context, swarmID, clientID, clientLabel, sessionID string, ttlSec int, force bool) (SwarmLock, error) {
-	var lock SwarmLock
-	err := c.Call(ctx, "swarm.lock.acquire", map[string]any{
+	return c.AcquireLockWithID(ctx, swarmID, c.heldLockID(swarmID, clientID), clientID, clientLabel, sessionID, ttlSec, force)
+}
+
+// AcquireLockWithID is AcquireLock for a caller that kept the lock id itself, such as a later process. An empty lockID
+// asks for a new lease.
+func (c *Client) AcquireLockWithID(ctx context.Context, swarmID, lockID, clientID, clientLabel, sessionID string, ttlSec int, force bool) (SwarmLock, error) {
+	params := map[string]any{
 		"swarmId": swarmID, "clientId": clientID, "clientLabel": clientLabel,
 		"sessionId": sessionID, "ttlSeconds": ttlSec, "force": force,
-	}, &lock)
+	}
+	if lockID != "" {
+		params["lockId"] = lockID
+	}
+	var lock SwarmLock
+	err := c.Call(ctx, "swarm.lock.acquire", params, &lock)
 	if err == nil && lock.LockID == "" {
 		return SwarmLock{}, errors.New("swarm.lock.acquire result missing lockId")
+	}
+	if err == nil {
+		c.rememberLease(swarmID, clientID, lock)
 	}
 	return lock, err
 }
@@ -186,22 +225,86 @@ func (c *Client) HeartbeatLock(ctx context.Context, swarmID, lockID, clientID st
 	if err == nil && lock.LockID == "" {
 		return SwarmLock{}, errors.New("swarm.lock.heartbeat result missing lockId")
 	}
+	if err == nil {
+		if clientID == "" {
+			clientID = lock.ClientID
+		}
+		c.rememberLease(swarmID, clientID, lock)
+	}
 	return lock, err
 }
 
 // ReleaseLock relinquishes an attachment lease.
 func (c *Client) ReleaseLock(ctx context.Context, swarmID, lockID, clientID string, force bool) error {
-	return c.Call(ctx, "swarm.lock.release", map[string]any{
+	err := c.Call(ctx, "swarm.lock.release", map[string]any{
 		"swarmId": swarmID, "lockId": lockID, "clientId": clientID, "force": force,
 	}, nil)
+	if err == nil {
+		c.forgetLock(lockID)
+		// A forced release, or one that succeeds without an id, leaves no lease on the swarm at all.
+		if force || lockID == "" {
+			c.forgetSwarmLocks(swarmID)
+		}
+	}
+	return err
 }
 
-// GetLock returns the active lease, or nil when the swarm is unlocked.
+func (c *Client) heldLockID(swarmID, clientID string) string {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	held := c.leases[leaseKey{swarmID, strings.TrimSpace(clientID)}]
+	if _, dead := c.deadIDs[held.lockID]; dead {
+		return ""
+	}
+	return held.lockID
+}
+
+// rememberLease records a grant, unless a higher fencing token shows that the reply arrived late.
+func (c *Client) rememberLease(swarmID, clientID string, lock SwarmLock) {
+	key := leaseKey{swarmID, strings.TrimSpace(clientID)}
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	if lock.FencingToken < c.leases[key].token {
+		return
+	}
+	if c.leases == nil {
+		c.leases = map[leaseKey]grantedLease{}
+	}
+	c.leases[key] = grantedLease{lock.LockID, lock.FencingToken}
+}
+
+func (c *Client) forgetLock(lockID string) {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	c.forgetLockHeld(lockID)
+}
+
+func (c *Client) forgetSwarmLocks(swarmID string) {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	for key, held := range c.leases {
+		if key.swarmID == swarmID {
+			c.forgetLockHeld(held.lockID)
+		}
+	}
+}
+
+func (c *Client) forgetLockHeld(lockID string) {
+	if lockID == "" {
+		return
+	}
+	if c.deadIDs == nil {
+		c.deadIDs = map[string]struct{}{}
+	}
+	c.deadIDs[lockID] = struct{}{}
+}
+
+// GetLock returns the active lease, or nil when the swarm is unlocked. A host redacts the lock id.
 func (c *Client) GetLock(ctx context.Context, swarmID string) (*SwarmLock, error) {
 	var lock *SwarmLock
 	err := c.Call(ctx, "swarm.lock.status", map[string]string{"swarmId": swarmID}, &lock)
-	if err == nil && lock != nil && lock.LockID == "" {
-		return nil, errors.New("swarm.lock.status result missing lockId")
+	if err == nil && lock != nil && lock.ClientID == "" {
+		return nil, errors.New("swarm.lock.status result missing clientId")
 	}
 	return lock, err
 }
@@ -228,7 +331,8 @@ func (c *Client) WakeSwarm(ctx context.Context, swarmID, lockID string) (SwarmMe
 	return meta, err
 }
 
-// Call invokes a JSON-RPC 2.0 method on POST <url>/rpc.
+// Call invokes a JSON-RPC 2.0 method on POST <url>/rpc. With a non-nil out, a null result is an error unless out can
+// hold it, that is, out points to a pointer, slice, map or interface.
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
 	reqBody, err := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
@@ -254,7 +358,7 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
 	if err != nil {
 		return err
 	}
@@ -265,22 +369,51 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		}
 		return fmt.Errorf("swarmd HTTP %d: %s", resp.StatusCode, msg)
 	}
+	if len(body) > maxRPCResponseBytes {
+		return fmt.Errorf("swarmd rpc %s: response too large (over %d bytes)", method, maxRPCResponseBytes)
+	}
 	var rpcResp jsonRPCResponse
 	if err := json.Unmarshal(body, &rpcResp); err != nil {
 		return fmt.Errorf("decode swarmd rpc response: %w", err)
 	}
 	if rpcResp.Error != nil {
+		if rpcResp.Error.Code == RPCCodeLocked {
+			// The host refused whatever lock id the call presented.
+			var sent struct {
+				Params struct {
+					LockID string `json:"lockId"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(reqBody, &sent) == nil {
+				c.forgetLock(sent.Params.LockID)
+			}
+		}
 		return rpcResp.Error
 	}
 	if len(rpcResp.Result) == 0 {
 		return fmt.Errorf("decode swarmd rpc response for %s: missing result or error", method)
 	}
-	if out != nil && !bytes.Equal(bytes.TrimSpace(rpcResp.Result), []byte("null")) {
+	if out != nil {
+		if bytes.Equal(bytes.TrimSpace(rpcResp.Result), []byte("null")) && !acceptsNull(out) {
+			return fmt.Errorf("decode swarmd rpc response for %s: null result", method)
+		}
 		if err := json.Unmarshal(rpcResp.Result, out); err != nil {
 			return fmt.Errorf("decode swarmd rpc result: %w", err)
 		}
 	}
 	return nil
+}
+
+func acceptsNull(out any) bool {
+	t := reflect.TypeOf(out)
+	if t.Kind() != reflect.Pointer {
+		return false
+	}
+	switch t.Elem().Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface:
+		return true
+	}
+	return false
 }
 
 // StreamEvents subscribes to GET <url>/events (SSE) and invokes onEvent for each

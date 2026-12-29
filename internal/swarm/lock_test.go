@@ -55,9 +55,10 @@ func TestLockExclusionRenewalAndRelease(t *testing.T) {
 	if l, err := st.GetLock("sw"); l != nil || err != nil {
 		t.Fatalf("GetLock on unlocked swarm = %+v, %v", l, err)
 	}
-	if err := st.ValidateLock("sw", "anything"); err != nil {
+	if err := st.ValidateLock("sw", ""); err != nil {
 		t.Fatalf("ValidateLock on unlocked swarm: %v", err)
 	}
+	wantLockedBy(t, "ValidateLock with an id on unlocked swarm", st.ValidateLock("sw", "anything"), "")
 	if _, err := st.AcquireLock("sw", "  ", "", "", 0, false); !errors.Is(err, exit.Usage) {
 		t.Fatalf("empty client id: %v, want Usage", err)
 	}
@@ -80,7 +81,17 @@ func TestLockExclusionRenewalAndRelease(t *testing.T) {
 	}
 
 	advance(20 * time.Second)
-	renewed, err := st.AcquireLock("sw", "a", "", "s2", 45, false)
+	// A client id is public: alone, or with a wrong lock id, it neither yields the id nor extends the lease.
+	_, err = st.AcquireLock("sw", "a", "", "s2", 45, false)
+	wantLockedBy(t, "re-acquire by client id", err, a.LockID)
+	_, err = st.AcquireLockWithID("sw", "bogus", "a", "", "s2", 45, false)
+	wantLockedBy(t, "renewal with a wrong lock id", err, a.LockID)
+	_, err = st.AcquireLockWithID("sw", a.LockID, "b", "", "", 45, false)
+	wantLockedBy(t, "renewal by another client", err, a.LockID)
+	if got, err := st.GetLock("sw"); err != nil || got == nil || *got != a {
+		t.Fatalf("refused re-acquires changed the lease: %+v, %v", got, err)
+	}
+	renewed, err := st.AcquireLockWithID("sw", a.LockID, "a", "", "s2", 45, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +178,7 @@ func TestLockTTLBounds(t *testing.T) {
 	for _, tc := range []struct{ in, want int }{
 		{-5, DefaultLockTTLSeconds}, {0, DefaultLockTTLSeconds}, {1, MinLockTTLSeconds}, {120, 120}, {9999, MaxLockTTLSeconds},
 	} {
-		l, err := st.AcquireLock("sw", "a", "", "", tc.in, false)
+		l, err := st.AcquireLock("sw", "a", "", "", tc.in, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -492,5 +503,245 @@ func TestConcludedSwarmHasNoActiveLock(t *testing.T) {
 	}
 	if _, err := st.HeartbeatLock("sw", l.LockID, "", 0); !errors.Is(err, exit.NotFound) {
 		t.Fatalf("HeartbeatLock on archived swarm: %v, want NotFound", err)
+	}
+}
+
+func TestSupersededLockIDNeverWorksAgain(t *testing.T) {
+	st, advance := newLockStore(t)
+	check := func(how, id string) {
+		t.Helper()
+		wantLockedBy(t, how+": validate", st.ValidateLock("sw", id), "")
+		_, err := st.SleepSwarmWithLock("sw", "stale", id)
+		wantLockedBy(t, how+": sleep", err, "")
+		_, err = st.WakeSwarmWithLock("sw", id)
+		wantLockedBy(t, how+": wake", err, "")
+		_, err = st.HeartbeatLock("sw", id, "a", 0)
+		wantLockedBy(t, how+": heartbeat", err, "")
+		if !strings.Contains(err.Error(), "expired or been released") || strings.Contains(err.Error(), id) {
+			t.Fatalf("%s: error = %q", how, err)
+		}
+		if err := st.ReleaseLock("sw", id, "a", false); err != nil {
+			t.Fatalf("%s: release must stay idempotent: %v", how, err)
+		}
+		if err := st.ValidateLock("sw", ""); err != nil {
+			t.Fatalf("%s: unlocked swarm refused an empty id: %v", how, err)
+		}
+	}
+
+	superseded := mustAcquire(t, st, "a", false)
+	next := mustAcquire(t, st, "b", true)
+	if err := st.ReleaseLock("sw", next.LockID, "b", false); err != nil {
+		t.Fatal(err)
+	}
+	check("released successor", superseded.LockID)
+
+	expired := mustAcquire(t, st, "a", false)
+	advance(time.Minute)
+	check("expired", expired.LockID)
+	// Renewing an expired lease is a new grant.
+	again, err := st.AcquireLockWithID("sw", expired.LockID, "a", "", "", 30, false)
+	if err != nil || again.LockID == expired.LockID || again.FencingToken != expired.FencingToken+1 {
+		t.Fatalf("acquire after expiry = %+v, %v", again, err)
+	}
+	forced, err := st.AcquireLockWithID("sw", again.LockID, "a", "", "", 30, true)
+	if err != nil || forced.LockID == again.LockID || forced.FencingToken != again.FencingToken+1 {
+		t.Fatalf("forced acquire by the holder = %+v, %v", forced, err)
+	}
+}
+
+func TestLockedErrorWithRedactedHolder(t *testing.T) {
+	held := SwarmLock{LockID: "lock-secret", SwarmID: "sw", ClientID: "a", ClientLabel: "alice", ExpiresAt: "later"}
+	for _, l := range []SwarmLock{held, *held.Redacted()} {
+		if msg := (&LockedError{Current: l}).Error(); !strings.Contains(msg, "held by alice (a)") || strings.Contains(msg, "lock-secret") {
+			t.Errorf("holder error = %q", msg)
+		}
+	}
+	if msg := (&LockedError{}).Error(); !strings.Contains(msg, "expired or been released") {
+		t.Errorf("lost lease error = %q", msg)
+	}
+}
+
+func TestCorruptLockIsIsolatedPerSwarm(t *testing.T) {
+	st, _ := newLockStore(t)
+	for _, id := range []string{"healthy", "broken"} {
+		if _, err := st.CreateSwarm(CreateSwarmOpts{SwarmID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.AddMember("sw", Member{Name: "w", Role: RoleSwarmWorker, State: MemberStateWorking}); err != nil {
+		t.Fatal(err)
+	}
+	damage := func(id, file string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(st.SwarmDir(id), file), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	damage("sw", fileLockJSON)
+	damage("broken", fileFeaturesJSON)
+
+	list, err := st.ListSwarms()
+	if err != nil {
+		t.Fatalf("one damaged swarm failed the list: %v", err)
+	}
+	got := map[string]SwarmSnapshot{}
+	for _, sw := range list {
+		got[sw.SwarmID] = sw
+	}
+	if len(got) != 2 || got["healthy"].LockError != "" {
+		t.Fatalf("list = %+v", got)
+	}
+	one, err := st.LoadSwarm("sw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sw := range []SwarmSnapshot{got["sw"], one} {
+		if sw.Lock != nil || !strings.Contains(sw.LockError, fileLockJSON) || len(sw.Members) != 1 {
+			t.Fatalf("damaged swarm = %+v", sw)
+		}
+	}
+	if _, err := st.LoadSwarm("broken"); !errors.Is(err, exit.Corrupt) {
+		t.Fatalf("LoadSwarm with a damaged features.json: %v", err)
+	}
+
+	for name, fn := range map[string]func() error{
+		"validate":   func() error { return st.ValidateLock("sw", "") },
+		"status":     func() error { _, err := st.GetLock("sw"); return err },
+		"acquire":    func() error { _, err := st.AcquireLock("sw", "b", "", "", 0, false); return err },
+		"sleep":      func() error { _, err := st.SleepSwarm("sw", "idle"); return err },
+		"wake":       func() error { _, err := st.WakeSwarm("sw"); return err },
+		"sleep lock": func() error { _, err := st.SleepSwarmWithLock("sw", "idle", ""); return err },
+		"release":    func() error { return st.ReleaseLock("sw", "x", "", false) },
+	} {
+		if err := fn(); !errors.Is(err, exit.Corrupt) {
+			t.Errorf("%s on a damaged lock: %v, want Corrupt", name, err)
+		}
+	}
+	if got := memberStates(t, st, "sw")["w"]; got != MemberStateWorking {
+		t.Fatalf("member state after refused transitions = %q", got)
+	}
+
+	mustAcquire(t, st, "b", true)
+	if sw, err := st.LoadSwarm("sw"); err != nil || sw.Lock == nil || sw.LockError != "" {
+		t.Fatalf("after forced acquire: %+v, %v", sw, err)
+	}
+	damage("sw", fileLockJSON)
+	if err := st.ReleaseLock("sw", "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if sw, err := st.LoadSwarm("sw"); err != nil || sw.Lock != nil || sw.LockError != "" {
+		t.Fatalf("after forced release: %+v, %v", sw, err)
+	}
+}
+
+func TestListSwarmsReportsUnreadableRoot(t *testing.T) {
+	st := NewStore(t.TempDir())
+	if err := os.WriteFile(st.SwarmsRoot(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := st.ListSwarms(); err == nil {
+		t.Fatalf("ListSwarms with an unreadable root = %+v", list)
+	}
+}
+
+func TestNormalizeAfterRestart(t *testing.T) {
+	st, advance := newLockStore(t)
+	for name, state := range map[string]string{"busy": MemberStateWorking, "parked": MemberStateStopped, "gone": MemberStateKilled} {
+		m := Member{Name: name, Role: RoleSwarmWorker, State: state, WaitSince: 7, MentionsOnly: true, LastReadSeq: 9}
+		if _, err := st.AddMember("sw", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := st.SwarmDir("sw")
+	setPower := func(state string) {
+		t.Helper()
+		if _, err := st.mutateLiveMeta("sw", func(_ string, meta *SwarmMeta) error {
+			meta.PowerState, meta.SleepingAt, meta.SleepReason = state, "then", "idle"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// unwritten runs NormalizeAfterRestart and fails when it rewrote either file.
+	unwritten := func(how string) {
+		t.Helper()
+		past := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+		for _, name := range []string{fileSwarmJSON, fileMembersJSON} {
+			if err := os.Chtimes(filepath.Join(dir, name), past, past); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.NormalizeAfterRestart("sw"); err != nil {
+			t.Fatalf("%s: %v", how, err)
+		}
+		for _, name := range []string{fileSwarmJSON, fileMembersJSON} {
+			if info, err := os.Stat(filepath.Join(dir, name)); err != nil || !info.ModTime().Equal(past) {
+				t.Fatalf("%s: %s was written", how, name)
+			}
+		}
+	}
+	check := func(how, power string, want map[string]string) {
+		t.Helper()
+		snap, err := st.LoadSwarm("sw")
+		if err != nil || snap.PowerState != power {
+			t.Fatalf("%s: power = %q, %v", how, snap.PowerState, err)
+		}
+		for _, m := range snap.Members {
+			if m.State != want[m.Name] {
+				t.Errorf("%s: %s is %s, want %s", how, m.Name, m.State, want[m.Name])
+			}
+			if m.WaitSince != 7 && !m.Killed || m.MentionsOnly != !m.Killed || m.LastReadSeq != 9 {
+				t.Errorf("%s: %s lost its wait filter: %+v", how, m.Name, m)
+			}
+		}
+	}
+
+	setPower(PowerStateSleeping)
+	unwritten("sleeping")
+
+	setPower(PowerStateAwake)
+	if err := st.NormalizeAfterRestart("sw"); err != nil {
+		t.Fatal(err)
+	}
+	check("awake", PowerStateAwake, map[string]string{"busy": MemberStateWaiting, "parked": MemberStateStopped, "gone": MemberStateKilled})
+	unwritten("clean")
+
+	setPower(PowerStateWaking)
+	if _, err := st.UpdateMemberState("sw", "busy", MemberStateWorking); err != nil {
+		t.Fatal(err)
+	}
+	advance(time.Hour)
+	if err := st.NormalizeAfterRestart("sw"); err != nil {
+		t.Fatal(err)
+	}
+	check("waking", PowerStateAwake, map[string]string{"busy": MemberStateWaiting, "parked": MemberStateWaiting, "gone": MemberStateKilled})
+	if meta, err := readSwarmMeta(dir); err != nil || meta.SleepingAt != "" || meta.SleepReason != "" || meta.LastActivityAt != st.stamp() {
+		t.Fatalf("waking meta = %+v, %v", meta, err)
+	}
+
+	if _, err := st.ConcludeSwarm("sw", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.NormalizeAfterRestart("sw"); !errors.Is(err, exit.NotFound) {
+		t.Fatalf("archived swarm: %v", err)
+	}
+}
+
+func TestMemberStateChangesKeepWaitFilter(t *testing.T) {
+	st, _ := newLockStore(t)
+	if _, err := st.AddMember("sw", Member{Name: "w", Role: RoleSwarmWorker}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetMemberWait("sw", "w", 5, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{MemberStateWorking, MemberStateStopped, MemberStateWaiting} {
+		m, err := st.UpdateMemberState("sw", "w", state)
+		if err != nil || m.State != state || m.WaitSince != 5 || !m.MentionsOnly || m.LastReadSeq != 5 {
+			t.Fatalf("after %s: %+v, %v", state, m, err)
+		}
+	}
+	if m, err := st.UpdateMemberState("sw", "w", MemberStateKilled); err != nil || m.WaitSince != 0 || m.MentionsOnly {
+		t.Fatalf("after kill: %+v, %v", m, err)
 	}
 }

@@ -409,8 +409,9 @@ func (s *Store) loadSwarmFromDirLocked(dir string) (SwarmSnapshot, error) {
 		HostSessionID:     meta.HostSessionID,
 	}
 	if meta.Live {
+		// A damaged lock must not hide the swarm. Mutations read the lock themselves and keep failing closed.
 		if snap.Lock, err = s.activeLock(dir); err != nil {
-			return SwarmSnapshot{}, err
+			snap.LockError = err.Error()
 		}
 	}
 	if snap.Backend == "" {
@@ -506,6 +507,7 @@ func (s *Store) loadSwarmFromDirLocked(dir string) (SwarmSnapshot, error) {
 
 // ListSwarms returns snapshots for active live swarms under <stateDir>/swarms/, sorted newest CreatedAt first.
 // Concluded/archived swarms live under <stateDir>/swarms-archive/ and are returned by ListArchivedSwarms.
+// A swarm whose files cannot be loaded is left out, so that it does not take the others with it.
 func (s *Store) ListSwarms() ([]SwarmSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -513,7 +515,9 @@ func (s *Store) ListSwarms() ([]SwarmSnapshot, error) {
 	root := s.SwarmsRoot()
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		// Windows also answers "not found" for a root that is a file, which is not an empty one.
+		info, statErr := os.Stat(root)
+		if errors.Is(err, os.ErrNotExist) && (statErr != nil || info.IsDir()) {
 			return []SwarmSnapshot{}, nil
 		}
 		return nil, err
@@ -528,10 +532,7 @@ func (s *Store) ListSwarms() ([]SwarmSnapshot, error) {
 			continue
 		}
 		snap, err := s.loadSwarmFromDirLocked(dir)
-		if err != nil {
-			return nil, err
-		}
-		if !snap.Live {
+		if err != nil || !snap.Live {
 			continue
 		}
 		out = append(out, snap)
@@ -627,17 +628,18 @@ func moveMemberStates(dir, state string, match func(current string) bool) error 
 }
 
 // mutatePower checks the attachment under the same file lock as the transition.
-// Only the original host operations pass nil. An empty ID still requires an unlocked swarm.
+// Only the original host operations pass nil, which skips the holder check but still fails on a damaged lock.json, so
+// that a swarm with an unknown holder is not auto-slept. An empty ID still requires an unlocked swarm.
 func (s *Store) mutatePower(swarmID string, lockID *string, fn func(string, *SwarmMeta) error) (SwarmMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return s.mutateLiveMeta(swarmID, func(dir string, meta *SwarmMeta) error {
+		cur, err := s.activeLock(dir)
+		if err != nil {
+			return err
+		}
 		if lockID != nil {
-			cur, err := s.activeLock(dir)
-			if err != nil {
-				return err
-			}
 			if err := cur.validate(*lockID); err != nil {
 				return err
 			}
@@ -705,6 +707,32 @@ func (s *Store) wakeSwarm(dir string, meta *SwarmMeta) error {
 	meta.SleepReason = ""
 	meta.LastActivityAt = s.stamp()
 	return nil
+}
+
+// NormalizeAfterRestart repairs the state a stopped host process left behind: working members return to waiting with
+// their wait filter and read position, and a swarm caught waking finishes waking. A sleeping, concluded or already
+// consistent swarm is not written. Only the daemon that owns the state dir may call it, before it starts any member.
+func (s *Store) NormalizeAfterRestart(swarmID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.withSwarmFileLock(swarmID, func(dir string) error {
+		meta, err := readSwarmMeta(dir)
+		if err != nil || !meta.Live || meta.PowerState == PowerStateSleeping {
+			return err
+		}
+		isWorking := func(state string) bool { return state == MemberStateWorking }
+		if err := moveMemberStates(dir, MemberStateWaiting, isWorking); err != nil {
+			return err
+		}
+		if meta.PowerState != PowerStateWaking {
+			return nil
+		}
+		if err := s.wakeSwarm(dir, &meta); err != nil {
+			return err
+		}
+		return writeSwarmMetaHeld(dir, meta)
+	})
 }
 
 // TouchSwarmActivity records activity on a live swarm, which postpones auto-sleep.
@@ -851,7 +879,7 @@ func (s *Store) UpdateMember(swarmID, name string, fn func(*Member) error) (Memb
 	return m, nil
 }
 
-// UpdateMemberState transitions a member's lifecycle state.
+// UpdateMemberState transitions a member's lifecycle state. Only killing a member clears its recorded wait filter.
 func (s *Store) UpdateMemberState(swarmID, name, state string) (Member, error) {
 	if !ValidMemberState(state) {
 		return Member{}, fmt.Errorf("%w: invalid member state %q", exit.Usage, state)
@@ -863,9 +891,6 @@ func (s *Store) UpdateMemberState(swarmID, name, state string) (Member, error) {
 		m.State = state
 		if state == MemberStateKilled {
 			m.Killed = true
-			m.WaitSince = 0
-			m.MentionsOnly = false
-		} else if state == MemberStateWorking {
 			m.WaitSince = 0
 			m.MentionsOnly = false
 		}
