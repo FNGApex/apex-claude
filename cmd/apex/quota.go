@@ -129,7 +129,7 @@ func quotaCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 
 	case "clear-cooldown":
 		if strings.TrimSpace(*harness) == "" {
-			return 64, usageErr("quota clear-cooldown requires --harness <claude|agy|codex>")
+			return 64, usageErr("quota clear-cooldown requires --harness <claude|agy|codex|grok|vibe>")
 		}
 		if err := store.ClearCooldown(*harness, *account, *family); err != nil {
 			return 64, err

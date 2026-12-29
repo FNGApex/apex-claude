@@ -178,7 +178,7 @@ type ManagedHarnessStatus struct {
 	ID              string           `json:"id"`
 	Name            string           `json:"name"`
 	Badge           string           `json:"badge"`
-	InstallKind     string           `json:"installKind"` // "npm" | "binary"
+	InstallKind     string           `json:"installKind"` // "npm" | "claude-sdk" | "uv" | "binary"
 	InstallPackage  string           `json:"installPackage,omitempty"`
 	InstallSummary  string           `json:"installSummary"`
 	InstallDir      string           `json:"installDir"`
@@ -202,8 +202,9 @@ type harnessSpec struct {
 	id             string
 	name           string
 	badge          string
-	installKind    string // "npm" or "binary"
+	installKind    string // "npm", "claude-sdk", "uv" or "binary"
 	npmPackage     string
+	pyPackage      string // PyPI package of a "uv" install
 	binRelPath     string
 	defaultArgs    []string
 	authEnvKey     string
@@ -243,6 +244,34 @@ var managedHarnessSpecs = []harnessSpec{
 		authEnvKey:  "OPENAI_API_KEY",
 		signInCmd:   "codex login",
 	},
+	{
+		id:          "grok",
+		name:        "Grok Build",
+		badge:       "GRK",
+		installKind: "npm",
+		npmPackage:  "@xai-official/grok",
+		binRelPath:  filepath.Join("node_modules", "@xai-official", "grok", "bin", "grok-native"),
+		defaultArgs: []string{"--no-auto-update", "agent", "stdio"},
+		authEnvKey:  "XAI_API_KEY",
+		signInCmd:   "grok login",
+	},
+	{
+		id:          "vibe",
+		name:        "Mistral Vibe",
+		badge:       "VIB",
+		installKind: "uv",
+		pyPackage:   "mistral-vibe",
+		binRelPath:  filepath.Join("venv", venvBinDir(), "vibe-acp"),
+		authEnvKey:  "MISTRAL_API_KEY",
+		signInCmd:   "vibe-acp --setup",
+	},
+}
+
+func venvBinDir() string {
+	if runtime.GOOS == "windows" {
+		return "Scripts"
+	}
+	return "bin"
 }
 
 func specByID(id string) (harnessSpec, bool) {
@@ -326,6 +355,9 @@ func defaultRunCmd(ctx context.Context, name string, args ...string) ([]byte, er
 	if err != nil {
 		if name == "npm" || name == "node" {
 			return nil, fmt.Errorf("%s not found (install Node.js from https://nodejs.org or via Homebrew): %w", name, err)
+		}
+		if name == "uv" {
+			return nil, fmt.Errorf("uv not found; install it from https://docs.astral.sh/uv/getting-started/installation/ and try again: %w", err)
 		}
 		return nil, err
 	}
@@ -597,6 +629,9 @@ func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
 		installSummary := fmt.Sprintf("npm install --prefix %q %s", dir, spec.npmPackage)
 		if spec.installKind == "claude-sdk" {
 			installSummary = fmt.Sprintf("npm install --prefix %q %s + Claude Agent SDK ACP bridge", dir, spec.npmPackage)
+		} else if spec.installKind == "uv" {
+			installSummary = fmt.Sprintf("uv venv --python %s %q, then uv pip install %s into it (needs uv; downloads Python %s if missing)",
+				uvPythonVersion, uvVenvDir(dir), spec.pyPackage, uvPythonVersion)
 		} else if spec.installKind == "binary" {
 			targetBin := filepath.Join(dir, spec.binRelPath)
 			if runtime.GOOS == "windows" && filepath.Ext(targetBin) == "" {
@@ -627,6 +662,11 @@ func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
 			if hasKey {
 				status = "ready"
 				authDetail = "api key"
+				if spec.id == "grok" {
+					if login, _ := grokLogin(accDir); login {
+						authDetail = "xAI login (used instead of the saved API key)"
+					}
+				}
 			} else if probeAuth != nil {
 				if ok, detail := probeAuth(spec.id, accDir); ok {
 					status = "ready"
@@ -651,7 +691,7 @@ func (m *HarnessManager) ListHarnesses() []ManagedHarnessStatus {
 			Name:            spec.name,
 			Badge:           spec.badge,
 			InstallKind:     spec.installKind,
-			InstallPackage:  spec.npmPackage,
+			InstallPackage:  firstNonEmpty(spec.npmPackage, spec.pyPackage),
 			InstallSummary:  installSummary,
 			InstallDir:      dir,
 			Installed:       installed,
@@ -749,6 +789,11 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		if binPath == "" {
 			return ManagedHarnessStatus{}, fmt.Errorf("installed package missing binary under %s", filepath.Join(dir, spec.binRelPath))
 		}
+	case "uv":
+		var err error
+		if binPath, err = m.installUVPackage(ctx, spec, dir, false); err != nil {
+			return ManagedHarnessStatus{}, err
+		}
 	case "binary":
 		src := strings.TrimSpace(sourcePath)
 		if src == "" {
@@ -783,7 +828,10 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		return ManagedHarnessStatus{}, fmt.Errorf("unsupported install kind %q", spec.installKind)
 	}
 
-	ver := probeBinaryVersion(ctx, binPath)
+	ver := readPyPackageVersion(dir, spec.pyPackage)
+	if ver == "" {
+		ver = probeBinaryVersion(ctx, binPath)
+	}
 
 	m.mu.Lock()
 	m.installs[spec.id] = persistedHarnessInstall{
@@ -998,6 +1046,9 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		envMap := map[string]string{spec.authEnvKey: value}
 		if spec.id == "agy" {
 			envMap["GEMINI_API_KEY"] = value
+		}
+		if spec.id == "vibe" {
+			envMap["VIBE_AUTH_MECHANISM"] = "api_key" // otherwise a Mistral sign-in wins over the key
 		}
 		payload, err := json.Marshal(envMap)
 		if err != nil {
@@ -1233,6 +1284,10 @@ func accountEnvPairs(harnessID, accDir string) []string {
 		return []string{"CODEX_HOME=" + accDir}
 	case "agy":
 		return nil
+	case "grok":
+		return []string{"GROK_HOME=" + accDir}
+	case "vibe":
+		return vibeAccountEnv(accDir)
 	default:
 		return []string{"XDG_CONFIG_HOME=" + accDir}
 	}
@@ -1357,6 +1412,9 @@ func buildSignInCommand(spec harnessSpec, installDir, binPath, accDir string) st
 		}
 		return cmd
 
+	case "grok", "vibe":
+		return buildEnvSignInCommand(spec, installDir, binPath, accDir)
+
 	default:
 		return spec.signInCmd
 	}
@@ -1421,6 +1479,9 @@ func buildWindowsSignInCommand(spec harnessSpec, installDir, binPath, accDir str
 			return fmt.Sprintf("$env:CODEX_HOME=%s; %s", psQuote(accDir), cmd)
 		}
 		return cmd
+
+	case "grok", "vibe":
+		return buildEnvSignInCommand(spec, installDir, binPath, accDir)
 
 	default:
 		return spec.signInCmd
@@ -1488,6 +1549,10 @@ func (m *HarnessManager) defaultProbeAccountAuth(harnessID, accDir string) (bool
 		return probeClaudeAuthWithDir(installDir, accDir)
 	case "codex":
 		return probeCodexAuthWithDir(installDir, accDir)
+	case "grok":
+		return probeGrokAuth(accDir)
+	case "vibe":
+		return probeVibeAuth(accDir)
 	default:
 		return false, ""
 	}

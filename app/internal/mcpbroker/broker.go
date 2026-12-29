@@ -106,7 +106,7 @@ const (
 // ServerInstructions is returned in MCP initialize responses so every ACP agent knows how to use ApexCode's
 // cross-ACP communication and app-control tools.
 const ServerInstructions = `ApexCode provides native cross-ACP communication and app-control tools via this MCP server:
-- launch_thread: Start an independent top-level peer thread on any ACP harness (agy, claude, codex) with optional model, effort, workspace/cwd, skills, and initial prompt. Communicates peer-to-peer via send_message; does not auto-report.
+- launch_thread: Start an independent top-level peer thread on any ACP harness (agy, claude, codex, grok, vibe) with optional model, effort, workspace/cwd, skills, and initial prompt. Communicates peer-to-peer via send_message; does not auto-report.
 - spawn_subagent: Start a cross-ACP child subagent on any ACP harness (can differ from your own) nested under your thread. Auto-reports its final result back to you; use for parallel slices or delegating to another provider/model.
 - spawn_internal_subagent: Start a same-harness child subagent locked to your current ACP harness (e.g. a lighter model or fresh context on the same provider). Auto-reports its final result back to you.
 - list_sessions / send_message: Discover active threads and message any peer or child thread directly (self-prompting is blocked).
@@ -1570,7 +1570,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        ToolLaunchThread,
-			Description: "Launch a new independent top-level ACP thread on any harness (agy, claude, codex) with optional model, effort, workspace, skills, and initial prompt. Communicates peer-to-peer via send_message and does not auto-report.",
+			Description: "Launch a new independent top-level ACP thread on any harness (agy, claude, codex, grok, vibe) with optional model, effort, workspace, skills, and initial prompt. Communicates peer-to-peer via send_message and does not auto-report.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1584,7 +1584,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"harness": map[string]any{
 						"type":        "string",
-						"description": "Optional ACP harness id (agy, claude, codex). Defaults to caller's harness.",
+						"description": "Optional ACP harness id (agy, claude, codex, grok, vibe). Defaults to caller's harness.",
 					},
 					"accountId": map[string]any{
 						"type":        "string",
@@ -1617,7 +1617,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        ToolSpawnSubagent,
-			Description: "Spawn a cross-ACP child subagent thread nested under the caller on any ACP harness (agy, claude, codex), send the task brief, and automatically report completion back to the caller.",
+			Description: "Spawn a cross-ACP child subagent thread nested under the caller on any ACP harness (agy, claude, codex, grok, vibe), send the task brief, and automatically report completion back to the caller.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1635,7 +1635,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"harness": map[string]any{
 						"type":        "string",
-						"description": "Target ACP harness id (agy, claude, codex). Defaults to caller's harness.",
+						"description": "Target ACP harness id (agy, claude, codex, grok, vibe). Defaults to caller's harness.",
 					},
 					"accountId": map[string]any{
 						"type":        "string",
@@ -1723,7 +1723,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"harness": map[string]any{
 						"type":        "string",
-						"description": "Optional ACP harness id (agy, claude, codex).",
+						"description": "Optional ACP harness id (agy, claude, codex, grok, vibe).",
 					},
 					"title": map[string]any{
 						"type":        "string",
@@ -1813,7 +1813,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"defaultHarness": map[string]any{
 						"type":        "string",
-						"description": "Default ACP harness id (agy, claude, codex).",
+						"description": "Default ACP harness id (agy, claude, codex, grok, vibe).",
 					},
 					"leftSidebarCollapsed": map[string]any{
 						"type":        "boolean",
@@ -2002,7 +2002,7 @@ func orchestrationToolDefinitions() []toolDefinition {
 		{ToolDelegateTask, "Delegate a task to a child agent, in the shared workspace or an isolated git worktree. Async mode returns at once and reports back on completion; wait mode blocks up to 45s for the result.", objectSchema(map[string]any{
 			"task":          prop("string", "The task brief."),
 			"role":          prop("string", "Optional short role label."),
-			"harness":       prop("string", "Optional ACP harness id (agy, claude, codex)."),
+			"harness":       prop("string", "Optional ACP harness id (agy, claude, codex, grok, vibe)."),
 			"model":         prop("string", "Optional model id."),
 			"effort":        prop("string", "Optional reasoning effort level."),
 			"isolation":     prop("string", "Default \"shared\".", "shared", "worktree"),
@@ -2142,7 +2142,7 @@ func swarmQuotaToolDefinitions() []toolDefinition {
 				"properties": map[string]any{
 					"title":            map[string]any{"type": "string", "description": "Short title for the swarm."},
 					"repoPaths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository paths managed by the swarm."},
-					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness (claude, agy, codex)."},
+					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness (claude, agy, codex, grok, vibe)."},
 				},
 				"required":             []string{"title"},
 				"additionalProperties": false,

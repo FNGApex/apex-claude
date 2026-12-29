@@ -47,6 +47,8 @@ var registry = []AgentConfig{
 	{ID: "claude", Name: "Claude Code", Badge: "CLD", Command: "claude-agent-acp",
 		Alternates: []Launch{{Command: "claude-code-acp"}}},
 	{ID: "codex", Name: "Codex", Badge: "CDX", Command: "codex-acp"},
+	{ID: "grok", Name: "Grok Build", Badge: "GRK", Command: "grok", Args: []string{"--no-auto-update", "agent", "stdio"}},
+	{ID: "vibe", Name: "Mistral Vibe", Badge: "VIB", Command: "vibe-acp"},
 }
 
 // Agents returns the registry, with the dev overrides applied.

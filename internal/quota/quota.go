@@ -1,6 +1,6 @@
 // Package quota tracks cross-provider usage limits and rate-limit cooldowns
 // per (harness, accountId, modelFamily), and routes capability tiers within
-// a single provider account (Claude, Antigravity, Codex).
+// a single provider account (Claude, Antigravity, Codex, Grok Build, Mistral Vibe).
 package quota
 
 import (
@@ -30,6 +30,8 @@ const (
 	HarnessClaude = "claude"
 	HarnessAgy    = "agy"
 	HarnessCodex  = "codex"
+	HarnessGrok   = "grok" // Grok Build (xAI)
+	HarnessVibe   = "vibe" // Mistral Vibe
 
 	// Canonical status values.
 	StatusHealthy     = "healthy"
@@ -146,6 +148,10 @@ func NormalizeHarness(harness string) string {
 		return HarnessAgy
 	case "codex":
 		return HarnessCodex
+	case "grok", "grok-build", "grokbuild", "grok_build":
+		return HarnessGrok
+	case "vibe", "mistral-vibe", "mistralvibe", "mistral_vibe":
+		return HarnessVibe
 	default:
 		return h
 	}
@@ -186,8 +192,26 @@ func NormalizeModelFamily(harness, model string) string {
 			return "helium"
 		case HarnessCodex:
 			return "codex"
+		case HarnessGrok:
+			return "grok"
+		case HarnessVibe:
+			return "mistral"
 		default:
 			return "default"
+		}
+	}
+
+	// Grok Build and Vibe can be pointed at any model, so a name of another vendor keeps its own family below.
+	switch h {
+	case HarnessGrok:
+		if strings.Contains(m, "grok") {
+			return "grok"
+		}
+	case HarnessVibe:
+		for _, name := range []string{"mistral", "ministral", "magistral", "devstral", "codestral"} {
+			if strings.Contains(m, name) {
+				return "mistral"
+			}
 		}
 	}
 

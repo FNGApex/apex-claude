@@ -649,6 +649,10 @@ func buildHelperRunAgentBody(cfg config.EnvironmentConfig, agent acp.AgentConfig
 			`exec "$hp" run ` + strings.Join(flags, " ") + ` -- "$_apex_cmd"`, nil
 	case "codex":
 		return prefix + "codex-acp", nil
+	case "grok":
+		return prefix + "grok --no-auto-update agent stdio", nil
+	case "vibe":
+		return prefix + "vibe-acp", nil
 	default:
 		base := filepath.Base(strings.ReplaceAll(agent.Command, `\`, `/`))
 		if err := ValidateGuestCommandName(base); err != nil {

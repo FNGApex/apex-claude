@@ -903,7 +903,8 @@ func stripHostAccountEnvDirs(env []string) []string {
 		k, _, ok := strings.Cut(kv, "=")
 		if ok {
 			switch strings.ToUpper(strings.TrimSpace(k)) {
-			case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME":
+			case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME",
+				"GROK_HOME", "VIBE_HOME", "VIBE_TOKEN_STORE", "VIBE_TEST_DISABLE_KEYRING":
 				continue
 			}
 		}
@@ -937,6 +938,9 @@ func (m *SessionManager) resolveAgentForWorkspace(workspaceID, harnessID, accoun
 		Badge:   spec.badge,
 		Command: spec.id,
 		Args:    slices.Clone(spec.defaultArgs),
+	}
+	if spec.id == "vibe" {
+		guestCfg.Command = "vibe-acp"
 	}
 	m.regMu.RLock()
 	h := m.harnesses

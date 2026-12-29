@@ -169,6 +169,12 @@ func (s *Server) handleHello(params json.RawMessage) (any, error) {
 	if _, err := exec.LookPath("codex-acp"); err == nil {
 		agents = append(agents, "codex")
 	}
+	if _, err := exec.LookPath("grok"); err == nil {
+		agents = append(agents, "grok")
+	}
+	if _, err := exec.LookPath("vibe-acp"); err == nil {
+		agents = append(agents, "vibe")
+	}
 	return remoteproto.HelloResponse{
 		ProtocolVersion: remoteproto.ProtocolVersion,
 		BinaryVersion:   Version,

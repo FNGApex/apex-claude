@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"apex/internal/quota"
 )
 
 const (
@@ -682,8 +684,29 @@ func estimateTokenCostUSD(harness, model string, inputTokens, outputTokens, cach
 	return round4(cost)
 }
 
+// publishedPrices are the API prices in USD per 1M tokens of the models of Grok Build and Mistral Vibe, by id and by
+// display name. A model that is not listed costs 0 here rather than a guess: add it once its vendor publishes a price.
+// Not covered: Grok doubles its prices for long prompts. Sources (2026-12-29): docs.grok.com/developers/pricing,
+// docs.mistral.ai. Mistral Small lists no price for cached tokens, so they count as input.
+var publishedPrices = map[string]struct{ in, out, cached float64 }{
+	"grok-4.7":                {2, 6, 0.50},
+	"grok-4.6":                {2, 6, 0.50},
+	"grok-4.5":                {2, 6, 0.30},
+	"grok-4.3":                {1.25, 2.50, 0.20},
+	"mistral-large-4-0":       {0.70, 2.10, 0.07},
+	"mistral-large-4":         {0.70, 2.10, 0.07},
+	"mistral-small-4-0-26-03": {0.15, 0.60, 0.15},
+	"mistral-small-latest":    {0.15, 0.60, 0.15},
+	"mistral-small-4":         {0.15, 0.60, 0.15},
+}
+
 func pricingPerMillion(harness, model string) (inRate, outRate, cacheRate float64) {
 	m := strings.ToLower(strings.TrimSpace(model))
+	switch quota.NormalizeHarness(harness) {
+	case quota.HarnessGrok, quota.HarnessVibe:
+		p := publishedPrices[strings.ReplaceAll(m, " ", "-")]
+		return p.in, p.out, p.cached
+	}
 	switch {
 	case strings.Contains(m, "opus"):
 		return 15.0, 75.0, 1.50
@@ -718,6 +741,10 @@ func harnessDisplayName(harnessID string) string {
 		return "Claude"
 	case "codex":
 		return "Codex"
+	case "grok":
+		return "Grok Build"
+	case "vibe":
+		return "Mistral Vibe"
 	default:
 		if harnessID == "" {
 			return "Unknown"
@@ -735,8 +762,12 @@ func compareHarnessOrder(a, b string) int {
 			return 1
 		case "codex":
 			return 2
-		default:
+		case "grok":
 			return 3
+		case "vibe":
+			return 4
+		default:
+			return 5
 		}
 	}
 	ra, rb := rank(a), rank(b)

@@ -695,6 +695,10 @@ func BuildAgentGuestBody(agent acp.AgentConfig) (string, error) {
 			`else echo 'claude-agent-acp / claude-code-acp not found on guest PATH' >&2; exit 127; fi`, nil
 	case "codex":
 		return "exec codex-acp", nil
+	case "grok":
+		return "exec grok --no-auto-update agent stdio", nil
+	case "vibe":
+		return "exec vibe-acp", nil
 	default:
 		base := filepath.Base(strings.ReplaceAll(agent.Command, `\`, `/`))
 		if err := ValidateGuestCommandName(base); err != nil {

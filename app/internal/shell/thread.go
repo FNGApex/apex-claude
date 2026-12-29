@@ -3004,7 +3004,8 @@ func selectBypassMode(modes *acp.SessionModeState) string {
 	if modes == nil || len(modes.AvailableModes) == 0 {
 		return ""
 	}
-	// Priority order across ACP harnesses: Claude (bypassPermissions, dontAsk), AGY (turbo, yolo), Codex (full-access, full-auto).
+	// Priority order across ACP harnesses: Claude (bypassPermissions, dontAsk), AGY (turbo, yolo), Codex (full-access, full-auto),
+	// Vibe (auto-approve). Grok Build has no modes: its approvals arrive as permission requests.
 	preferredIDs := []string{
 		"bypasspermissions",
 		"bypass",
@@ -3014,6 +3015,7 @@ func selectBypassMode(modes *acp.SessionModeState) string {
 		"full_access",
 		"full-auto",
 		"full_auto",
+		"auto-approve",
 		"dontask",
 	}
 	for _, want := range preferredIDs {
@@ -3058,6 +3060,7 @@ func isBypassModeID(mode string) bool {
 		lower == "full_access" ||
 		lower == "full-auto" ||
 		lower == "full_auto" ||
+		lower == "auto-approve" ||
 		lower == "dontask"
 }
 

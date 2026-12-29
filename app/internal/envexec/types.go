@@ -98,7 +98,7 @@ type ProbeResult struct {
 	GuestOS         string   `json:"guestOs,omitempty"`
 	GuestWorkDirOK  bool     `json:"guestWorkDirOk"`
 	GitBranch       string   `json:"gitBranch,omitempty"`
-	AvailableAgents []string              `json:"availableAgents"` // e.g. ["agy", "claude", "codex"]
+	AvailableAgents []string              `json:"availableAgents"` // e.g. ["agy", "claude", "codex", "grok", "vibe"]
 	HelperInstalled bool                  `json:"helperInstalled,omitempty"`
 	HelperVersion   string                `json:"helperVersion,omitempty"`
 	HelperPath      string                `json:"helperPath,omitempty"`

@@ -303,6 +303,36 @@ type SessionModeState struct {
 type ModelInfo struct {
 	ModelID string `json:"modelId"`
 	Name    string `json:"name"`
+	// Efforts are the reasoning efforts of this model, when the agent reports them per model (Grok Build does).
+	Efforts []string `json:"-"`
+}
+
+// UnmarshalJSON also reads the efforts from `_meta.reasoningEfforts`. Agents may put anything in `_meta`, so
+// another shape there is ignored.
+func (m *ModelInfo) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		ModelID string          `json:"modelId"`
+		Name    string          `json:"name"`
+		Meta    json.RawMessage `json:"_meta"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*m = ModelInfo{ModelID: raw.ModelID, Name: raw.Name}
+	var meta struct {
+		ReasoningEfforts []struct {
+			Value string `json:"value"`
+		} `json:"reasoningEfforts"`
+	}
+	if len(raw.Meta) == 0 || json.Unmarshal(raw.Meta, &meta) != nil {
+		return nil
+	}
+	for _, e := range meta.ReasoningEfforts {
+		if e.Value != "" {
+			m.Efforts = append(m.Efforts, e.Value)
+		}
+	}
+	return nil
 }
 
 type SessionModelState struct {

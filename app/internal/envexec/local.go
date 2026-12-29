@@ -472,6 +472,9 @@ func computeTrustedLocalSandboxPaths(spec WorkspaceSpec, agent acp.AgentConfig, 
 		addRO(filepath.Join(cleanHome, ".agents", "skills"))
 	}
 	addRO(spec.ResolvedSkillsDir)
+	if agent.ID == "vibe" && cleanHome != "" {
+		addRO(filepath.Join(cleanHome, ".local", "share", "uv", "python")) // the Python that uv installed for it
+	}
 
 	// Writable hostCwd when outside spec.RepoRoot (e.g. offloaded worker worktree).
 	if hostCwd != "" && root != "" {
@@ -487,7 +490,8 @@ func computeTrustedLocalSandboxPaths(spec WorkspaceSpec, agent acp.AgentConfig, 
 		if !ok || v == "" {
 			continue
 		}
-		if k == "CLAUDE_CONFIG_DIR" || k == "CODEX_HOME" {
+		switch k {
+		case "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "VIBE_HOME":
 			addRW(v)
 		}
 	}
