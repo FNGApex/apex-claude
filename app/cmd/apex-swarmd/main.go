@@ -16,11 +16,13 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"apex/app/internal/acp"
 	"apex/app/internal/shell"
 	"apex/app/internal/swarmd"
+	"apex/internal/store"
 	"apex/internal/swarm"
 )
 
@@ -69,28 +71,46 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := d.Start(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "apex-swarmd: start: %v\n", err)
-		os.Exit(1)
-	}
-
-	info := d.Info()
-	if err := swarm.WriteDaemonInfo(opts.cfg.StateDir, info); err != nil {
-		_ = d.Close()
-		fmt.Fprintf(os.Stderr, "apex-swarmd: write swarmd.json: %v\n", err)
-		os.Exit(1)
-	}
-	defer func() {
-		_ = swarm.RemoveDaemonInfo(opts.cfg.StateDir)
-	}()
+	var pairing io.Writer
 	if opts.printPairing {
-		if err := writePairing(os.Stdout, info); err != nil {
+		pairing = os.Stdout
+	}
+	if err := serve(ctx, d, opts.cfg.StateDir, pairing); err != nil {
+		fmt.Fprintf(os.Stderr, "apex-swarmd: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// daemon is the part of *swarmd.Daemon that serve drives.
+type daemon interface {
+	Start(context.Context) error
+	Info() swarm.DaemonInfo
+	Close() error
+}
+
+// serve runs d until ctx ends, advertising it in swarmd.json meanwhile. When pairing is not nil, the pairing secret is
+// printed to it. A daemon that fails to start, such as a second one on stateDir, leaves swarmd.json alone.
+func serve(ctx context.Context, d daemon, stateDir string, pairing io.Writer) error {
+	if err := d.Start(ctx); err != nil {
+		return fmt.Errorf("start with state directory %s: %w", stateDir, err)
+	}
+	info := d.Info()
+	if err := swarm.WriteDaemonInfo(stateDir, info); err != nil {
+		return errors.Join(fmt.Errorf("write swarmd.json: %w", err), d.Close())
+	}
+	if pairing != nil {
+		if err := writePairing(pairing, info); err != nil {
 			fmt.Fprintf(os.Stderr, "apex-swarmd: print pairing: %v\n", err)
 		}
 	}
 
 	<-ctx.Done()
-	_ = d.Close()
+	// Close releases the state directory, after which a successor may start, and it can be slow: withdraw first.
+	err := swarm.RemoveDaemonInfoIf(stateDir, info.PID, info.Token)
+	if err != nil {
+		err = fmt.Errorf("remove swarmd.json: %w", err)
+	}
+	return errors.Join(err, d.Close())
 }
 
 type options struct {
@@ -167,17 +187,22 @@ func parseOptions(args []string, defaultState string) (options, error) {
 	return opts, nil
 }
 
+// lanToken returns the pairing token kept in <dir>/swarmd.token, creating it on first use. Concurrent starts get the same
+// token.
 func lanToken(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
+	// Without this, two starts could each find no token and write their own.
+	lock, err := store.Lock(store.LockPath(dir, "swarmd-token"), 10*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Release()
+
 	path := filepath.Join(dir, "swarmd.token")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return "", err
-		}
+	switch info, err := os.Lstat(path); {
+	case err == nil:
 		if !info.Mode().IsRegular() {
 			return "", errors.New("swarmd.token must be a regular file")
 		}
@@ -188,21 +213,23 @@ func lanToken(dir string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		// An empty file is what an older daemon left if it crashed while creating the token.
+		if len(data) == 0 {
+			break
+		}
 		token := strings.TrimSpace(string(data))
 		if b, err := hex.DecodeString(token); err != nil || len(b) != 32 {
 			return "", errors.New("invalid swarmd.token: expected a 256-bit hex token")
 		}
 		return token, nil
-	}
-	if err != nil {
+	case !errors.Is(err, os.ErrNotExist):
 		return "", err
 	}
 	var entropy [32]byte
 	rand.Read(entropy[:])
 	token := hex.EncodeToString(entropy[:])
-	_, err = f.WriteString(token + "\n")
-	if err = errors.Join(err, f.Close()); err != nil {
-		_ = os.Remove(path)
+	// A synced 0600 temporary file is renamed into place, so a crash cannot leave a partial token.
+	if err := swarm.WriteFileAtomic(path, []byte(token+"\n")); err != nil {
 		return "", err
 	}
 	return token, nil
