@@ -82,6 +82,7 @@
     isCrossAcpSwarmIntent,
     isSwarmBoardCommand,
     nonHealthyQuotaAccounts,
+    swarmLockState,
     swarmPowerLabel,
     worstQuotaStatus,
   } from './swarm';
@@ -187,7 +188,7 @@
   const voiceAltShortcutLabel = 'Ctrl+Shift+Space';
   const swarmQuotaCtx = getContext<SwarmQuotaHostContext | undefined>('apexcode:swarm-quota-context');
 
-  const hostThreads = getContext<Map<string, Partial<ThreadInfo>>>('apexcode:host-threads');
+  const hostThreads = getContext<Map<string, ThreadInfo>>('apexcode:host-threads');
   let host = $derived(hostThreads?.get(threadId) ?? thread.info);
   let hosted = $derived(Boolean(host.remoteHostId || host.remoteSwarmId));
   let hostId = $derived(host.remoteHostId || 'local');
@@ -205,13 +206,17 @@
   let hostAction = $state<'lock' | 'detach' | 'power' | null>(null);
   let confirmingLock = $state<string | null>(null);
   let lockKey = $derived(host.swarmLock ? threadId + ':' + host.swarmLock.lockId : null);
-  let viewOnly = $derived(hosted && (!host.lockOwned || hostAction === 'detach'));
+  // A suspended window can receive input before the expiry timer has run.
+  function isViewOnly(): boolean {
+    return hosted && (!host.lockOwned || hostAction === 'detach' || swarmLockState(host.swarmLock).expired);
+  }
+  let viewOnly = $derived(isViewOnly());
 
   async function handleHostAction(action: 'lock' | 'detach' | 'power'): Promise<void> {
-    if (hostAction || !hosted || (action === 'power' && viewOnly)) return;
+    if (hostAction || !hosted || (action === 'power' && isViewOnly())) return;
     const tid = threadId;
     const target = host;
-    const force = action === 'lock' && Boolean(target.swarmLock);
+    const force = action === 'lock' && swarmLockState(target.swarmLock).status !== 'unlocked';
     if (force && confirmingLock !== lockKey) {
       confirmingLock = lockKey;
       return;
@@ -331,7 +336,7 @@
   }
 
   async function handleApproveVaultRequest(payload: VaultRequestApprovePayload): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     if (resolvingVaultReqId === payload.requestId) return;
     resolvingVaultReqId = payload.requestId;
     vaultReqError = null;
@@ -349,7 +354,7 @@
   }
 
   async function handleDenyVaultRequest(reason: string): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     const req = activeVaultRequest;
     if (!req || resolvingVaultReqId === req.id) return;
     resolvingVaultReqId = req.id;
@@ -718,7 +723,7 @@
   }
 
   async function selectCmdPickerOption(opt: InlineCmdPickerOption): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     const kind = activeCmdPicker;
     if (!kind) return;
     closeCmdPicker();
@@ -1059,7 +1064,7 @@
   );
 
   async function handleSelectConfigOption(configId: string, value: string): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     if (!value || configBusy) return;
     configBusy = true;
     localError = null;
@@ -1073,7 +1078,7 @@
   }
 
   async function handleSelectMode(modeId: string): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     if (!modeId || configBusy) return;
     configBusy = true;
     localError = null;
@@ -1731,7 +1736,7 @@
   }
 
   async function handleResume(): Promise<void> {
-    if (actionBusy || viewOnly) return;
+    if (actionBusy || isViewOnly()) return;
     actionBusy = true;
     localError = null;
     try {
@@ -1745,7 +1750,7 @@
   }
 
   async function handleRestart(): Promise<void> {
-    if (actionBusy || viewOnly) return;
+    if (actionBusy || isViewOnly()) return;
     actionBusy = true;
     localError = null;
     try {
@@ -1759,7 +1764,7 @@
   }
 
   async function handleStop(): Promise<void> {
-    if (actionBusy || viewOnly) return;
+    if (actionBusy || isViewOnly()) return;
     actionBusy = true;
     localError = null;
     try {
@@ -1772,7 +1777,7 @@
   }
 
   async function handleCancelTurn(): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     localError = null;
     try {
       await client.cancelTurn(threadId);
@@ -1782,7 +1787,7 @@
   }
 
   async function handleClearEvents(): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     localError = null;
     try {
       await client.clearEvents(threadId);
@@ -1792,7 +1797,7 @@
   }
 
   async function handleRespondPermission(response: PermissionResponse): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     if (respondingPermissionId === response.requestId) return;
     respondingPermissionId = response.requestId;
     localError = null;
@@ -1806,7 +1811,7 @@
   }
 
   async function handleSubmit(mode: PromptDeliveryMode = 'soft'): Promise<void> {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     const submittingThread = threadId;
     const raw = promptText;
     const trimmed = raw.trim();
@@ -2000,7 +2005,7 @@
           localError = null;
           try {
             const daemonSt = await client.ensureSwarmDaemon();
-            if (threadId !== submittingThread || viewOnly) return;
+            if (threadId !== submittingThread || isViewOnly()) return;
             swarmQuotaCtx?.onDaemonStatus(daemonSt);
             let targetSwarm = liveApexSwarm;
             if (!targetSwarm) {
@@ -2010,7 +2015,7 @@
                 repoPaths: effectiveCwd ? [effectiveCwd] : [],
                 preferredHarness: threadHarness,
               });
-              if (threadId !== submittingThread || viewOnly) return;
+              if (threadId !== submittingThread || isViewOnly()) return;
               swarmQuotaCtx?.onApexSwarmSnapshot(targetSwarm);
             }
             const task = await client.submitSwarmRequest({
@@ -2061,7 +2066,7 @@
             ]
               .filter((line, idx) => idx > 1 || line.length > 0)
               .join('\n');
-            if (threadId !== submittingThread || viewOnly) return;
+            if (threadId !== submittingThread || isViewOnly()) return;
             await client.submitPrompt(threadId, improvePrompt, [], 'soft');
             localNotice = 'Improvement cycle submitted with pending reflections digest.';
           } catch (err) {
@@ -2133,7 +2138,7 @@
   }
 
   async function handleEditQueuedPrompt(queueId: string): Promise<void> {
-    if (queueBusy || viewOnly) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     const targetThreadId = threadId;
@@ -2177,7 +2182,7 @@
   }
 
   async function handleRemoveQueuedPrompt(queueId: string): Promise<void> {
-    if (queueBusy || viewOnly) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     const targetThreadId = threadId;
@@ -2195,7 +2200,7 @@
   }
 
   async function handleClearPromptQueue(): Promise<void> {
-    if (queueBusy || viewOnly) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     try {
@@ -2208,7 +2213,7 @@
   }
 
   async function handleResumePromptQueue(): Promise<void> {
-    if (queueBusy || viewOnly) return;
+    if (queueBusy || isViewOnly()) return;
     queueBusy = true;
     localError = null;
     try {
@@ -2258,7 +2263,7 @@
   }
 
   function handlePromptKeydown(event: KeyboardEvent): void {
-    if (viewOnly) return;
+    if (isViewOnly()) return;
     if (
       event.key === '!' &&
       !event.ctrlKey &&
