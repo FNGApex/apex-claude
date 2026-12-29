@@ -274,7 +274,10 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   `<stateDir>/swarmd.json`, serves Bearer-authenticated JSON-RPC 2.0 (`POST /rpc`), SSE (`GET /events`), and a
   per-member-authenticated Streamable HTTP MCP server (`POST /mcp`). `SwarmService.ServiceShutdown()` cancels only the
   local SSE bridge and never kills `apex-swarmd`, so swarms continue running across TUI restarts and buffer HITL updates
-  in `<stateDir>/swarms/<swarmId>/hitl_inbox.jsonl`.
+  in `<stateDir>/swarms/<swarmId>/hitl_inbox.jsonl`. Enforces a strict **1 live swarm per TUI thread** rule, archives
+  concluded swarms (structured state + `transcript.md` + `member_logs/*.jsonl`) to `<stateDir>/swarms-archive/<swarmId>/`
+  while removing them from active listings and UI tabs/indicators, and runs quiet-wave & on-demand checkpoint archiving
+  (`checkpoints/<id>/`) with idle core session resets to prevent context leak.
 - **5-Tier Worktree Topology & Server-Side RBAC:** Enforces `RoleCapabilities` on both `tools/list` and `tools/call`:
   HITL Thread ↔ HA Swarm Orchestrator (`swarm-orch`) ↔ MA Feature Orchestrator combs (`swarm/<featureId>`) + sequential
   per-repo DevOps Merge Resolver (subagents permitted, exclusive `swarm_merge_verdict`) + deterministic/on-demand
@@ -303,4 +306,5 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
 
 ## Next on the Roadmap
 
+- **Next Objective — 6-Month Minimum Chat & Operational Log Persistence for Self-Reflection:** Persist all chat logs (thread transcripts, subagent conversations, swarm board/member archives) and operational logs (browser diagnostics/telemetry, tool/MCP/daemon audit logs, error logs) for a **minimum 6-month (180-day) retention window** in a durable, queryable archive format so sign-off self-reflection and `/improve` cycles can analyze historical failures, patterns, and tooling gaps across sessions.
 - Full 30-minute soak (`APEXCODE_SOAK_DURATION=30m make app-soak`), live authenticated multi-turn `agy acp` GUI verification, and CI OS installer builds (`.github/workflows/release-apexcode.yml`).
