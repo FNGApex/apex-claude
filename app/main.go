@@ -255,6 +255,7 @@ func main() {
 
 	initialZoom := initialUIScale(stateStore.UIState("").Prefs.UIScale)
 	host.SetZoomValue(initialZoom)
+	windows.SetUIScale(initialZoom)
 
 	mainSavedBounds := windows.MainBounds()
 	mainPlacement := shell.FitBounds(mainSavedBounds, nil, 1280, 800, 640, 400)

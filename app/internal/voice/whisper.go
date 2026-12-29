@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,9 +36,9 @@ const (
 	EngineKindCLI       = "whisper-cli"
 	EngineKindCustomURL = "custom-url"
 
-	maxExtractedFileBytes  = 256 << 20 // 256 MiB per archive member
-	maxExtractedTotalBytes = 512 << 20 // 512 MiB total per archive
-	maxResponseBodyBytes   = 4 << 20   // 4 MiB JSON/text transcription response
+	maxExtractedFileBytes  = 1 << 30 // 1 GiB per archive member (ggml-cuda.dll is ~650 MiB)
+	maxExtractedTotalBytes = 2 << 30 // 2 GiB total per archive
+	maxResponseBodyBytes   = 4 << 20 // 4 MiB JSON/text transcription response
 	defaultIdleTimeout     = 10 * time.Minute
 	serverStartupTimeout   = 30 * time.Second
 )
@@ -131,6 +132,22 @@ func newLoopbackHTTPClient() *http.Client {
 type engineAsset struct {
 	Filename string
 	Format   string // "zip" | "tar.gz"
+	Backend  string // GPU backend the bundle must contain; "" for CPU bundles
+}
+
+// engineAssetCandidates returns the release assets to try, in order of preference.
+func engineAssetCandidates(goos, goarch, mode string, gpu GPUInfo) ([]engineAsset, error) {
+	cpu, err := engineAssetFor(goos, goarch)
+	if err != nil {
+		return nil, err
+	}
+	if goos == "windows" && goarch == "amd64" && mode != GPUModeCPU && gpu.Available && gpu.Backend == GPUBackendCUDA {
+		return []engineAsset{
+			{Filename: "whisper-bin-win-cuda-12.4.0-x64.zip", Format: "zip", Backend: GPUBackendCUDA},
+			cpu,
+		}, nil
+	}
+	return []engineAsset{cpu}, nil
 }
 
 func engineAssetFor(goos, goarch string) (engineAsset, error) {
@@ -537,15 +554,48 @@ func (r *ringBuffer) String() string {
 	return strings.TrimSpace(string(r.buf))
 }
 
+// errServerStopped means the Manager itself stopped a server that was starting.
+var errServerStopped = errors.New("voice: whisper-server stopped while starting")
+
+// serverProc is the lifecycle of one whisper-server process.
+type serverProc struct {
+	done    chan struct{}
+	stopped atomic.Bool // killed by us while still running, rather than exiting on its own
+	primed  atomic.Bool
+}
+
+func (p *serverProc) exited() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// crashed reports whether the process died on its own, allowing a short grace
+// period for the exit to be observed after a request fails.
+func (p *serverProc) crashed(ctx context.Context) bool {
+	select {
+	case <-p.done:
+		return !p.stopped.Load()
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+	}
+	return false
+}
+
 // whisperServer manages the lifecycle of a warm local whisper-server daemon.
 type whisperServer struct {
 	mu          sync.Mutex
 	cmd         *exec.Cmd
-	doneCh      chan struct{}
 	exitErr     error
 	port        int
 	binaryPath  string
 	modelPath   string
+	noGPU       bool
+	proc        *serverProc
+	startSem    chan struct{} // serializes EnsureStarted
 	stderrBuf   *ringBuffer
 	idleTimer   *time.Timer
 	idleTimeout time.Duration
@@ -561,6 +611,7 @@ func newWhisperServer(httpClient *http.Client, idleTimeout time.Duration, onStat
 		idleTimeout: idleTimeout,
 		onStateChg:  onStateChg,
 		httpClient:  httpClient,
+		startSem:    make(chan struct{}, 1),
 	}
 }
 
@@ -571,15 +622,7 @@ func (s *whisperServer) Running() bool {
 }
 
 func (s *whisperServer) isRunningLocked() bool {
-	if s.cmd == nil || s.doneCh == nil {
-		return false
-	}
-	select {
-	case <-s.doneCh:
-		return false
-	default:
-		return true
-	}
+	return s.cmd != nil && s.proc != nil && !s.proc.exited()
 }
 
 func (s *whisperServer) BaseURL() string {
@@ -612,23 +655,31 @@ func (s *whisperServer) Touch() {
 
 // EnsureStarted guarantees a warm whisper-server is running with binaryPath and modelPath.
 // Returns the loopback base URL (e.g. "http://127.0.0.1:54321").
-func (s *whisperServer) EnsureStarted(ctx context.Context, binaryPath, modelPath string) (string, error) {
+func (s *whisperServer) EnsureStarted(ctx context.Context, binaryPath, modelPath string, noGPU bool) (string, *serverProc, error) {
+	select {
+	case s.startSem <- struct{}{}:
+		defer func() { <-s.startSem }()
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
+
 	s.mu.Lock()
-	if s.isRunningLocked() && s.binaryPath == binaryPath && s.modelPath == modelPath {
+	if s.isRunningLocked() && s.binaryPath == binaryPath && s.modelPath == modelPath && s.noGPU == noGPU {
 		baseURL := fmt.Sprintf("http://127.0.0.1:%d", s.port)
+		proc := s.proc
 		s.resetIdleTimerLocked()
 		s.mu.Unlock()
-		return baseURL, nil
+		return baseURL, proc, nil
 	}
 	// Stop any mismatched or dead instance before starting fresh.
-	oldCmd, oldDone := s.detachLocked()
+	oldCmd, oldProc := s.detachLocked()
 	s.mu.Unlock()
 
-	stopDetached(oldCmd, oldDone)
+	stopDetached(oldCmd, oldProc)
 
 	port, err := pickLoopbackPort()
 	if err != nil {
-		return "", fmt.Errorf("voice: pick local port for whisper-server: %w", err)
+		return "", nil, fmt.Errorf("voice: pick local port for whisper-server: %w", err)
 	}
 
 	args := []string{
@@ -636,6 +687,9 @@ func (s *whisperServer) EnsureStarted(ctx context.Context, binaryPath, modelPath
 		"--port", strconv.Itoa(port),
 		"-m", modelPath,
 		"--no-timestamps",
+	}
+	if noGPU {
+		args = append(args, "--no-gpu")
 	}
 	cmd := exec.Command(binaryPath, args...)
 	configureProc(cmd)
@@ -647,13 +701,14 @@ func (s *whisperServer) EnsureStarted(ctx context.Context, binaryPath, modelPath
 	cmd.Stdout = io.Discard
 
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("voice: start whisper-server: %w", err)
+		return "", nil, fmt.Errorf("voice: start whisper-server: %w", err)
 	}
 
-	doneCh := make(chan struct{})
+	proc := &serverProc{done: make(chan struct{})}
 	s.mu.Lock()
 	s.cmd = cmd
-	s.doneCh = doneCh
+	s.proc = proc
+	s.noGPU = noGPU
 	s.exitErr = nil
 	s.port = port
 	s.binaryPath = binaryPath
@@ -672,22 +727,29 @@ func (s *whisperServer) EnsureStarted(ctx context.Context, binaryPath, modelPath
 			}
 		}
 		s.mu.Unlock()
-		close(doneCh)
+		close(proc.done)
 		if s.onStateChg != nil {
 			s.onStateChg()
 		}
 	}()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	if err := s.waitForReady(ctx, baseURL, doneCh, stderrBuf); err != nil {
+	if err := s.waitForReady(ctx, baseURL, proc.done, stderrBuf); err != nil {
+		stopped := proc.stopped.Load()
 		s.Stop()
-		return "", err
+		if stopped {
+			return "", nil, errServerStopped
+		}
+		return "", nil, err
 	}
 
 	s.mu.Lock()
 	if s.cmd != cmd || !s.isRunningLocked() {
 		s.mu.Unlock()
-		return "", errors.New("voice: whisper-server stopped while starting")
+		if proc.stopped.Load() {
+			return "", nil, errServerStopped
+		}
+		return "", nil, errors.New("voice: whisper-server exited while starting")
 	}
 	s.resetIdleTimerLocked()
 	s.mu.Unlock()
@@ -695,7 +757,7 @@ func (s *whisperServer) EnsureStarted(ctx context.Context, binaryPath, modelPath
 	if s.onStateChg != nil {
 		s.onStateChg()
 	}
-	return baseURL, nil
+	return baseURL, proc, nil
 }
 
 func (s *whisperServer) waitForReady(ctx context.Context, baseURL string, doneCh <-chan struct{}, stderrBuf *ringBuffer) error {
@@ -755,27 +817,31 @@ func (s *whisperServer) waitForReady(ctx context.Context, baseURL string, doneCh
 	}
 }
 
-func (s *whisperServer) detachLocked() (*exec.Cmd, chan struct{}) {
+func (s *whisperServer) detachLocked() (*exec.Cmd, *serverProc) {
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
 	cmd := s.cmd
-	done := s.doneCh
+	proc := s.proc
+	if proc != nil && !proc.exited() {
+		proc.stopped.Store(true)
+	}
 	s.cmd = nil
-	s.doneCh = nil
+	s.proc = nil
 	s.port = 0
 	s.binaryPath = ""
 	s.modelPath = ""
-	return cmd, done
+	return cmd, proc
 }
 
-func stopDetached(cmd *exec.Cmd, doneCh chan struct{}) {
+func stopDetached(cmd *exec.Cmd, proc *serverProc) {
 	if cmd == nil {
 		return
 	}
 	terminateProcess(cmd)
-	if doneCh != nil {
+	if proc != nil {
+		doneCh := proc.done
 		select {
 		case <-doneCh:
 		case <-time.After(3 * time.Second):
@@ -794,10 +860,10 @@ func stopDetached(cmd *exec.Cmd, doneCh chan struct{}) {
 func (s *whisperServer) Stop() {
 	s.mu.Lock()
 	wasRunning := s.isRunningLocked()
-	cmd, done := s.detachLocked()
+	cmd, proc := s.detachLocked()
 	s.mu.Unlock()
 
-	stopDetached(cmd, done)
+	stopDetached(cmd, proc)
 	if wasRunning && s.onStateChg != nil {
 		s.onStateChg()
 	}
@@ -1005,6 +1071,7 @@ func transcribeCLI(
 	modelPath string,
 	wavBytes []byte,
 	opts TranscribeOptions,
+	noGPU bool,
 ) (string, error) {
 	tmpFile, err := os.CreateTemp("", "apex-voice-*.wav")
 	if err != nil {
@@ -1030,6 +1097,9 @@ func transcribeCLI(
 		"-f", tmpPath,
 		"--no-timestamps",
 		"-nt",
+	}
+	if noGPU {
+		args = append(args, "--no-gpu")
 	}
 	lang := strings.ToLower(strings.TrimSpace(opts.Language))
 	if lang != "" && lang != "auto" {

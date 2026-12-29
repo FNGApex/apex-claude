@@ -413,3 +413,67 @@ export function applyDetachedRestartInfo(
     },
   };
 }
+
+/** A child thread or native subagent to be opened by the window hosting its parent. */
+export type OpenChildPayload =
+  | { kind: 'thread'; threadId: string }
+  | { kind: 'subagent'; parentThreadId: string; subagentId: string; label: string };
+
+export interface OpenChildRequest {
+  hostThreadId: string;
+  child: OpenChildPayload;
+}
+
+const OPEN_CHILD_CHANNEL = 'apex-open-child';
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function parseOpenChildRequest(data: unknown): OpenChildRequest | null {
+  if (!data || typeof data !== 'object') return null;
+  const { hostThreadId, child } = data as Record<string, unknown>;
+  if (!isNonEmptyString(hostThreadId) || !child || typeof child !== 'object') return null;
+  const rec = child as Record<string, unknown>;
+  if (rec.kind === 'thread' && isNonEmptyString(rec.threadId)) {
+    return { hostThreadId, child: { kind: 'thread', threadId: rec.threadId } };
+  }
+  if (
+    rec.kind === 'subagent' &&
+    isNonEmptyString(rec.parentThreadId) &&
+    isNonEmptyString(rec.subagentId) &&
+    typeof rec.label === 'string'
+  ) {
+    return {
+      hostThreadId,
+      child: {
+        kind: 'subagent',
+        parentThreadId: rec.parentThreadId,
+        subagentId: rec.subagentId,
+        label: rec.label,
+      },
+    };
+  }
+  return null;
+}
+
+/** Asks the detached window of `hostThreadId` to open `child`. */
+export function postOpenChildRequest(hostThreadId: string, child: OpenChildPayload): void {
+  if (typeof BroadcastChannel === 'undefined') return;
+  const channel = new BroadcastChannel(OPEN_CHILD_CHANNEL);
+  channel.postMessage({ hostThreadId, child } satisfies OpenChildRequest);
+  channel.close();
+}
+
+/** Listens for open-child requests from other windows; returns the cleanup function. */
+export function subscribeOpenChildRequests(
+  handler: (request: OpenChildRequest) => void,
+): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {};
+  const channel = new BroadcastChannel(OPEN_CHILD_CHANNEL);
+  channel.onmessage = (event: MessageEvent) => {
+    const request = parseOpenChildRequest(event.data);
+    if (request) handler(request);
+  };
+  return () => channel.close();
+}
