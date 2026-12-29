@@ -510,6 +510,11 @@ func (a *agent) mcpPost(srv mcpServer, body any) (int, []byte, error) {
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		// The response is the last message; the ones before it are progress notifications.
+		_, last, _ := bytes.Cut(raw[max(0, bytes.LastIndex(raw, []byte("data: "))):], []byte("data: "))
+		raw = bytes.TrimSpace(last)
+	}
 	return resp.StatusCode, raw, err
 }
 

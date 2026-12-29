@@ -16,6 +16,7 @@ import {
   createInitialThreadsState,
   createSessionEventBatcher,
   drainInitialPrompts,
+  isAwaitingAnswer,
   isBatchableSessionEvent,
   isUnreadActivityEvent,
   removeThread,
@@ -768,5 +769,36 @@ describe('CP7 high-frequency RAF event batching & crash recovery routing', () =>
     expect(afterT2Error.changed).toBe(true);
     expect(afterT2Error.ready).toEqual([]);
     expect(afterT2Error.remaining).toEqual({});
+  });
+});
+
+describe('isAwaitingAnswer', () => {
+  it('follows the roster count and the live events, and marks a hidden thread unread', () => {
+    const none = new Set<string>();
+    let store = applyThreadRoster(createInitialThreadsState(), {
+      version: 1,
+      threads: [makeThreadInfo('t1'), makeThreadInfo('t2', { pendingQuestionCount: 1 })],
+    }).state;
+    expect(isAwaitingAnswer(undefined)).toBe(false);
+    expect(isAwaitingAnswer(store.byId.t1)).toBe(false);
+    expect(isAwaitingAnswer(store.byId.t2)).toBe(true);
+
+    store = applyThreadSnapshot(store, makeSnapshot('t1'), none);
+    store = routeSessionEvent(
+      store,
+      makeEvent('t1', 1, 'question_request', {
+        requestId: 'q1',
+        questions: [{ question: 'Name?', options: [], isMultiSelect: false, allowOther: true }],
+      }),
+      none,
+    );
+    expect(isAwaitingAnswer(store.byId.t1)).toBe(true);
+    expect(store.byId.t1.unread).toBe(true);
+    store = routeSessionEvent(
+      store,
+      makeEvent('t1', 2, 'question_resolved', { requestId: 'q1', outcome: 'dismissed' }),
+      none,
+    );
+    expect(isAwaitingAnswer(store.byId.t1)).toBe(false);
   });
 });

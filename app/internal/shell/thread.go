@@ -16,6 +16,7 @@ import (
 
 	"apex/app/internal/acp"
 	"apex/app/internal/envexec"
+	"apex/app/internal/mcpbroker"
 	"apex/internal/config"
 )
 
@@ -198,6 +199,7 @@ type thread struct {
 	startCancel  context.CancelFunc
 	pending      []*pendingPermission // FIFO
 	permSeq      int
+	questions    []*pendingQuestion // open ask_question cards, FIFO
 	cancelling     bool               // CancelTurn or queue steer/interrupt ran during the current turn
 	cancelForQueue bool               // true when session/cancel was triggered by a hard/interrupt queued prompt
 	inbox          []queuedTurn       // bounded FIFO of A2A turns queued while starting/running/waiting-permission
@@ -594,6 +596,10 @@ func (t *thread) Snapshot() SessionSnapshot {
 	for _, p := range t.pending {
 		perms = append(perms, p.req)
 	}
+	questions := make([]QuestionRequest, 0, len(t.questions))
+	for _, q := range t.questions {
+		questions = append(questions, q.req)
+	}
 	lastActive := ""
 	if !t.lastActiveAt.IsZero() {
 		lastActive = t.lastActiveAt.UTC().Format(time.RFC3339)
@@ -613,7 +619,7 @@ func (t *thread) Snapshot() SessionSnapshot {
 		Error: t.errMsg, Recovering: t.recovering, CrashCount: t.crashCount,
 		LastActiveAt: lastActive,
 		ParentThreadID: t.parentThreadID, WorkerID: t.workerID, WorkerRepoPath: t.workerRepoPath, Role: t.role,
-		LastSeq: t.seq, Truncated: t.truncatedLocked(), HasEarlierHistory: t.hasEarlierHistoryLocked(), PendingPermissions: perms,
+		LastSeq: t.seq, Truncated: t.truncatedLocked(), HasEarlierHistory: t.hasEarlierHistoryLocked(), PendingPermissions: perms, PendingQuestions: questions,
 		QueuedPrompts: t.queuedPromptItemsLocked(), ActiveToolCount: len(t.activeTools), QueuePaused: t.queuePaused,
 		Events: t.ring.snapshot(),
 		RemoteHostID: rv.hostID, RemoteHostName: rv.hostName, RemoteSwarmID: rv.swarmID, RemoteNetworkMode: rv.networkMode,
@@ -637,7 +643,7 @@ func (t *thread) info() ThreadInfo {
 		SandboxMode: t.sandboxMode, SandboxBackend: t.sandboxBackend,
 		Branch: t.branchName, State: t.state, Archived: t.archived, ArchivedAt: t.archivedAt,
 		SessionID: t.sessionID, Model: t.model, Effort: t.effort, Error: t.errMsg,
-		Recovering: t.recovering, CrashCount: t.crashCount,
+		Recovering: t.recovering, CrashCount: t.crashCount, PendingQuestionCount: len(t.questions),
 		CreatedAt: t.createdAt, LastActiveAt: lastActive, ParentThreadID: t.parentThreadID, WorkerID: t.workerID,
 		WorkerRepoPath: t.workerRepoPath, Role: t.role,
 		RemoteHostID: rv.hostID, RemoteHostName: rv.hostName, RemoteSwarmID: rv.swarmID, RemoteNetworkMode: rv.networkMode,
@@ -703,7 +709,7 @@ func (t *thread) setArchived(archived bool, archivedAt string) bool {
 func (t *thread) isIdleSince(cutoff time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.remote != nil || t.closed || t.archived || t.state != StateIdle || len(t.pending) > 0 || len(t.inbox) > 0 || len(t.promptQueue) > 0 {
+	if t.remote != nil || t.closed || t.archived || t.state != StateIdle || len(t.pending) > 0 || len(t.questions) > 0 || len(t.inbox) > 0 || len(t.promptQueue) > 0 {
 		return false
 	}
 	if t.lastActiveAt.IsZero() {
@@ -1555,7 +1561,7 @@ func (t *thread) runRecovery(rp *recoveryPlan) {
 	_, _ = t.finish(p)
 }
 
-func (t *thread) onUnexpectedExitLocked(c *acp.Client, fallbackErr string, resolved *[]*pendingPermission) ([]SessionEvent, *recoveryPlan) {
+func (t *thread) onUnexpectedExitLocked(c *acp.Client, fallbackErr string, resolved *droppedRequests) ([]SessionEvent, *recoveryPlan) {
 	t.gen++
 	t.client, t.startCancel = nil, nil
 	t.suppressReplay = false
@@ -1589,7 +1595,7 @@ func (t *thread) watch(gen uint64, c *acp.Client) {
 		return
 	}
 	var (
-		resolved []*pendingPermission
+		resolved droppedRequests
 		revoked  bool
 		recPlan  *recoveryPlan
 		rlHarness, rlAccount, rlModel, rlErr string
@@ -1637,7 +1643,7 @@ func (t *thread) stop(closing bool, notice string) {
 		cancelStart   context.CancelFunc
 		cancelRecover context.CancelFunc
 		waitDones     []chan struct{}
-		resolved      []*pendingPermission
+		resolved      droppedRequests
 	)
 	t.update(func() []SessionEvent {
 		if closing {
@@ -1876,7 +1882,7 @@ func (t *thread) SubmitPrompt(text string, files []string, mode PromptDeliveryMo
 		promptSteerClient *acp.Client
 		promptSteerSID    string
 		promptSteerGen    uint64
-		resolved          []*pendingPermission
+		resolved          droppedRequests
 	)
 	t.update(func() []SessionEvent {
 		if t.archived {
@@ -2056,7 +2062,7 @@ func (t *thread) UpdateQueuedPrompt(queueID string, mode PromptDeliveryMode) err
 		gen          uint64
 		cancelClient *acp.Client
 		cancelSID    string
-		resolved     []*pendingPermission
+		resolved     droppedRequests
 	)
 	t.update(func() []SessionEvent {
 		idx := -1
@@ -2331,7 +2337,7 @@ func (t *thread) completePromptTurn(gen uint64, client *acp.Client, sid string, 
 		}
 	}
 	var (
-		resolved []*pendingPermission
+		resolved droppedRequests
 		abandon  bool
 		report   bool
 		outcome  turnOutcome
@@ -2381,7 +2387,7 @@ func (t *thread) completePromptTurn(gen uint64, client *acp.Client, sid string, 
 			return append(append([]SessionEvent(nil), preEvs...), evs...)
 		}
 		evs := append([]SessionEvent(nil), preEvs...)
-		evs = append(evs, t.dropPendingLocked(&resolved)...)
+		evs = append(evs, t.dropTurnPendingLocked(&resolved)...)
 		popNextQueued := func() bool {
 			if len(t.promptQueue) > 0 && !t.queuePaused {
 				qt, qevs, ok := t.popNextPromptTurnLocked()
@@ -2468,7 +2474,7 @@ func (t *thread) CancelTurn() error {
 	var (
 		client   *acp.Client
 		sid      string
-		resolved []*pendingPermission
+		resolved droppedRequests
 	)
 	t.update(func() []SessionEvent {
 		if t.state != StateRunning && t.state != StateWaitingPermission {
@@ -2481,6 +2487,8 @@ func (t *thread) CancelTurn() error {
 		evs := t.dropPendingLocked(&resolved)
 		if t.state == StateWaitingPermission {
 			t.state = StateRunning
+			evs = append(evs, t.stateEventLocked())
+		} else if len(resolved.questions) > 0 {
 			evs = append(evs, t.stateEventLocked())
 		}
 		return evs
@@ -2552,15 +2560,41 @@ func (t *thread) ClearEvents() {
 	})
 }
 
-// dropPendingLocked empties the pending queue, appending the requests to *out for replyCancelled and returning their
-// permission_resolved events.
-func (t *thread) dropPendingLocked(out *[]*pendingPermission) []SessionEvent {
+// droppedRequests are operator requests closed under the lock, for replyCancelled to answer once it is released.
+type droppedRequests struct {
+	permissions []*pendingPermission
+	questions   []*pendingQuestion
+}
+
+// dropPendingLocked closes every pending permission request and question, appending them to *out for replyCancelled
+// and returning their permission_resolved and question_resolved events.
+func (t *thread) dropPendingLocked(out *droppedRequests) []SessionEvent {
+	return t.dropRequestsLocked(out, func(*pendingQuestion) bool { return true })
+}
+
+// dropTurnPendingLocked is dropPendingLocked for a turn that ended by itself: a deferred question stays open, because
+// the agent ended its turn to wait for the answer.
+func (t *thread) dropTurnPendingLocked(out *droppedRequests) []SessionEvent {
+	return t.dropRequestsLocked(out, func(q *pendingQuestion) bool { return !q.deferred })
+}
+
+func (t *thread) dropRequestsLocked(out *droppedRequests, dropQuestion func(*pendingQuestion) bool) []SessionEvent {
 	var evs []SessionEvent
 	for _, p := range t.pending {
 		evs = append(evs, SessionEvent{Kind: EvPermissionResolved, RequestID: p.req.RequestID, Outcome: acp.OutcomeCancelled})
 	}
-	*out = append(*out, t.pending...)
+	out.permissions = append(out.permissions, t.pending...)
 	t.pending = nil
+	var kept []*pendingQuestion
+	for _, q := range t.questions {
+		if !dropQuestion(q) {
+			kept = append(kept, q)
+			continue
+		}
+		evs = append(evs, SessionEvent{Kind: EvQuestionResolved, RequestID: q.req.RequestID, Outcome: mcpbroker.QuestionCancelled})
+		out.questions = append(out.questions, q)
+	}
+	t.questions = kept
 	return evs
 }
 
@@ -2573,9 +2607,15 @@ func (t *thread) pendingIndexLocked(id string) int {
 	return -1
 }
 
-func replyCancelled(ps []*pendingPermission) {
-	for _, p := range ps {
+func replyCancelled(dropped droppedRequests) {
+	for _, p := range dropped.permissions {
 		p.ch <- acp.Cancelled()
+	}
+	for _, q := range dropped.questions {
+		q.ch <- mcpbroker.AskQuestionResult{
+			Status: mcpbroker.QuestionCancelled, RequestID: q.req.RequestID,
+			Message: "The turn or session ended before the operator answered.",
+		}
 	}
 }
 

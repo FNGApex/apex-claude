@@ -386,6 +386,58 @@ describe('stream reducer', () => {
     expect(state.pendingPermissions.map((p) => p.requestId)).toEqual(['p2']);
   });
 
+  it('queues questions until they are resolved, through turn ends, reloads and duplicates', () => {
+    const ask = (seq: number, requestId: string): SessionEvent =>
+      ev({
+        seq,
+        kind: 'question_request',
+        requestId,
+        questions: [{ question: 'Name?', options: [], isMultiSelect: false, allowOther: true }],
+      });
+    const ids = (s: SessionState): string[] => s.pendingQuestions.map((q) => q.requestId);
+
+    let state = createInitialSessionState();
+    state = applySessionEvent(state, ask(1, 'q1'));
+    state = applySessionEvent(state, ask(2, 'q2'));
+    state = applySessionEvent(state, ask(3, 'q2'));
+    expect(ids(state)).toEqual(['q1', 'q2']);
+    expect(state.blocks).toHaveLength(0);
+
+    // A deferred card outlives the turn that asked.
+    state = applySessionEvent(state, ev({ seq: 4, kind: 'turn_complete', stopReason: 'end_turn' }));
+    state = applySessionEvent(state, ev({ seq: 5, kind: 'state', state: 'idle' }));
+    expect(ids(state)).toEqual(['q1', 'q2']);
+
+    const reloaded = hydrateSnapshot({
+      threadId: 't1',
+      workspaceId: 'w1',
+      title: 'T',
+      sessionId: 's',
+      state: 'idle',
+      harness: 'claude',
+      model: '',
+      branch: '',
+      cwd: '',
+      permissionMode: 'ask',
+      error: '',
+      lastSeq: 5,
+      truncated: false,
+      pendingPermissions: [],
+      pendingQuestions: state.pendingQuestions,
+      // q0 was resolved before the reload: replayed history must not reopen it.
+      events: [ask(1, 'q0')],
+    } as SessionSnapshot);
+    expect(ids(reloaded)).toEqual(['q1', 'q2']);
+
+    state = applySessionEvent(
+      state,
+      ev({ seq: 6, kind: 'question_resolved', requestId: 'q1', outcome: 'answered' }),
+    );
+    expect(ids(state)).toEqual(['q2']);
+    state = applySessionEvent(state, ev({ seq: 7, kind: 'state', state: 'stopped' }));
+    expect(ids(state)).toEqual([]);
+  });
+
   it('treats turn_complete cancelled as info, not error', () => {
     let state = createInitialSessionState();
     state = applySessionEvent(state, ev({ seq: 1, kind: 'turn_complete', stopReason: 'cancelled' }));

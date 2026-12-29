@@ -118,6 +118,8 @@ import type {
   OnboardProjectResult,
   ParsedApexError,
   PermissionResponse,
+  QuestionRequest,
+  QuestionResponse,
   ProjectConfig,
   ProjectConfigSnapshot,
   ProjectDefaultsConfig,
@@ -220,6 +222,7 @@ import type {
   WSLDistroInfo,
 } from './types';
 import { normalizeUIPrefsValue } from './prefs';
+import { normalizeQuestionRequest } from './questions';
 
 export const APP_SERVICE_FQN = 'apex/app/internal/shell.AppService';
 export const SESSION_SERVICE_FQN = 'apex/app/internal/shell.SessionService';
@@ -424,6 +427,7 @@ export const SESSION_METHODS = {
   listThreadFiles: `${SESSION_SERVICE_FQN}.ListThreadFiles`,
   cancelTurn: `${SESSION_SERVICE_FQN}.CancelTurn`,
   respondPermission: `${SESSION_SERVICE_FQN}.RespondPermission`,
+  respondQuestion: `${SESSION_SERVICE_FQN}.RespondQuestion`,
   setMode: `${SESSION_SERVICE_FQN}.SetMode`,
   setModel: `${SESSION_SERVICE_FQN}.SetModel`,
   setConfigOption: `${SESSION_SERVICE_FQN}.SetConfigOption`,
@@ -726,6 +730,7 @@ export interface BackendClient {
   listThreadFiles(threadId: string, query: string): Promise<FileMatch[]>;
   cancelTurn(threadId: string): Promise<void>;
   respondPermission(threadId: string, req: PermissionResponse): Promise<void>;
+  respondQuestion(threadId: string, resp: QuestionResponse): Promise<void>;
   setMode(threadId: string, modeId: string): Promise<void>;
   setModel(threadId: string, modelId: string): Promise<void>;
   setConfigOption(threadId: string, configId: string, value: string): Promise<void>;
@@ -1245,6 +1250,9 @@ export function normalizeThreadInfo(raw: unknown): ThreadInfo | null {
   if (typeof candidate.sandboxBackend === 'string' && candidate.sandboxBackend.length > 0) {
     info.sandboxBackend = candidate.sandboxBackend;
   }
+  if (typeof candidate.pendingQuestionCount === 'number' && candidate.pendingQuestionCount > 0) {
+    info.pendingQuestionCount = Math.floor(candidate.pendingQuestionCount);
+  }
   return info;
 }
 
@@ -1326,6 +1334,19 @@ export function normalizeSessionEvent(raw: unknown): SessionEvent | null {
       }
     }
     return ev;
+  }
+  if (candidate.kind === 'question_request') {
+    const req = normalizeQuestionRequest(candidate);
+    if (!req) return null;
+    return {
+      ...(candidate as unknown as SessionEvent),
+      seq: candidate.seq,
+      timestamp: typeof candidate.timestamp === 'string' ? candidate.timestamp : '',
+      threadId: candidate.threadId,
+      kind: 'question_request',
+      requestId: req.requestId,
+      questions: req.questions,
+    };
   }
   if (candidate.kind === 'state') {
     const ev: SessionEvent = {
@@ -1443,6 +1464,11 @@ export function normalizeSessionSnapshot(raw: unknown): SessionSnapshot {
     truncated: Boolean(src.truncated),
     pendingPermissions: Array.isArray(src.pendingPermissions)
       ? (src.pendingPermissions as SessionSnapshot['pendingPermissions'])
+      : [],
+    pendingQuestions: Array.isArray(src.pendingQuestions)
+      ? src.pendingQuestions
+          .map(normalizeQuestionRequest)
+          .filter((q): q is QuestionRequest => q !== null)
       : [],
     events: Array.isArray(src.events)
       ? src.events
@@ -5384,6 +5410,10 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
 
     async respondPermission(threadId: string, req: PermissionResponse): Promise<void> {
       await adapter.callByName(SESSION_METHODS.respondPermission, threadId, req);
+    },
+
+    async respondQuestion(threadId: string, resp: QuestionResponse): Promise<void> {
+      await adapter.callByName(SESSION_METHODS.respondQuestion, threadId, resp);
     },
 
     async setMode(threadId: string, modeId: string): Promise<void> {

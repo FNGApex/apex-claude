@@ -38,6 +38,12 @@ export function createInitialThreadsState(): ThreadsState {
   };
 }
 
+/** Whether a thread has an `ask_question` card open, also before its session events have been loaded. */
+export function isAwaitingAnswer(rec: ThreadRecord | undefined): boolean {
+  if (!rec) return false;
+  return rec.session.pendingQuestions.length > 0 || (rec.info.pendingQuestionCount ?? 0) > 0;
+}
+
 export function isIncomingA2AEvent(ev: SessionEvent): boolean {
   return ev.kind === 'a2a_message' && ev.a2aDirection !== 'outgoing';
 }
@@ -50,6 +56,7 @@ export function isUnreadActivityEvent(ev: SessionEvent): boolean {
     case 'tool_update':
     case 'plan':
     case 'permission_request':
+    case 'question_request':
     case 'turn_complete':
     case 'error':
     case 'system':
@@ -61,6 +68,7 @@ export function isUnreadActivityEvent(ev: SessionEvent): boolean {
     case 'user_message':
     case 'steer_read':
     case 'permission_resolved':
+    case 'question_resolved':
     case 'clear':
       return false;
   }

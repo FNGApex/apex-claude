@@ -131,6 +131,7 @@
     createInitialThreadsState,
     createSessionEventBatcher,
     drainInitialPrompts,
+    isAwaitingAnswer,
     removeThread,
     routeSessionEvents,
     updateThreadSession,
@@ -1082,12 +1083,13 @@
     tabStrip = updateAllTabLayouts(tabStrip, updater);
   }
 
-  type TabWorkState = 'waiting-permission' | 'working' | 'recovering' | 'error' | null;
+  type TabWorkState = 'waiting-permission' | 'waiting-answer' | 'working' | 'recovering' | 'error' | null;
 
   function mergeTabWorkState(a: TabWorkState, b: TabWorkState): TabWorkState {
     const rank = (s: TabWorkState): number => {
       switch (s) {
         case 'waiting-permission':
+        case 'waiting-answer':
           return 4;
         case 'working':
           return 3;
@@ -1114,6 +1116,8 @@
           state = mergeTabWorkState(state, 'recovering');
         } else if (rec.session.runState === 'waiting-permission') {
           state = mergeTabWorkState(state, 'waiting-permission');
+        } else if (isAwaitingAnswer(rec)) {
+          state = mergeTabWorkState(state, 'waiting-answer');
         } else if (rec.session.runState === 'running' || rec.session.runState === 'starting') {
           state = mergeTabWorkState(state, 'working');
         } else if (rec.session.runState === 'error') {
@@ -1134,6 +1138,8 @@
         return 'Working…';
       case 'waiting-permission':
         return 'Waiting for approval…';
+      case 'waiting-answer':
+        return 'Waiting for your answer…';
       case 'recovering':
         return 'Recovering…';
       case 'error':
@@ -3685,6 +3691,7 @@
   }
 
   .screen-state-dot.state-waiting-permission,
+  .screen-state-dot.state-waiting-answer,
   .screen-state-dot.state-recovering {
     background: var(--warn);
     animation: screen-dot-pulse 1.4s ease-in-out infinite;
@@ -3713,6 +3720,7 @@
     }
 
     .screen-state-dot.state-waiting-permission,
+    .screen-state-dot.state-waiting-answer,
     .screen-state-dot.state-recovering {
       animation: none;
     }

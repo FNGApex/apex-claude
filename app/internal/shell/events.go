@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"apex/app/internal/envexec"
+	"apex/app/internal/mcpbroker"
 	"apex/internal/swarm"
 )
 
@@ -110,6 +111,8 @@ const (
 	EvPlan               EventKind = "plan"
 	EvPermissionRequest  EventKind = "permission_request"
 	EvPermissionResolved EventKind = "permission_resolved"
+	EvQuestionRequest    EventKind = "question_request"
+	EvQuestionResolved   EventKind = "question_resolved"
 	EvTurnComplete       EventKind = "turn_complete"
 	EvA2AMessage         EventKind = "a2a_message"
 	EvSystem             EventKind = "system"
@@ -248,6 +251,9 @@ type SessionEvent struct {
 	OptionID  string             `json:"optionId,omitempty"`
 	Outcome   string             `json:"outcome,omitempty"` // selected | cancelled
 
+	// question_request; question_resolved has only RequestID and Outcome (answered | dismissed | cancelled)
+	Questions []mcpbroker.Question `json:"questions,omitempty"`
+
 	// turn_complete
 	StopReason string `json:"stopReason,omitempty"`
 
@@ -326,6 +332,7 @@ type SessionSnapshot struct {
 	Truncated          bool                `json:"truncated"`
 	HasEarlierHistory  bool                `json:"hasEarlierHistory,omitempty"`
 	PendingPermissions []PermissionRequest `json:"pendingPermissions"`
+	PendingQuestions   []QuestionRequest   `json:"pendingQuestions"`
 	QueuedPrompts      []QueuedPromptItem  `json:"queuedPrompts,omitempty"`
 	ActiveToolCount    int                 `json:"activeToolCount,omitempty"`
 	QueuePaused        bool                `json:"queuePaused,omitempty"`
@@ -394,6 +401,8 @@ type ThreadInfo struct {
 	WorkerID       string      `json:"workerId,omitempty"`
 	WorkerRepoPath string      `json:"workerRepoPath,omitempty"`
 	Role           string      `json:"role,omitempty"`
+	// PendingQuestionCount is the number of ask_question cards waiting for the operator.
+	PendingQuestionCount int `json:"pendingQuestionCount,omitempty"`
 
 	// Set only on threads attached to a host-owned swarm session (see AttachHostSession).
 	RemoteHostID      string           `json:"remoteHostId,omitempty"`
@@ -632,6 +641,12 @@ func eventBytes(ev SessionEvent) int {
 	}
 	for _, o := range ev.Options {
 		n += 32 + len(o.OptionID) + len(o.Name) + len(o.Kind)
+	}
+	for _, q := range ev.Questions {
+		n += 64 + len(q.Question)
+		for _, o := range q.Options {
+			n += 32 + len(o.Label) + len(o.Description)
+		}
 	}
 	return n
 }

@@ -3,6 +3,7 @@ import type {
   AvailableCommand,
   ConfigOption,
   PermissionRequest,
+  QuestionRequest,
   PlanEntry,
   PromptDeliveryMode,
   QueuedPromptItem,
@@ -162,6 +163,7 @@ export interface SessionState {
   truncated: boolean;
   hasEarlierHistory: boolean;
   pendingPermissions: PermissionRequest[];
+  pendingQuestions: QuestionRequest[];
   queuedPrompts: QueuedPromptItem[];
   activeToolCount: number;
   queuePaused: boolean;
@@ -497,6 +499,7 @@ export function createInitialSessionState(): SessionState {
     truncated: false,
     hasEarlierHistory: false,
     pendingPermissions: [],
+    pendingQuestions: [],
     queuedPrompts: [],
     activeToolCount: 0,
     queuePaused: false,
@@ -1057,6 +1060,8 @@ export function applySessionEvent(
         recovering: Boolean(ev.recovering),
         crashCount: normalizeCrashCount(ev.crashCount),
         pendingPermissions: nextPending,
+        pendingQuestions:
+          nextRunState === 'starting' || nextRunState === 'stopped' ? [] : next.pendingQuestions,
         queuedPrompts: normalizeQueuedPrompts(ev.queuedPrompts, next.queuedPrompts, ev.timestamp),
         activeToolCount: normalizeTokenCount(ev.activeToolCount),
         queuePaused: Boolean(ev.queuePaused),
@@ -1232,6 +1237,30 @@ export function applySessionEvent(
       };
     }
 
+    case 'question_request': {
+      const requestId = ev.requestId;
+      if (replay || !requestId || next.pendingQuestions.some((q) => q.requestId === requestId)) {
+        return next;
+      }
+      return {
+        ...next,
+        pendingQuestions: [
+          ...next.pendingQuestions,
+          { requestId, questions: ev.questions ?? [], createdAt: ev.timestamp },
+        ],
+      };
+    }
+
+    case 'question_resolved': {
+      if (replay || !ev.requestId) {
+        return next;
+      }
+      return {
+        ...next,
+        pendingQuestions: next.pendingQuestions.filter((q) => q.requestId !== ev.requestId),
+      };
+    }
+
     case 'turn_complete': {
       const reason = ev.stopReason ?? 'end_turn';
       if (reason === 'end_turn') {
@@ -1370,6 +1399,7 @@ export function hydrateSnapshot(
     truncated: snapshot.truncated,
     hasEarlierHistory: Boolean(snapshot.hasEarlierHistory),
     pendingPermissions: [...snapshot.pendingPermissions],
+    pendingQuestions: [...(snapshot.pendingQuestions ?? [])],
     queuedPrompts: [...(snapshot.queuedPrompts ?? [])],
     activeToolCount: normalizeTokenCount(snapshot.activeToolCount),
     queuePaused: Boolean(snapshot.queuePaused),
