@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"apex/app/internal/envexec"
+	"apex/internal/swarm"
 )
 
 // Event names.
@@ -23,6 +24,9 @@ const (
 	EventEnvironmentChanged = envexec.EventEnvironmentChanged
 	// EventSwarmChanged broadcasts updated swarm.SwarmSnapshot payloads from apex-swarmd.
 	EventSwarmChanged = "swarm:changed"
+	// EventSwarmHostsChanged broadcasts the full []SwarmHostStatus after a host is added, removed, or changes
+	// connectivity. It never carries bearer tokens.
+	EventSwarmHostsChanged = "swarm:hosts-changed"
 	// EventSwarmWatchdog broadcasts updated swarm.HardwareSnapshot telemetry from apex-swarmd.
 	EventSwarmWatchdog = "swarm:watchdog"
 	// EventSwarmHITL broadcasts new swarm.HITLMessage notifications from apex-swarmd.
@@ -326,6 +330,16 @@ type SessionSnapshot struct {
 	ActiveToolCount    int                 `json:"activeToolCount,omitempty"`
 	QueuePaused        bool                `json:"queuePaused,omitempty"`
 	Events             []SessionEvent      `json:"events"`
+
+	// Set only on threads attached to a host-owned swarm session (see AttachHostSession).
+	RemoteHostID      string           `json:"remoteHostId,omitempty"`
+	RemoteHostName    string           `json:"remoteHostName,omitempty"`
+	RemoteSwarmID     string           `json:"remoteSwarmId,omitempty"`
+	RemoteNetworkMode string           `json:"remoteNetworkMode,omitempty"` // local | lan | tunnel
+	SwarmPowerState   string           `json:"swarmPowerState,omitempty"`   // awake | sleeping | waking
+	SwarmLock         *swarm.SwarmLock `json:"swarmLock,omitempty"`
+	LockOwned         bool             `json:"lockOwned,omitempty"`
+	LockHolderLabel   string           `json:"lockHolderLabel,omitempty"`
 }
 
 // StartSessionRequest picks a thread's harness (registry id; empty is agy) and working directory (empty is the
@@ -380,6 +394,16 @@ type ThreadInfo struct {
 	WorkerID       string      `json:"workerId,omitempty"`
 	WorkerRepoPath string      `json:"workerRepoPath,omitempty"`
 	Role           string      `json:"role,omitempty"`
+
+	// Set only on threads attached to a host-owned swarm session (see AttachHostSession).
+	RemoteHostID      string           `json:"remoteHostId,omitempty"`
+	RemoteHostName    string           `json:"remoteHostName,omitempty"`
+	RemoteSwarmID     string           `json:"remoteSwarmId,omitempty"`
+	RemoteNetworkMode string           `json:"remoteNetworkMode,omitempty"` // local | lan | tunnel
+	SwarmPowerState   string           `json:"swarmPowerState,omitempty"`   // awake | sleeping | waking
+	SwarmLock         *swarm.SwarmLock `json:"swarmLock,omitempty"`
+	LockOwned         bool             `json:"lockOwned,omitempty"`
+	LockHolderLabel   string           `json:"lockHolderLabel,omitempty"`
 }
 
 // ThreadRoster is every thread in creation order. Version increases with every EventThreadsChanged; a roster whose
