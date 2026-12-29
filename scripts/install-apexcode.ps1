@@ -344,6 +344,16 @@ function Install-VoiceEngineBuild {
   $archive = Join-Path $VoiceDir ".installer-$id.zip"
   $staging = Join-Path $VoiceDir ".installer-stage-$id"
   $oldDir = Join-Path $VoiceDir ".installer-old-$id"
+  # Find out before a large download whether bin can be replaced at all. The app's warm
+  # whisper-server uses bin\Release as its working directory, which blocks the rename.
+  if (Test-Path -LiteralPath $binDir) {
+    try {
+      [IO.Directory]::Move($binDir, $oldDir)
+    } catch {
+      throw "cannot replace $binDir (is it in use? quit ApexCode and re-run): $($_.Exception.Message)"
+    }
+    [IO.Directory]::Move($oldDir, $binDir)
+  }
   try {
     Write-Host "     Voice engine: downloading $($Asset.Label)..."
     Save-VoiceDownload -Uri $Asset.Uri -OutFile $archive
