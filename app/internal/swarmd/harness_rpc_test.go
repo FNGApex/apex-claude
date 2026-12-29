@@ -1,6 +1,7 @@
 package swarmd
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -54,7 +55,12 @@ func (f *fakeHarnessHost) List() swarm.HostHarnessList {
 	return swarm.HostHarnessList{Harnesses: []swarm.HostHarness{{ID: "claude"}}, Logins: []swarm.HarnessLogin{fakeLogin}}
 }
 func (f *fakeHarnessHost) ActiveAccountID(string) string { return f.active }
-func (f *fakeHarnessHost) HasAccount(_, id string) bool  { return id != "gone" }
+func (f *fakeHarnessHost) SessionAccount(_, id string) (string, error) {
+	if id = cmp.Or(id, f.active); id == "gone" {
+		return "", swarm.HarnessError("this account no longer exists on the host")
+	}
+	return id, nil
+}
 func (f *fakeHarnessHost) AddAccount(h, label string) (swarm.HostHarnessAccount, error) {
 	return swarm.HostHarnessAccount{ID: "acc-1", Label: label}, f.call("add", h, label)
 }
@@ -352,6 +358,16 @@ func TestAccountUse(t *testing.T) {
 	}
 	if _, _, err := u.launch(resolve, "claude", "gone"); err == nil || len(launched) != 3 {
 		t.Error("a session started on an account that does not exist")
+	}
+	// Without the managed command nothing else is started, which would use another login.
+	failed := func(string, string) (acp.AgentConfig, error) { return acp.AgentConfig{}, errors.New("not installed") }
+	if _, _, err := u.launch(failed, "claude", "acc-1"); err == nil || err.Error() != "not installed" {
+		t.Errorf("fallback for an account: %v", err)
+	}
+	host.active = ""
+	unavailable := func(string, string) (acp.AgentConfig, error) { return acp.AgentConfig{}, acp.ErrAccountUnavailable }
+	if _, _, err := u.launch(unavailable, "claude", ""); !errors.Is(err, acp.ErrAccountUnavailable) {
+		t.Errorf("fallback without a readable registry: %v", err)
 	}
 	endNamed()
 	if len(u.sessions) != 0 || len(u.removing) != 0 {

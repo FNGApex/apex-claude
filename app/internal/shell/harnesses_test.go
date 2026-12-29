@@ -236,10 +236,11 @@ echo "1.6.3"
 			t.Fatalf("modern agy version = %q, want 1.6.3", modernSt.Version)
 		}
 		launchedCmd = ""
-		if _, err := mgr.LaunchAccountSignIn("agy", acc.ID); err != nil {
+		res, err := mgr.LaunchAccountSignIn("agy", acc.ID)
+		if err != nil {
 			t.Fatalf("LaunchAccountSignIn(modern agy): %v", err)
 		}
-		if !strings.HasSuffix(launchedCmd, " login") || strings.Contains(launchedCmd, " acp ") {
+		if !strings.HasSuffix(res.Command, " login") || strings.Contains(launchedCmd, " acp ") {
 			t.Fatalf("modern agy sign-in cmd = %q, want '<bin> login' without 'acp --login'", launchedCmd)
 		}
 		freshAccDir := t.TempDir()

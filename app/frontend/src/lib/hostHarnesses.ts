@@ -49,6 +49,10 @@ export function isUnencryptedHost(url: string): boolean {
   return protocol === 'http:' && hostname !== 'localhost' && hostname !== '[::1]' && !/^127\./.test(hostname);
 }
 
+const MAX_ID_LENGTH = 200;
+/** Far more sign-ins than an operator starts while the window is open. */
+const MAX_KNOWN_LOGINS = 500;
+
 export interface HostHarnessWatch {
   reload(): Promise<void>;
   /** Adds the answer of a sign-in call. */
@@ -72,10 +76,14 @@ export function watchHostHarnesses(
   const accounts = new Map<string, string>();
 
   function fits(login: HostHarnessLogin): boolean {
+    if ([login.loginId, login.harness, login.accountId].some((id) => id.length > MAX_ID_LENGTH)) return false;
     const account = JSON.stringify([login.harness, login.accountId]);
-    const known = accounts.get(login.loginId) ?? account;
-    accounts.set(login.loginId, known);
-    return known === account;
+    const known = accounts.get(login.loginId);
+    if (known !== undefined) return known === account;
+    // Forgetting old ones would let the host use them for another account. Reopening the window starts over.
+    if (accounts.size >= MAX_KNOWN_LOGINS) return false;
+    accounts.set(login.loginId, account);
+    return true;
   }
 
   function update(change: Partial<HostHarnessView>) {
@@ -86,7 +94,7 @@ export function watchHostHarnesses(
 
   function received(login: HostHarnessLogin) {
     if (!fits(login)) return;
-    if (running) arrived.push(login);
+    if (running) arrived = mergeHostLogin(arrived, login);
     update({ logins: mergeHostLogin(view.logins, login) });
   }
 
@@ -104,7 +112,7 @@ export function watchHostHarnesses(
       const logins = client.hostHarnessLogins(hostId)
         .then((list) => {
           snapshot(list);
-          arrived.push(...list.filter(fits)); // the list below can be older
+          arrived = list.filter(fits).reduce(mergeHostLogin, arrived); // the list below can be older
         })
         .catch(() => {});
       try {

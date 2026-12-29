@@ -325,6 +325,11 @@ func (f *harnessRegistryFile) check() error {
 		}
 		seen[key] = true
 	}
+	for harness, id := range f.ActiveAccounts {
+		if id != "" && !seen[harness+"/"+id] {
+			return errors.New("the default account of a harness is missing in the harness registry")
+		}
+	}
 	return nil
 }
 
@@ -545,12 +550,34 @@ func (m *HarnessManager) load() {
 // directory, and each has its own HarnessManager. If the file cannot be read, the last known state stays.
 func (m *HarnessManager) syncLocked() { _ = m.reloadLocked() }
 
+// reloadLocked is syncLocked for whatever depends on which accounts exist now: the last known state is only good enough
+// to look at.
 func (m *HarnessManager) reloadLocked() error {
+	if err := m.readRegistryLocked(); err != nil {
+		return fmt.Errorf("%w: %v", ErrHarnessRegistryUnreadable, err)
+	}
+	return nil
+}
+
+// currentAccountDir returns the directory of an account that exists now.
+func (m *HarnessManager) currentAccountDir(harnessID, accountID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.reloadLocked(); err != nil {
+		return "", err
+	}
+	if m.accountIndexLocked(harnessID, accountID) < 0 {
+		return "", fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+	}
+	return m.accountDir(harnessID, accountID), nil
+}
+
+func (m *HarnessManager) readRegistryLocked() error {
 	if m.registryPath() == "" {
 		return nil
 	}
 	data, err := os.ReadFile(m.registryPath())
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && m.registryData == nil {
 		return nil // first use
 	}
 	if err != nil {
@@ -584,6 +611,8 @@ const registryLockTimeout = 3 * time.Second
 
 // Errors of account changes. After a busy error nothing has changed.
 var (
+	ErrHarnessRegistryUnreadable = errors.New("the list of harness accounts on this machine cannot be read")
+
 	ErrHarnessRegistryBusy = errors.New("another ApexCode process is changing the harness accounts; try again")
 	ErrAccountFilesLeft    = errors.New("the account was removed, but some of its files, which can include its login, could not be deleted")
 	ErrAccountBusy         = errors.New("a sign-in or another change of this account is running; try again when it has ended")
@@ -606,7 +635,7 @@ func (m *HarnessManager) change(fn func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.reloadLocked(); err != nil {
-		return fmt.Errorf("read the harness registry: %w", err)
+		return err
 	}
 	nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
 	err := fn()
@@ -617,29 +646,32 @@ func (m *HarnessManager) change(fn func() error) error {
 	}
 	if err != nil {
 		m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
-		m.registryData = nil // whatever is on disk now is read again
 	}
 	return err
 }
 
 // lockAccount keeps other processes from signing in, changing or removing an account until the lock is released.
 func (m *HarnessManager) lockAccount(harnessID, accountID string, wait time.Duration) (*store.FileLock, error) {
-	m.mu.Lock()
-	m.syncLocked()
-	known := m.accountIndexLocked(harnessID, accountID) >= 0
-	m.mu.Unlock()
-	if !known { // the ids become a file name
-		return nil, fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+	if _, err := m.currentAccountDir(harnessID, accountID); err != nil { // the ids become a file name
+		return nil, err
 	}
 	if m.root == "" {
 		return nil, nil
 	}
-	// Not in the account directory, which RemoveAccount deletes.
-	fl, err := store.Lock(filepath.Join(m.root, "locks", harnessID+"-"+accountID+".lock"), wait)
+	fl, err := store.Lock(m.accountLockPath(harnessID, accountID), wait)
 	if err != nil {
 		return nil, fmt.Errorf("%w (%v)", ErrAccountBusy, err)
 	}
+	if _, err := m.currentAccountDir(harnessID, accountID); err != nil { // removed before the lock was free
+		fl.Release()
+		return nil, err
+	}
 	return fl, nil
+}
+
+// accountLockPath is not in the account directory, which RemoveAccount deletes.
+func (m *HarnessManager) accountLockPath(harnessID, accountID string) string {
+	return filepath.Join(m.root, "locks", harnessID+"-"+accountID+".lock")
 }
 
 func (m *HarnessManager) accountIndexLocked(harnessID, accountID string) int {
@@ -1145,7 +1177,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		if spec.id == "claude" {
 			logoutClaudeAccount(m.installDir("claude"), accDir)
 		}
-		if err = errors.Join(os.RemoveAll(accDir), os.RemoveAll(m.loginBackups(spec.id, accountID))); err != nil {
+		if err = errors.Join(os.RemoveAll(accDir), m.removeLoginBackups(spec.id, accountID)); err != nil {
 			err = fmt.Errorf("%w: %v", ErrAccountFilesLeft, err)
 		}
 	}
@@ -1181,9 +1213,6 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		return err
 	}
 	defer fl.Release()
-	if m.resolveAccountDir(spec.id, accountID) == "" {
-		return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID) // removed meanwhile
-	}
 	if err := os.MkdirAll(accDir, 0o700); err != nil {
 		return err
 	}
@@ -1237,8 +1266,8 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 			binPath = ""
 		}
 	}
-	// Not during a sign-in from another machine. The terminal itself cannot hold the lock. If one is started from
-	// another machine while the terminal is open, both end with a whole login and the later one stays.
+	// Not during a sign-in from another machine, and none can start until the terminal is done: it waits for this lock
+	// and keeps it. Only a command that the operator runs by hand is not covered, see loginPromotion.undo.
 	fl, err := m.lockAccount(spec.id, accountID, 0)
 	if err != nil {
 		return SignInResult{}, err
@@ -1249,7 +1278,11 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	}
 	fullCmd := buildSignInCommand(spec, m.installDir(spec.id), binPath, accDir)
 
-	if err := m.openGUI(fullCmd); err != nil {
+	terminalCmd := fullCmd
+	if m.root != "" {
+		terminalCmd = lockedTerminalCommand(m.accountLockPath(spec.id, accountID), fullCmd, terminalLockWait)
+	}
+	if err := m.openGUI(terminalCmd); err != nil {
 		return SignInResult{
 			Launched: false,
 			Command:  fullCmd,
@@ -1317,6 +1350,16 @@ func (m *HarnessManager) ListAccountsMeta() []HarnessAccount {
 
 // ResolveLaunch resolves the managed binary and account-isolated environment for spawning an ACP session.
 func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentConfig, error) {
+	return m.resolveLaunch(harnessID, accountID, false)
+}
+
+// ResolveAccountLaunch is ResolveLaunch for apex-swarmd. It fails if the account does not exist or that is not known.
+// Without an account, the session would use the login of the machine.
+func (m *HarnessManager) ResolveAccountLaunch(harnessID, accountID string) (acp.AgentConfig, error) {
+	return m.resolveLaunch(harnessID, accountID, true)
+}
+
+func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount bool) (acp.AgentConfig, error) {
 	spec, ok := specByID(harnessID)
 	if !ok {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %q", acp.ErrUnknownAgent, harnessID)
@@ -1328,7 +1371,10 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 	}
 
 	m.mu.Lock()
-	m.syncLocked()
+	if err := m.reloadLocked(); err != nil && needAccount {
+		m.mu.Unlock()
+		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
+	}
 	rec := m.installs[spec.id]
 	binPath := rec.BinPath
 	if binPath == "" && m.root != "" {
@@ -1347,6 +1393,9 @@ func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentCo
 		}
 	}
 	m.mu.Unlock()
+	if needAccount && accountID != "" && accDir == "" {
+		return acp.AgentConfig{}, fmt.Errorf("%w: %w: %q", acp.ErrAccountUnavailable, ErrUnknownAccount, accountID)
+	}
 
 	if accDir != "" {
 		SyncAccountGlobalSkills(spec.id, accDir)
@@ -1862,22 +1911,23 @@ func probeClaudeAuthWithDir(installDir, accDir string) (bool, string) {
 		cmd := exec.Command(claudePath, "auth", "status")
 		cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
 		if out, err := runAuthProbe(cmd, false); len(out) > 0 {
-			var st struct {
-				LoggedIn   *bool  `json:"loggedIn"`
-				Email      string `json:"email"`
-				AuthMethod string `json:"authMethod"`
-			}
-			if json.Unmarshal(out, &st) == nil && st.LoggedIn != nil && !*st.LoggedIn {
-				return false, "" // it knows better than the size of the file; it says so with exit code 1
-			}
-			if err == nil && st.LoggedIn != nil {
-				if st.Email != "" {
-					return true, st.Email
+			var st map[string]json.RawMessage
+			_ = json.Unmarshal(out, &st)
+			switch string(st["loggedIn"]) {
+			case "true":
+				if err != nil {
+					break
 				}
-				if st.AuthMethod != "" {
-					return true, st.AuthMethod
+				for _, key := range []string{"email", "authMethod"} {
+					var detail string
+					if json.Unmarshal(st[key], &detail) == nil && detail != "" {
+						return true, detail
+					}
 				}
 				return true, "oauth"
+			case "": // not an answer
+			default:
+				return false, "" // it knows better than the size of the file; it says so with exit code 1
 			}
 		}
 	}

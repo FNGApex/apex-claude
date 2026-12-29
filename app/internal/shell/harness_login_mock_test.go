@@ -89,7 +89,8 @@ func mockCredential(name string) string {
 // a login; "empty-login" saves a file without one; "no-prompt" succeeds without asking for anything; "evil" sends the
 // operator to another site; "callback" shows only the address that the browser is sent back to; "crash" fails before it
 // shows a page; "save-crash" fails after it saved a login; "no-read" ignores its input; "stuck-probe" has a status
-// command that prints a lot and leaves a process with its output open.
+// command that prints a lot and leaves a process with its output open; "status:1:text" has one that prints text and exits
+// with code 1.
 func runMockHarness() {
 	scenario := os.Getenv(mockLoginEnv)
 	args := os.Args[1:]
@@ -98,6 +99,13 @@ func runMockHarness() {
 	case has("grandchild"):
 		mockHoldOpen()
 		time.Sleep(time.Minute)
+		return
+	case has("status") && strings.HasPrefix(scenario, "status:"):
+		parts := strings.SplitN(scenario, ":", 3)
+		fmt.Println(parts[2])
+		if parts[1] != "0" {
+			os.Exit(1)
+		}
 		return
 	case has("status") || has("--status") || has("logout"):
 		if scenario == "stuck-probe" && has("status") {

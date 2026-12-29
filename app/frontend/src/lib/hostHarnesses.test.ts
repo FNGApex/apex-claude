@@ -172,6 +172,24 @@ describe('watchHostHarnesses', () => {
     expect(down.off).toHaveBeenCalledOnce();
   });
 
+  it('stops learning sign-in ids from a host that sends too many', async () => {
+    const host = fakeHost();
+    await host.watch.reload();
+    const send = (loginId: string, seq: number, accountId = 'acc-1') =>
+      host.emit({ hostId: 'h1', login: { ...login, loginId, accountId, seq } });
+    const shown = () => host.view().logins.map((l) => l.loginId);
+    send('x'.repeat(201), 1000);
+    expect(shown()).not.toContain('x'.repeat(201));
+    for (let i = 0; i < 600; i++) send(`many-${i}`, 1001 + i);
+    expect(shown()).toEqual([expect.stringMatching(/^many-4\d\d$/)]);
+    const last = shown()[0];
+    send(last, 5000, 'acc-2'); // still bound to its account
+    expect(host.view().logins).toMatchObject([{ loginId: last, accountId: 'acc-1' }]);
+    send(last, 5001);
+    expect(host.view().logins).toMatchObject([{ loginId: last, seq: 5001 }]);
+    host.watch.stop();
+  });
+
   it('signs in an account on the in-memory host', async () => {
     const client = createMemoryClient();
     const { profile: { id } } = await client.addHost({ name: 'Studio', url: 'http://studio:48910', token: 't' });

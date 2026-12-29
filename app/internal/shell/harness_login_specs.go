@@ -257,6 +257,7 @@ const (
 	loginNotStarted    = "The host could not start the sign-in command."
 	loginRestartNote   = "Sessions that were already running may need a restart to use the new login."
 	loginNotRestored   = "The new login does not work, and the previous one could not be put back completely. Sign in again. The previous files are in harnesses/sign-in-backups in the state directory of apex-swarmd."
+	loginFilesChanged  = "The new login does not work, and another program changed the login of the account meanwhile. That change was kept. Sign in again if the account is not ready. The previous files are in harnesses/sign-in-backups in the state directory of apex-swarmd."
 	loginRemoved       = "The account was removed."
 	loginNoNetwork     = "The host could not reach the sign-in service. Check its network connection."
 	loginDeclined      = "The sign-in was declined in the browser."
@@ -266,7 +267,7 @@ const (
 
 var loginMessages = []string{
 	loginStoppedByHost, loginNoPrompt, loginTooLong, loginNotSeen, loginNotSaved, loginNoDirectory, loginNotStarted,
-	loginRestartNote, loginNotRestored, loginRemoved, loginFailedMessage,
+	loginRestartNote, loginNotRestored, loginFilesChanged, loginRemoved, loginFailedMessage,
 }
 
 func loginFailure(output string) string {

@@ -2,7 +2,6 @@ package swarmd
 
 import (
 	"cmp"
-	"strings"
 	"sync"
 
 	"apex/app/internal/acp"
@@ -36,7 +35,12 @@ func (u *accountUse) launch(resolve launchResolver, harness, account string) (cf
 			return cfg, release, err
 		}
 	}
-	if cfg, err = resolveLaunchConfig(resolve, harness, account); err != nil {
+	if account != "" && resolve != nil && u != nil && u.host != nil {
+		cfg, err = resolve(harness, account) // or nothing: another command would not use the account
+	} else {
+		cfg, err = resolveLaunchConfig(resolve, harness, account)
+	}
+	if err != nil {
 		release()
 		return cfg, func() {}, err
 	}
@@ -47,16 +51,17 @@ func (u *accountUse) launch(resolve launchResolver, harness, account string) (cf
 // account that does not exist is refused: without the account's directory it would use the logins of the whole machine.
 func (u *accountUse) take(harness, account string) (string, func(), error) {
 	harness = cmp.Or(quota.NormalizeHarness(harness), harness)
-	for {
-		id := cmp.Or(account, strings.TrimSpace(u.host.ActiveAccountID(harness)))
-		if id == "" {
-			return "", func() {}, nil
+	none := func() {}
+	for try := 1; ; try++ {
+		id, err := u.host.SessionAccount(harness, account)
+		if err != nil || id == "" {
+			return "", none, err
 		}
 		key := accountKey{harness, id}
 		u.mu.Lock()
 		if u.removing[key] {
 			u.mu.Unlock()
-			return "", func() {}, swarm.HarnessError("the harness account of this session is being removed")
+			return "", none, swarm.HarnessError("the harness account of this session is being removed")
 		}
 		u.sessions[key]++
 		u.mu.Unlock()
@@ -67,14 +72,14 @@ func (u *accountUse) take(harness, account string) (string, func(), error) {
 				delete(u.sessions, key)
 			}
 		}
-		if u.host.HasAccount(harness, id) {
+		if _, err = u.host.SessionAccount(harness, id); err == nil {
 			return id, release, nil
 		}
 		release()
-		if account != "" || strings.TrimSpace(u.host.ActiveAccountID(harness)) == id {
-			return "", func() {}, swarm.HarnessError("the harness account of this session does not exist on this host; choose another account")
+		if account != "" || try == 3 {
+			return "", none, err
 		}
-		// The default was removed just now, and another account took its place.
+		// The default was removed just now, and another account may have taken its place.
 	}
 }
 

@@ -21,7 +21,9 @@ type HarnessHost interface {
 
 	List() swarm.HostHarnessList
 	ActiveAccountID(harness string) string
-	HasAccount(harness, accountID string) bool
+	// SessionAccount returns accountID, or the default account for "", if it exists now. "" means that the harness has
+	// no accounts here.
+	SessionAccount(harness, accountID string) (string, error)
 	AddAccount(harness, label string) (swarm.HostHarnessAccount, error)
 	SetActiveAccount(harness, accountID string) error
 	RemoveAccount(harness, accountID string) error

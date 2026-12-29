@@ -2,12 +2,12 @@ package shell
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -16,10 +16,66 @@ import (
 
 const loginFileLimit = 32 << 20
 
-// loginBackups holds what an account had before its new login was saved, for as long as that can be undone. The sign-in
-// commands do not know this directory.
-func (m *HarnessManager) loginBackups(harnessID, accountID string) string {
-	return filepath.Join(m.root, "sign-in-backups", harnessID+"-"+accountID)
+// privateDir returns a directory below the root of the harness state and creates what is missing of it. It refuses links,
+// also Windows junctions: with one, a login would be saved, or files be deleted, somewhere else.
+func (m *HarnessManager) privateDir(parts ...string) (string, error) {
+	if m.root == "" {
+		return "", errors.New("no state directory")
+	}
+	if err := os.MkdirAll(m.root, 0o700); err != nil {
+		return "", err
+	}
+	dir := m.root
+	for _, part := range parts {
+		dir = filepath.Join(dir, part)
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		if fi, err := os.Lstat(dir); err != nil {
+			return "", err
+		} else if !fi.IsDir() {
+			return "", errors.New("not a plain directory")
+		}
+	}
+	return dir, nil
+}
+
+// Backups hold what an account had before its new login was saved, for as long as that can be undone. The sign-in
+// commands do not know their directory.
+const (
+	backupsName  = "sign-in-backups"
+	backupPrefix = "before-"
+)
+
+func (m *HarnessManager) backupsDir(harnessID, accountID string) (string, error) {
+	return m.privateDir(backupsName, harnessID+"-"+accountID)
+}
+
+// loginBackups returns the backups of an account.
+func (m *HarnessManager) loginBackups(harnessID, accountID string) []string {
+	dir, err := m.backupsDir(harnessID, accountID)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), backupPrefix) {
+			out = append(out, filepath.Join(dir, e.Name()))
+		}
+	}
+	return out
+}
+
+func (m *HarnessManager) removeLoginBackups(harnessID, accountID string) error {
+	if _, err := os.Lstat(filepath.Join(m.root, backupsName)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	dir, err := m.backupsDir(harnessID, accountID)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
 }
 
 // readPlainFile reads dir/name without following links below dir. It never returns nil for a file that exists.
@@ -42,26 +98,23 @@ func readPlainFile(dir, name string) ([]byte, error) {
 	return append([]byte{}, data...), nil
 }
 
-// readLoginFile reads what a sign-in command wrote to dir, which must be a JSON object.
-func readLoginFile(dir, name string) ([]byte, error) {
-	data, err := readPlainFile(dir, name)
-	if err != nil {
-		return nil, err
-	}
+func jsonObject(data []byte) (map[string]json.RawMessage, error) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(data, &object) != nil || object == nil {
 		return nil, errors.New("not a JSON object")
 	}
-	return data, nil
+	return object, nil
 }
 
 // savedLogin reports whether a sign-in saved a login in dir. The auth probes alone are not strict enough: some only
 // look at the size of the file.
 func savedLogin(harnessID, dir string) bool {
-	data, err := readLoginFile(dir, loginSpecs[harnessID].files[0])
-	if err != nil {
-		return false
-	}
+	data, err := readPlainFile(dir, loginSpecs[harnessID].files[0])
+	return err == nil && isLogin(harnessID, data)
+}
+
+// isLogin reports whether data is a credentials file with a login.
+func isLogin(harnessID string, data []byte) bool {
 	filled := func(section json.RawMessage, key string) bool {
 		var fields map[string]json.RawMessage
 		var value string
@@ -100,49 +153,69 @@ func savedLogin(harnessID, dir string) bool {
 
 // loginPromotion moves a new login into an account, and can undo that.
 type loginPromotion struct {
-	backups string // of this account
-	dir     string // of this sign-in, in backups; "" until there is something to undo
+	m       *HarnessManager
+	t       loginTarget
+	account string
+	dir     string // the backup; "" until there is something to undo
 	changes []promotedFile
 }
 
 type promotedFile struct {
-	path string
-	old  []byte // nil if the account did not have the file
+	path  string
+	old   []byte // nil if the account did not have the file
+	login []byte // the new one
 }
 
-// promote moves the login in dir into the account t. After an error, undo is needed.
-func (p *loginPromotion) promote(t loginTarget, dir string) error {
-	names := slices.Clone(t.spec.files)
-	if t.harness == "claude" && mergeClaudeAccount(t.accDir, dir) {
-		names = append(names, claudeStateFile)
+// promote moves the login in dir into the account. After an error, undo is needed.
+func (p *loginPromotion) promote(dir string) error {
+	if _, err := p.m.privateDir("accounts", p.t.harness, p.account); err != nil {
+		return err
 	}
 	var files []promotedFile
-	var logins [][]byte
-	for i, name := range names { // everything is checked before anything changes
-		login, err := readLoginFile(dir, name)
-		if errors.Is(err, os.ErrNotExist) && i > 0 {
-			continue
+	add := func(name string, change func(login, old []byte) ([]byte, error)) error {
+		login, err := readPlainFile(dir, name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
+		old, err := readPlainFile(p.t.accDir, name) // replacing a link would cut the account off from its target
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if login, err = change(login, old); err != nil || login == nil {
+			return err
+		}
+		files = append(files, promotedFile{filepath.Join(p.t.accDir, name), old, login})
+		return nil
+	}
+	// Everything is checked before anything changes.
+	for i, name := range p.t.spec.files {
+		err := add(name, func(login, _ []byte) ([]byte, error) {
+			if i == 0 && !isLogin(p.t.harness, login) {
+				return nil, errors.New("not a login")
+			}
+			if login == nil {
+				return nil, nil
+			}
+			_, err := jsonObject(login)
+			return login, err
+		})
 		if err != nil {
 			return err
 		}
-		old, err := readPlainFile(t.accDir, name) // replacing a link would cut the account off from its target
-		if errors.Is(err, os.ErrNotExist) {
-			old = nil
-		} else if err != nil {
+	}
+	if p.t.harness == "claude" {
+		if err := add(claudeStateFile, mergeClaudeAccount); err != nil {
 			return err
 		}
-		files, logins = append(files, promotedFile{filepath.Join(t.accDir, name), old}), append(logins, login)
 	}
 
-	if err := os.MkdirAll(p.backups, 0o700); err != nil {
-		return err
-	}
-	backup, err := os.MkdirTemp(p.backups, "")
+	backups, err := p.m.backupsDir(p.t.harness, p.account)
 	if err != nil {
 		return err
 	}
-	p.dir = backup
+	if p.dir, err = os.MkdirTemp(backups, backupPrefix); err != nil {
+		return err
+	}
 	for _, f := range files {
 		if f.old == nil {
 			continue
@@ -151,39 +224,61 @@ func (p *loginPromotion) promote(t loginTarget, dir string) error {
 			return err
 		}
 	}
-	for i, f := range files {
+	for _, f := range files {
 		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
 			return err
 		}
 		p.changes = append(p.changes, f) // before the change: undoing nothing does no harm
-		if err := store.WriteMode(filepath.Dir(f.path), filepath.Base(f.path), logins[i], 0o600, os.Rename); err != nil {
+		if err := store.WriteMode(filepath.Dir(f.path), filepath.Base(f.path), f.login, 0o600, os.Rename); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// undo gives the account its old files back and checks that it has them. After an error their backup must stay.
+var errLoginFilesChanged = errors.New("another program changed the login files")
+
+// undo gives the account its old files back and checks that it has them. A file that no longer is what promote wrote
+// stays: a login that somebody made meanwhile, without the account's lock, is newer. After an error the backup must stay.
 func (p *loginPromotion) undo() error {
 	var errs []error
-	for _, f := range slices.Backward(p.changes) {
-		errs = append(errs, retryFile(func() error {
-			if f.old == nil {
-				if err := os.Remove(f.path); !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				return nil
-			}
-			if err := store.WriteMode(filepath.Dir(f.path), filepath.Base(f.path), f.old, 0o600, os.Rename); err != nil {
-				return err
-			}
-			if got, err := os.ReadFile(f.path); err != nil || !bytes.Equal(got, f.old) {
-				return errors.New("the restored file differs")
-			}
-			return nil
-		}))
+	for i, f := range p.changes { // the credentials first: if they were changed, the other files belong to them
+		err := f.restore(func(got []byte) bool { return i > 0 || isLogin(p.t.harness, got) })
+		errs = append(errs, err)
+		if i == 0 && errors.Is(err, errLoginFilesChanged) {
+			break
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// restore puts the old file back, unless another program changed it to something that keep accepts, or deleted it.
+func (f promotedFile) restore(keep func(got []byte) bool) error {
+	return retryFile(func() error {
+		got, err := os.ReadFile(f.path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if f.old == nil {
+				return nil
+			}
+			return errLoginFilesChanged
+		case err != nil:
+			return err
+		case f.old != nil && bytes.Equal(got, f.old):
+			return nil
+		case !bytes.Equal(got, f.login) && keep(got):
+			return errLoginFilesChanged
+		case f.old == nil:
+			return os.Remove(f.path)
+		}
+		if err := store.WriteMode(filepath.Dir(f.path), filepath.Base(f.path), f.old, 0o600, os.Rename); err != nil {
+			return err
+		}
+		if got, err := os.ReadFile(f.path); err != nil || !bytes.Equal(got, f.old) {
+			return cmp.Or(err, errLoginFilesChanged)
+		}
+		return nil
+	})
 }
 
 // retryFile repeats a file operation for a second: a file that another program has open cannot be changed on Windows.
@@ -192,8 +287,8 @@ func retryFile(op func() error) (err error) {
 		if try > 0 {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if err = op(); err == nil {
-			return nil
+		if err = op(); err == nil || errors.Is(err, errLoginFilesChanged) {
+			return err
 		}
 	}
 	return err
@@ -228,25 +323,25 @@ func (l *HarnessLogins) discard(dir string) {
 
 const claudeStateFile = ".claude.json"
 
-// mergeClaudeAccount prepares the .claude.json of the sign-in in dir for the account: what the account has there, with
-// the name of the new login. Claude keeps settings and history in the same file.
-func mergeClaudeAccount(accDir, dir string) bool {
-	var signedIn, account map[string]json.RawMessage
-	data, err := readLoginFile(dir, claudeStateFile)
-	if err != nil || json.Unmarshal(data, &signedIn) != nil {
-		return false
+// mergeClaudeAccount returns the new .claude.json of an account: what the account has there, with the name of the new
+// login. Claude keeps settings and history in the same file. Either file can be missing, which is nil.
+func mergeClaudeAccount(login, old []byte) ([]byte, error) {
+	signedIn, account := map[string]json.RawMessage{}, map[string]json.RawMessage{}
+	var err error
+	if login != nil {
+		if signedIn, err = jsonObject(login); err != nil {
+			return nil, err
+		}
 	}
-	data, err = os.ReadFile(filepath.Join(accDir, claudeStateFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return true
+	if old == nil {
+		return login, nil
 	}
-	if err != nil || json.Unmarshal(data, &account) != nil || account == nil {
-		return false
+	if account, err = jsonObject(old); err != nil {
+		return nil, err
 	}
 	delete(account, "oauthAccount")
 	if name, ok := signedIn["oauthAccount"]; ok {
 		account["oauthAccount"] = name
 	}
-	data, err = json.MarshalIndent(account, "", "  ")
-	return err == nil && os.WriteFile(filepath.Join(dir, claudeStateFile), data, 0o600) == nil
+	return json.MarshalIndent(account, "", "  ")
 }

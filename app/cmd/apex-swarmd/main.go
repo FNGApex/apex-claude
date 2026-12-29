@@ -57,7 +57,7 @@ func main() {
 	}
 
 	harnesses := shell.NewHarnessManager(opts.cfg.StateDir, nil)
-	opts.cfg.SessionFactory = swarmd.ACPSessionFactory{ResolveLaunch: harnesses.ResolveLaunch}
+	opts.cfg.SessionFactory = swarmd.ACPSessionFactory{ResolveLaunch: harnesses.ResolveAccountLaunch}
 	opts.cfg.HarnessHost = shell.NewHarnessLogins(harnesses)
 	opts.cfg.HarnessesProvider = func() []map[string]any {
 		return installedHarnesses(harnesses.ListHarnesses())

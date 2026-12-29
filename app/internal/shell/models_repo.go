@@ -285,9 +285,7 @@ func (m *HarnessManager) saveModelRepoLocked(repo persistedModelRepo) error {
 // resolveAccountForModelsLocked returns the id and label of an account, or of the default one. After an error they come
 // from what was read last, which is good enough to look at the models but not to change them.
 func (m *HarnessManager) resolveAccountForModelsLocked(harnessID, accountID string) (id, label string, err error) {
-	if err = m.reloadLocked(); err != nil {
-		err = fmt.Errorf("read the harness registry: %w", err)
-	}
+	err = m.reloadLocked()
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		accountID = strings.TrimSpace(m.activeAccounts[harnessID])

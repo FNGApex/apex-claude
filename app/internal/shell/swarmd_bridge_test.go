@@ -969,6 +969,7 @@ type testSwarmHost struct {
 // startTestSwarmHost runs a real daemon. It must only ever listen on loopback.
 func startTestSwarmHost(t *testing.T, edit ...func(*swarmd.Config)) *testSwarmHost {
 	t.Helper()
+	t.Setenv("APEX_LEASE_DIR", t.TempDir()) // its watchdog reads the leases
 	h := &testSwarmHost{sessions: &stubHostSessionFactory{}}
 	h.cfg = swarmd.Config{
 		StateDir: t.TempDir(), ListenAddr: "127.0.0.1:0", Token: testHostToken, WatchdogInterval: time.Hour,

@@ -92,11 +92,14 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 	if l.file == "" {
 		return
 	}
-	// Left behind if the daemon was killed during a sign-in.
-	if err := os.RemoveAll(l.stagingDir()); err != nil {
-		log.Print("apex-swarmd: could not delete the files of an interrupted harness sign-in")
+	// Left behind if the daemon was killed during a sign-in. Each on its own: new ones get their directories beside them.
+	if staging, err := l.m.privateDir(stagingName); err == nil {
+		old, _ := os.ReadDir(staging)
+		for _, e := range old {
+			l.running.Go(func() { l.discard(filepath.Join(staging, e.Name())) })
+		}
 	}
-	if left, _ := filepath.Glob(filepath.Join(l.m.loginBackups("*", "*"), "*")); len(left) > 0 {
+	if left, _ := filepath.Glob(filepath.Join(l.m.root, backupsName, "*", backupPrefix+"*")); len(left) > 0 {
 		log.Print("apex-swarmd: a harness sign-in ended while it replaced a login; the previous files are in harnesses/sign-in-backups until the account is signed in again or removed")
 	}
 	data, err := os.ReadFile(l.file)
@@ -123,7 +126,9 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 }
 
 // stagingDir holds the directories of running sign-ins and nothing else.
-func (l *HarnessLogins) stagingDir() string { return filepath.Join(l.m.root, "sign-ins") }
+func (l *HarnessLogins) stagingDir() string { return filepath.Join(l.m.root, stagingName) }
+
+const stagingName = "sign-ins"
 
 // Close ends every running sign-in with its processes and refuses new ones.
 func (l *HarnessLogins) Close() {
@@ -144,11 +149,24 @@ func (l *HarnessLogins) Close() {
 // List returns every harness with its accounts, and the latest sign-in of each account.
 func (l *HarnessLogins) List() swarm.HostHarnessList {
 	out := swarm.HostHarnessList{Harnesses: []swarm.HostHarness{}}
-	for _, h := range l.m.ListHarnesses() {
+	for _, h := range l.check("") {
 		out.Harnesses = append(out.Harnesses, l.hostHarness(h))
 	}
 	out.Logins = l.Logins()
 	return out
+}
+
+// check reads the state of one harness, or of all for "". Close waits for it, but at most for the login check that runs
+// then: the others are skipped.
+func (l *HarnessLogins) check(harnessID string) []ManagedHarnessStatus {
+	l.mu.Lock()
+	quit := l.quit
+	if l.open {
+		l.running.Add(1)
+		defer l.running.Done()
+	}
+	l.mu.Unlock()
+	return l.m.listHarnesses(harnessID, quit)
 }
 
 func (l *HarnessLogins) hostHarness(h ManagedHarnessStatus) swarm.HostHarness {
@@ -193,19 +211,9 @@ func sharedLogin(a HarnessAccount) bool {
 
 // publishHarness emits the current state of one harness.
 func (l *HarnessLogins) publishHarness(harnessID string) {
-	l.mu.Lock()
-	open := l.open
-	if open {
-		l.running.Add(1)
-		defer l.running.Done()
-	}
-	l.mu.Unlock()
-	if !open {
-		return
-	}
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
-	for _, h := range l.m.listHarnesses(harnessID, l.quit) { // at the shutdown, only a probe that already runs is waited for
+	for _, h := range l.check(harnessID) {
 		state := l.hostHarness(h)
 		l.mu.Lock()
 		if l.emit != nil && l.open {
@@ -223,6 +231,8 @@ func harnessRequestError(err error) error {
 		return swarm.HarnessError("this account no longer exists on the host")
 	case errors.Is(err, ErrEmptyAccountLabel):
 		return swarm.HarnessError("enter a name for the account")
+	case errors.Is(err, ErrHarnessRegistryUnreadable):
+		return swarm.HarnessError(ErrHarnessRegistryUnreadable.Error())
 	case errors.Is(err, ErrHarnessRegistryBusy):
 		return swarm.HarnessError(ErrHarnessRegistryBusy.Error())
 	case errors.Is(err, ErrAccountBusy):
@@ -238,12 +248,24 @@ func (l *HarnessLogins) ActiveAccountID(harnessID string) string {
 	return l.m.ActiveAccountID(harnessID)
 }
 
-// HasAccount reports whether an account exists. A harness that has no accounts here takes any id.
-func (l *HarnessLogins) HasAccount(harnessID, accountID string) bool {
+// SessionAccount returns the account of a new session: accountID, or the default one for "". It fails if that account
+// does not exist now. "" means that the harness has no accounts.
+func (l *HarnessLogins) SessionAccount(harnessID, accountID string) (string, error) {
 	if _, ok := specByID(harnessID); !ok {
-		return true
+		return "", nil
 	}
-	return l.m.resolveAccountDir(harnessID, accountID) != ""
+	l.m.mu.Lock()
+	defer l.m.mu.Unlock()
+	if err := l.m.reloadLocked(); err != nil {
+		return "", harnessRequestError(err)
+	}
+	if accountID = cmp.Or(accountID, l.m.activeAccounts[harnessID]); accountID == "" {
+		return "", nil
+	}
+	if l.m.accountIndexLocked(harnessID, accountID) < 0 {
+		return "", harnessRequestError(ErrUnknownAccount)
+	}
+	return accountID, nil
 }
 
 // AddAccount creates an account without a login.
@@ -372,9 +394,12 @@ func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error)
 	if note := l.m.loginUnsupported(harnessID, install.BinPath); note != "" {
 		return none, swarm.HarnessError(note)
 	}
-	accDir := l.m.resolveAccountDir(harnessID, accountID)
-	if accountID == "" || accDir == "" {
-		return none, swarm.HarnessError("this account no longer exists on the host")
+	accDir, err := l.m.currentAccountDir(harnessID, accountID)
+	if err != nil {
+		return none, harnessRequestError(err)
+	}
+	if _, err := l.m.privateDir("accounts", harnessID, accountID); err != nil {
+		return none, swarm.HarnessError("the directory of this account on the host is a link or cannot be used")
 	}
 	if harnessID == "codex" && codexUsesOtherStore(accDir) {
 		return none, swarm.HarnessError("the config.toml of this account keeps the Codex login in another store than its files; remove cli_auth_credentials_store there")
@@ -523,10 +548,11 @@ func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
 // The command writes its login to an empty directory of its own, and only a confirmed one is moved into the account.
 // So an account keeps its login whatever happens to the command, and an old login is not taken for a new one.
 func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessLoginState, string) {
-	if err := os.MkdirAll(l.stagingDir(), 0o700); err != nil {
+	staging, err := l.m.privateDir(stagingName)
+	if err != nil {
 		return swarm.HarnessLoginFailed, loginNoDirectory
 	}
-	dir, err := os.MkdirTemp(l.stagingDir(), t.harness+"-")
+	dir, err := os.MkdirTemp(staging, t.harness+"-")
 	if err != nil {
 		return swarm.HarnessLoginFailed, loginNoDirectory
 	}
@@ -574,30 +600,34 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	if !seen {
 		return swarm.HarnessLoginFailed, loginNotSeen
 	}
-	if l.m.resolveAccountDir(t.harness, lg.st.AccountID) == "" {
+	if _, err := l.m.currentAccountDir(t.harness, lg.st.AccountID); errors.Is(err, ErrUnknownAccount) {
 		return swarm.HarnessLoginCancelled, loginRemoved // by a program that does not know the account's lock
+	} else if err != nil {
+		return swarm.HarnessLoginFailed, loginNotSaved
 	}
 	_, err = os.Stat(filepath.Join(t.accDir, t.spec.files[0]))
 	replaced := err == nil
-	p := loginPromotion{backups: l.m.loginBackups(t.harness, lg.st.AccountID)}
+	p := loginPromotion{m: l.m, t: t, account: lg.st.AccountID}
 	msg = ""
-	if err := p.promote(t, dir); err != nil {
+	if err := p.promote(dir); err != nil {
 		msg = loginNotSaved
-	} else if !l.probeLogin(t.harness, t.accDir, nil) {
+	} else if !l.probeLogin(t.harness, t.accDir, nil) || !savedLogin(t.harness, t.accDir) {
 		msg = loginNotSeen
 	}
 	if msg != "" {
-		if p.undo() != nil {
-			return swarm.HarnessLoginFailed, loginNotRestored // with the backup in place
+		switch err := p.undo(); { // the backup stays after an error
+		case errors.Is(err, errLoginFilesChanged):
+			return swarm.HarnessLoginFailed, loginFilesChanged
+		case err != nil:
+			return swarm.HarnessLoginFailed, loginNotRestored
 		}
 		if p.dir != "" {
 			l.discard(p.dir)
 		}
 		return swarm.HarnessLoginFailed, msg
 	}
-	old, _ := os.ReadDir(p.backups) // also of earlier sign-ins that could not be undone
-	for _, e := range old {
-		l.discard(filepath.Join(p.backups, e.Name()))
+	for _, dir := range l.m.loginBackups(t.harness, lg.st.AccountID) { // also of earlier sign-ins that could not be undone
+		l.discard(dir)
 	}
 	if replaced {
 		return swarm.HarnessLoginSucceeded, loginRestartNote

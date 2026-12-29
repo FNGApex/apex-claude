@@ -210,8 +210,8 @@ func resolveLaunchConfig(resolve func(harnessID, accountID string) (acp.AgentCon
 			account = ""
 		}
 		var cfg acp.AgentConfig
-		if cfg, err = resolve(harness, account); err == nil {
-			return cfg, nil
+		if cfg, err = resolve(harness, account); err == nil || errors.Is(err, acp.ErrAccountUnavailable) {
+			return cfg, err
 		}
 	}
 	cfg, lookupErr := acp.Lookup(harness)

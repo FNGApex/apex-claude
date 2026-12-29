@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"apex/app/internal/acp"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -575,9 +577,7 @@ func TestHarnessLoginSurvivesRestart(t *testing.T) {
 	if err != nil || got.State != swarm.HarnessLoginFailed || got.Message != loginStoppedByHost || got.Seq <= st.Seq {
 		t.Fatalf("after the restart: %+v %v", got, err)
 	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging directory: %v", err)
-	}
+	waitGone(t, stale)
 	if next := r.start("codex", acc); next.Seq <= st.Seq {
 		t.Fatalf("seq went back from %d to %d", st.Seq, next.Seq)
 	}
@@ -712,6 +712,8 @@ func TestHarnessRegistryErrors(t *testing.T) {
 	for _, bad := range []string{
 		"", "null", "{}", `{"version":2}`, `{"version":1,"accounts":[{"id":"../x","harness":"grok"}]}`,
 		`{"version":1,"accounts":[{"id":"acc-1","harness":"grok"},{"id":"acc-1","harness":"grok"}]}`,
+		`{"version":1,"activeAccounts":{"grok":"acc-1"}}`,
+		`{"version":1,"activeAccounts":{"grok":"acc-1"},"accounts":[{"id":"acc-1","harness":"codex"}]}`,
 	} {
 		if err := os.WriteFile(m.registryPath(), []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
@@ -722,6 +724,10 @@ func TestHarnessRegistryErrors(t *testing.T) {
 	}
 	if err := os.Remove(m.registryPath()); err != nil {
 		t.Fatal(err)
+	}
+	check("deleted") // m knows that there was one
+	if _, err := m.AddCustomModel("grok", "", "grok-test", ""); err == nil {
+		t.Error("a model was added to the default account of a deleted registry")
 	}
 	// Without a registry, a new account does not get the directory of an old one.
 	other := NewHarnessManager(filepath.Dir(m.root), nil)
@@ -911,7 +917,7 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	}
 	noBackups := func(what string) {
 		t.Helper()
-		if left, _ := os.ReadDir(r.m.loginBackups("claude", acc)); len(left) > 0 {
+		if left := r.m.loginBackups("claude", acc); len(left) > 0 {
 			t.Errorf("%s: backups are left: %v", what, left)
 		}
 	}
@@ -929,11 +935,11 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	if st := signIn(); st.State != swarm.HarnessLoginFailed || st.Message != loginNotRestored {
 		t.Fatalf("final: %+v", st)
 	}
-	kept, _ := filepath.Glob(filepath.Join(r.m.loginBackups("claude", acc), "*", ".credentials.json"))
+	kept := r.m.loginBackups("claude", acc)
 	if len(kept) != 1 {
 		t.Fatalf("backups: %v", kept)
 	}
-	if got, err := os.ReadFile(kept[0]); err != nil || string(got) != old[".credentials.json"] {
+	if got, err := os.ReadFile(filepath.Join(kept[0], ".credentials.json")); err != nil || string(got) != old[".credentials.json"] {
 		t.Errorf("backup: %s %v", got, err)
 	}
 	r.l.Close() // ends the probes of the first sign-in
@@ -961,6 +967,158 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	}
 }
 
+// A login that somebody else saved during the last check is newer than the one that is put back.
+func TestHarnessLoginUndoKeepsNewerLogin(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	acc := r.account("codex")
+	dir := r.m.accountDir("codex", acc)
+	path := filepath.Join(dir, "auth.json")
+	const old, newer = `{"tokens":{"access_token":"sk-old-login"}}`, `{"tokens":{"access_token":"sk-newer-login"}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	r.m.probeAuth = func(_, d string) (bool, string) {
+		if d == dir {
+			once.Do(func() { _ = os.WriteFile(path, []byte(newer), 0o600) })
+		}
+		return d != dir, ""
+	}
+	st := r.wait(r.start("codex", acc).LoginID, hasPrompt)
+	r.confirm()
+	if st = r.wait(st.LoginID, isFinal); st.State != swarm.HarnessLoginFailed || st.Message != loginFilesChanged {
+		t.Fatalf("final: %+v", st)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != newer {
+		t.Errorf("the newer login: %s %v", got, err)
+	}
+	kept := r.m.loginBackups("codex", acc)
+	if len(kept) != 1 {
+		t.Fatalf("backups: %v", kept)
+	}
+	if got, err := os.ReadFile(filepath.Join(kept[0], "auth.json")); err != nil || string(got) != old {
+		t.Errorf("backup: %s %v", got, err)
+	}
+	if err := r.l.RemoveAccount("codex", acc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(kept[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the backup of a removed account: %v", err)
+	}
+}
+
+// The terminal of a local sign-in keeps the account's lock until its command has ended.
+func TestTerminalSignInHoldsLock(t *testing.T) {
+	dir := t.TempDir()
+	lock, started, finish := filepath.Join(dir, "it's.lock"), filepath.Join(dir, "started"), filepath.Join(dir, "finish")
+	terminal := func(wait time.Duration) *exec.Cmd {
+		if runtime.GOOS == "windows" {
+			script := fmt.Sprintf("Set-Content -Path %s -Value x\nwhile (-not (Test-Path %s)) { Start-Sleep -Milliseconds 20 }", psQuote(started), psQuote(finish))
+			return exec.Command("powershell.exe", "-NoProfile", "-EncodedCommand", encodePowerShellCommand(lockedTerminalCommand(lock, script, wait)))
+		}
+		if _, err := exec.LookPath("perl"); err != nil {
+			t.Skip(err)
+		}
+		script := "V=x; echo $V > " + shellQuote(started) + "; while [ ! -e " + shellQuote(finish) + " ]; do sleep 0.02; done"
+		return exec.Command("/bin/sh", "-c", lockedTerminalCommand(lock, script, wait))
+	}
+
+	held, err := store.Lock(lock, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := terminal(0).CombinedOutput(); !strings.Contains(string(out), terminalLockBusy) {
+		t.Errorf("without the lock: %s", out)
+	}
+	if _, err := os.Stat(started); err == nil {
+		t.Fatal("the command ran without the lock")
+	}
+	cmd := terminal(time.Minute) // waits for ApexCode to let go
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	held.Release()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the command did not start")
+		}
+	}
+	if fl, err := store.Lock(lock, 0); err == nil {
+		fl.Release()
+		t.Error("the lock is free while the command runs")
+	}
+	if err := os.WriteFile(finish, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Error(err)
+	}
+	fl, err := store.Lock(lock, 0)
+	if err != nil {
+		t.Fatalf("the lock after the command: %v", err)
+	}
+	fl.Release()
+}
+
+// An account that another process removed is not used again because the registry cannot be read any more.
+func TestHarnessStaleAccountIsNotUsed(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	acc := r.account("grok")
+	if id, err := r.l.SessionAccount("grok", ""); err != nil || id != acc {
+		t.Fatalf("default account: %q %v", id, err)
+	}
+	if _, err := r.m.ResolveAccountLaunch("grok", acc); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(what string, want error) {
+		t.Helper()
+		if _, err := r.l.SessionAccount("grok", acc); swarm.SafeHarnessMessage(err, "unsafe") == "unsafe" {
+			t.Errorf("%s: session account: %v", what, err)
+		}
+		if _, err := r.l.StartLogin("grok", acc); swarm.SafeHarnessMessage(err, "unsafe") == "unsafe" {
+			t.Errorf("%s: sign-in: %v", what, err)
+		}
+		if _, err := r.m.ResolveAccountLaunch("grok", acc); !errors.Is(err, acp.ErrAccountUnavailable) || !errors.Is(err, want) {
+			t.Errorf("%s: launch: %v", what, err)
+		}
+		if fl, err := r.m.lockAccount("grok", acc, 0); !errors.Is(err, want) {
+			fl.Release()
+			t.Errorf("%s: lock: %v", what, err)
+		}
+		if _, err := os.Stat(r.m.accountDir("grok", acc)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: account directory: %v", what, err)
+		}
+	}
+	registry := r.m.registryPath()
+	if err := NewHarnessManager(r.stateDir, nil).RemoveAccount("grok", acc); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(registry, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("damaged", ErrHarnessRegistryUnreadable)
+	if _, err := r.m.ResolveAccountLaunch("grok", ""); !errors.Is(err, acp.ErrAccountUnavailable) {
+		t.Errorf("default account of a damaged registry: %v", err)
+	}
+	if err := os.Remove(registry); err != nil {
+		t.Fatal(err)
+	}
+	refused("missing", ErrHarnessRegistryUnreadable)
+	if err := os.WriteFile(registry, after, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("removed", ErrUnknownAccount)
+}
+
 // A sign-in command cannot put a link to another file, or a file that is not a login, into the account.
 func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 	const good, first, second = `{"token":{"access_token":"x"}}`, "antigravity-cli/antigravity-oauth-token", "antigravity-cli/cache/acp-auth-state.json"
@@ -973,15 +1131,17 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 		"a directory": {func(dir string) error { return os.Mkdir(filepath.Join(dir, second), 0o700) }, nil, false},
 		"linked file": {func(dir string) error { return os.Symlink(filepath.Join(dir, first), filepath.Join(dir, second)) }, nil, false},
 		"linked parent": {func(dir string) error {
-			return errors.Join(os.Remove(filepath.Join(dir, "antigravity-cli", "cache")), os.Symlink(t.TempDir(), filepath.Join(dir, "antigravity-cli", "cache")),
+			return errors.Join(os.Remove(filepath.Join(dir, "antigravity-cli", "cache")), linkDir(t.TempDir(), filepath.Join(dir, "antigravity-cli", "cache")),
 				os.WriteFile(filepath.Join(dir, second), []byte("{}"), 0o600))
 		}, nil, false},
-		"linked account": {nil, func(dir string) error {
-			return os.Symlink(t.TempDir(), filepath.Join(dir, "antigravity-cli"))
-		}, false},
+		"linked account": {nil, func(dir string) error { return linkDir(t.TempDir(), filepath.Join(dir, "antigravity-cli")) }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir, accDir := t.TempDir(), t.TempDir()
+			m := NewHarnessManager(t.TempDir(), nil)
+			dir, accDir := t.TempDir(), m.accountDir("agy", "acc-1")
+			if err := os.MkdirAll(accDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.MkdirAll(filepath.Join(dir, "antigravity-cli", "cache"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -995,8 +1155,8 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 					}
 				}
 			}
-			p := loginPromotion{backups: filepath.Join(t.TempDir(), "backups")}
-			err := p.promote(loginTarget{spec: loginSpecs["agy"], harness: "agy", accDir: accDir}, dir)
+			p := loginPromotion{m: m, t: loginTarget{spec: loginSpecs["agy"], harness: "agy", accDir: accDir}, account: "acc-1"}
+			err := p.promote(dir)
 			if (err == nil) != tc.ok {
 				t.Fatal(err)
 			}
@@ -1027,12 +1187,177 @@ func TestHarnessLoginDiscardsLater(t *testing.T) {
 		t.Fatalf("the test directory could be deleted: %v", err)
 	}
 	release()
+	waitGone(t, dir)
+
+	// The same for what an interrupted sign-in left. The directory of a new one stays.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release = keepUndeletable(t, dir)
+	r.l.Close()
+	r.l.sweepInterval = 50 * time.Millisecond
+	r.l.Start(func(string, any) {})
+	time.Sleep(1200 * time.Millisecond) // the first attempts are over
+	fresh := filepath.Join(r.l.stagingDir(), "claude-2")
+	if err := os.Mkdir(fresh, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	waitGone(t, dir)
+	if _, err := os.Stat(fresh); err != nil {
+		t.Error(err)
+	}
+}
+
+func waitGone(t *testing.T, path string) {
+	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("not deleted")
+			t.Fatalf("%s was not deleted", path)
+		}
+	}
+}
+
+// linkDir makes a link to a directory: on Windows a junction, which needs no special rights.
+func linkDir(target, link string) error {
+	if runtime.GOOS == "windows" {
+		return exec.Command("cmd", "/c", "mklink", "/J", link, target).Run()
+	}
+	return os.Symlink(target, link)
+}
+
+// No directory between the harness state and the files of a sign-in may be a link.
+func TestHarnessLoginRefusesLinkedDirectories(t *testing.T) {
+	for name, where := range map[string]func(m *HarnessManager, acc string) string{
+		"account":         func(m *HarnessManager, acc string) string { return m.accountDir("claude", acc) },
+		"accounts":        func(m *HarnessManager, _ string) string { return filepath.Join(m.root, "accounts", "claude") },
+		"staging":         func(m *HarnessManager, _ string) string { return filepath.Join(m.root, stagingName) },
+		"backups":         func(m *HarnessManager, _ string) string { return filepath.Join(m.root, backupsName) },
+		"account backups": func(m *HarnessManager, acc string) string { return filepath.Join(m.root, backupsName, "claude-"+acc) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLoginRig(t, "ok")
+			acc := r.account("claude")
+			link := where(r.m, acc)
+			elsewhere := t.TempDir()
+			victim := filepath.Join(elsewhere, backupPrefix+"1", "victim")
+			if err := os.MkdirAll(filepath.Dir(victim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(victim, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(os.RemoveAll(link), os.MkdirAll(filepath.Dir(link), 0o700), linkDir(elsewhere, link)); err != nil {
+				t.Fatal(err)
+			}
+			st, err := r.l.StartLogin("claude", acc)
+			if err == nil {
+				if st = r.wait(st.LoginID, func(st swarm.HarnessLogin) bool { return hasPrompt(st) || isFinal(st) }); hasPrompt(st) {
+					if _, err := r.l.SubmitLogin(st.LoginID, mockGoodCode); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if st = r.wait(st.LoginID, isFinal); st.State != swarm.HarnessLoginFailed {
+					t.Errorf("final: %+v", st)
+				}
+			}
+			if strings.HasSuffix(name, "backups") {
+				if err := r.l.RemoveAccount("claude", acc); err == nil {
+					t.Error("the account was removed without a word about the linked backups")
+				}
+			}
+			r.l.Close()
+			if files, _ := os.ReadDir(elsewhere); len(files) != 1 {
+				t.Errorf("behind the link: %v", files)
+			}
+			if _, err := os.Stat(victim); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// Whatever happens to the credentials between the check and the end, an account does not end with an empty login.
+func TestHarnessLoginChecksWhatItSaves(t *testing.T) {
+	const old, empty = `{"tokens":{"access_token":"sk-old-login"}}`, `{"tokens":{"access_token":""}}`
+	for _, when := range []string{"staged", "saved"} {
+		t.Run(when, func(t *testing.T) {
+			r := newLoginRig(t, "ok")
+			acc := r.account("codex")
+			dir := r.m.accountDir("codex", acc)
+			if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(old), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var once sync.Once
+			r.m.probeAuth = func(_, d string) (bool, string) {
+				if (d == dir) == (when == "saved") {
+					once.Do(func() { _ = os.WriteFile(filepath.Join(d, "auth.json"), []byte(empty), 0o600) })
+				}
+				return true, ""
+			}
+			st := r.wait(r.start("codex", acc).LoginID, hasPrompt)
+			r.confirm()
+			if st = r.wait(st.LoginID, isFinal); st.State != swarm.HarnessLoginFailed {
+				t.Errorf("final: %+v", st)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "auth.json")); err != nil || string(got) != old {
+				t.Errorf("the old login: %s %v", got, err)
+			}
+			if left := r.m.loginBackups("codex", acc); len(left) > 0 {
+				t.Errorf("backups: %v", left)
+			}
+		})
+	}
+}
+
+func TestMergeClaudeAccount(t *testing.T) {
+	for _, tc := range []struct{ login, old, want string }{
+		{"", "", ""},
+		{`{"oauthAccount":1,"x":2}`, "", `{"oauthAccount":1,"x":2}`},
+		{`{"oauthAccount":1,"x":2}`, `{"oauthAccount":0,"projects":3}`, `{"oauthAccount":1,"projects":3}`},
+		{"", `{"oauthAccount":0,"projects":3}`, `{"projects":3}`}, // not the name of the login before
+		{"{", `{}`, "error"},
+		{"null", "", "error"},
+		{`{}`, "x", "error"},
+	} {
+		file := func(s string) []byte {
+			if s == "" {
+				return nil
+			}
+			return []byte(s)
+		}
+		data, err := mergeClaudeAccount(file(tc.login), file(tc.old))
+		got := strings.Join(strings.Fields(string(data)), "")
+		if err != nil {
+			got = "error"
+		}
+		if got != tc.want {
+			t.Errorf("%q into %q: %s", tc.login, tc.old, got)
+		}
+	}
+}
+
+// What claude says about the login counts, whatever else it prints or returns.
+func TestClaudeProbeHonorsLoggedOut(t *testing.T) {
+	stateDir := t.TempDir()
+	installMockHarnesses(t, stateDir)
+	m := NewHarnessManager(stateDir, nil)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(mockCredential(".credentials.json")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for out, want := range map[string]bool{
+		`{"loggedIn":true,"email":"a@example.com"}`: true, `{"loggedIn":true,"email":5}`: true,
+		`{"loggedIn":false,"email":5}`: false, `{"loggedIn":false}`: false, `{"loggedIn":null}`: false, `{"loggedIn":"yes"}`: false,
+	} {
+		for _, exit := range []string{"0", "1"} {
+			t.Setenv(mockLoginEnv, "status:"+exit+":"+out)
+			if got, detail := probeClaudeAuthWithDir(m.installDir("claude"), dir); got != want {
+				t.Errorf("%s, exit code %s: %v %q", out, exit, got, detail)
+			}
 		}
 	}
 }
@@ -1126,36 +1451,44 @@ func TestSavedLoginNeedsCredentials(t *testing.T) {
 
 // Close waits for a login check that runs, and starts no other.
 func TestHarnessLoginsCloseEndsChecks(t *testing.T) {
-	r := newLoginRig(t, "ok")
-	for range 3 {
-		r.account("grok")
-	}
-	var checks atomic.Int32
-	checking, proceed := make(chan struct{}), make(chan struct{})
-	r.m.probeAuth = func(string, string) (bool, string) {
-		if checks.Add(1) == 1 {
-			close(checking)
-			<-proceed
-		}
-		return false, ""
-	}
-	go r.l.publishHarness("grok")
-	<-checking
-	closed := make(chan struct{})
-	go func() {
-		r.l.Close()
-		close(closed)
-	}()
-	<-r.l.quit
-	select {
-	case <-closed:
-		t.Fatal("closed during a check")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(proceed)
-	<-closed
-	if n := checks.Load(); n != 1 {
-		t.Errorf("%d checks", n)
+	for name, list := range map[string]func(*HarnessLogins){
+		"publish": func(l *HarnessLogins) { l.publishHarness("grok") },
+		"list":    func(l *HarnessLogins) { l.List() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newLoginRig(t, "ok")
+			for range 3 {
+				r.account("grok")
+			}
+			var checks atomic.Int32
+			checking, proceed := make(chan struct{}), make(chan struct{})
+			r.m.probeAuth = func(string, string) (bool, string) {
+				if checks.Add(1) == 1 {
+					close(checking)
+					<-proceed
+				}
+				return false, ""
+			}
+			go list(r.l)
+			<-checking
+			closed := make(chan struct{})
+			go func() {
+				r.l.Close()
+				close(closed)
+			}()
+			<-r.l.quit
+			select {
+			case <-closed:
+				t.Fatal("closed during a check")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(proceed)
+			<-closed
+			r.l.List()
+			if n := checks.Load(); n != 1 {
+				t.Errorf("%d checks", n)
+			}
+		})
 	}
 }
 
