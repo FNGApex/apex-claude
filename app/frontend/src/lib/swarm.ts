@@ -1,3 +1,4 @@
+import type { BackendClient } from './backend';
 import { isOutgoingSwarmAgent } from './messages';
 import type {
   AccountUsage,
@@ -17,7 +18,9 @@ import type {
   SwarmPowerState,
   SwarmPlan,
   SwarmScreenshot,
+  ThreadInfo,
   UsageSnapshot,
+  VaultEntryRequest,
 } from './types';
 
 export type UnifiedSwarmSnapshot = AgySwarmSnapshot | ApexSwarmSnapshot;
@@ -126,17 +129,164 @@ export function swarmPowerLabel(state?: SwarmPowerState): string {
   return 'Awake';
 }
 
+/** A lock is present when it names a client; the lockId is usually redacted. */
+function heldLock(lock: SwarmLock | null | undefined): SwarmLock | null {
+  return lock?.clientId ? lock : null;
+}
+
+/**
+ * Local epoch ms after which a cached lock needs confirming by the host, or null without a
+ * usable time. The owner trusts its receipt time, so host clock skew cannot affect it.
+ */
+function swarmLockDeadline(lock: SwarmLock, owned: boolean): number | null {
+  const receipt =
+    lock.checkedAt !== undefined && lock.ttlSeconds > 0
+      ? lock.checkedAt + lock.ttlSeconds * 1000
+      : NaN;
+  if (owned && Number.isFinite(receipt)) return receipt;
+  const known = [receipt, Date.parse(lock.expiresAt)].filter((ms) => Number.isFinite(ms));
+  return known.length > 0 ? Math.min(...known) : null;
+}
+
+/**
+ * `owned` is the backend's lockOwned verdict and overrides the client id match. Only the host
+ * can say a lock is gone: passing time marks a cached lock stale without changing its status.
+ */
 export function swarmLockState(
   lock: SwarmLock | null | undefined,
   localClientId?: string,
-): { status: 'unlocked' | 'owned' | 'other'; label: string; expired: boolean } {
-  const expired = !!lock && Date.parse(lock.expiresAt) <= Date.now();
-  if (!lock || expired) return { status: 'unlocked', label: 'Unlocked', expired };
-  if (localClientId && lock.clientId === localClientId) {
-    return { status: 'owned', label: 'Locked (You)', expired: false };
+  owned?: boolean,
+): { status: 'unlocked' | 'owned' | 'other'; label: string; stale: boolean } {
+  const held = heldLock(lock);
+  const mine = owned ?? Boolean(held && localClientId && held.clientId === localClientId);
+  const deadline = held ? swarmLockDeadline(held, mine) : null;
+  const stale = deadline !== null && deadline <= Date.now();
+  if (mine) return { status: 'owned', label: 'Locked (You)', stale };
+  if (!held) return { status: 'unlocked', label: 'Unlocked', stale };
+  const holder = held.clientLabel?.trim() || held.clientId;
+  return { status: 'other', label: `Locked by ${holder}`, stale };
+}
+
+/** Identifies one lease across heartbeats and lockId redaction. */
+export function swarmLockKey(lock: SwarmLock | null | undefined): string {
+  const held = heldLock(lock);
+  return held ? JSON.stringify([held.swarmId, held.clientId, held.fencingToken]) : '';
+}
+
+const SWARM_LOCK_RECHECK_FLOOR_MS = 15_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/** Milliseconds until the host should be asked about a cached lock again. */
+export function swarmLockRecheckDelay(
+  lock: SwarmLock | null | undefined,
+  opts: { owned?: boolean; now?: number } = {},
+): number | null {
+  const held = heldLock(lock);
+  if (!held) return null;
+  const deadline = swarmLockDeadline(held, opts.owned === true);
+  if (deadline === null) return null;
+  const now = opts.now ?? Date.now();
+  // The floor stops a client clock running ahead from causing a tight refetch loop.
+  const floor =
+    held.checkedAt !== undefined ? held.checkedAt + SWARM_LOCK_RECHECK_FLOOR_MS - now : 0;
+  return Math.min(MAX_TIMER_DELAY_MS, Math.max(0, deadline - now, floor));
+}
+
+/** Reads a swarm from the host that runs it; null when that host no longer has it. */
+export async function fetchLiveSwarm(
+  client: Pick<BackendClient, 'getApexSwarm' | 'listHostSwarms'>,
+  hostId: string,
+  swarmId: string,
+): Promise<ApexSwarmSnapshot | null> {
+  const snap =
+    hostId === '' || hostId === 'local'
+      ? await client.getApexSwarm(swarmId)
+      : (await client.listHostSwarms(hostId)).find((s) => s.swarmId === swarmId);
+  return snap?.swarmId ? { ...snap, hostId: hostId || 'local' } : null;
+}
+
+/**
+ * Applies the host's current lock to a thread. It can drop lockOwned but never grant it: a
+ * matching client id does not prove that this process holds the lock.
+ */
+export function applyLiveSwarmLock(
+  info: ThreadInfo,
+  live: SwarmLock | null | undefined,
+  localClientId?: string,
+): ThreadInfo {
+  const lock = heldLock(live);
+  const lockOwned =
+    info.lockOwned === true &&
+    lock !== null &&
+    lock.clientId === (localClientId || info.swarmLock?.clientId);
+  return {
+    ...info,
+    swarmLock: lock,
+    lockOwned,
+    lockHolderLabel: lockOwned ? undefined : lock?.clientLabel,
+  };
+}
+
+function isLocalSwarmHost(hostId: string | undefined): boolean {
+  return !hostId || hostId === 'local';
+}
+
+/** Folds an incoming snapshot, which may carry metadata only, into the cached one. */
+export function mergeApexSwarmSnapshot(
+  existing: ApexSwarmSnapshot | null | undefined,
+  next: ApexSwarmSnapshot,
+): ApexSwarmSnapshot {
+  if (!existing) return next;
+  // The local daemon can also be listed as a LAN host; that view must not replace the local one.
+  if (existing.live && isLocalSwarmHost(existing.hostId) && !isLocalSwarmHost(next.hostId)) {
+    return existing;
   }
-  const holder = lock.clientLabel?.trim() || lock.clientId || 'another client';
-  return { status: 'other', label: `Locked by ${holder}`, expired: false };
+  const host = {
+    hostId: next.hostId || existing.hostId,
+    hostName: next.hostName || existing.hostName,
+  };
+  if (!next.partial) return { ...next, ...host };
+  return {
+    ...existing,
+    ...host,
+    // Go omits zero values, so a missing field here means it was cleared.
+    sleepingAt: next.sleepingAt,
+    sleepReason: next.sleepReason,
+    lastActivityAt: next.lastActivityAt,
+    autoSleepAfterSec: next.autoSleepAfterSec,
+    powerState: next.powerState ?? existing.powerState,
+    hostSessionId: next.hostSessionId ?? existing.hostSessionId,
+    lock: next.lock !== undefined ? next.lock : existing.lock,
+  };
+}
+
+/** True while a modal dialog is open, so global shortcuts and autofocus can stand down. */
+export function hasOpenModal(
+  doc: Pick<Document, 'querySelector'> | null = typeof document === 'undefined' ? null : document,
+): boolean {
+  return Boolean(doc?.querySelector('[aria-modal="true"]'));
+}
+
+/** Why a command that runs on this machine is blocked in a hosted thread, or null. */
+export function hostedCommandNotice(
+  hosted: boolean,
+  command: 'shell' | 'swarm' | 'improve',
+): string | null {
+  if (!hosted) return null;
+  const where = "on this machine, but this thread's repository is on the swarm host.";
+  if (command === 'shell') return `Shell commands run ${where}`;
+  if (command === 'swarm') return `/swarm runs ${where} Send the request as a normal prompt instead.`;
+  return `/improve runs ${where}`;
+}
+
+/** Vault requests a thread view should prompt for. Requests without a thread are global. */
+export function visibleVaultRequests(
+  requests: readonly VaultEntryRequest[],
+  view: { threadId: string; focused: boolean; viewOnly: boolean },
+): VaultEntryRequest[] {
+  return requests.filter((request) =>
+    request.threadId ? request.threadId === view.threadId && !view.viewOnly : view.focused,
+  );
 }
 
 export function formatAutoSleepLabel(afterSec?: number): string {

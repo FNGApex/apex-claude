@@ -108,9 +108,10 @@
     onOpenWorkerDiff,
   }: Props = $props();
 
-  const hosts = getContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onRefreshSwarmHosts'> & {
-    onOpenSwarmHosts?: (openThread?: (threadId: string) => void) => void;
-  }>('apexcode:swarm-hosts');
+  const hosts =
+    getContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onOpenSwarmHosts' | 'onRefreshSwarmHosts'>>(
+      'apexcode:swarm-hosts',
+    );
   const hostThreads = getContext<ReadonlyMap<string, Partial<ThreadInfo>>>('apexcode:host-threads');
 
   const KEYBOARD_RESIZE_STEP = 12;
@@ -677,7 +678,7 @@
     {@const holder = host.lockHolderLabel || host.swarmLock?.clientLabel || host.swarmLock?.clientId}
     {@const lock = host.lockOwned ? 'Locked (You)' : host.swarmLock ? 'Locked by ' + (holder || 'another client') : 'Unlocked'}
     {@const description = [host.remoteHostName || host.remoteHostId, sleeping && 'Sleeping', lock].filter(Boolean).join(' · ')}
-    <span class="thread-badge host-badge" class:sleeping title={description} aria-label={description}>
+    <span class="thread-badge host-badge" class:sleeping role="img" title={description} aria-label={description}>
       {host.remoteNetworkMode === 'lan' ? 'LAN' : 'HOST'}
       {#if sleeping}
         <span aria-hidden="true">zzz</span>
