@@ -171,6 +171,9 @@ func (c *Client) AcquireLock(ctx context.Context, swarmID, clientID, clientLabel
 		"swarmId": swarmID, "clientId": clientID, "clientLabel": clientLabel,
 		"sessionId": sessionID, "ttlSeconds": ttlSec, "force": force,
 	}, &lock)
+	if err == nil && lock.LockID == "" {
+		return SwarmLock{}, errors.New("swarm.lock.acquire result missing lockId")
+	}
 	return lock, err
 }
 
@@ -180,6 +183,9 @@ func (c *Client) HeartbeatLock(ctx context.Context, swarmID, lockID, clientID st
 	err := c.Call(ctx, "swarm.lock.heartbeat", map[string]any{
 		"swarmId": swarmID, "lockId": lockID, "clientId": clientID, "ttlSeconds": ttlSec,
 	}, &lock)
+	if err == nil && lock.LockID == "" {
+		return SwarmLock{}, errors.New("swarm.lock.heartbeat result missing lockId")
+	}
 	return lock, err
 }
 
@@ -194,6 +200,9 @@ func (c *Client) ReleaseLock(ctx context.Context, swarmID, lockID, clientID stri
 func (c *Client) GetLock(ctx context.Context, swarmID string) (*SwarmLock, error) {
 	var lock *SwarmLock
 	err := c.Call(ctx, "swarm.lock.status", map[string]string{"swarmId": swarmID}, &lock)
+	if err == nil && lock != nil && lock.LockID == "" {
+		return nil, errors.New("swarm.lock.status result missing lockId")
+	}
 	return lock, err
 }
 
@@ -203,6 +212,9 @@ func (c *Client) SleepSwarm(ctx context.Context, swarmID, reason, lockID string)
 	err := c.Call(ctx, "swarm.sleep", map[string]string{
 		"swarmId": swarmID, "reason": reason, "lockId": lockID,
 	}, &meta)
+	if err == nil && meta.SwarmID == "" && meta.PowerState == "" {
+		return SwarmMeta{}, errors.New("swarm.sleep result missing swarmId and powerState")
+	}
 	return meta, err
 }
 
@@ -210,6 +222,9 @@ func (c *Client) SleepSwarm(ctx context.Context, swarmID, reason, lockID string)
 func (c *Client) WakeSwarm(ctx context.Context, swarmID, lockID string) (SwarmMeta, error) {
 	var meta SwarmMeta
 	err := c.Call(ctx, "swarm.wake", map[string]string{"swarmId": swarmID, "lockId": lockID}, &meta)
+	if err == nil && meta.SwarmID == "" && meta.PowerState == "" {
+		return SwarmMeta{}, errors.New("swarm.wake result missing swarmId and powerState")
+	}
 	return meta, err
 }
 
@@ -257,7 +272,10 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	if rpcResp.Error != nil {
 		return rpcResp.Error
 	}
-	if out != nil && len(rpcResp.Result) > 0 && !bytes.Equal(bytes.TrimSpace(rpcResp.Result), []byte("null")) {
+	if len(rpcResp.Result) == 0 {
+		return fmt.Errorf("decode swarmd rpc response for %s: missing result or error", method)
+	}
+	if out != nil && !bytes.Equal(bytes.TrimSpace(rpcResp.Result), []byte("null")) {
 		if err := json.Unmarshal(rpcResp.Result, out); err != nil {
 			return fmt.Errorf("decode swarmd rpc result: %w", err)
 		}
