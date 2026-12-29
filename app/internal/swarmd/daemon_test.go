@@ -592,10 +592,14 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 		mu.operation.Unlock()
 		t.Fatal("sleep released the fence before stopping the member")
 	}
-	taken := make(chan error, 1)
+	type acquireResult struct {
+		lock swarm.SwarmLock
+		err  error
+	}
+	taken := make(chan acquireResult, 1)
 	go func() {
-		_, err := client.AcquireLock(ctx, id, "next", "", "", 60, true)
-		taken <- err
+		lock, err := client.AcquireLock(ctx, id, "next", "", "", 60, true)
+		taken <- acquireResult{lock: lock, err: err}
 	}()
 	// A permission reply must still reach validation while startup or
 	// shutdown holds the operation mutex and takeover is waiting.
@@ -612,16 +616,17 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-taken:
-		t.Fatalf("takeover returned during sleep: %v", err)
+	case res := <-taken:
+		t.Fatalf("takeover returned during sleep: %+v", res)
 	default:
 	}
 	unblock()
 	if err := <-slept; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-taken; err != nil {
-		t.Fatal(err)
+	acquired := <-taken
+	if acquired.err != nil || acquired.lock.LockID == "" {
+		t.Fatalf("takeover acquire: %+v, %v", acquired.lock, acquired.err)
 	}
 	if m := d.lookupMember(id, worker.Name); !session.isClosed() || m == nil || m.State != swarm.MemberStateStopped {
 		t.Fatalf("member not suspended: %+v", m)
@@ -630,20 +635,20 @@ func TestClientPowerLifecycleAndTakeover(t *testing.T) {
 		t.Fatalf("worktree not preserved: %v", err)
 	}
 	next, err := client.GetLock(ctx, id)
-	if err != nil || next == nil || next.ClientID != "next" {
+	if err != nil || next == nil || next.ClientID != "next" || next.LockID != "" {
 		t.Fatalf("takeover: %+v, %v", next, err)
 	}
-	if woke, err := client.WakeSwarm(ctx, id, next.LockID); err != nil || woke.PowerState != swarm.PowerStateAwake || woke.SleepReason != "" {
+	if woke, err := client.WakeSwarm(ctx, id, acquired.lock.LockID); err != nil || woke.PowerState != swarm.PowerStateAwake || woke.SleepReason != "" {
 		t.Fatalf("wake: %+v, %v", woke, err)
 	}
 	if m := d.lookupMember(id, worker.Name); m == nil || m.State != swarm.MemberStateWaiting {
 		t.Fatalf("member not waiting: %+v", m)
 	}
-	if _, err := client.SleepSwarm(ctx, id, "again", next.LockID); err != nil {
+	if _, err := client.SleepSwarm(ctx, id, "again", acquired.lock.LockID); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Call(ctx, "swarm.request", map[string]string{
-		"swarmId": id, "lockId": next.LockID, "prompt": "wake the swarm",
+		"swarmId": id, "lockId": acquired.lock.LockID, "prompt": "wake the swarm",
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -3137,18 +3142,26 @@ func TestLockIDReachesOnlyItsHolder(t *testing.T) {
 	}
 	hitl, revoke := d.runner.IssueHITLToken("sw")
 	defer revoke()
-	for name, call := range map[string]struct{ token, tool string }{
-		"member swarm_status": {token, "swarm_status"},
-		"host swarm_status":   {hitl, "swarm_status"},
-		"host swarm_get":      {hitl, "swarm_get"},
-		"host swarm_sleep":    {hitl, "swarm_sleep"},
-		"host swarm_wake":     {hitl, "swarm_wake"},
+	for _, call := range []struct {
+		name, token, tool string
+		reissueHITL       bool
+	}{
+		{name: "member swarm_status", token: token, tool: "swarm_status"},
+		{name: "host swarm_status", token: hitl, tool: "swarm_status"},
+		{name: "host swarm_sleep", token: hitl, tool: "swarm_sleep"},
+		{name: "host swarm_wake", tool: "swarm_wake", reissueHITL: true},
 	} {
-		raw, rpcErr, code := mcpCall(t, d.MCPURL(), call.token, "tools/call", map[string]any{"name": call.tool, "arguments": map[string]any{}})
-		if code != http.StatusOK || rpcErr != nil {
-			t.Fatalf("%s: HTTP %d, %+v", name, code, rpcErr)
+		tok := call.token
+		if call.reissueHITL {
+			var rev func()
+			tok, rev = d.runner.IssueHITLToken("sw")
+			defer rev()
 		}
-		seen[name] = raw
+		raw, rpcErr, code := mcpCall(t, d.MCPURL(), tok, "tools/call", map[string]any{"name": call.tool, "arguments": map[string]any{}})
+		if code != http.StatusOK || rpcErr != nil {
+			t.Fatalf("%s: HTTP %d, %+v", call.name, code, rpcErr)
+		}
+		seen[call.name] = raw
 	}
 	for _, method := range []string{"swarm.conclude", "swarm.archived.list"} {
 		raw, failed := rpc(method, map[string]any{"swarmId": "sw", "lockId": secret})
@@ -3166,7 +3179,7 @@ func TestLockIDReachesOnlyItsHolder(t *testing.T) {
 			t.Fatalf("event stream lacks %s", want)
 		}
 	}
-	for _, name := range []string{"swarm.get", "swarm.list", "swarm.lock.status", "host.session.snapshot", "member swarm_status", "host swarm_get"} {
+	for _, name := range []string{"swarm.get", "swarm.list", "swarm.lock.status", "host.session.snapshot", "member swarm_status", "host swarm_status"} {
 		if !bytes.Contains(seen[name], []byte("holder")) {
 			t.Fatalf("%s does not name the holder: %s", name, seen[name])
 		}
@@ -3362,6 +3375,9 @@ func TestFeatureAndMergeStepsCountAsActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := t.TempDir()
+	if _, err := d.store.AddMember(id, swarm.Member{Name: "mr", Role: swarm.RoleMergeResolver, RepoPath: repo, State: swarm.MemberStateWaiting}); err != nil {
+		t.Fatal(err)
+	}
 	var mr swarm.MergeRequest
 	for _, step := range []struct {
 		name string
@@ -3526,8 +3542,15 @@ func TestReconnectingEventClientIsToldToResync(t *testing.T) {
 			})
 		}
 		d.broadcast("test.event", 1)
-		if ev := recv(t, "event", events); ev.Type != "test.event" {
-			t.Fatalf("event with Last-Event-ID %q: %+v", lastID, ev)
+		for {
+			ev := recv(t, "event", events)
+			if ev.Type == "watchdog.updated" {
+				continue
+			}
+			if ev.Type != "test.event" {
+				t.Fatalf("event with Last-Event-ID %q: %+v", lastID, ev)
+			}
+			break
 		}
 		cancel()
 		recv(t, "stream end", done)
@@ -3544,6 +3567,11 @@ func TestRPCErrorsAreExplicit(t *testing.T) {
 	d, client := quietDaemon(t, nil, nil)
 	createSwarms(t, d, "sw")
 	var rpcErr *swarm.RPCError
+	for _, badID := range []string{"x:y", "sw."} {
+		if err := client.Call(t.Context(), "swarm.sleep", map[string]any{"swarmId": badID}, nil); !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+			t.Fatalf("unsafe swarmId %q: %v", badID, err)
+		}
+	}
 	if err := client.Call(t.Context(), "swarm.get", map[string]any{"swarmId": "missing"}, nil); !errors.As(err, &rpcErr) || string(rpcErr.Data) != `{"class":"not found"}` {
 		t.Fatalf("not found: %v, data %s", err, rpcErr.Data)
 	}
@@ -3560,6 +3588,10 @@ func TestConcludeForgetsSwarm(t *testing.T) {
 	d, client := quietDaemon(t, nil, nil)
 	ctx := t.Context()
 	if err := client.Call(ctx, "swarm.create", map[string]any{"swarmId": "sw", "preferredHarness": "claude"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var hostSnap swarm.HostSessionSnapshot
+	if err := client.Call(ctx, "host.session.snapshot", map[string]any{"swarmId": "sw"}, &hostSnap); err != nil {
 		t.Fatal(err)
 	}
 	d.watchdogFor("sw")
@@ -3587,7 +3619,10 @@ func TestConcludeForgetsSwarm(t *testing.T) {
 	d.mutationsMu.Lock()
 	mutations := len(d.mutations)
 	d.mutationsMu.Unlock()
-	if preferred+watchdogs+mutations != 0 {
-		t.Fatalf("left after conclude: %d preferences, %d watchdogs, %d mutexes", preferred, watchdogs, mutations)
+	d.hostSessions.mu.Lock()
+	hostSessions := len(d.hostSessions.sessions)
+	d.hostSessions.mu.Unlock()
+	if preferred+watchdogs+mutations+hostSessions != 0 {
+		t.Fatalf("left after conclude: %d preferences, %d watchdogs, %d mutexes, %d host sessions", preferred, watchdogs, mutations, hostSessions)
 	}
 }

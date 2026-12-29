@@ -2375,7 +2375,7 @@ func TestSwarmHostRedactedLocks(t *testing.T) {
 	// A renewal by the host broadcasts our own lease, redacted.
 	told := len(notices(id))
 	waitUntil(t, "lease broadcast", func() bool {
-		if _, err := host.client.AcquireLock(t.Context(), id, lock.ClientID, "", "", 60, false); err != nil {
+		if _, err := host.client.AcquireLockWithID(t.Context(), id, lock.LockID, lock.ClientID, "", "", 60, false); err != nil {
 			t.Fatal(err)
 		}
 		return len(notices(id)) > told

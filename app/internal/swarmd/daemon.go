@@ -887,7 +887,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if target.SwarmID == "" && strings.HasPrefix(method, "watchdog.tool.") {
 			break // Global watchdog requests have no attachment.
 		}
-		if !swarm.IsSafeID(target.SwarmID) {
+		if !swarm.IsSafeSwarmID(target.SwarmID) {
 			return nil, &daemonRPCError{Code: -32602, Message: "invalid swarmId"}
 		}
 		mu, release := d.mutationsFor(target.SwarmID)
@@ -1418,6 +1418,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		if err != nil {
 			return nil, appErr(err)
 		}
+		d.hostSessions.Forget(p.SwarmID)
 		d.runner.ForgetSwarm(p.SwarmID)
 		d.emitSwarmUpdated(p.SwarmID)
 		d.broadcast("swarm.archived", meta)
