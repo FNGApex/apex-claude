@@ -12,12 +12,16 @@
     SWARM_ZOOM_STEP,
     clampSwarmZoom,
     filterSwarmPosts,
+    formatAutoSleepLabel,
+    hostModeLabel,
     loadSwarmZoom,
     normalizeApexSwarm,
     normalizeUnifiedSwarm,
     saveSwarmZoom,
     stepSwarmZoom,
     swarmHarnessBadge,
+    swarmLockState,
+    swarmPowerLabel,
     swarmRoleGroupTitle,
     swarmRoleLabel,
     swarmRoleTone,
@@ -241,6 +245,83 @@
   let effectiveWatchdog = $derived<SwarmHardwareSnapshot | null>(
     activeSwarm?.watchdog ?? localWatchdog ?? effectiveGlobalWatchdog ?? null,
   );
+
+  const hostsCtx = getContext<Pick<SwarmQuotaHostContext,
+    'swarmHosts' | 'onOpenSwarmHosts' | 'onRefreshSwarmHosts'> | undefined>('apexcode:swarm-hosts');
+  const sleepIntervals = [0, 900, 1800, 3600];
+  let hostBusy = $state(false);
+  let fallbackClientId = $state('');
+  let activeHostId = $derived(activeSwarm?.hostId || 'local');
+  let activeProfile = $derived(hostsCtx?.swarmHosts?.find((h) => h.profile.id === activeHostId)?.profile);
+  let hostLabel = $derived(activeHostId === 'local'
+    ? 'Local'
+    : `${activeProfile ? hostModeLabel(activeProfile.mode) : 'Host'}: ${activeSwarm?.hostName || activeProfile?.name || activeHostId}`);
+  let autoSleep = $derived(activeSwarm?.autoSleepAfterSec ?? 0);
+  let lock = $derived(activeSwarm?.lock);
+  let localClientId = $derived(effectiveDaemonStatus?.clientId || fallbackClientId);
+  let lockState = $derived(swarmLockState(lock, localClientId));
+  let takeoverFor = $state('');
+  let lockKey = $derived(lock?.lockId ? JSON.stringify([activeHostId, activeSwarm?.key, lock.lockId]) : '');
+
+  $effect(() => {
+    if (!isApex || localClientId) return;
+    let cancelled = false;
+    void client.getSwarmDaemonStatus().then((status) => {
+      if (!cancelled) fallbackClientId = status.clientId ?? '';
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  });
+
+  $effect(() => {
+    if (takeoverFor && takeoverFor !== lockKey) takeoverFor = '';
+  });
+
+  // Expiry can occur without a new snapshot.
+  $effect(() => {
+    const expiresAt = Date.parse(lock?.expiresAt ?? '');
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return;
+    const timer = window.setTimeout(() => {
+      lockState = swarmLockState(lock, localClientId);
+      takeoverFor = '';
+    }, expiresAt - Date.now() + 1);
+    return () => window.clearTimeout(timer);
+  });
+
+  async function handleHostAction(action: 'power' | 'auto' | 'lock' | 'release' | 'takeover', seconds?: number) {
+    const sw = activeSwarm;
+    if (hostBusy || !sw || sw.kind !== 'apex') return;
+    const hostId = activeHostId;
+    const id = sw.swarmId;
+    const force = action === 'takeover';
+    if (force && (!takeoverFor || takeoverFor !== lockKey || lockState.status !== 'other')) return;
+    hostBusy = true;
+    takeoverFor = '';
+    paneError = null;
+    try {
+      if (action === 'power' || action === 'auto') {
+        const updated = action === 'auto'
+          ? await client.setAutoSleep(hostId, id, seconds ?? 0)
+          : sw.powerState === 'sleeping'
+            ? await client.wakeSwarm(hostId, id)
+            : await client.sleepSwarm(hostId, id);
+        notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
+      } else {
+        const nextLock = action === 'release'
+          ? await client.releaseSwarmLock(hostId, id).then(() => null)
+          : await client.acquireSwarmLock(hostId, id, force);
+        if (nextLock && !localClientId) fallbackClientId = nextLock.clientId;
+        // Merge into the latest board snapshot so posts received during the RPC survive.
+        const latest = effectiveApexSwarms[id];
+        if (latest && (latest.hostId || 'local') === hostId) {
+          notifyApexSnapshot({ ...latest, lock: nextLock });
+        }
+      }
+    } catch {
+      paneError = 'Could not update the swarm. Refresh and check the host connection and lock.';
+    } finally {
+      hostBusy = false;
+    }
+  }
 
   function resolveApexOrchName(members: readonly NormalizedSwarmMember[]): string {
     return members.find((m) => !m.killed && m.role === 'swarm-orchestrator')?.name || 'swarm-orch';
@@ -1652,6 +1733,70 @@
         {/if}
       </div>
     </div>
+
+    {#if activeSwarm && isApex}
+      {@const power = activeSwarm.powerState}
+      {@const other = lockState.status === 'other'}
+      <div class="host-bar">
+        <div class="host-group">
+          <span class="daemon-pill host-label" title={hostLabel}>{hostLabel}</span>
+          {#if hostsCtx?.onOpenSwarmHosts}
+            <button type="button" class="hdr-btn" onclick={hostsCtx.onOpenSwarmHosts}>Hosts</button>
+          {/if}
+        </div>
+        <div class="host-group">
+          <span class="daemon-pill" class:host-warn={power === 'sleeping'} class:ok={power !== 'sleeping'}>
+            {#if power === 'waking'}<span class="wake-spinner" aria-hidden="true"></span>{/if}
+            {swarmPowerLabel(power)}
+          </span>
+          {#if power !== 'waking'}
+            <button type="button" class="hdr-btn" disabled={hostBusy || other}
+              onclick={() => void handleHostAction('power')}>{power === 'sleeping' ? 'Wake' : 'Sleep'}</button>
+          {/if}
+        </div>
+        <label class="host-group">
+          Auto-sleep
+          <select disabled={hostBusy || other} value={autoSleep} onchange={(event) => {
+            const seconds = Number(event.currentTarget.value);
+            event.currentTarget.value = String(autoSleep);
+            void handleHostAction('auto', seconds);
+          }}>
+            {#each sleepIntervals as seconds}
+              <option value={seconds}>{formatAutoSleepLabel(seconds)}</option>
+            {/each}
+            {#if !sleepIntervals.includes(autoSleep)}
+              <option value={autoSleep}>{formatAutoSleepLabel(autoSleep)}</option>
+            {/if}
+          </select>
+        </label>
+        <div class="host-group">
+          <span class="daemon-pill" class:host-warn={other} class:host-ok={lockState.status === 'owned'}>
+            {lockState.label}
+          </span>
+          {#if lockState.status === 'owned'}
+            <button type="button" class="hdr-btn" disabled={hostBusy}
+              onclick={() => void handleHostAction('release')}>Release</button>
+          {:else if other}
+            {#if takeoverFor && takeoverFor === lockKey}
+              <button type="button" class="hdr-btn danger" disabled={hostBusy}
+                onclick={() => void handleHostAction('takeover')}>Confirm Take Over</button>
+              <button type="button" class="hdr-btn" onclick={() => (takeoverFor = '')}>Cancel</button>
+            {:else}
+              <button type="button" class="hdr-btn" disabled={hostBusy}
+                onclick={() => (takeoverFor = lockKey)}>Take Over</button>
+            {/if}
+          {:else}
+            <button type="button" class="hdr-btn" disabled={hostBusy}
+              onclick={() => void handleHostAction('lock')}>Lock</button>
+          {/if}
+        </div>
+      </div>
+      {#if power === 'sleeping'}
+        <div class="sleep-note" role="status">
+          Hibernating agents use no CPU or tokens. Send a prompt or select Wake to resume.
+        </div>
+      {/if}
+    {/if}
 
     {#if activeSwarm}
       <div class="view-tabs" role="tablist" aria-label="Swarm views">
@@ -3339,6 +3484,38 @@
   .daemon-pill.err {
     color: var(--err);
     background: var(--err-soft, color-mix(in srgb, var(--err) 12%, transparent));
+  }
+
+  .host-bar, .host-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    color: var(--fg-muted);
+    font-size: 11px;
+  }
+
+  .host-bar { gap: 6px 14px; padding-bottom: 4px; }
+  .host-group select, .host-group .hdr-btn { padding: 3px 7px; font-size: 11px; }
+  .host-group .daemon-pill {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    background: var(--bg-hover);
+  }
+
+  .host-group .host-label { color: var(--fg); }
+  .host-group .host-ok { color: var(--ok); background: var(--ok-soft); }
+  .host-group .host-warn, .sleep-note { color: var(--warn); background: var(--warn-soft); }
+  .sleep-note { padding: 6px 10px; border-radius: var(--radius-sm); font-size: 12px; }
+  .wake-spinner {
+    width: 10px;
+    height: 10px;
+    margin-right: 5px;
+    border: 1.5px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: swarm-spin 0.9s linear infinite;
   }
 
   .quota-warn-chip {
