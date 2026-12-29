@@ -39,7 +39,18 @@ func bgShellCommand(command string) (string, []string) {
 	if p, err := exec.LookPath("pwsh"); err == nil {
 		bin = p
 	}
-	return bin, []string{"-NoProfile", "-Command", command}
+	return bin, []string{"-NoProfile", "-NonInteractive", "-Command", bgPowerShellScript(command)}
+}
+
+// bgPowerShellScript wraps command so PowerShell writes UTF-8 without BOM to redirected pipes and preserves both
+// explicit PowerShell exit codes (exit 7) and non-zero native exit codes ($LASTEXITCODE), while keeping cmdlet or
+// script errors ($? == $false with unset/0 $LASTEXITCODE) at exit code 1.
+func bgPowerShellScript(command string) string {
+	return "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}\n" +
+		"$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+		"$global:LASTEXITCODE = 0\n" +
+		command + "\n" +
+		"if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
 }
 
 // startBgProcess starts cmd suspended so it cannot have children before it is in the job.

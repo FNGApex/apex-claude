@@ -93,7 +93,7 @@ func bgHelper(ops ...string) string {
 	}
 	line := strings.Join(words, " ")
 	if runtime.GOOS == "windows" {
-		return "& " + line + "; exit $LASTEXITCODE"
+		return "& " + line
 	}
 	return line
 }
@@ -744,6 +744,12 @@ func TestBgCommandFailsFast(t *testing.T) {
 			t.Errorf("%s: started %+v", name, res)
 		}
 	}
+	if _, err := m.BgCommandOutput(context.Background(), id, mcpbroker.BgCommandOutputArgs{ID: "  "}); err == nil {
+		t.Error("output accepted empty id")
+	}
+	if _, err := m.BgCommandStop(context.Background(), id, mcpbroker.BgCommandStopArgs{ID: "  "}); err == nil {
+		t.Error("stop accepted empty id")
+	}
 	if _, err := m.RunBackgroundCommand(context.Background(), "t99", mcpbroker.RunBackgroundCommandArgs{Command: "echo x"}); !errors.Is(err, ErrUnknownThread) {
 		t.Errorf("unknown caller: %v", err)
 	}
@@ -1083,5 +1089,149 @@ func TestBgCommandRemovesStaleLogs(t *testing.T) {
 		if _, err := os.Stat(p); (err == nil) != want {
 			t.Errorf("%s: %v", p, err)
 		}
+	}
+}
+
+func TestBgCommandShellExitCodesAndUTF8(t *testing.T) {
+	m, _, id := newBgTest(t)
+	quiet := false
+
+	type exitCase struct {
+		name       string
+		command    string
+		wantStatus string
+		wantCode   int
+		wantOut    string
+	}
+	var cases []exitCase
+	if runtime.GOOS == "windows" {
+		cases = []exitCase{
+			{name: "explicit_exit_7", command: "exit 7", wantStatus: mcpbroker.BgStatusFailed, wantCode: 7},
+			{name: "explicit_exit_0", command: "exit 0", wantStatus: mcpbroker.BgStatusExited, wantCode: 0},
+			{name: "native_exit_7", command: bgHelper("exit=7"), wantStatus: mcpbroker.BgStatusFailed, wantCode: 7},
+			{name: "native_exit_42_with_comment", command: bgHelper("exit=42") + " # trailing comment", wantStatus: mcpbroker.BgStatusFailed, wantCode: 42},
+			{name: "native_7_then_ok", command: bgHelper("exit=7") + "; Write-Output 'recovered'", wantStatus: mcpbroker.BgStatusExited, wantCode: 0, wantOut: "recovered"},
+			{name: "cmdlet_error", command: "Write-Error 'cmdlet-boom'", wantStatus: mcpbroker.BgStatusFailed, wantCode: 1, wantOut: "cmdlet-boom"},
+			{name: "native_0_then_cmdlet_error", command: bgHelper("exit=0") + "; Write-Error 'after-zero'", wantStatus: mcpbroker.BgStatusFailed, wantCode: 1, wantOut: "after-zero"},
+			{name: "throw_error", command: "throw 'throw-boom'", wantStatus: mcpbroker.BgStatusFailed, wantCode: 1, wantOut: "throw-boom"},
+			{name: "utf8_stdout_and_stderr", command: "Write-Output 'out: aé€😀'; [Console]::Error.WriteLine('err: aé€😀')", wantStatus: mcpbroker.BgStatusExited, wantCode: 0, wantOut: "out: aé€😀\nerr: aé€😀"},
+		}
+	} else {
+		cases = []exitCase{
+			{name: "explicit_exit_7", command: "exit 7", wantStatus: mcpbroker.BgStatusFailed, wantCode: 7},
+			{name: "explicit_exit_0", command: "exit 0", wantStatus: mcpbroker.BgStatusExited, wantCode: 0},
+			{name: "native_exit_7", command: bgHelper("exit=7"), wantStatus: mcpbroker.BgStatusFailed, wantCode: 7},
+			{name: "native_7_then_ok", command: bgHelper("exit=7") + "; echo recovered", wantStatus: mcpbroker.BgStatusExited, wantCode: 0, wantOut: "recovered"},
+			{name: "shell_false", command: "false", wantStatus: mcpbroker.BgStatusFailed, wantCode: 1},
+			{name: "utf8_stdout_and_stderr", command: "printf 'out: aé€😀\\n'; printf 'err: aé€😀\\n' >&2", wantStatus: mcpbroker.BgStatusExited, wantCode: 0, wantOut: "out: aé€😀\nerr: aé€😀"},
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := bgRun(t, m, id, mcpbroker.RunBackgroundCommandArgs{Command: tc.command, NotifyOnExit: &quiet})
+			info := waitBgSettled(t, m, id, res.ID)
+			if info.Status != tc.wantStatus || info.ExitCode == nil || *info.ExitCode != tc.wantCode {
+				t.Fatalf("status=%q exitCode=%v, want status=%q exitCode=%d (tail=%q)", info.Status, info.ExitCode, tc.wantStatus, tc.wantCode, info.Tail)
+			}
+			if tc.wantOut != "" {
+				if strings.Contains(info.Tail, "\uFFFD") || !strings.Contains(info.Tail, tc.wantOut) {
+					t.Fatalf("tail = %q, want substring %q without replacement chars", info.Tail, tc.wantOut)
+				}
+			}
+		})
+	}
+}
+
+func TestBgCommandOverRealHTTPMCP(t *testing.T) {
+	m, _, rec := newTestSessions(t)
+	store := NewStateStore(t.TempDir())
+	t.Cleanup(func() {
+		m.Shutdown()
+		store.Close()
+	})
+	m.AttachStore(store)
+	if err := m.StartMCPBroker(); err != nil {
+		t.Fatal(err)
+	}
+	id := idleBgThread(t, m)
+
+	gate := filepath.Join(t.TempDir(), "gate")
+	cmd := bgHelper("out=mcp-ready", "wait="+gate, "exit=7")
+
+	// Turn 1: agent calls run_background_command over real localhost Streamable HTTP MCP.
+	if err := m.SendPrompt(id, mcpPrompt(mcpbroker.ToolRunBackgroundCommand, map[string]any{
+		"command":         cmd,
+		"label":           "mcp-e2e",
+		"notifyOnPattern": "mcp-ready",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, rec, id, 1)
+	snap1, _ := m.Snapshot(id)
+	runRes, isErr := decodeMCPToolText[mcpbroker.RunBackgroundCommandResult](t, lastAgentChunk(snap1))
+	if isErr || runRes.ID == "" || runRes.Status != mcpbroker.BgStatusRunning {
+		t.Fatalf("run_background_command over MCP: isErr=%v res=%+v raw=%s", isErr, runRes, lastAgentChunk(snap1))
+	}
+
+	// Turn 2: reactive notifyOnPattern wake arrives automatically while command is still running.
+	waitThreadTurns(t, m, rec, id, 2)
+	snap2, _ := m.Snapshot(id)
+	mustContain(t, lastAgentChunk(snap2), "matched notifyOnPattern", "mcp-ready", runRes.ID)
+
+	// Turn 3: agent queries bg_command_status over HTTP MCP.
+	if err := m.SendPrompt(id, mcpPrompt(mcpbroker.ToolBgCommandStatus, map[string]any{"id": runRes.ID})); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, rec, id, 3)
+	snap3, _ := m.Snapshot(id)
+	stRes, isErr := decodeMCPToolText[mcpbroker.BgCommandInfo](t, lastAgentChunk(snap3))
+	if isErr || stRes.ID != runRes.ID || stRes.Status != mcpbroker.BgStatusRunning || !stRes.PatternMatched {
+		t.Fatalf("bg_command_status over MCP: isErr=%v res=%+v", isErr, stRes)
+	}
+
+	// Turn 4: release gate -> reactive exit wake delivers exact exit code 7.
+	createFile(t, gate)
+	waitThreadTurns(t, m, rec, id, 4)
+	waitBgSettled(t, m, id, runRes.ID)
+	snap4, _ := m.Snapshot(id)
+	mustContain(t, lastAgentChunk(snap4), "Background command finished", "Status: failed", "Exit code: 7", runRes.ID)
+
+	// Turn 5: agent reads bg_command_output over HTTP MCP.
+	if err := m.SendPrompt(id, mcpPrompt(mcpbroker.ToolBgCommandOutput, map[string]any{"id": runRes.ID, "offsetBytes": 0})); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, rec, id, 5)
+	snap5, _ := m.Snapshot(id)
+	outRes, isErr := decodeMCPToolText[mcpbroker.BgCommandOutputResult](t, lastAgentChunk(snap5))
+	if isErr || outRes.ID != runRes.ID || outRes.Status != mcpbroker.BgStatusFailed || !strings.Contains(outRes.Output, "mcp-ready") {
+		t.Fatalf("bg_command_output over MCP: isErr=%v res=%+v", isErr, outRes)
+	}
+
+	// Turn 6 & 7: start a hanging command and stop it over HTTP MCP (suppressing exit wake).
+	if err := m.SendPrompt(id, mcpPrompt(mcpbroker.ToolRunBackgroundCommand, map[string]any{
+		"command": bgHelper("hang"),
+		"label":   "mcp-stop-me",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, rec, id, 6)
+	snap6, _ := m.Snapshot(id)
+	hangRes, isErr := decodeMCPToolText[mcpbroker.RunBackgroundCommandResult](t, lastAgentChunk(snap6))
+	if isErr || hangRes.ID == "" {
+		t.Fatalf("start hang over MCP: isErr=%v res=%+v", isErr, hangRes)
+	}
+	if err := m.SendPrompt(id, mcpPrompt(mcpbroker.ToolBgCommandStop, map[string]any{"id": hangRes.ID, "force": true})); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadTurns(t, m, rec, id, 7)
+	snap7, _ := m.Snapshot(id)
+	stopRes, isErr := decodeMCPToolText[mcpbroker.BgCommandStopResult](t, lastAgentChunk(snap7))
+	if isErr || stopRes.ID != hangRes.ID || stopRes.Status != mcpbroker.BgStatusStopped {
+		t.Fatalf("bg_command_stop over MCP: isErr=%v res=%+v", isErr, stopRes)
+	}
+	waitBgSettled(t, m, id, hangRes.ID)
+	if n := bgNotices(rec, id); n != 2 {
+		t.Errorf("got %d bg notices, want 2 (1 pattern + 1 exit, 0 for stopped command)", n)
 	}
 }

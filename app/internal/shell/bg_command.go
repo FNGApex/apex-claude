@@ -589,6 +589,10 @@ func bgCommandEnv(env []string, cwd string) []string {
 	})
 	out = acp.WithFallbackPath(out) // a GUI launch may have a bare PATH; agents get the same additions
 	if runtime.GOOS != "windows" {
+		out = slices.DeleteFunc(out, func(kv string) bool {
+			key, _, _ := strings.Cut(kv, "=")
+			return key == "PWD"
+		})
 		out = append(out, "PWD="+cwd)
 	}
 	return out
@@ -1006,6 +1010,8 @@ func (m *SessionManager) bgCommandStatus(callerThreadID string, args mcpbroker.B
 func (m *SessionManager) bgCommandOutput(callerThreadID string, args mcpbroker.BgCommandOutputArgs) (mcpbroker.BgCommandOutputResult, error) {
 	var zero mcpbroker.BgCommandOutputResult
 	switch {
+	case strings.TrimSpace(args.ID) == "":
+		return zero, errors.New("bg_command_output requires non-empty 'id'")
 	case args.OffsetBytes != nil && args.TailLines != nil:
 		return zero, errors.New("offsetBytes and tailLines are mutually exclusive")
 	case args.OffsetBytes != nil && *args.OffsetBytes < 0:
@@ -1050,6 +1056,9 @@ func (m *SessionManager) bgCommandOutput(callerThreadID string, args mcpbroker.B
 }
 
 func (m *SessionManager) bgCommandStop(ctx context.Context, callerThreadID string, args mcpbroker.BgCommandStopArgs) (mcpbroker.BgCommandStopResult, error) {
+	if strings.TrimSpace(args.ID) == "" {
+		return mcpbroker.BgCommandStopResult{}, errors.New("bg_command_stop requires non-empty 'id'")
+	}
 	c, err := m.bg.find(callerThreadID, args.ID)
 	if err != nil {
 		return mcpbroker.BgCommandStopResult{}, err
