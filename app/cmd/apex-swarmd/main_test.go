@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -103,5 +105,181 @@ func TestPairingAndHarnessFields(t *testing.T) {
 	raw, err := json.Marshal(list)
 	if err != nil || len(list) != 1 || list[0]["id"] != "managed" || bytes.Contains(raw, []byte("private")) {
 		t.Fatalf("unexpected harness exposure: %v", err)
+	}
+}
+
+// fakeDaemon stands in for *swarmd.Daemon, so that serve is tested without listening.
+type fakeDaemon struct {
+	info             swarm.DaemonInfo
+	startErr         error
+	closeErr         error
+	onClose          func()
+	started, stopped bool
+}
+
+func (d *fakeDaemon) Start(context.Context) error {
+	d.started = d.startErr == nil
+	return d.startErr
+}
+
+func (d *fakeDaemon) Info() swarm.DaemonInfo { return d.info }
+
+func (d *fakeDaemon) Close() error {
+	d.stopped = true
+	if d.onClose != nil {
+		d.onClose()
+	}
+	return d.closeErr
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func stoppedContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
+}
+
+func TestServeWithdrawsDaemonInfoBeforeClose(t *testing.T) {
+	info := swarm.DaemonInfo{URL: "http://127.0.0.1:1", PID: 41, Token: "mine"}
+	successor := swarm.DaemonInfo{URL: "http://127.0.0.1:2", PID: 42, Token: "theirs"}
+	for name, closeErr := range map[string]error{"clean": nil, "failing close": errors.New("close failed")} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := &fakeDaemon{info: info, closeErr: closeErr}
+			// A slow Close must not delay this, so the file is already gone when Close begins.
+			d.onClose = func() {
+				if _, err := os.Stat(swarm.DaemonInfoPath(dir)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("swarmd.json present during Close: %v", err)
+				}
+			}
+			advertised := false
+			err := serve(stoppedContext(t), d, dir, writerFunc(func(p []byte) (int, error) {
+				got, err := swarm.ReadDaemonInfo(dir)
+				advertised = err == nil && got.Token == info.Token && bytes.Contains(p, []byte(info.Token))
+				return len(p), nil
+			}))
+			if !errors.Is(err, closeErr) || !advertised || !d.stopped {
+				t.Fatalf("serve = %v, advertised %v, stopped %v", err, advertised, d.stopped)
+			}
+		})
+	}
+
+	t.Run("another daemon's file", func(t *testing.T) {
+		dir := t.TempDir()
+		err := serve(stoppedContext(t), &fakeDaemon{info: info}, dir, writerFunc(func(p []byte) (int, error) {
+			return len(p), swarm.WriteDaemonInfo(dir, successor)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := swarm.ReadDaemonInfo(dir); err != nil || got.Token != successor.Token {
+			t.Fatalf("successor's swarmd.json: %+v, %v", got, err)
+		}
+	})
+}
+
+func TestServeRefusedStartLeavesStateAlone(t *testing.T) {
+	dir := t.TempDir()
+	owner, err := parseOptions([]string{"--lan"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := swarm.WriteDaemonInfo(dir, swarm.DaemonInfo{URL: "http://127.0.0.1:1", PID: 41, Token: owner.cfg.Token}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() (files string) {
+		t.Helper()
+		for _, name := range []string{"swarmd.json", "swarmd.token"} {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files += string(data)
+		}
+		return files
+	}
+	before := read()
+
+	second, err := parseOptions([]string{"--lan"}, dir)
+	if err != nil || second.cfg.Token != owner.cfg.Token {
+		t.Fatalf("second start read another token: %v", err)
+	}
+	owned := errors.New("state directory is in use")
+	d := &fakeDaemon{startErr: owned}
+	err = serve(stoppedContext(t), d, dir, writerFunc(func(p []byte) (int, error) {
+		t.Error("printed a pairing secret without starting")
+		return len(p), nil
+	}))
+	if !errors.Is(err, owned) || !strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), owner.cfg.Token) {
+		t.Fatalf("serve = %v", err)
+	}
+	if read() != before {
+		t.Fatal("a refused start changed swarmd.json or swarmd.token")
+	}
+}
+
+func TestLANTokenIsSharedByConcurrentStarts(t *testing.T) {
+	for name, seed := range map[string]bool{"no file": false, "empty file from a crash": true} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "swarmd.token")
+			if seed {
+				if err := os.WriteFile(path, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var wg sync.WaitGroup
+			var tokens [8]string
+			start := make(chan struct{})
+			for i := range tokens {
+				wg.Go(func() {
+					<-start
+					var err error
+					if tokens[i], err = lanToken(dir); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, token := range tokens {
+				if token == "" || string(data) != token+"\n" {
+					t.Fatalf("tokens differ from the stored one: %q, stored %q", tokens, data)
+				}
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Fatalf("temporary files left behind: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestLANTokenRejectsDamagedFiles(t *testing.T) {
+	for _, content := range []string{"truncated", "\n", "\x00\x00\x00", strings.Repeat("ab", 31)} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "swarmd.token")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lanToken(dir); err == nil {
+			t.Errorf("accepted %q", content)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != content {
+			t.Errorf("replaced %q with %q, %v", content, data, err)
+		}
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "swarmd.token"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lanToken(dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Errorf("directory as token file: %v", err)
 	}
 }
