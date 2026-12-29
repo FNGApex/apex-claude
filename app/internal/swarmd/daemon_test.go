@@ -149,6 +149,19 @@ func initTestGitRepo(t *testing.T) string {
 	return dir
 }
 
+// idleHostProbes keeps the watchdog from denying work because the test machine is loaded.
+func idleHostProbes() []swarm.WatchdogOption {
+	return []swarm.WatchdogOption{
+		swarm.WithCPUCount(8),
+		swarm.WithProbes(
+			func() (float64, float64, float64) { return 1.0, 1.0, 1.0 },
+			func() (float64, float64) { return 24.0, 32.0 },
+			func(string) (float64, float64) { return 100.0, 500.0 },
+			func(string) (int, int, map[string]string) { return 0, 0, nil },
+		),
+	}
+}
+
 func newTestDaemon(t *testing.T, ff *fakeFactory, extraOpts ...func(*Config)) (*Daemon, *swarm.Client, string) {
 	t.Helper()
 	stateDir := t.TempDir()
@@ -159,15 +172,7 @@ func newTestDaemon(t *testing.T, ff *fakeFactory, extraOpts ...func(*Config)) (*
 		Version:          "test-1.0",
 		WatchdogInterval: 50 * time.Millisecond,
 		SessionFactory:   ff,
-		WatchdogOptions: []swarm.WatchdogOption{
-			swarm.WithCPUCount(8),
-			swarm.WithProbes(
-				func() (float64, float64, float64) { return 1.0, 1.0, 1.0 },
-				func() (float64, float64) { return 24.0, 32.0 },
-				func(string) (float64, float64) { return 100.0, 500.0 },
-				func(string) (int, int, map[string]string) { return 0, 0, nil },
-			),
-		},
+		WatchdogOptions:  idleHostProbes(),
 		ReflectionStoreResolver: func(string) *reflection.Store {
 			return reflection.NewStore(reflDir)
 		},
@@ -1994,6 +1999,12 @@ func (s *childSession) Close() {
 	})
 }
 
+// crash ends the process without the runner asking for it.
+func (s *childSession) crash() {
+	s.Close()
+	s.cb.OnExit(errors.New("exit status 1"))
+}
+
 // recv waits for a value that another goroutine is about to send.
 func recv[T any](t *testing.T, what string, ch <-chan T) T {
 	t.Helper()
@@ -2009,7 +2020,7 @@ func recv[T any](t *testing.T, what string, ch <-chan T) T {
 // newChildDaemon returns a daemon without listeners or watchdog loop, holding one empty swarm.
 func newChildDaemon(t *testing.T, f *childFactory) (*Daemon, string) {
 	t.Helper()
-	d, err := New(Config{StateDir: t.TempDir(), SessionFactory: f})
+	d, err := New(Config{StateDir: t.TempDir(), SessionFactory: f, WatchdogOptions: idleHostProbes()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2468,5 +2479,325 @@ func TestClaudeBridgeRunsOneQueryPerSession(t *testing.T) {
 	}
 	if got := strings.Count(b.stderr.String(), "aborted"); got != 2 {
 		t.Fatalf("aborted %d turns, want the stuck one and the one running at stdin close", got)
+	}
+}
+
+func waitTokenGone(t *testing.T, d *Daemon, id, name string) {
+	t.Helper()
+	waitFor(t, 10*time.Second, name+" unregistered", func() bool {
+		_, ok := d.runner.MemberToken(id, name)
+		return !ok
+	})
+}
+
+func TestStopAllWaitsForStartsAndRefusesNewOnes(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	f.entered, f.startGate = make(chan struct{}, 1), make(chan struct{})
+	d, id := newChildDaemon(t, f)
+	if _, _, err := d.runner.RegisterLazyMember(id, "lazy", swarm.RoleSwarmOrchestrator, "", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	d.runner.WakeAsync(id, "lazy", "hello")
+	recv(t, "start in flight", f.entered)
+	stopped := make(chan struct{})
+	go func() {
+		d.runner.StopAll()
+		close(stopped)
+	}()
+	waitTokenGone(t, d, id, "lazy")
+	select {
+	case <-stopped:
+		t.Fatal("StopAll returned while a session was still starting")
+	default:
+	}
+	close(f.startGate)
+	recv(t, "StopAll", stopped)
+	recv(t, "close of the late session", recv(t, "late session", f.sessions).closed)
+
+	if err := d.runner.WakeMember(id, "lazy", "late"); !errors.Is(err, errRunnerClosed) {
+		t.Fatalf("WakeMember after StopAll: %v", err)
+	}
+	if _, err := d.runner.SpawnMember(t.Context(), SpawnMemberOpts{SwarmID: id, Name: "late", Role: swarm.RoleSwarmWorker, Harness: "claude"}); !errors.Is(err, errRunnerClosed) {
+		t.Fatalf("SpawnMember after StopAll: %v", err)
+	}
+	if _, err := d.runner.SpawnDiagnosticSubagent(t.Context(), id, "lazy", "", "check", "", "", "claude", "fake", ""); !errors.Is(err, errRunnerClosed) {
+		t.Fatalf("SpawnDiagnosticSubagent after StopAll: %v", err)
+	}
+	d.runner.WakeAsync(id, "lazy", "late")
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 1 {
+		t.Fatalf("%d starts, want only the one before StopAll", n)
+	}
+}
+
+func TestStopAllEndsDiagnosticSubagent(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.runner.SpawnDiagnosticSubagent(context.Background(), id, "merge", "", "check", "", "", "claude", "fake", "")
+		done <- err
+	}()
+	s := recv(t, "diagnostic session", f.sessions)
+	recv(t, "diagnostic turn", s.turns)
+	d.runner.StopAll()
+	select {
+	case <-s.closed:
+	default:
+		t.Fatal("diagnostic session outlived StopAll")
+	}
+	if err := recv(t, "diagnostic result", done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("diagnostic error: %v", err)
+	}
+}
+
+func TestCrashedMemberRestartsOnlyOnWake(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	worker, err := d.runner.SpawnMember(t.Context(), SpawnMemberOpts{
+		SwarmID: id, Name: "w", Role: swarm.RoleSwarmWorker, Harness: "claude", Model: "fake", Brief: "first", RepoPath: initTestGitRepo(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := recv(t, "session", f.sessions)
+	recv(t, "first turn", s1.turns)
+	s1.crash()
+	waitTokenGone(t, d, id, "w")
+	waitParked(t, d, id, "w")
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 1 {
+		t.Fatalf("restarted without a wake: %d starts", n)
+	}
+	if !slices.ContainsFunc(d.runner.GetMemberLog(id, "w", 0), func(e MemberLogEntry) bool { return e.Kind == "exit" }) {
+		t.Fatal("logs lost with the session")
+	}
+
+	wakeChild(t, d, id, "w", "second")
+	s2 := recv(t, "second session", f.sessions)
+	turn := recv(t, "second turn", s2.turns)
+	if strings.Count(turn.text, "first") != 1 || !strings.Contains(turn.text, "second") || !strings.Contains(turn.text, resumeNote) {
+		t.Fatalf("prompt after crash: %q", turn.text)
+	}
+	s1.cb.OnExit(errors.New("late")) // must not touch the replacement
+	d.runner.work.Wait()
+	if _, ok := d.runner.MemberToken(id, "w"); !ok || !d.runner.IsMemberBusy(id, "w") {
+		t.Fatal("late exit of the old session stopped its replacement")
+	}
+
+	// A wake accepted before the crash restarts the member once. "first" has now cost two sessions and is dropped.
+	wakeChild(t, d, id, "w", "third")
+	s2.crash()
+	s3 := recv(t, "third session", f.sessions)
+	turn = recv(t, "third turn", s3.turns)
+	if !strings.Contains(turn.text, "third") || !strings.Contains(turn.text, "second") {
+		t.Fatalf("prompts lost: %q", turn.text)
+	}
+	if strings.Count(turn.text, "first") != 1 || !strings.Contains(turn.text, "Your brief:\nfirst") {
+		t.Fatalf("prompt that crashed two sessions was sent again: %q", turn.text)
+	}
+	s3.crash()
+	waitTokenGone(t, d, id, "w")
+	waitParked(t, d, id, "w")
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 3 {
+		t.Fatalf("%d starts, want 3: a crash must not restart by itself", n)
+	}
+	f.assertNoOverlap(t)
+
+	if _, err := os.Stat(filepath.Join(worker.WorktreePath, "README.md")); err != nil {
+		t.Fatalf("crash removed the worktree: %v", err)
+	}
+	d.runner.StopMember(id, "w")
+	if _, err := os.Stat(worker.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree of a crashed member not cleaned up: %v", err)
+	}
+}
+
+func TestReplacementRuntimeGetsBriefOnce(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "w", "the brief")
+	spawnChild(t, d, id, "plain", "")
+	var turn *childTurn
+	finish := func(name string) {
+		t.Helper()
+		turn.end <- "end_turn"
+		waitParked(t, d, id, name)
+	}
+	s := recv(t, "session", f.sessions)
+	turn = recv(t, "first turn", s.turns)
+	if strings.Count(turn.text, "the brief") != 1 {
+		t.Fatalf("brief repeated: %q", turn.text)
+	}
+	finish("w")
+	recv(t, "plain session", f.sessions)
+
+	check := func(when string) {
+		t.Helper()
+		wakeChild(t, d, id, "w", "news")
+		s := recv(t, "session "+when, f.sessions)
+		turn = recv(t, "turn "+when, s.turns)
+		if strings.Count(turn.text, "Your brief:\nthe brief") != 1 || !strings.HasSuffix(turn.text, "news") || strings.Contains(turn.text, resumeNote) {
+			t.Fatalf("first turn %s: %q", when, turn.text)
+		}
+		finish("w")
+		wakeChild(t, d, id, "w", "more")
+		if turn = recv(t, "next turn "+when, s.turns); turn.text != "more" {
+			t.Fatalf("second turn %s: %q", when, turn.text)
+		}
+		finish("w")
+	}
+	if _, err := d.sleepSwarmInternal(id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.wakeSwarm(id, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	check("after sleep")
+	wakeChild(t, d, id, "plain", "news")
+	turn = recv(t, "plain turn", recv(t, "plain session", f.sessions).turns)
+	if strings.Contains(turn.text, "Your brief") {
+		t.Fatalf("empty brief announced: %q", turn.text)
+	}
+	finish("plain")
+
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := New(Config{StateDir: d.cfg.StateDir, SessionFactory: f, WatchdogOptions: idleHostProbes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	d = next
+	check("after a daemon restart")
+}
+
+func TestResumeInterruptedWakesOnlyCutOffMembers(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "idle", "small job")
+	turn := recv(t, "idle turn", recv(t, "idle session", f.sessions).turns)
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "idle")
+	spawnChild(t, d, id, "busy", "big job")
+	recv(t, "busy turn", recv(t, "busy session", f.sessions).turns)
+	wakeChild(t, d, id, "busy", "queued news")
+
+	if _, err := d.sleepSwarmInternal(id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.wakeSwarm(id, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	d.runner.ResumeInterrupted(id)
+	s := recv(t, "resumed session", f.sessions)
+	turn = recv(t, "resumed turn", s.turns)
+	if s.spec.Name != "busy" || strings.Count(turn.text, "big job") != 1 ||
+		!strings.Contains(turn.text, "queued news") || !strings.Contains(turn.text, resumeNote) {
+		t.Fatalf("resumed %s with %q", s.spec.Name, turn.text)
+	}
+	d.runner.ResumeInterrupted(id) // nothing left to resume
+	d.runner.work.Wait()
+	if n := f.startCount(); n != 3 {
+		t.Fatalf("%d starts, want 3: the idle member must stay idle", n)
+	}
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "busy")
+}
+
+func TestTurnsCountAsSwarmActivity(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	f.entered, f.startGate = make(chan struct{}, 1), make(chan struct{})
+	d, id := newChildDaemon(t, f)
+	d.cfg.DefaultAutoSleep = time.Minute
+	idle := func() bool {
+		t.Helper()
+		sw, err := d.store.LoadSwarm(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sw.WorkingCount = 0 // only the activity time matters here
+		return d.idleForSleep(sw)
+	}
+	backdate := func() {
+		t.Helper()
+		meta, err := d.store.LoadSwarmMeta(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta.LastActivityAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d.store.SwarmDir(id), "swarm.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !idle() {
+			t.Fatal("backdated swarm should be idle")
+		}
+	}
+	if _, _, err := d.runner.RegisterLazyMember(id, "m", swarm.RoleSwarmOrchestrator, "", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if d.runner.SwarmBusy(id) {
+		t.Fatal("a member without a session is not busy")
+	}
+	backdate()
+	d.runner.WakeAsync(id, "m", "go")
+	recv(t, "start in flight", f.entered)
+	if !d.runner.SwarmBusy(id) || idle() {
+		t.Fatal("a starting member must keep the swarm awake")
+	}
+	backdate()
+	close(f.startGate)
+	s := recv(t, "session", f.sessions)
+	turn := recv(t, "turn", s.turns)
+	if !d.runner.SwarmBusy(id) || idle() {
+		t.Fatal("turn start did not count as activity")
+	}
+	d.runner.work.Wait()
+	backdate()
+	turn.end <- "end_turn"
+	waitParked(t, d, id, "m")
+	if idle() {
+		t.Fatal("turn end did not count as activity")
+	}
+	if d.runner.SwarmBusy(id) || d.runner.SwarmBusy("other") {
+		t.Fatal("an idle swarm must not be busy")
+	}
+}
+
+func TestLookupTokenIgnoresRunnerLock(t *testing.T) {
+	t.Parallel()
+	f := newChildFactory()
+	d, id := newChildDaemon(t, f)
+	spawnChild(t, d, id, "w", "")
+	token, ok := d.runner.MemberToken(id, "w")
+	if !ok {
+		t.Fatal("missing token")
+	}
+	found := make(chan bool, 1)
+	d.runner.mu.Lock() // as held during disk writes
+	go func() {
+		_, ok := d.runner.LookupToken("Bearer " + token)
+		found <- ok
+	}()
+	ok = recv(t, "lookup while the runner lock is held", found)
+	d.runner.mu.Unlock()
+	if !ok {
+		t.Fatal("valid token rejected")
+	}
+	d.runner.StopSwarm(id)
+	if _, ok := d.runner.LookupToken("Bearer " + token); ok {
+		t.Fatal("token valid after StopSwarm returned")
 	}
 }
