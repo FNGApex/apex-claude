@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   filesTab,
+  getActiveThreadId,
+  type LayoutState,
   listLeaves,
   listLayoutTabs,
   openTabInPane,
@@ -23,6 +25,7 @@ import {
   cycleWorkspaceTab,
   deserializeTabStrip,
   findScreenWithTab,
+  focusOrOpenThreadInParentScreen,
   focusOrOpenThreadScreen,
   getActiveScreen,
   getActiveWorkspaceTab,
@@ -30,6 +33,8 @@ import {
   getScreenOwnerThreadId,
   isScreenEmpty,
   openSubagentAsOwnScreen,
+  openSubagentInParentScreen,
+  threadAncestry,
   pruneThreadFromTabStrip,
   selectScreen,
   selectWorkspaceTab,
@@ -382,5 +387,122 @@ describe('per-tab pane layouts (TabStripState)', () => {
     expect(leaf.tabs).toEqual(['t1']);
     expect(leaf.activeTabId).toBe('t1');
     expect(restored!.tabs[0].layout.tabsById?.settings).toBeUndefined();
+  });
+});
+
+describe('child threads stay inside their parent Screen', () => {
+  const parents: Record<string, string> = { child: 'root', grand: 'child' };
+  const parentOf = (id: string): string | undefined => parents[id];
+  const tabIds = (screen: { layout: LayoutState }): string[] =>
+    listLeaves(screen.layout.root).flatMap((leaf) => leaf.tabs);
+  const ids = new Set(['root', 'child', 'grand', 'other']);
+
+  it('puts a grandchild into the root Screen', () => {
+    let strip = focusOrOpenThreadScreen(createInitialTabStrip(), 'root');
+    strip = focusOrOpenThreadScreen(strip, 'other');
+    strip = focusOrOpenThreadInParentScreen(strip, 'grand', parentOf);
+    expect(strip.tabs).toHaveLength(2);
+    expect(strip.activeTabId).toBe(strip.tabs[0].id);
+    expect(tabIds(strip.tabs[0])).toEqual(['root', 'grand']);
+    expect(getScreenOwnerThreadId(strip.tabs[0])).toBe('root');
+  });
+
+  it('survives self-referencing, cyclic and missing parents', () => {
+    const cyclic = (id: string): string | undefined => ({ a: 'b', b: 'a', self: 'self' })[id];
+    expect(threadAncestry('a', cyclic)).toEqual(['b']);
+    expect(threadAncestry('self', cyclic)).toEqual([]);
+    expect(threadAncestry('orphan', cyclic)).toEqual([]);
+    for (const id of ['self', 'orphan']) {
+      const strip = focusOrOpenThreadInParentScreen(createInitialTabStrip(), id, cyclic);
+      expect(strip.tabs).toHaveLength(1);
+      expect(getScreenOwnerThreadId(strip.tabs[0])).toBe(id);
+    }
+    const loop = focusOrOpenThreadInParentScreen(createInitialTabStrip(), 'a', cyclic);
+    expect(loop.tabs).toHaveLength(1);
+    expect(getScreenOwnerThreadId(loop.tabs[0])).toBe('b');
+  });
+
+  it('reuses the existing pane of a child or subagent in a split', () => {
+    let strip = focusOrOpenThreadScreen(createInitialTabStrip(), 'root');
+    strip = updateActiveTabLayout(strip, (l) =>
+      splitPane(l, l.activePaneId, 'horizontal', {
+        tab: { kind: 'thread', id: 'child', threadId: 'child' },
+      }),
+    );
+    const sub = subagentTab('root', 'sa-1');
+    strip = updateActiveTabLayout(strip, (l) => openTabInPane(l, l.activePaneId, sub));
+    strip = updateActiveTabLayout(strip, (l) => openThreadInPane(l, 'p1', 'root'));
+    for (const next of [
+      focusOrOpenThreadInParentScreen(strip, 'child', parentOf),
+      openSubagentInParentScreen(strip, sub, parentOf),
+    ]) {
+      expect(next.tabs).toHaveLength(1);
+      expect(listLeaves(next.tabs[0].layout.root)).toHaveLength(2);
+      expect(tabIds(next.tabs[0])).toEqual(['root', 'child', sub.id]);
+      expect(next.tabs[0].layout.activePaneId).not.toBe('p1');
+      expect(getScreenOwnerThreadId(next.tabs[0])).toBe('root');
+    }
+  });
+
+  it('absorbs a lone leftover child Screen but keeps one with other tabs', () => {
+    let lone = focusOrOpenThreadScreen(createInitialTabStrip(), 'root');
+    lone = focusOrOpenThreadScreen(lone, 'child');
+    const absorbed = focusOrOpenThreadInParentScreen(lone, 'child', parentOf);
+    expect(absorbed.tabs).toHaveLength(1);
+    expect(tabIds(absorbed.tabs[0])).toEqual(['root', 'child']);
+    expect(getScreenOwnerThreadId(absorbed.tabs[0])).toBe('root');
+
+    const busy = updateActiveTabLayout(lone, (l) =>
+      openTabInPane(l, l.activePaneId, filesTab('/repo')),
+    );
+    const kept = focusOrOpenThreadInParentScreen(busy, 'child', parentOf);
+    expect(kept.tabs).toHaveLength(2);
+    expect(kept.activeTabId).toBe(kept.tabs[1].id);
+    expect(tabIds(kept.tabs[1])).toHaveLength(2);
+    expect(getScreenOwnerThreadId(kept.tabs[1])).toBe('child');
+  });
+
+  it('keeps the parent as owner while the child is active', () => {
+    let strip = focusOrOpenThreadInParentScreen(createInitialTabStrip(), 'child', parentOf);
+    expect(getActiveThreadId(strip.tabs[0].layout)).toBe('child');
+    expect(getScreenOwnerThreadId(strip.tabs[0])).toBe('root');
+    strip = focusOrOpenThreadScreen(strip, 'child');
+    expect(strip.tabs[0].ownerThreadId).toBe('root');
+    strip = updateActiveTabLayout(strip, (l) =>
+      openTabInPane(l, l.activePaneId, filesTab('/repo')),
+    );
+    const files = tabIds(strip.tabs[0])[2];
+    strip = closeTabInScreen(strip, strip.tabs[0].id, 'p1', files);
+    expect(strip.tabs[0].ownerThreadId).toBe('root');
+    strip = pruneThreadFromTabStrip(strip, 'other');
+    expect(strip.tabs[0].ownerThreadId).toBe('root');
+    strip = pruneThreadFromTabStrip(strip, 'root');
+    expect(strip.tabs).toHaveLength(1);
+    expect(strip.tabs[0].ownerThreadId).toBe('child');
+  });
+
+  it('round trips with the child active, keeping both tabs and the parent as owner', () => {
+    const sub = subagentTab('child', 'sa-2');
+    let strip = openSubagentInParentScreen(createInitialTabStrip(), sub, parentOf);
+    strip = focusOrOpenThreadInParentScreen(strip, 'child', parentOf);
+    const restored = deserializeTabStrip(serializeTabStrip(strip), ids, undefined, parentOf)!;
+    expect(restored.tabs).toHaveLength(1);
+    expect(tabIds(restored.tabs[0])).toEqual(['root', 'child', sub.id]);
+    expect(restored.tabs[0].ownerThreadId).toBe('root');
+    expect(getScreenOwnerThreadId(restored.tabs[0])).toBe('root');
+
+    // Without a persisted owner the topmost ancestor present wins.
+    const raw = JSON.parse(serializeTabStrip(strip));
+    delete raw.tabs[0].ownerThreadId;
+    const recovered = deserializeTabStrip(JSON.stringify(raw), ids, undefined, parentOf)!;
+    expect(recovered.tabs[0].ownerThreadId).toBe('root');
+    expect(tabIds(recovered.tabs[0])).toEqual(['root', 'child', sub.id]);
+  });
+
+  it('still gives an explicit "Open in Own Screen" subagent its own Screen', () => {
+    let strip = focusOrOpenThreadScreen(createInitialTabStrip(), 'root');
+    strip = openSubagentAsOwnScreen(strip, subagentTab('root', 'sa-1'));
+    expect(strip.tabs).toHaveLength(2);
+    expect(getScreenOwner(strip.tabs[1])?.kind).toBe('subagent');
   });
 });
