@@ -1490,3 +1490,57 @@ func (m *SessionManager) ReflectionDigest(_ context.Context, callerThreadID stri
 	}
 	return svc.GetReflectionDigest(repoPath, args.Status, args.SwarmID)
 }
+
+// RunBackgroundCommand implements mcpbroker.BackgroundCommandBackend.
+func (m *SessionManager) RunBackgroundCommand(ctx context.Context, callerThreadID string, args mcpbroker.RunBackgroundCommandArgs) (mcpbroker.RunBackgroundCommandResult, error) {
+	epoch := m.bg.epoch(callerThreadID) // before the lookup; see bgCommands.epoch
+	caller, err := m.get(callerThreadID)
+	if err != nil {
+		return mcpbroker.RunBackgroundCommandResult{}, err
+	}
+	c, err := m.newBgCommand(caller, args)
+	if err != nil {
+		return mcpbroker.RunBackgroundCommandResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return mcpbroker.RunBackgroundCommandResult{}, err
+	}
+	if err := m.startBgCommand(c, caller.workspaceID, epoch); err != nil {
+		return mcpbroker.RunBackgroundCommandResult{}, err
+	}
+	info := c.info(0, 0)
+	return mcpbroker.RunBackgroundCommandResult{
+		ID:        info.ID,
+		Label:     info.Label,
+		Command:   info.Command,
+		Cwd:       info.Cwd,
+		PID:       info.PID,
+		Status:    mcpbroker.BgStatusRunning,
+		LogPath:   info.LogPath,
+		StartedAt: info.StartedAt,
+	}, nil
+}
+
+// BgCommandStatus implements mcpbroker.BackgroundCommandBackend.
+func (m *SessionManager) BgCommandStatus(_ context.Context, callerThreadID string, args mcpbroker.BgCommandStatusArgs) (any, error) {
+	if _, err := m.get(callerThreadID); err != nil {
+		return nil, err
+	}
+	return m.bgCommandStatus(callerThreadID, args)
+}
+
+// BgCommandOutput implements mcpbroker.BackgroundCommandBackend.
+func (m *SessionManager) BgCommandOutput(_ context.Context, callerThreadID string, args mcpbroker.BgCommandOutputArgs) (mcpbroker.BgCommandOutputResult, error) {
+	if _, err := m.get(callerThreadID); err != nil {
+		return mcpbroker.BgCommandOutputResult{}, err
+	}
+	return m.bgCommandOutput(callerThreadID, args)
+}
+
+// BgCommandStop implements mcpbroker.BackgroundCommandBackend.
+func (m *SessionManager) BgCommandStop(ctx context.Context, callerThreadID string, args mcpbroker.BgCommandStopArgs) (mcpbroker.BgCommandStopResult, error) {
+	if _, err := m.get(callerThreadID); err != nil {
+		return mcpbroker.BgCommandStopResult{}, err
+	}
+	return m.bgCommandStop(ctx, callerThreadID, args)
+}
