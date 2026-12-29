@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getContext } from 'svelte';
   import { harnessBadge } from './backend';
   import { copyText, openContextMenu, type ContextMenuItem } from './contextMenu';
   import { isActiveSandboxMode, sandboxModeLabel } from './env';
@@ -27,6 +28,8 @@
     AccountUsage,
     AgentInfo,
     AgySwarmSnapshot,
+    SwarmQuotaHostContext,
+    ThreadInfo,
     ThreadsUsagePrefs,
     UsageSnapshot,
     UsageWindow,
@@ -104,6 +107,11 @@
     onCloseThread,
     onOpenWorkerDiff,
   }: Props = $props();
+
+  const hosts = getContext<Pick<SwarmQuotaHostContext, 'swarmHosts' | 'onRefreshSwarmHosts'> & {
+    onOpenSwarmHosts?: (openThread?: (threadId: string) => void) => void;
+  }>('apexcode:swarm-hosts');
+  const hostThreads = getContext<ReadonlyMap<string, Partial<ThreadInfo>>>('apexcode:host-threads');
 
   const KEYBOARD_RESIZE_STEP = 12;
 
@@ -662,6 +670,27 @@
   }
 </script>
 
+{#snippet hostBadge(info: ThreadInfo)}
+  {@const host = hostThreads?.get(info.threadId) ?? info}
+  {#if host.remoteHostId || host.remoteSwarmId}
+    {@const sleeping = host.swarmPowerState === 'sleeping'}
+    {@const holder = host.lockHolderLabel || host.swarmLock?.clientLabel || host.swarmLock?.clientId}
+    {@const lock = host.lockOwned ? 'Locked (You)' : host.swarmLock ? 'Locked by ' + (holder || 'another client') : 'Unlocked'}
+    {@const description = [host.remoteHostName || host.remoteHostId, sleeping && 'Sleeping', lock].filter(Boolean).join(' · ')}
+    <span class="thread-badge host-badge" class:sleeping title={description} aria-label={description}>
+      {host.remoteNetworkMode === 'lan' ? 'LAN' : 'HOST'}
+      {#if sleeping}
+        <span aria-hidden="true">zzz</span>
+      {:else if host.swarmLock || host.lockOwned}
+        <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <rect x="3" y="7" width="10" height="8" rx="2" />
+          <path d="M5 7V4a3 3 0 0 1 6 0v3" />
+        </svg>
+      {/if}
+    </span>
+  {/if}
+{/snippet}
+
 <div
   class="sidebar-shell"
   class:resizing
@@ -684,6 +713,22 @@
         </svg>
         <span>Settings</span>
       </button>
+      {#if hosts?.onOpenSwarmHosts}
+        <button
+          type="button"
+          class="sidebar-top-btn"
+          title="Swarm Hosts"
+          aria-label="Swarm Hosts"
+          onclick={() => hosts.onOpenSwarmHosts?.(onFocusThread)}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="1" y="1" width="14" height="5" rx="1.5" />
+            <rect x="1" y="10" width="14" height="5" rx="1.5" />
+            <path d="M3 3.5h2m-2 9h2M8 6v4" />
+          </svg>
+          Hosts
+        </button>
+      {/if}
     </div>
 
     <!-- LIVE THREAD ROSTER -->
@@ -833,6 +878,7 @@
                           <span class="dot state-{dotState}" aria-hidden="true"></span>
                         {/if}
                         <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
+                        {@render hostBadge(rec.info)}
                         <span class="thread-meta">
                           <span class="thread-title truncate">{rec.info.title}</span>
                           {#if workerId || row.isOrphan || threadEnvBadge || threadSandboxActive}
@@ -1054,6 +1100,7 @@
                                 <span class="dot state-{cDotState}" aria-hidden="true"></span>
                               {/if}
                               <span class="thread-badge">{harnessBadge(cRec.info.harness, agents)}</span>
+                              {@render hostBadge(cRec.info)}
                               <span class="thread-meta">
                                 <span class="thread-title truncate">{cRec.info.title}</span>
                                 <span class="thread-sub-row">
@@ -1180,6 +1227,7 @@
                   >
                     <span class="dot state-stopped" aria-hidden="true"></span>
                     <span class="thread-badge">{harnessBadge(rec.info.harness, agents)}</span>
+                    {@render hostBadge(rec.info)}
                     <span class="thread-meta">
                       <span class="thread-title truncate">{rec.info.title}</span>
                       {#if rec.info.scratch || archivedWsName}
@@ -2060,6 +2108,16 @@
   .thread-item.active .thread-badge {
     color: var(--accent);
     background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, transparent));
+  }
+
+  .thread-badge.host-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .thread-badge.host-badge.sleeping {
+    color: var(--fg-dim);
   }
 
   .thread-badge.native-badge {
