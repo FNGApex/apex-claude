@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -634,6 +635,108 @@ func TestOptionalParityToolDiscoveryAndDispatch(t *testing.T) {
 		}
 		if got := rpc(t, full, call(tc.name, `{"bogus":1}`)); !strings.Contains(got, "-32602") {
 			t.Fatalf("%s unknown field -> %s", tc.name, got)
+		}
+	}
+}
+
+type bgBackend struct {
+	*stubBackend
+	got *[]any
+}
+
+func (p bgBackend) RunBackgroundCommand(_ context.Context, c string, a mcpbroker.RunBackgroundCommandArgs) (mcpbroker.RunBackgroundCommandResult, error) {
+	*p.got = append(*p.got, a)
+	return mcpbroker.RunBackgroundCommandResult{ID: c + "/" + a.Command}, p.errToRet
+}
+
+func (p bgBackend) BgCommandStatus(_ context.Context, c string, a mcpbroker.BgCommandStatusArgs) (any, error) {
+	*p.got = append(*p.got, a)
+	if a.ID == "" {
+		return mcpbroker.BgCommandList{Tasks: []mcpbroker.BgCommandInfo{{ID: c + "/listed"}}}, p.errToRet
+	}
+	return mcpbroker.BgCommandInfo{ID: c + "/" + a.ID}, p.errToRet
+}
+
+func (p bgBackend) BgCommandOutput(_ context.Context, c string, a mcpbroker.BgCommandOutputArgs) (mcpbroker.BgCommandOutputResult, error) {
+	*p.got = append(*p.got, a)
+	return mcpbroker.BgCommandOutputResult{ID: c + "/" + a.ID}, p.errToRet
+}
+
+func (p bgBackend) BgCommandStop(_ context.Context, c string, a mcpbroker.BgCommandStopArgs) (mcpbroker.BgCommandStopResult, error) {
+	*p.got = append(*p.got, a)
+	return mcpbroker.BgCommandStopResult{ID: c + "/" + a.ID}, p.errToRet
+}
+
+func TestBackgroundCommandToolDiscoveryAndDispatch(t *testing.T) {
+	rpc := func(t *testing.T, backend mcpbroker.Backend, body string) string {
+		t.Helper()
+		b, err := mcpbroker.Start(backend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		tok, err := b.IssueToken("t1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, raw, _ := doReq(t, http.MethodPost, b.URL(), "Bearer "+tok, "", "", []byte(body))
+		if code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s", code, raw)
+		}
+		return string(raw)
+	}
+	call := func(name, args string) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":` + args + `}}`
+	}
+	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	got := []any{}
+	full := bgBackend{&stubBackend{}, &got}
+	baseList, fullList := rpc(t, &stubBackend{}, list), rpc(t, full, list)
+	intp := func(v int) *int { return &v }
+	int64p := func(v int64) *int64 { return &v }
+	no := false
+
+	for _, tc := range []struct {
+		name, args, want string
+		decoded          any
+	}{
+		{"run_background_command", `{"command":"x"}`, `"id":"t1/x"`,
+			mcpbroker.RunBackgroundCommandArgs{Command: "x"}},
+		{"run_background_command", `{"command":"x","cwd":"d","label":"l","timeoutSeconds":5,"notifyOnExit":false,"notifyOnPattern":"ready"}`, `"id":"t1/x"`,
+			mcpbroker.RunBackgroundCommandArgs{Command: "x", Cwd: "d", Label: "l", TimeoutSeconds: 5, NotifyOnExit: &no, NotifyOnPattern: "ready"}},
+		{"bg_command_status", `{"id":"b1","tailLines":3}`, `"structuredContent":{"id":"t1/b1"`,
+			mcpbroker.BgCommandStatusArgs{ID: "b1", TailLines: intp(3)}},
+		{"bg_command_status", `{}`, `"structuredContent":{"tasks":[{"id":"t1/listed"`,
+			mcpbroker.BgCommandStatusArgs{}},
+		{"bg_command_output", `{"id":"b1"}`, `"id":"t1/b1"`,
+			mcpbroker.BgCommandOutputArgs{ID: "b1"}},
+		{"bg_command_output", `{"id":"b1","offsetBytes":0,"maxBytes":10}`, `"id":"t1/b1"`,
+			mcpbroker.BgCommandOutputArgs{ID: "b1", OffsetBytes: int64p(0), MaxBytes: 10}},
+		{"bg_command_output", `{"id":"b1","tailLines":2}`, `"id":"t1/b1"`,
+			mcpbroker.BgCommandOutputArgs{ID: "b1", TailLines: intp(2)}},
+		{"bg_command_stop", `{"id":"b1","force":true}`, `"id":"t1/b1"`,
+			mcpbroker.BgCommandStopArgs{ID: "b1", Force: true}},
+	} {
+		quoted := `"name":"` + tc.name + `"`
+		if strings.Contains(baseList, quoted) || !strings.Contains(fullList, quoted) {
+			t.Fatalf("%s: listed wrongly\nbase=%s\nfull=%s", tc.name, baseList, fullList)
+		}
+		got = got[:0]
+		if res := rpc(t, full, call(tc.name, tc.args)); !strings.Contains(res, tc.want) || strings.Contains(res, `"isError"`) {
+			t.Fatalf("%s %s -> %s, want %s", tc.name, tc.args, res, tc.want)
+		}
+		if len(got) != 1 || !reflect.DeepEqual(got[0], tc.decoded) {
+			t.Fatalf("%s %s decoded as %#v", tc.name, tc.args, got)
+		}
+		if res := rpc(t, &stubBackend{}, call(tc.name, tc.args)); !strings.Contains(res, "unknown tool") {
+			t.Fatalf("%s on base backend -> %s", tc.name, res)
+		}
+		if res := rpc(t, full, call(tc.name, `{"bogus":1}`)); !strings.Contains(res, "-32602") {
+			t.Fatalf("%s unknown field -> %s", tc.name, res)
+		}
+		failing := bgBackend{&stubBackend{errToRet: errors.New("boom")}, &got}
+		if res := rpc(t, failing, call(tc.name, tc.args)); !strings.Contains(res, `"isError":true`) || !strings.Contains(res, "boom") {
+			t.Fatalf("%s backend error -> %s", tc.name, res)
 		}
 	}
 }
