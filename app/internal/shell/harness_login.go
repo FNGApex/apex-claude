@@ -50,8 +50,8 @@ type HarnessLogins struct {
 	removing map[loginKey]bool
 	open     bool
 
-	undeleted map[string]bool // directories that could not be deleted yet
-	sweeping  bool            // a goroutine works on them
+	undeleted map[string]ownDir // directories that could not be deleted yet
+	sweeping  bool              // a goroutine works on them
 
 	quit    chan struct{}  // closed by Close; made by Start
 	running sync.WaitGroup // Add only under mu while open
@@ -97,13 +97,15 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 		return
 	}
 	// Left behind if the daemon was killed during a sign-in. Each on its own: new ones get their directories beside them.
-	l.undeleted = map[string]bool{}
+	l.undeleted = map[string]ownDir{}
 	staging, err := l.m.privateDir(stagingName)
 	if err == nil {
 		var old []os.DirEntry
 		old, err = os.ReadDir(staging)
 		for _, e := range old {
-			l.sweepLocked(filepath.Join(staging, e.Name()))
+			if dir, err := l.m.ownDir(stagingName, e.Name()); err == nil {
+				l.sweepLocked(dir)
+			}
 		}
 	}
 	if err != nil {
@@ -558,19 +560,12 @@ func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
 // The command writes its login to an empty directory of its own, and only a confirmed one is moved into the account.
 // So an account keeps its login whatever happens to the command, and an old login is not taken for a new one.
 func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessLoginState, string) {
-	staging, err := l.m.privateDir(stagingName)
+	staged, err := l.m.newStagedDir(t.harness)
 	if err != nil {
 		return swarm.HarnessLoginFailed, loginNoDirectory
 	}
-	dir, err := os.MkdirTemp(staging, t.harness+"-")
-	if err != nil {
-		return swarm.HarnessLoginFailed, loginNoDirectory
-	}
-	defer l.discard(dir)
-	created, err := os.Lstat(dir)
-	if err != nil || !os.SameFile(created, created) { // on Windows, this is what reads the identity of the directory
-		return swarm.HarnessLoginFailed, loginNoDirectory
-	}
+	defer l.discard(staged)
+	dir := staged.path()
 	bin, args, env := l.m.loginCommand(t.harness, t.binPath, dir)
 	if bin == "" {
 		return swarm.HarnessLoginFailed, loginNotStarted
@@ -599,8 +594,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 		return state, msg
 	}
 
-	// The processes are gone. What they left must still be the directory that they got.
-	if now, err := os.Lstat(dir); err != nil || !now.IsDir() || !os.SameFile(created, now) {
+	if staged.check() != nil { // the processes are gone
 		return swarm.HarnessLoginFailed, loginNotSaved
 	}
 
@@ -628,7 +622,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	replaced := err == nil
 	p := loginPromotion{m: l.m, t: t, account: lg.st.AccountID}
 	msg = ""
-	if err := p.promote(dir); err != nil {
+	if err := p.promote(staged); err != nil {
 		msg = loginNotSaved
 	} else if !l.probeLogin(t.harness, t.accDir, nil) || !savedLogin(t.harness, t.accDir) {
 		msg = loginNotSeen
@@ -640,8 +634,8 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 		case err != nil:
 			return swarm.HarnessLoginFailed, loginNotRestored
 		}
-		if p.dir != "" {
-			l.discard(p.dir)
+		if p.backup.info != nil {
+			l.discard(p.backup)
 		}
 		return swarm.HarnessLoginFailed, msg
 	}

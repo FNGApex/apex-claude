@@ -23,7 +23,10 @@ type fakeHarnessHost struct {
 	calls  []string
 	err    error
 	active string
-	emit   func(string, any)
+	gone   map[string]bool // accounts that do not exist
+	// selected is called after SessionAccount found its answer.
+	selected func()
+	emit     func(string, any)
 }
 
 func (f *fakeHarnessHost) call(parts ...string) error {
@@ -56,7 +59,10 @@ func (f *fakeHarnessHost) List() swarm.HostHarnessList {
 }
 func (f *fakeHarnessHost) ActiveAccountID(string) string { return f.active }
 func (f *fakeHarnessHost) SessionAccount(_, id string) (string, error) {
-	if id = cmp.Or(id, f.active); id == "gone" {
+	if f.selected != nil {
+		defer f.selected()
+	}
+	if id = cmp.Or(id, f.active); id == "gone" || f.gone[id] {
 		return "", swarm.HarnessError("this account no longer exists on the host")
 	}
 	return id, nil
@@ -382,6 +388,26 @@ func TestAccountUse(t *testing.T) {
 	} else {
 		end()
 	}
+	// The only account is removed after the session has selected it. The session does not go on with the machine's login.
+	remove := func() { host.gone, host.active = map[string]bool{"acc-7": true}, "" }
+	host.active = "acc-7"
+	launched = nil
+	removedMeanwhile := func(_, account string) (acp.AgentConfig, error) {
+		launched = append(launched, account)
+		remove()
+		if account == "" {
+			return acp.AgentConfig{}, nil
+		}
+		return acp.AgentConfig{}, acp.ErrAccountUnavailable
+	}
+	if _, _, err := u.launch(removedMeanwhile, "claude", ""); err == nil || !slices.Equal(launched, []string{"acc-7"}) {
+		t.Errorf("removed while the command was looked up: %v, launched %q", err, launched)
+	}
+	host.active, host.gone, host.selected, launched = "acc-7", nil, remove, nil
+	if _, _, err := u.launch(resolve, "claude", ""); err == nil || len(launched) > 0 {
+		t.Errorf("removed before it was counted: %v, launched %q", err, launched)
+	}
+	host.selected = nil
 	endNamed()
 	if len(u.sessions) != 0 || len(u.removing) != 0 {
 		t.Errorf("left: %v %v", u.sessions, u.removing)

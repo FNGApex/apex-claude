@@ -50,10 +50,10 @@ func (u *accountUse) launch(resolve launchResolver, harness, account string) (cf
 			return cfg, release, nil
 		}
 		release()
-		if account != "" || !errors.Is(err, acp.ErrAccountUnavailable) || try == 3 {
+		// Without an account so far, one may have been added just now. But a session that had one never goes on without it.
+		if id != "" || !errors.Is(err, acp.ErrAccountUnavailable) || try == 3 {
 			return acp.AgentConfig{}, none, err
 		}
-		// The default account appeared or changed just now.
 	}
 }
 
@@ -62,35 +62,30 @@ func (u *accountUse) launch(resolve launchResolver, harness, account string) (cf
 func (u *accountUse) take(harness, account string) (string, func(), error) {
 	harness = cmp.Or(quota.NormalizeHarness(harness), harness)
 	none := func() {}
-	for try := 1; ; try++ {
-		id, err := u.host.SessionAccount(harness, account)
-		if err != nil || id == "" {
-			return "", none, err
-		}
-		key := accountKey{harness, id}
-		u.mu.Lock()
-		if u.removing[key] {
-			u.mu.Unlock()
-			return "", none, swarm.HarnessError("the harness account of this session is being removed")
-		}
-		u.sessions[key]++
-		u.mu.Unlock()
-		release := func() {
-			u.mu.Lock()
-			defer u.mu.Unlock()
-			if u.sessions[key]--; u.sessions[key] <= 0 {
-				delete(u.sessions, key)
-			}
-		}
-		if _, err = u.host.SessionAccount(harness, id); err == nil {
-			return id, release, nil
-		}
-		release()
-		if account != "" || try == 3 {
-			return "", none, err
-		}
-		// The default was removed just now, and another account may have taken its place.
+	id, err := u.host.SessionAccount(harness, account)
+	if err != nil || id == "" {
+		return "", none, err
 	}
+	key := accountKey{harness, id}
+	u.mu.Lock()
+	if u.removing[key] {
+		u.mu.Unlock()
+		return "", none, swarm.HarnessError("the harness account of this session is being removed")
+	}
+	u.sessions[key]++
+	u.mu.Unlock()
+	release := func() {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if u.sessions[key]--; u.sessions[key] <= 0 {
+			delete(u.sessions, key)
+		}
+	}
+	if _, err := u.host.SessionAccount(harness, id); err != nil { // removed before it was counted
+		release()
+		return "", none, err
+	}
+	return id, release, nil
 }
 
 // reserve keeps new sessions away from an account that is about to be removed, until release is called.

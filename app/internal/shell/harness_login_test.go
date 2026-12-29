@@ -943,7 +943,7 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	if len(kept) != 1 {
 		t.Fatalf("backups: %v", kept)
 	}
-	if got, err := os.ReadFile(filepath.Join(kept[0], ".credentials.json")); err != nil || string(got) != old[".credentials.json"] {
+	if got, err := os.ReadFile(filepath.Join(kept[0].path(), ".credentials.json")); err != nil || string(got) != old[".credentials.json"] {
 		t.Errorf("backup: %s %v", got, err)
 	}
 	r.l.Close() // ends the probes of the first sign-in
@@ -976,6 +976,7 @@ func TestHarnessLoginUndoKeepsNewerLogin(t *testing.T) {
 	for name, newer := range map[string]string{
 		"login":           `{"tokens":{"access_token":"sk-newer-login-0001"}}`,
 		"API key":         `{"OPENAI_API_KEY":"sk-newer-key-0000001"}`,
+		"short login":     `{"tokens":{"access_token":"x"}}`,
 		"unknown kind":    `{"auth_mode":"future","session":{"value":"0123456789abcdef"}}`,
 		"not JSON at all": `half a fi`,
 	} {
@@ -1011,13 +1012,13 @@ func testUndoKeeps(t *testing.T, newer string) {
 	if len(kept) != 1 {
 		t.Fatalf("backups: %v", kept)
 	}
-	if got, err := os.ReadFile(filepath.Join(kept[0], "auth.json")); err != nil || string(got) != old {
+	if got, err := os.ReadFile(filepath.Join(kept[0].path(), "auth.json")); err != nil || string(got) != old {
 		t.Errorf("backup: %s %v", got, err)
 	}
 	if err := r.l.RemoveAccount("codex", acc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(kept[0]); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(kept[0].path()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the backup of a removed account: %v", err)
 	}
 }
@@ -1030,9 +1031,10 @@ func TestTerminalSignInHoldsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir, lock := t.TempDir(), m.accountLockPath("grok", acc.ID)
+	dirs := []string{acc.ConfigDir, filepath.Dir(acc.ConfigDir), filepath.Dir(filepath.Dir(acc.ConfigDir))}
 	started, finish := filepath.Join(dir, "started"), filepath.Join(dir, "finish")
 	terminal := func(wait time.Duration) *exec.Cmd {
-		s := terminalSignIn{lock: lock, registry: m.registryPath(), dir: acc.ConfigDir, harness: "grok", account: acc.ID, wait: wait}
+		s := terminalSignIn{lock: lock, registry: m.registryPath(), dirs: dirs, harness: "grok", account: acc.ID, wait: wait}
 		if runtime.GOOS == "windows" {
 			s.cmd = fmt.Sprintf("Set-Content -Path %s -Value x\nwhile (-not (Test-Path %s)) { Start-Sleep -Milliseconds 20 }", psQuote(started), psQuote(finish))
 			return exec.Command("powershell.exe", "-NoProfile", "-EncodedCommand", encodePowerShellCommand(s.script()))
@@ -1096,13 +1098,15 @@ func TestTerminalSignInHoldsLock(t *testing.T) {
 			t.Errorf("%s: the command ran: %v, output %s", what, err == nil, out)
 		}
 	}
-	aside := acc.ConfigDir + "-aside"
-	if err := errors.Join(os.Rename(acc.ConfigDir, aside), linkDir(aside, acc.ConfigDir)); err != nil {
-		t.Fatal(err)
-	}
-	refused("linked directory")
-	if err := errors.Join(os.Remove(acc.ConfigDir), os.Rename(aside, acc.ConfigDir)); err != nil {
-		t.Fatal(err)
+	for _, dir := range dirs {
+		aside := filepath.Join(m.root, "aside")
+		if err := errors.Join(os.Rename(dir, aside), linkDir(aside, dir)); err != nil {
+			t.Fatal(err)
+		}
+		refused("linked " + filepath.Base(dir))
+		if err := errors.Join(os.Remove(dir), os.Rename(aside, dir)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := m.RemoveAccount("grok", acc.ID); err != nil {
 		t.Fatal(err)
@@ -1297,7 +1301,11 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := NewHarnessManager(t.TempDir(), nil)
-			dir, accDir := t.TempDir(), m.accountDir("agy", "acc-1")
+			staged, err := m.newStagedDir("agy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir, accDir := staged.path(), m.accountDir("agy", "acc-1")
 			if err := os.MkdirAll(accDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -1315,7 +1323,7 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 				}
 			}
 			p := loginPromotion{m: m, t: loginTarget{spec: loginSpecs["agy"], harness: "agy", accDir: accDir}, account: "acc-1"}
-			err := p.promote(dir)
+			err = p.promote(staged)
 			if (err == nil) != tc.ok {
 				t.Fatal(err)
 			}
@@ -1341,7 +1349,11 @@ func TestHarnessLoginDiscardsLater(t *testing.T) {
 		t.Fatal(err)
 	}
 	release := keepUndeletable(t, dir)
-	r.l.discard(dir)
+	own, err := r.m.ownDir(stagingName, "claude-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.l.discard(own)
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("the test directory could be deleted: %v", err)
 	}
@@ -1365,6 +1377,43 @@ func TestHarnessLoginDiscardsLater(t *testing.T) {
 	waitGone(t, dir)
 	if _, err := os.Stat(fresh); err != nil {
 		t.Error(err)
+	}
+}
+
+// What is deleted later is the directory that was meant, not one that has its path by then.
+func TestHarnessLoginSweepsOnlyItsOwn(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	for _, what := range []string{"replaced", "linked parent"} {
+		staging, err := r.m.privateDir(stagingName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, elsewhere := filepath.Join(staging, "claude-1"), t.TempDir()
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		own, err := r.m.ownDir(stagingName, "claude-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if what == "replaced" {
+			err = errors.Join(os.Rename(dir, filepath.Join(elsewhere, "aside")), os.Mkdir(dir, 0o700))
+		} else { // the same directory, but behind a link
+			moved := filepath.Join(elsewhere, "staging")
+			err = errors.Join(os.Rename(staging, moved), linkDir(moved, staging))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := own.remove(); err == nil {
+			t.Errorf("%s: no error", what)
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1469,6 +1518,47 @@ func TestHarnessLoginChecksWhatItSaves(t *testing.T) {
 				t.Errorf("backups: %v", left)
 			}
 		})
+	}
+}
+
+func TestBlankLogin(t *testing.T) {
+	for data, want := range map[string]bool{
+		"": true, " \n": true, "{}": true, `{"version":1,"entries":{}}`: true,
+		`{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"","refresh_token":""},"last_refresh":"2026-12-29T21:57:05.6468276Z"}`: true,
+		`{"claudeAiOauth":{"accessToken":"","expiresAt":1798000000000,"scopes":["user:inference"]}}`:                                                  true,
+		`{"OPENAI_API_KEY":"k"}`: false, `{"tokens":{"access_token":"","refresh_token":"r"}}`: false, `{"entries":{"vibe":"x"}}`: false,
+		`{"https://auth.x.ai::client":{"key":"k"}}`: false, `{"tokens":{"access_token":"","new_kind":"x"}}`: false, "null": false, "[]": false, "x": false,
+	} {
+		if got := blankLogin([]byte(data)); got != want {
+			t.Errorf("%s: %v", data, got)
+		}
+	}
+}
+
+// Only what is in the sign-in's own directory becomes the login, also if the directory is replaced during the check.
+func TestHarnessLoginDirectoryReplacedDuringCheck(t *testing.T) {
+	r := newLoginRig(t, "ok")
+	acc := r.account("codex")
+	probe := r.m.probeAuth
+	var once sync.Once
+	r.m.probeAuth = func(harness, d string) (bool, string) {
+		if strings.HasPrefix(d, r.l.stagingDir()) {
+			once.Do(func() {
+				if err := errors.Join(os.Rename(d, filepath.Join(t.TempDir(), "aside")), os.Mkdir(d, 0o700),
+					os.WriteFile(filepath.Join(d, "auth.json"), []byte(`{"tokens":{"access_token":"sk-of-somebody-else"}}`), 0o600)); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return probe(harness, d)
+	}
+	st := r.wait(r.start("codex", acc).LoginID, hasPrompt)
+	r.confirm()
+	if st = r.wait(st.LoginID, isFinal); st.State != swarm.HarnessLoginFailed || st.Message != loginNotSaved {
+		t.Errorf("final: %+v", st)
+	}
+	if got := r.status("codex", acc); got != "auth-needed" {
+		t.Errorf("status: %s", got)
 	}
 }
 

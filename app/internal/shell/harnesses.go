@@ -1310,7 +1310,8 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	terminalCmd := fullCmd
 	if m.root != "" {
 		terminalCmd = terminalSignIn{
-			lock: m.accountLockPath(spec.id, accountID), registry: m.registryPath(), dir: accDir,
+			lock: m.accountLockPath(spec.id, accountID), registry: m.registryPath(),
+			dirs:    []string{accDir, filepath.Dir(accDir), filepath.Dir(filepath.Dir(accDir))},
 			harness: spec.id, account: accountID, cmd: fullCmd, wait: terminalLockWait,
 		}.script()
 	}
