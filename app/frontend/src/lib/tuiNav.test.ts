@@ -699,6 +699,14 @@ describe('shouldAutoFocusComposer', () => {
       shouldAutoFocusComposer({
         focused: true,
         modalOpen: false,
+        hasPendingQuestion: true,
+        activeElement: body,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoFocusComposer({
+        focused: true,
+        modalOpen: false,
         hasTextSelection: true,
         activeElement: body,
       }),

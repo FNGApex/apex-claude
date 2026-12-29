@@ -363,9 +363,10 @@ async function handlePrompt(id, params) {
   if (Object.keys(sess.mcpServers).length > 0) {
     options.mcpServers = sess.mcpServers;
   }
-  // These timers die when query() ends. With ApexCode's MCP server attached, its persistent schedule_task replaces them.
+  // ApexCode's MCP server replaces these: the timers die when query() ends, while its schedule_task persists, and the
+  // operator answers its ask_question in a card.
   if (Object.hasOwn(sess.mcpServers, 'apexcode')) {
-    options.disallowedTools = ['CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup'];
+    options.disallowedTools = ['AskUserQuestion', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup'];
   }
 
   let streamedAnyText = false;

@@ -1257,6 +1257,7 @@ export function formatElapsedTurn(sec: number): string {
 export interface WorkingTabTooltipOptions {
   runState?: string;
   recovering?: boolean;
+  awaitingAnswer?: boolean;
   activeToolCount?: number;
   activeToolTitle?: string;
   elapsedSec?: number;
@@ -1271,6 +1272,8 @@ export function formatWorkingTabTitle(opts: WorkingTabTooltipOptions): string {
     base = opts.runState === 'starting' ? 'Reconnecting…' : 'Recovering…';
   } else if (opts.runState === 'starting') {
     base = 'Starting session…';
+  } else if (opts.awaitingAnswer) {
+    base = 'Waiting for your answer…';
   } else if (opts.runState === 'waiting-permission') {
     base = 'Waiting for approval…';
   } else if (opts.runState === 'running') {

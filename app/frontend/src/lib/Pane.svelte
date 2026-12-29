@@ -48,6 +48,7 @@
   import type { SessionState } from './stream';
   import {
     countChildWorkers,
+    isAwaitingAnswer,
     resolveWorkerRepoRoot,
     type ThreadsState,
   } from './threads';
@@ -364,6 +365,7 @@
     const status = formatWorkingTabTitle({
       runState,
       recovering,
+      awaitingAnswer: isAwaitingAnswer(threads.byId[threadId]),
       activeToolCount: session?.activeToolCount,
       activeToolTitle: latestActiveToolTitle(session),
       elapsedSec,
@@ -719,10 +721,11 @@
             {@const rec = threads.byId[tab.threadId]}
             {@const tabRunState = rec?.session.runState ?? rec?.info.state ?? 'stopped'}
             {@const tabRecovering = Boolean(rec?.session.recovering || rec?.info.recovering)}
-            {@const tabWorking = isThreadWorkingState(tabRunState, tabRecovering)}
+            {@const tabAwaiting = !tabRecovering && isAwaitingAnswer(rec)}
+            {@const tabWorking = !tabAwaiting && isThreadWorkingState(tabRunState, tabRecovering)}
             {@const tabTitle = rec?.info.title ?? tab.threadId}
             {@const tabTooltip =
-              tabWorking || tabRunState === 'waiting-permission' || tabRecovering
+              tabWorking || tabAwaiting || tabRunState === 'waiting-permission' || tabRecovering
                 ? threadTabTooltip(tab.threadId, tabTitle, tabRunState, tabRecovering, rec?.session)
                 : tabTitle}
             <div
@@ -743,9 +746,12 @@
               onkeydown={(e) => handleInnerTabKeydown(e, tabId)}
             >
               <span
-                class="dot state-{tabRecovering ? 'recovering' : tabRunState}"
+                class="dot state-{tabRecovering ? 'recovering' : tabAwaiting ? 'waiting-permission' : tabRunState}"
                 aria-hidden="true"
               ></span>
+              {#if tabAwaiting}
+                <span class="tab-ask" title="Waiting for your answer" aria-label="Waiting for your answer">?</span>
+              {/if}
               <span class="tab-badge">
                 {harnessBadge(rec?.info.harness ?? 'agy', agents)}
               </span>
@@ -1752,6 +1758,13 @@
     .dot.state-recovering {
       animation: none;
     }
+  }
+
+  .tab-ask {
+    color: var(--warn);
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
   }
 
   .unread-dot {

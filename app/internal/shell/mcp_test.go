@@ -228,7 +228,7 @@ func TestCP5ExitGateDelegateWorkerOverRealHTTPMCPAndAutoWakeup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantTools := "mcp-tools:list_sessions,send_message,launch_thread,spawn_subagent,spawn_internal_subagent,delegate_worker,worker_status,get_app_state,configure_settings,manage_app_window,manage_mcp_servers,read_apexcode_guide,open_file,delegate_task,task_status,task_cancel,settle_thread,handoff_thread,link_pull_request,watch_pull_request,ci_logs,ci_rerun,schedule_task,html_preview,html_render,request_secret,run_background_command,bg_command_status,bg_command_output,bg_command_stop"
+	wantTools := "mcp-tools:list_sessions,send_message,launch_thread,spawn_subagent,spawn_internal_subagent,delegate_worker,worker_status,get_app_state,configure_settings,manage_app_window,manage_mcp_servers,read_apexcode_guide,open_file,delegate_task,task_status,task_cancel,settle_thread,handoff_thread,link_pull_request,watch_pull_request,ci_logs,ci_rerun,schedule_task,html_preview,html_render,request_secret,run_background_command,bg_command_status,bg_command_output,bg_command_stop,ask_question"
 	if got := lastAgentChunk(snap1); got != wantTools {
 		t.Fatalf("handshake tools = %q, want %q", got, wantTools)
 	}

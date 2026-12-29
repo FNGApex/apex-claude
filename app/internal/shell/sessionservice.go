@@ -120,6 +120,11 @@ func (s *SessionService) RespondPermission(threadID string, resp PermissionRespo
 	return s.m.RespondPermission(threadID, resp)
 }
 
+// RespondQuestion submits or dismisses one of the thread's open ask_question cards.
+func (s *SessionService) RespondQuestion(threadID string, resp QuestionResponse) error {
+	return s.m.RespondQuestion(threadID, resp)
+}
+
 // SetMode switches the active thread's ACP permission/operation mode.
 func (s *SessionService) SetMode(threadID, modeID string) error {
 	return s.m.SetMode(threadID, modeID)

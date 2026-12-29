@@ -21,6 +21,7 @@
   } from './subagents';
   import {
     buildThreadTree,
+    isAwaitingAnswer,
     resolveWorkerRepoRoot,
     type ThreadsState,
     type ThreadTreeRow,
@@ -980,6 +981,9 @@
                         {/if}
                         {#if runState === 'waiting-permission'}
                           <span class="perm-flag" title="Waiting for permission" aria-label="Waiting for permission">!</span>
+                        {/if}
+                        {#if isAwaitingAnswer(rec)}
+                          <span class="perm-flag" title="Waiting for your answer" aria-label="Waiting for your answer">?</span>
                         {/if}
                         {#if rec.unread && !isDetached && !hasUnreadA2A}
                           <span class="unread-dot" title="Unread activity" aria-label="Unread"></span>

@@ -118,7 +118,8 @@ const ServerInstructions = `ApexCode provides native cross-ACP communication and
 - quota_status / quota_select: Inspect provider usage headroom/cooldowns and select the best equivalent harness/model for a capability tier.
 - reflection_list / reflection_digest: List sign-off reflections or generate a Markdown digest for improvement cycles.
 When listed in tools/list: delegate_task / task_status / task_cancel run and track child tasks; settle_thread / handoff_thread close out or continue a thread; link_pull_request, watch_pull_request, ci_logs, ci_rerun, schedule_task, html_preview, html_render and request_secret cover pull requests, CI, scheduling, previews and secrets.
-- When listed in tools/list: run_background_command / bg_command_status / bg_command_output / bg_command_stop run long shell commands (builds, tests, servers) without blocking. End your turn instead of polling; ApexCode wakes you when the command exits or its notifyOnPattern matches.`
+- When listed in tools/list: run_background_command / bg_command_status / bg_command_output / bg_command_stop run long shell commands (builds, tests, servers) without blocking. End your turn instead of polling; ApexCode wakes you when the command exits or its notifyOnPattern matches.
+- When listed in tools/list: ask_question shows the operator an interactive question card (choices, multi-select, free text) and returns structured answers. Prefer it over any question tool built into your harness, which may not reach the operator here.`
 
 // ErrBrokerClosed is returned when issuing tokens on a closed broker.
 var ErrBrokerClosed = errors.New("mcpbroker: broker closed")
@@ -782,6 +783,7 @@ type Broker struct {
 	srv        *http.Server
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
+	keepAlive  time.Duration // interval between writes on an ask_question event stream
 
 	mu           sync.RWMutex
 	closed       bool
@@ -806,6 +808,7 @@ func Start(backend Backend) (*Broker, error) {
 		ln:           ln,
 		baseCtx:      baseCtx,
 		baseCancel:   baseCancel,
+		keepAlive:    sseKeepAlive,
 		threadTokens: make(map[string]string),
 	}
 	b.srv = &http.Server{
@@ -1042,6 +1045,14 @@ func (b *Broker) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 		return
 	}
 
+	if token, ok := askQuestionStream(r, trimmed); ok {
+		serveEventStream(w, token, b.keepAlive, func() rpcResponse {
+			resp, _ := b.processOne(r.Context(), callerID, trimmed)
+			return resp
+		})
+		return
+	}
+
 	resp, hasResp := b.processOne(r.Context(), callerID, trimmed)
 	if !hasResp {
 		w.WriteHeader(http.StatusAccepted)
@@ -1137,6 +1148,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		}
 		if _, ok := b.backend.(BackgroundCommandBackend); ok {
 			tools = append(tools, backgroundCommandToolDefinitions()...)
+		}
+		if qb, ok := b.backend.(QuestionBackend); ok && qb.CanAskQuestion(callerID) {
+			tools = append(tools, questionToolDefinitions()...)
 		}
 		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
 			tools = append(tools, swarmQuotaToolDefinitions()...)
@@ -1291,6 +1305,9 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 			return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("tool %q is not supported by this backend", name)}
 		}
 		return b.callSwarmQuotaTool(ctx, sq, callerID, name, rawArgs)
+
+	case ToolAskQuestion:
+		return b.callAskQuestion(ctx, callerID, rawArgs)
 	}
 
 	if p, ok := b.backend.(OrchestrationParityBackend); ok {

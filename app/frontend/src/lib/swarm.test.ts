@@ -1168,6 +1168,7 @@ describe('formatElapsedTurn and formatWorkingTabTitle', () => {
     expect(formatWorkingTabTitle({ runState: 'running', recovering: true })).toBe('Recovering…');
     expect(formatWorkingTabTitle({ runState: 'starting' })).toBe('Starting session…');
     expect(formatWorkingTabTitle({ runState: 'waiting-permission' })).toBe('Waiting for approval…');
+    expect(formatWorkingTabTitle({ runState: 'idle', awaitingAnswer: true })).toBe('Waiting for your answer…');
     expect(formatWorkingTabTitle({ runState: 'running' })).toBe('Working…');
     expect(formatWorkingTabTitle({ runState: 'running', activeToolCount: 1 })).toBe('Running 1 tool…');
     expect(
