@@ -91,6 +91,7 @@ describe('splitModelAndEffort', () => {
         {
           harnessId: 'codex',
           name: 'Codex',
+          badge: 'CDX',
           models: [
             { id: 'only-persistent', name: 'P', source: 'acp', enabled: true, efforts: ['persistent'] },
           ],
