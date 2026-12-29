@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"apex/internal/layout"
@@ -185,13 +186,12 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 	} else {
 		b.root, b.stateDir = resolveSwarmPaths(dir)
 		b.st = swarm.NewStore(b.stateDir)
-		var pingErr error
-		b.client, pingErr = tryLiveSwarmClient(b.stateDir)
+		var daemonErr error
+		b.client, daemonErr = tryLiveSwarmClient(b.stateDir)
 		if b.client != nil {
 			*secrets = append(*secrets, b.client.Info().Token)
 		}
-		if pingErr != nil {
-			*secrets = append(*secrets, daemonToken(b.stateDir))
+		if daemonErr != nil {
 			mutates := false
 			switch sub {
 			case "start", "request", "archive", "conclude", "sleep", "wake":
@@ -199,9 +199,9 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 			case "lock":
 				mutates = *acquire || *release || *force
 			}
-			// A daemon that is listening but unwell still owns the state: never write beneath it.
+			// An unreachable daemon may still own the state. Only allow local reads.
 			if mutates || sub == "host-info" {
-				return 2, fmt.Errorf("apex-swarmd is listening but did not answer: %w", pingErr)
+				return 2, fmt.Errorf("cannot verify local apex-swarmd status: %w", daemonErr)
 			}
 		}
 	}
@@ -755,35 +755,42 @@ func resolveSwarmPaths(dir string) (root, stateDir string) {
 	return root, layout.ForRepo(root).StateDir(root)
 }
 
-// tryLiveSwarmClient returns the local daemon's client. A nil client with a nil error means no daemon
-// is there; an error means something is listening at its address but did not answer the ping.
+// tryLiveSwarmClient returns (nil, nil) only when local store writes are safe.
 func tryLiveSwarmClient(stateDir string) (*swarm.Client, error) {
 	info, err := swarm.ReadDaemonInfo(stateDir)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("cannot read or parse swarmd.json")
+	}
+	if _, err := swarm.ValidateHostURL(info.URL); err != nil {
+		return nil, fmt.Errorf("invalid URL in swarmd.json: %w", err)
 	}
 	c := swarm.NewClient(info)
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	timeout := 500 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		// Winsock retries a closed loopback port before reporting refusal.
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	pingErr := c.Ping(ctx)
-	if pingErr == nil {
+	err = c.Ping(ctx)
+	if err == nil {
 		return c, nil
 	}
-	u, err := url.Parse(info.URL)
-	if err != nil {
+	// Windows reports WSAECONNREFUSED separately from syscall.ECONNREFUSED.
+	const wsaConnRefused = syscall.Errno(10061)
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" && (errors.Is(op, syscall.ECONNREFUSED) ||
+		runtime.GOOS == "windows" && errors.Is(op, wsaConnRefused)) {
 		return nil, nil
 	}
-	conn, err := net.DialTimeout("tcp", u.Host, 500*time.Millisecond)
-	if err != nil {
-		return nil, nil
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, errors.New("ping timed out")
 	}
-	_ = conn.Close()
-	return nil, pingErr
-}
-
-func daemonToken(stateDir string) string {
-	info, _ := swarm.ReadDaemonInfo(stateDir)
-	return info.Token
+	// Transport errors and daemon responses can contain credentials.
+	return nil, errors.New("ping failed")
 }
 
 func loadSwarmSnapshot(ctx context.Context, b swarmBackend, swarmID string) (swarm.SwarmSnapshot, error) {

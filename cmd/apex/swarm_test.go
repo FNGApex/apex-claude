@@ -330,6 +330,38 @@ func TestSwarmLiveDaemonNotBypassed(t *testing.T) {
 	}
 }
 
+func TestSwarmInvalidDiscoveryBlocksSleep(t *testing.T) {
+	dir, stateDir, id := swarmFixture(t)
+	for _, data := range []string{
+		`{"token":"` + testToken + `",`,
+		`{"url":"http://user:` + testToken + `@%"}`,
+	} {
+		if err := os.WriteFile(swarm.DaemonInfoPath(stateDir), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := treeSnapshot(t, stateDir)
+		rc, out, errOut := apex(t, dir, "swarm", "sleep", id)
+		if rc != 2 || !strings.Contains(errOut, "swarmd.json") || strings.Contains(out+errOut, testToken) {
+			t.Fatalf("sleep: rc=%d %q %q", rc, out, errOut)
+		}
+		if !reflect.DeepEqual(before, treeSnapshot(t, stateDir)) {
+			t.Fatal("sleep changed local state with invalid daemon metadata")
+		}
+	}
+}
+
+func TestSwarmConnectionRefusedAllowsOfflineSleep(t *testing.T) {
+	dir, stateDir, id := swarmFixture(t)
+	d := httptest.NewServer(http.NotFoundHandler())
+	d.Close()
+	if err := swarm.WriteDaemonInfo(stateDir, swarm.DaemonInfo{URL: d.URL, Token: testToken}); err != nil {
+		t.Fatal(err)
+	}
+	if rc, out, errOut := apex(t, dir, "swarm", "sleep", id); rc != 0 || !strings.Contains(out, "sleeping") {
+		t.Fatalf("sleep: rc=%d %q %q", rc, out, errOut)
+	}
+}
+
 func TestSwarmUnansweredPing(t *testing.T) {
 	dir, stateDir, id := swarmFixture(t)
 	d := newFakeDaemon(t, func(string) (any, *swarm.RPCError) {
