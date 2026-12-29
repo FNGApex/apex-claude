@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"apex/app/internal/acp"
 )
@@ -347,5 +348,14 @@ func TestGrokEffortsPerModel(t *testing.T) {
 	}
 	if want := []string{"grok-4.6", "grok-4.6:low", "grok-4.6:xhigh", "plain"}; !slices.Equal(ids, want) {
 		t.Errorf("models = %v, want %v", ids, want)
+	}
+}
+
+func TestQuestionWaitForGrokAndVibe(t *testing.T) {
+	// Vibe ends a tool call after 60s by default, so ask_question has to return "pending" before that.
+	for _, harness := range []string{"grok", "vibe"} {
+		if got := questionWaitFor(harness); got != 45*time.Second {
+			t.Errorf("questionWaitFor(%s) = %v, want 45s", harness, got)
+		}
 	}
 }
