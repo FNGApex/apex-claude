@@ -1302,7 +1302,12 @@ func TestDaemonOneSwarmPerTUIAndCheckpointArchiveResetsIdleCore(t *testing.T) {
 		t.Fatalf("WakeMember swarm-orch: %v", err)
 	}
 	waitFor(t, 2*time.Second, "swarm-orch idle after turn", func() bool {
-		return ff.get("swarm-orch") != nil && !d.Runner().IsMemberBusy(first.SwarmID, "swarm-orch")
+		sess := ff.get("swarm-orch")
+		if sess == nil || len(sess.receivedPrompts()) == 0 || d.Runner().IsMemberBusy(first.SwarmID, "swarm-orch") {
+			return false
+		}
+		m := d.lookupMember(first.SwarmID, "swarm-orch")
+		return m != nil && m.State == swarm.MemberStateWaiting
 	})
 	firstSession := ff.get("swarm-orch")
 

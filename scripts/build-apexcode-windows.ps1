@@ -7,7 +7,7 @@
     1. apexcode-cef.dll    (native C CEF 156 bridge from app/internal/cefhost/bridge.c + platform_windows.c)
     2. apexcode-helper.exe (CEF subprocess helper from app/cmd/cef-helper/main.c)
     3. Optional Windows icon + PerMonitorV2 DPI manifest .syso resource (always cleaned up after build)
-    4. ApexCode.exe or "ApexCode Canary.exe" (pure-Go binary with -tags "production,cef")
+    4. ApexCode.exe or "ApexCode Canary.exe" + helpers\apex-swarmd.exe (pure-Go binaries with CGO_ENABLED=0)
     5. Cross-compiled apex-remote helpers + checksums.json under helpers\
     6. CEF 156 runtime binaries (Release\*) and resources (Resources\*, including locales\)
 
@@ -537,14 +537,19 @@ try {
     }
   }
 
-  # Step 4: Build pure-Go ApexCode binary with CGO_ENABLED=0 and -tags "production,cef".
-  Write-Host "[4/6] Building $exeName (channel=$Channel, CGO_ENABLED=0, -tags production,cef)..."
+  # Step 4: Build pure-Go ApexCode binary with CGO_ENABLED=0 and -tags "production,cef",
+  # plus the local persistent swarm daemon helper (helpers\apex-swarmd.exe).
+  Write-Host "[4/6] Building $exeName & helpers\apex-swarmd.exe (channel=$Channel, CGO_ENABLED=0, -tags production,cef)..."
   $outExe = Join-Path $OutDir $exeName
+  $helpersOut = Join-Path $OutDir 'helpers'
+  New-Item -ItemType Directory -Force -Path $helpersOut | Out-Null
+  $outSwarmd = Join-Path $helpersOut 'apex-swarmd.exe'
   $ldflags = if ($Channel -eq 'canary') {
     '-w -s -H=windowsgui -X apex/app/internal/shell.BuildChannel=canary'
   } else {
     '-w -s -H=windowsgui'
   }
+  $swarmdLdflags = "-w -s -X main.version=$rcVersionStr"
 
   $oldCgo = $env:CGO_ENABLED
   $oldGoos = $env:GOOS
@@ -560,6 +565,12 @@ try {
     $env:GOWORK = ''
     & go build -tags 'production,cef' -trimpath "-ldflags=$ldflags" -o $outExe .
     $goRc = $LASTEXITCODE
+    if ($goRc -eq 0) {
+      & go build -trimpath "-ldflags=$swarmdLdflags" -o $outSwarmd ./cmd/apex-swarmd
+      $swarmdRc = $LASTEXITCODE
+    } else {
+      $swarmdRc = 0
+    }
   } finally {
     Restore-EnvVar 'CGO_ENABLED' $oldCgo
     Restore-EnvVar 'GOOS' $oldGoos
@@ -569,6 +580,7 @@ try {
     Pop-Location
   }
   if ($goRc -ne 0) { Fail 1 "go build for $exeName failed ($goRc)" }
+  if ($swarmdRc -ne 0) { Fail 1 "go build for apex-swarmd.exe failed ($swarmdRc)" }
 
   # Step 5: Cross-compile apex-remote helpers + checksums.json.
   if (-not $SkipHelpers.IsPresent) {

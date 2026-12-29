@@ -88,6 +88,7 @@ func (p *AgyUsageProbe) Probe(ctx context.Context, store *Store, accountID strin
 		raw, err = p.Run(probeCtx, bin, args, p.Env)
 	} else {
 		cmd := exec.CommandContext(probeCtx, bin, args...)
+		hideWindow(cmd)
 		if len(p.Env) > 0 {
 			cmd.Env = p.Env
 		}

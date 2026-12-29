@@ -1263,6 +1263,7 @@ func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath,
 	} else {
 		cmd = exec.Command("git", "-C", repoPath, "worktree", "add", "-b", branch, wtDir, baseRef)
 	}
+	hideWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -1276,7 +1277,9 @@ func (r *Runner) cleanupWorktree(repoPath, wtPath string, managed bool) {
 		return
 	}
 	if repoPath != "" && isGitRepo(repoPath) {
-		_ = exec.Command("git", "-C", repoPath, "worktree", "remove", "--force", wtPath).Run()
+		cmd := exec.Command("git", "-C", repoPath, "worktree", "remove", "--force", wtPath)
+		hideWindow(cmd)
+		_ = cmd.Run()
 	}
 	_ = os.RemoveAll(wtPath)
 }
@@ -1323,11 +1326,13 @@ func sanitizeBranchPart(s string) string {
 
 func isGitRepo(dir string) bool {
 	cmd := exec.Command("git", "-C", dir, "rev-parse", "--git-dir")
+	hideWindow(cmd)
 	return cmd.Run() == nil
 }
 
 func gitRefExists(repoPath, ref string) bool {
 	cmd := exec.Command("git", "-C", repoPath, "show-ref", "--verify", "--quiet", ref)
+	hideWindow(cmd)
 	return cmd.Run() == nil
 }
 
