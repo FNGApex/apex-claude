@@ -676,7 +676,7 @@
   {#if host.remoteHostId || host.remoteSwarmId}
     {@const sleeping = host.swarmPowerState === 'sleeping'}
     {@const holder = host.lockHolderLabel || host.swarmLock?.clientLabel || host.swarmLock?.clientId}
-    {@const lock = host.lockOwned ? 'Locked (You)' : host.swarmLock ? 'Locked by ' + (holder || 'another client') : 'Unlocked'}
+    {@const lock = host.lockOwned ? 'Locked (You)' : host.swarmLock ? 'Locked by ' + (holder || 'another client') : 'No known lock holder'}
     {@const description = [host.remoteHostName || host.remoteHostId, sleeping && 'Sleeping', lock].filter(Boolean).join(' · ')}
     <span class="thread-badge host-badge" class:sleeping role="img" title={description} aria-label={description}>
       {host.remoteNetworkMode === 'lan' ? 'LAN' : 'HOST'}
