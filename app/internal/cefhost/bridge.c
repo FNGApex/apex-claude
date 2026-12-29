@@ -20,6 +20,7 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#include <math.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -71,6 +72,7 @@
 typedef char cefhost_abi_check_display_size[(sizeof(cefhost_display_t) == 32) ? 1 : -1];
 typedef char cefhost_abi_check_display_x[(offsetof(cefhost_display_t, x) == 8) ? 1 : -1];
 typedef char cefhost_abi_check_display_prim[(offsetof(cefhost_display_t, is_primary) == 24) ? 1 : -1];
+typedef char cefhost_abi_check_display_scale[(offsetof(cefhost_display_t, device_scale_factor) == 28) ? 1 : -1];
 typedef char cefhost_abi_check_config_size[(sizeof(cefhost_config_t) == 120) ? 1 : -1];
 typedef char cefhost_abi_check_config_mainx[(offsetof(cefhost_config_t, main_x) == 64) ? 1 : -1];
 typedef char cefhost_abi_check_config_bg[(offsetof(cefhost_config_t, background_color) == 96) ? 1 : -1];
@@ -248,6 +250,9 @@ static cef_request_context_t* (*p_cef_request_context_create_context)(
 static size_t (*p_cef_display_get_count)(void) = NULL;
 static void (*p_cef_display_get_alls)(size_t*, cef_display_t**) = NULL;
 static cef_display_t* (*p_cef_display_get_primary)(void) = NULL;
+#if defined(_WIN32)
+static cef_rect_t (*p_cef_display_convert_screen_rect_to_pixels)(const cef_rect_t*) = NULL;
+#endif
 static int (*p_cef_string_utf8_to_utf16)(const char*, size_t, cef_string_utf16_t*) = NULL;
 static int (*p_cef_string_utf16_to_utf8)(const cef_char_t*, size_t, cef_string_utf8_t*) = NULL;
 static void (*p_cef_string_utf16_clear)(cef_string_utf16_t*) = NULL;
@@ -281,6 +286,9 @@ static int resolve_all_symbols(void) {
     RESOLVE_SYM(cef_display_get_count);
     RESOLVE_SYM(cef_display_get_alls);
     RESOLVE_SYM(cef_display_get_primary);
+#if defined(_WIN32)
+    RESOLVE_SYM(cef_display_convert_screen_rect_to_pixels);
+#endif
     RESOLVE_SYM(cef_string_utf8_to_utf16);
     RESOLVE_SYM(cef_string_utf16_to_utf8);
     RESOLVE_SYM(cef_string_utf16_clear);
@@ -587,6 +595,8 @@ typedef struct window_entry {
     char* id;
     cef_window_t* window;
     cef_browser_t* browser;
+    int min_w, min_h;   /* requested minimum size (DIP); 0 = use the delegate's initial value */
+    int work_w, work_h; /* work area size (DIP) of the window's current display; 0 = unknown */
     struct window_entry* next;
 } window_entry_t;
 
@@ -968,12 +978,29 @@ static apex_req_handler_t* new_req_handler(int is_embedded, const char* owner_id
 }
 
 /* -------------------------------------------------------------------------
- * LoadHandler (embedded tabs — main-frame load error reporting)
+ * LoadHandler (embedded tabs — main-frame load error reporting;
+ *              shell windows — re-applies the UI zoom after navigations)
  * ---------------------------------------------------------------------- */
+
+/* Applies the current shell zoom, including 0.0: Chromium's per-host zoom map may hold a stale level.
+ * Shell windows only — never call this for an embedded tab's browser. */
+static void apply_shell_zoom(cef_browser_t* browser) {
+    if (!browser) return;
+    mtx_lock(&g_mu);
+    double z = g_zoom_level;
+    mtx_unlock(&g_mu);
+    cef_browser_host_t* host = browser->get_host(browser);
+    if (host) {
+        host->set_zoom_level(host, z);
+        host->base.release((cef_base_ref_counted_t*)host);
+    }
+}
+
 typedef struct apex_load_handler {
     cef_load_handler_t base;
     cefhost_atomic_t ref_count;
-    char* tab_id;
+    int is_embedded;
+    char* owner_id; /* tab id when embedded, window id otherwise */
 } apex_load_handler_t;
 
 DEFINE_REFCOUNT_METHODS(apex_load, apex_load_handler_t, ref_count)
@@ -981,11 +1008,41 @@ static int CEF_CALLBACK apex_load_release(cef_base_ref_counted_t* self) {
     apex_load_handler_t* h = (apex_load_handler_t*)self;
     int r = atomic_sub(&h->ref_count, 1);
     if (r == 0) {
-        free(h->tab_id);
+        free(h->owner_id);
         free(h);
         return 1;
     }
     return 0;
+}
+
+/* Chromium resets the zoom level when a navigation commits, so restore it as soon as the commit is reported. */
+static void CEF_CALLBACK apex_load_on_load_start(
+    cef_load_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_transition_type_t transition_type) {
+    (void)transition_type;
+    apex_load_handler_t* h = (apex_load_handler_t*)self;
+    if (!h->is_embedded && frame && frame->is_main(frame)) {
+        apply_shell_zoom(browser);
+    }
+    cef_release(browser);
+    cef_release(frame);
+}
+
+static void CEF_CALLBACK apex_load_on_loading_state_change(
+    cef_load_handler_t* self,
+    cef_browser_t* browser,
+    int isLoading,
+    int canGoBack,
+    int canGoForward) {
+    (void)canGoBack;
+    (void)canGoForward;
+    apex_load_handler_t* h = (apex_load_handler_t*)self;
+    if (!h->is_embedded && !isLoading) {
+        apply_shell_zoom(browser);
+    }
+    cef_release(browser);
 }
 
 static void CEF_CALLBACK apex_load_on_load_error(
@@ -995,11 +1052,12 @@ static void CEF_CALLBACK apex_load_on_load_error(
     cef_errorcode_t errorCode,
     const cef_string_t* errorText,
     const cef_string_t* failedUrl) {
-    if (frame && frame->is_main && frame->is_main(frame)) {
-        apex_load_handler_t* h = (apex_load_handler_t*)self;
+    apex_load_handler_t* h = (apex_load_handler_t*)self;
+    /* goCEFOnLoadError is keyed by browser tab id; a shell window id must never reach it. */
+    if (h->is_embedded && frame && frame->is_main && frame->is_main(frame)) {
         char* err_str = str_to_cstr(errorText);
         char* url_str = str_to_cstr(failedUrl);
-        goCEFOnLoadError(h->tab_id, (int)errorCode, err_str, url_str);
+        goCEFOnLoadError(h->owner_id, (int)errorCode, err_str, url_str);
         free(err_str);
         free(url_str);
     }
@@ -1007,11 +1065,14 @@ static void CEF_CALLBACK apex_load_on_load_error(
     cef_release(frame);
 }
 
-static apex_load_handler_t* new_load_handler(const char* tab_id) {
+static apex_load_handler_t* new_load_handler(int is_embedded, const char* owner_id) {
     apex_load_handler_t* h = (apex_load_handler_t*)calloc(1, sizeof(apex_load_handler_t));
     if (!h) return NULL;
     INIT_BASE_REF(h, cef_load_handler_t, apex_load, ref_count);
-    h->tab_id = dup_str(tab_id);
+    h->is_embedded = is_embedded;
+    h->owner_id = dup_str(owner_id);
+    h->base.on_loading_state_change = apex_load_on_loading_state_change;
+    h->base.on_load_start = apex_load_on_load_start;
     h->base.on_load_error = apex_load_on_load_error;
     return h;
 }
@@ -1202,7 +1263,6 @@ static void CEF_CALLBACK apex_ls_on_after_created(
 
     if (!h->is_embedded) {
         browser->base.add_ref((cef_base_ref_counted_t*)browser);
-        double z = 0.0;
         mtx_lock(&g_mu);
         window_entry_t* w = find_window_locked(h->owner_id);
         if (w) {
@@ -1218,16 +1278,9 @@ static void CEF_CALLBACK apex_ls_on_after_created(
         } else {
             browser->base.release((cef_base_ref_counted_t*)browser);
         }
-        z = g_zoom_level;
         mtx_unlock(&g_mu);
 
-        if (z != 0.0) {
-            cef_browser_host_t* host = browser->get_host(browser);
-            if (host) {
-                host->set_zoom_level(host, z);
-                host->base.release((cef_base_ref_counted_t*)host);
-            }
-        }
+        apply_shell_zoom(browser);
         cef_release(browser); /* release incoming CppToC_Wrap ref */
         return;
     }
@@ -1943,11 +1996,11 @@ static apex_client_t* new_client(int is_embedded, const char* owner_id) {
     if (is_embedded) {
         c->display = new_display_handler(owner_id);
         c->keyboard = new_kbd_handler(owner_id);
-        c->load = new_load_handler(owner_id);
     } else {
         c->drag = new_drag_handler(owner_id);
         c->permission = new_perm_handler(owner_id);
     }
+    c->load = new_load_handler(is_embedded, owner_id);
     c->request = new_req_handler(is_embedded, owner_id);
     c->base.get_life_span_handler = apex_cli_get_lifespan;
     c->base.get_display_handler = apex_cli_get_display;
@@ -2040,6 +2093,9 @@ typedef struct apex_win_delegate {
     int has_pos;
 } apex_win_delegate_t;
 
+static int initial_min_w(const apex_win_delegate_t* d) { return d->min_w > 0 ? d->min_w : 640; }
+static int initial_min_h(const apex_win_delegate_t* d) { return d->min_h > 0 ? d->min_h : 400; }
+
 DEFINE_REFCOUNT_METHODS(apex_wd, apex_win_delegate_t, ref_count)
 static int CEF_CALLBACK apex_wd_release(cef_base_ref_counted_t* self) {
     apex_win_delegate_t* d = (apex_win_delegate_t*)self;
@@ -2078,6 +2134,45 @@ static cef_show_state_t CEF_CALLBACK apex_wd_get_initial_show_state(cef_window_d
     return CEF_SHOW_STATE_NORMAL;
 }
 
+/* Work area (DIP) of the display hosting win. Returns 0 when it is unknown. */
+static int get_window_work_area(cef_window_t* win, cef_rect_t* out) {
+    cef_display_t* disp = win->get_display(win);
+    if (!disp) return 0;
+    *out = disp->get_work_area(disp);
+    disp->base.release((cef_base_ref_counted_t*)disp);
+    return (out->width > 0 && out->height > 0) ? 1 : 0;
+}
+
+/* Applies DIP bounds to a shell window. With has_pos == 0 only the size changes. TID_UI only; never call
+ * with g_mu held, because the resulting bounds callbacks take it. */
+static void apply_window_bounds(cef_window_t* win, int x, int y, int w, int h, int has_pos) {
+    cef_view_t* v = &win->base.base;
+    cef_rect_t dip = {x, y, w, h};
+    if (has_pos) {
+        v->set_bounds(v, &dip);
+    } else {
+        cef_size_t sz = {w, h};
+        v->set_size(v, &sz);
+    }
+#if defined(_WIN32)
+    /* Views alone does not reliably resize the HWND, so also set the exact physical rect. */
+    if (w <= 0 || h <= 0) return;
+    cef_rect_t px = {0, 0, 0, 0};
+    if (has_pos) {
+        px = p_cef_display_convert_screen_rect_to_pixels(&dip);
+    } else {
+        cef_display_t* disp = win->get_display(win);
+        if (!disp) return;
+        double scale = (double)disp->get_device_scale_factor(disp);
+        disp->base.release((cef_base_ref_counted_t*)disp);
+        px.width = (int)(w * scale + 0.5);
+        px.height = (int)(h * scale + 0.5);
+    }
+    cefhost_platform_set_window_bounds(
+        (void*)win->get_window_handle(win), px.x, px.y, px.width, px.height, has_pos);
+#endif
+}
+
 static void CEF_CALLBACK apex_wd_on_window_created(cef_window_delegate_t* self, cef_window_t* window) {
     apex_win_delegate_t* d = (apex_win_delegate_t*)self;
     if (!window) return;
@@ -2085,9 +2180,15 @@ static void CEF_CALLBACK apex_wd_on_window_created(cef_window_delegate_t* self, 
     cef_base_ref_counted_t* wb = (cef_base_ref_counted_t*)window;
     wb->add_ref(wb);
 
+    cef_rect_t work = {0, 0, 0, 0};
+    int has_work = get_window_work_area(window, &work);
+
     mtx_lock(&g_mu);
     window_entry_t* existing = find_window_locked(d->id);
     if (existing) {
+        existing->min_w = existing->min_h = 0;
+        existing->work_w = has_work ? work.width : 0;
+        existing->work_h = has_work ? work.height : 0;
         if (existing->window) {
             cef_base_ref_counted_t* oldw = (cef_base_ref_counted_t*)existing->window;
             oldw->release(oldw);
@@ -2098,6 +2199,8 @@ static void CEF_CALLBACK apex_wd_on_window_created(cef_window_delegate_t* self, 
         if (entry) {
             entry->id = dup_str(d->id);
             entry->window = window;
+            entry->work_w = has_work ? work.width : 0;
+            entry->work_h = has_work ? work.height : 0;
             entry->next = g_windows;
             g_windows = entry;
         } else {
@@ -2122,11 +2225,13 @@ static void CEF_CALLBACK apex_wd_on_window_created(cef_window_delegate_t* self, 
 
 #if defined(_WIN32)
     cefhost_platform_configure_window((void*)window->get_window_handle(window));
+    cefhost_platform_set_window_min_size((void*)window->get_window_handle(window),
+                                         initial_min_w(d), initial_min_h(d));
 #endif
 
     if (d->has_pos) {
-        cef_rect_t rect = {d->x, d->y, d->width, d->height};
-        win_view->set_bounds(win_view, &rect);
+        apply_window_bounds(window, d->x, d->y,
+                            d->width > 0 ? d->width : 1280, d->height > 0 ? d->height : 800, 1);
     } else {
         cef_size_t sz = {d->width > 0 ? d->width : 1280, d->height > 0 ? d->height : 800};
         window->center_window(window, &sz);
@@ -2231,7 +2336,15 @@ static void CEF_CALLBACK apex_wd_on_bounds_changed(
         cef_display_t* disp = window->get_display(window);
         if (disp) {
             display_id = disp->get_id(disp);
+            cef_rect_t work = disp->get_work_area(disp);
             disp->base.release((cef_base_ref_counted_t*)disp);
+            mtx_lock(&g_mu);
+            window_entry_t* w = find_window_locked(d->id);
+            if (w) {
+                w->work_w = work.width;
+                w->work_h = work.height;
+            }
+            mtx_unlock(&g_mu);
         }
         if (window->is_maximized(window)) {
             /* Sentinel (-1, -1) signals maximized state while preserving the normal restored rect. */
@@ -2258,7 +2371,17 @@ static cef_rect_t CEF_CALLBACK apex_wd_get_initial_bounds(cef_window_delegate_t*
 
 static cef_size_t CEF_CALLBACK apex_wd_get_minimum_size(cef_view_delegate_t* self, cef_view_t* view) {
     apex_win_delegate_t* d = (apex_win_delegate_t*)self;
-    cef_size_t s = {d->min_w > 0 ? d->min_w : 640, d->min_h > 0 ? d->min_h : 400};
+    cef_size_t s = {initial_min_w(d), initial_min_h(d)};
+    mtx_lock(&g_mu);
+    window_entry_t* w = find_window_locked(d->id);
+    if (w) {
+        if (w->min_w > 0) s.width = w->min_w;
+        if (w->min_h > 0) s.height = w->min_h;
+        /* A minimum larger than the work area would make the window impossible to fit on its display. */
+        if (w->work_w > 0 && s.width > w->work_w) s.width = w->work_w;
+        if (w->work_h > 0 && s.height > w->work_h) s.height = w->work_h;
+    }
+    mtx_unlock(&g_mu);
     cef_release(view);
     return s;
 }
@@ -2511,18 +2634,68 @@ static void ui_set_bounds(void* raw) {
     cef_window_t* win = retain_window(a->id);
     if (win) {
         if (!win->is_closed(win)) {
-            cef_view_t* v = &win->base.base;
-            if (a->flag) {
-                cef_rect_t r = {a->x, a->y, a->w, a->h};
-                v->set_bounds(v, &r);
-            } else {
-                cef_size_t sz = {a->w, a->h};
-                v->set_size(v, &sz);
+            apply_window_bounds(win, a->x, a->y, a->w, a->h, a->flag);
+        }
+        cef_base_ref_counted_t* wb = (cef_base_ref_counted_t*)win;
+        wb->release(wb);
+    }
+    free_win_str_arg(a);
+}
+
+/* Grows one axis to at least min_len (capped to the work area), then shifts it back inside the work area. */
+static int grow_axis_to_min(int* pos, int* len, int work_pos, int work_len, int min_len) {
+    if (min_len > work_len) min_len = work_len;
+    if (*len >= min_len) return 0;
+    *len = min_len;
+    if (*pos + *len > work_pos + work_len) *pos = work_pos + work_len - *len;
+    if (*pos < work_pos) *pos = work_pos;
+    return 1;
+}
+
+CEFHOST_API int cefhost_grow_rect_to_min(cefhost_rect_t* r, const cefhost_rect_t* work, int min_w, int min_h) {
+    if (!r || !work) return 0;
+    int grew_w = grow_axis_to_min(&r->x, &r->w, work->x, work->w, min_w);
+    int grew_h = grow_axis_to_min(&r->y, &r->h, work->y, work->h, min_h);
+    return (grew_w || grew_h) ? 1 : 0;
+}
+
+static void ui_set_min_size(void* raw) {
+    win_str_arg_t* a = (win_str_arg_t*)raw;
+    cef_window_t* win = retain_window(a->id);
+    if (win) {
+        if (!win->is_closed(win)) {
+            cef_rect_t wa = {0, 0, 0, 0};
+            int has_work = get_window_work_area(win, &wa);
+            mtx_lock(&g_mu);
+            window_entry_t* w = find_window_locked(a->id);
+            if (w) {
+                w->min_w = a->w;
+                w->min_h = a->h;
+                if (has_work) {
+                    w->work_w = wa.width;
+                    w->work_h = wa.height;
+                }
             }
+            mtx_unlock(&g_mu);
+
 #if defined(_WIN32)
-            cefhost_platform_set_window_bounds(
-                (void*)win->get_window_handle(win), a->x, a->y, a->w, a->h, a->flag);
+            /* The window proc caps this to whichever monitor the window is on. */
+            cefhost_platform_set_window_min_size((void*)win->get_window_handle(win), a->w, a->h);
+#elif defined(__APPLE__)
+            cefhost_platform_set_window_min_size((void*)win->get_window_handle(win),
+                                                 (has_work && a->w > wa.width) ? wa.width : a->w,
+                                                 (has_work && a->h > wa.height) ? wa.height : a->h);
 #endif
+
+            if (has_work && !win->is_maximized(win) && !win->is_minimized(win) && !win->is_fullscreen(win)) {
+                cef_view_t* v = &win->base.base;
+                cef_rect_t cur = v->get_bounds(v);
+                cefhost_rect_t r = {cur.x, cur.y, cur.width, cur.height};
+                cefhost_rect_t work = {wa.x, wa.y, wa.width, wa.height};
+                if (cefhost_grow_rect_to_min(&r, &work, a->w, a->h)) {
+                    apply_window_bounds(win, r.x, r.y, r.w, r.h, 1);
+                }
+            }
         }
         cef_base_ref_counted_t* wb = (cef_base_ref_counted_t*)win;
         wb->release(wb);
@@ -2534,6 +2707,10 @@ static void ui_set_all_zoom(void* raw) {
     win_str_arg_t* a = (win_str_arg_t*)raw;
     double z = a->dval;
     free_win_str_arg(a);
+
+#if defined(_WIN32)
+    cefhost_platform_set_zoom_factor(pow(1.2, z));
+#endif
 
     mtx_lock(&g_mu);
     g_zoom_level = z;
@@ -2641,6 +2818,7 @@ static void ui_get_displays(void* raw) {
                         a->results[n].width = wa.width;
                         a->results[n].height = wa.height;
                         a->results[n].is_primary = (id == primary_id) ? 1 : 0;
+                        a->results[n].device_scale_factor = arr[i]->get_device_scale_factor(arr[i]);
                         n++;
                     }
                     arr[i]->base.release((cef_base_ref_counted_t*)arr[i]);
@@ -3856,8 +4034,28 @@ static void CEF_CALLBACK apex_app_on_before_command_line_processing(
     const cef_string_t* process_type,
     cef_command_line_t* command_line) {
     (void)self;
-    (void)process_type;
     if (!command_line) return;
+#if defined(__linux__)
+    /* Browser process only (empty process_type): Chromium forwards the scale to its children itself. */
+    if (!process_type || process_type->length == 0) {
+        double scale = cefhost_platform_env_scale_factor();
+        cef_string_t sw_dsf;
+        str_from_utf8("force-device-scale-factor", &sw_dsf);
+        if (scale > 1.0 && !command_line->has_switch(command_line, &sw_dsf)) {
+            /* Integer formatting keeps the decimal point independent of LC_NUMERIC. */
+            int hundredths = (int)(scale * 100.0 + 0.5);
+            char num[32];
+            snprintf(num, sizeof(num), "%d.%02d", hundredths / 100, hundredths % 100);
+            cef_string_t val_dsf;
+            str_from_utf8(num, &val_dsf);
+            command_line->append_switch_with_value(command_line, &sw_dsf, &val_dsf);
+            str_clear(&val_dsf);
+        }
+        str_clear(&sw_dsf);
+    }
+#else
+    (void)process_type;
+#endif
     /* Never trigger macOS Keychain prompts or background phone-home traffic. */
     cef_string_t sw1, sw2, val2, sw3;
     str_from_utf8("use-mock-keychain", &sw1);
@@ -4113,6 +4311,8 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
     }
 #else
     main_args.instance = GetModuleHandle(NULL);
+    /* DPI awareness must be set before any CEF call that can create windows or read metrics. */
+    cefhost_platform_init_app(g_app_name);
 #endif
 
     apex_app_t* app = new_apex_app();
@@ -4133,8 +4333,10 @@ CEFHOST_API int cefhost_run(const cefhost_config_t* cfg) {
         return exit_code;
     }
 
+#if !defined(_WIN32)
     /* Initialize platform NSApplication (CefAppProtocol) + native menu BEFORE cef_initialize. */
     cefhost_platform_init_app(g_app_name);
+#endif
 
     cef_settings_t settings;
     memset(&settings, 0, sizeof(settings));
@@ -4317,6 +4519,11 @@ CEFHOST_API int cefhost_toggle_maximize_window(const char* id) {
 
 CEFHOST_API int cefhost_set_window_bounds(const char* id, int x, int y, int width, int height, int has_pos) {
     return dispatch_win_str(ui_set_bounds, id, NULL, x, y, width, height, has_pos, 0.0);
+}
+
+CEFHOST_API int cefhost_set_window_min_size(const char* id, int min_w, int min_h) {
+    if (min_w <= 0 || min_h <= 0) return -1;
+    return dispatch_win_str(ui_set_min_size, id, NULL, 0, 0, min_w, min_h, 0, 0.0);
 }
 
 CEFHOST_API void cefhost_set_all_zoom(double zoom_level) {
