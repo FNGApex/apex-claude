@@ -16,6 +16,14 @@ import (
 
 var errFleetSyncCreate = errors.New("could not confirm remote swarm creation after branch sync")
 
+var errFleetRepoApproval = errors.New("Host refused repository access. Restart apex-swarmd on that host with --repo followed by the absolute path to this repository.")
+
+// Only translate the daemon's fixed refusal. Never relay arbitrary peer text.
+func fleetRepoRefused(err error) bool {
+	var rpc *swarm.RPCError
+	return errors.As(err, &rpc) && rpc.Code == -32000 && rpc.Message == "repository is not allowed on this host"
+}
+
 func validFleetSyncLaunch(snap swarm.SwarmSnapshot, req CreateSwarmRequest) bool {
 	return req.SwarmID != "" && snap.SwarmID == req.SwarmID &&
 		len(req.RepoPaths) == 1 && slices.Equal(snap.RepoPaths, req.RepoPaths)
@@ -157,6 +165,9 @@ func (s *SwarmService) fleetSyncRepos(ctx context.Context, client *swarm.Client,
 	}
 	redact := s.currentRedactor()
 	remote, err := queryHostRepoInfo(ctx, client, redact, configured)
+	if fleetRepoRefused(err) {
+		return none, none, errFleetRepoApproval
+	}
 	if err != nil || !validFleetSyncRepo(remote, configured) || !hasCommonRootCommit(local.RootCommits, remote.RootCommits) {
 		return none, none, errors.New("cannot verify matching paired repository and path")
 	}
@@ -220,6 +231,9 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 				return none, errors.New("paired fleet host changed during sync")
 			}
 			current, paired, e := s.fleetSyncRepos(ctx, client, host, req.RepoPath)
+			if errors.Is(e, errFleetRepoApproval) {
+				return none, e
+			}
 			if e != nil || exp.Commit != req.ExpectedCommit || !sameFleetRepo(local, current) || !sameFleetRepo(remote, paired) ||
 				(req.ExpectedSwarmID != "" && !s.matchesFleetPlacement(req, client, current, paired)) {
 				return none, errors.New("cannot confirm the original branch and paired repository")
@@ -236,6 +250,9 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 	ok := err == nil && imported.QuarantineRef == ref && swarm.ValidateGitCommitSHA(imported.Commit) == nil && redact(imported.Commit) == imported.Commit
 	// The transfer can succeed even when the subsequent launch fails.
 	slog.Info("fleet bundle transfer audit", "destination", destination, "ok", ok)
+	if fleetRepoRefused(err) {
+		return none, errFleetRepoApproval
+	}
 	if !ok {
 		// Never reflect raw Git diagnostics, paths or peer errors into UI/MCP.
 		return none, errors.New("fleet bundle transfer failed or quarantine ref cannot be safely advanced")

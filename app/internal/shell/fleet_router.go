@@ -231,6 +231,9 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 					if remoteRepoPath == "" {
 						mu.Lock()
 						preRejects[hostID] = "no configured repository path on host"
+						if req.SyncBranch {
+							preRejects[hostID] = "Restart apex-swarmd on that host with --repo and the repository's absolute path."
+						}
 						mu.Unlock()
 						return
 					}
@@ -239,6 +242,9 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 					if rErr != nil || (req.SyncBranch && !validFleetSyncRepo(rInfo, remoteRepoPath)) {
 						mu.Lock()
 						preRejects[hostID] = "host cannot verify repository identity"
+						if req.SyncBranch && fleetRepoRefused(rErr) {
+							preRejects[hostID] = errFleetRepoApproval.Error()
+						}
 						mu.Unlock()
 						return
 					}

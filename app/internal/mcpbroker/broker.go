@@ -1385,7 +1385,12 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		}
 		res, err := syncer.FleetSyncBranch(ctx, callerID, args)
 		auditFleetSyncResult(callerID, name, err)
-		return toolOutcome(res, err), nil
+		out := toolOutcome(res, err)
+		if err != nil && res != nil {
+			// A host refusal carries a safe, structured remediation alongside isError.
+			out.StructuredContent = res
+		}
+		return out, nil
 	case ToolSwarmStart, ToolSwarmRequest, ToolSwarmStatus, ToolSwarmPost, ToolSwarmRead, ToolSwarmConclude,
 		ToolQuotaStatus, ToolQuotaSelect, ToolReflectionList, ToolReflectionDigest:
 		sq, ok := b.backend.(SwarmQuotaBackend)

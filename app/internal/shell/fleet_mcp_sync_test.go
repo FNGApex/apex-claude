@@ -117,6 +117,36 @@ func TestFleetSyncMCPAuthority(t *testing.T) {
 	}
 }
 
+func TestFleetSyncHostApprovalGuidance(t *testing.T) {
+	local, _ := initFleetTestRepo(t)
+	d, err := swarmd.New(swarmd.Config{StateDir: t.TempDir(), Token: "private-sync-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	svc := newFleetGitTestService(t, "paired", d.URL(), d.Info().Token)
+	m := &SessionManager{swarmSvc: svc, threads: map[string]*thread{"operator": {cwd: local}}}
+	for _, direction := range []string{"push", "fetch"} {
+		v, err := m.FleetSyncBranch(t.Context(), "operator", mcpbroker.FleetSyncBranchArgs{
+			Direction: direction, HostID: "paired", RepoPath: local, Branch: "master",
+		})
+		result, ok := v.(FleetSyncBranchResult)
+		if !ok || result.OK || result.Direction != direction || err != errFleetRepoApproval ||
+			!strings.Contains(result.Summary, "--repo") || result.Summary != err.Error() {
+			t.Fatalf("expected structured host guidance for %s: %+v, %v", direction, v, err)
+		}
+	}
+	_, err = svc.CreateSwarmOnHost("paired", CreateSwarmRequest{
+		Title: "Requires approval", RepoPaths: []string{local}, SyncBranch: true,
+	})
+	if err != errFleetRepoApproval || !strings.Contains(err.Error(), "--repo") {
+		t.Fatalf("expected host guidance before launch, got %v", err)
+	}
+}
+
 func TestFleetSyncMCPResult(t *testing.T) {
 	local, root := initFleetTestRepo(t)
 	remote := cloneFleetTestRepo(t, local)

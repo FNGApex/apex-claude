@@ -187,6 +187,8 @@ describe('SwarmFleetPlacementPanel', () => {
     expect(html).toContain('Push Branch to Host');
     expect(html).toContain('Fetch Branch from Host');
     expect(html).toContain('quarantine ref');
+    expect(html).toContain('restart apex-swarmd on the host');
+    expect(html).toContain('--repo');
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(2);
   });
 

@@ -58,6 +58,7 @@
       </label>
     </div>
   {/if}
+  <span>If the host refuses access, restart apex-swarmd on the host with <code>--repo</code> followed by the repository’s absolute path.</span>
   <span>Sync copies commits to a quarantine ref without merging or changing either checkout.</span>
   <div class="actions">
     <button type="button" disabled={!ready} onclick={() => sync('push')}>

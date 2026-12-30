@@ -169,7 +169,12 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":%q}}`, rpc.ID, peer.token+" "+local+" /private/file")
 					return
 				case 2:
-					ack.QuarantineRef = ref + "/unexpected"
+					if route == "paired" {
+						ack.QuarantineRef = ref + "/unexpected"
+						break
+					}
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":"repository is not allowed on this host"}}`, rpc.ID)
+					return
 				default:
 					ack, err = swarm.ImportBranchBundle(r.Context(), remote, p.Branch, data, swarm.GitBundleImportOptions{
 						HostID: p.HostID, ExpectedCommit: p.ExpectedCommit,
@@ -188,6 +193,9 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 			req := CreateSwarmRequest{Title: "Sync", RootThreadID: "local-thread", RepoPaths: []string{local}, SyncBranch: true, WorkloadClass: "linux_dev"}
 			for attempt := int32(1); attempt <= 2; attempt++ {
 				_, err := svc.CreateSwarmOnHost(route, req)
+				if route == "auto" && attempt == 2 && (err != errFleetRepoApproval || !strings.Contains(err.Error(), "--repo")) {
+					t.Fatalf("missing --repo hint before %s launch: %v", route, err)
+				}
 				if err == nil || strings.Contains(err.Error(), local) || strings.Contains(err.Error(), peer.token) || strings.Contains(err.Error(), "/private") ||
 					pushes.Load() != attempt || peer.createN.Load() != 0 || self.createN.Load() != 0 {
 					t.Fatalf("failed push %d: %v, pushes=%d, creates=%d", attempt, err, pushes.Load(), peer.createN.Load())

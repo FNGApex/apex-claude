@@ -100,6 +100,13 @@ func (m *SessionManager) FleetSyncBranch(ctx context.Context, id string, args mc
 		fleetGitDir: gitDir, fleetCommonDir: commonDir,
 	})
 	if err != nil {
+		if errors.Is(err, errFleetRepoApproval) {
+			redact := svc.currentRedactor()
+			return FleetSyncBranchResult{
+				Direction: args.Direction, HostID: redact(args.HostID), Branch: redact(args.Branch),
+				Summary: errFleetRepoApproval.Error(),
+			}, errFleetRepoApproval
+		}
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir, root)
 	}
 	return result, nil

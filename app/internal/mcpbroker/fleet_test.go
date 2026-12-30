@@ -28,7 +28,7 @@ func (*fleetSelectTestBackend) FleetSyncEnabled(id string) bool { return id == "
 func (b *fleetSelectTestBackend) FleetSyncBranch(_ context.Context, _ string, args FleetSyncBranchArgs) (any, error) {
 	b.lastSyncArgs = args
 	if args.Direction == "fetch" {
-		return nil, errors.New("private-diagnostic")
+		return map[string]any{"ok": false, "summary": "Restart with --repo"}, errors.New("Restart with --repo")
 	}
 	return map[string]any{"ok": true, "branch": args.Branch}, nil
 }
@@ -257,7 +257,8 @@ func TestFleetSyncBranchDispatchAndAudit(t *testing.T) {
 		t.Fatalf("push failed: %v %v %+v", val, e, backend.lastSyncArgs)
 	}
 	val, e = b.callTool(t.Context(), "root", ToolFleetSyncBranch, []byte(strings.Replace(push, "push", "fetch", 1)))
-	if e != nil || !val.(callToolResult).IsError || backend.lastSyncArgs.Direction != "fetch" {
+	if e != nil || !val.(callToolResult).IsError || backend.lastSyncArgs.Direction != "fetch" ||
+		val.(callToolResult).StructuredContent.(map[string]any)["summary"] != "Restart with --repo" {
 		t.Fatalf("expected fetch failure: %v %v", val, e)
 	}
 	for _, want := range []string{"caller=child tool=swarm_start outcome=denied", "caller=child tool=fleet_sync_branch outcome=denied",
