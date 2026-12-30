@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"os"
@@ -868,6 +867,7 @@ type appServerReply struct {
 }
 
 type vibeLoginPoll struct {
+	AuthorizationURL        string `json:"authorizationUrl"`
 	Status                  string `json:"status"`
 	ErrorReason             string `json:"errorReason"`
 	VerificationURI         string `json:"verificationUri"`
@@ -883,8 +883,33 @@ const (
 
 const vibeAppServerProtocol = 1 // the same as in vibe_app_server_acp.mjs
 
-// runAppServer signs in through the setup RPCs of vibe-app-server. ok means that it reported a completed sign-in.
-func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec loginSpec) (ok bool, msg string) {
+// A paired host can only publish a device prompt. In particular, it must
+// never direct the operator's browser to a loopback callback.
+func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec loginSpec) (bool, string) {
+	login := vibeLogin{
+		stop: lg.stop, timeout: l.timeout, promptTimeout: l.promptTimeout, pollInterval: l.pollInterval,
+		present: func(page, code string, expires time.Duration) bool {
+			l.setPrompt(lg, &swarm.HarnessLoginPrompt{Kind: spec.kind, URL: page, UserCode: code}, spec.hint, expires)
+			return true
+		},
+	}
+	ok, msg := login.run(cmd)
+	if msg == loginTooLong {
+		l.giveUp(lg, swarm.HarnessLoginTimedOut, msg)
+	}
+	return ok, msg
+}
+
+type vibeLogin struct {
+	stop                                 <-chan struct{}
+	timeout, promptTimeout, pollInterval time.Duration
+	browser                              bool
+	present                              func(page, code string, expires time.Duration) bool
+}
+
+// run owns the process tree. Only validated prompts and fixed messages can
+// leave this client. In particular, RPC errors may contain credentials.
+func (l vibeLogin) run(cmd *exec.Cmd) (ok bool, msg string) {
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	p, err := startLoginProcess(cmd)
@@ -923,7 +948,13 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 	defer overall.Stop()
 	prompt := time.NewTimer(l.promptTimeout)
 	defer prompt.Stop()
-	prompted, nextID := false, 0
+	nextID := 0
+	var deadlineMessage string
+	defer func() {
+		if deadlineMessage != "" {
+			ok, msg = false, deadlineMessage
+		}
+	}()
 	errStopped := errors.New("stopped")
 	send := func(msg map[string]any) error {
 		msg["jsonrpc"] = "2.0"
@@ -939,7 +970,13 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 		select {
 		case err := <-written:
 			return err
-		case <-lg.stop:
+		case <-prompt.C:
+			deadlineMessage = loginNoPrompt
+			return errStopped
+		case <-overall.C:
+			deadlineMessage = loginTooLong
+			return errStopped
+		case <-l.stop:
 			return errStopped
 		case <-time.After(appServerWriteTimeout): // it does not read; the kill ends the write
 			return os.ErrDeadlineExceeded
@@ -961,19 +998,19 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 				}
 				if id != 0 && r.ID == id {
 					if len(r.Error) > 0 && string(r.Error) != "null" {
-						return nil, fmt.Errorf("app server refused request %d", id)
+						return nil, errVibeRefused
 					}
 					return r.Result, nil
 				}
 			case <-pause:
 				return nil, nil
 			case <-prompt.C:
-				if !prompted {
-					l.giveUp(lg, swarm.HarnessLoginFailed, loginNoPrompt)
-				}
+				deadlineMessage = loginNoPrompt
+				return nil, errStopped
 			case <-overall.C:
-				l.giveUp(lg, swarm.HarnessLoginTimedOut, loginTooLong)
-			case <-lg.stop:
+				deadlineMessage = loginTooLong
+				return nil, errStopped
+			case <-l.stop:
 				return nil, errStopped
 			}
 		}
@@ -993,59 +1030,126 @@ func (l *HarnessLogins) runAppServer(lg *harnessLogin, cmd *exec.Cmd, spec login
 	var hello struct {
 		ProtocolVersion int `json:"protocolVersion"`
 	}
-	client := map[string]any{"clientInfo": map[string]any{"name": "apexcode", "version": "1"}, "capabilities": map[string]any{}}
+	client := map[string]any{"clientInfo": map[string]any{"name": "apexcode", "version": "1", "entrypoint": "acp"}, "capabilities": map[string]any{}}
 	if err := call("initialize", client, &hello); err != nil {
 		return false, loginFailedMessage
 	}
 	if hello.ProtocolVersion != vibeAppServerProtocol {
 		return false, loginNoPrompt
 	}
-	var attempt struct {
-		AttemptID string `json:"attemptId"`
-	}
 	if err := send(map[string]any{"method": "initialized", "params": map[string]any{}}); err != nil {
 		return false, loginFailedMessage
 	}
-	if err := call("setup/oidc-start", map[string]any{"flow": "device"}, &attempt); err != nil || attempt.AttemptID == "" || len(attempt.AttemptID) > 256 {
-		return false, loginFailedMessage
+
+	oidc := vibeOIDC{
+		call: call,
+		pause: func() error {
+			_, err := wait(0, l.pollInterval)
+			return err
+		},
+		present: func(page, code string, expires time.Duration) bool {
+			if isClosed(l.stop) || !l.present(page, code, expires) {
+				return false
+			}
+			prompt.Stop()
+			return true
+		},
 	}
+	msg, retry := oidc.attempt(l.browser)
+	if retry && !isClosed(l.stop) {
+		// A new start requests device flow on the same connection.
+		msg, _ = oidc.attempt(false)
+	}
+	if msg != "" {
+		return false, msg
+	}
+
+	// Let it end by itself: it may still be writing its files.
+	_ = p.stdin.Close()
+	for grace := time.After(appServerExitGrace); ; {
+		select {
+		case _, open := <-replies:
+			if !open {
+				return true, ""
+			}
+		case <-grace:
+			return true, ""
+		case <-l.stop:
+			return false, loginFailedMessage
+		}
+	}
+}
+
+var errVibeRefused = errors.New("app server refused request")
+
+type vibeOIDC struct {
+	call    func(method string, params, result any) error
+	pause   func() error
+	present func(page, code string, expires time.Duration) bool
+}
+
+// attempt returns a fixed failure message, or "" on completion. Only a
+// browser attempt that hasn't opened a page may retry with a device code.
+// A broken connection or cancellation always ends the login.
+func (o vibeOIDC) attempt(browser bool) (msg string, retryDevice bool) {
+	flow := "device"
+	if browser {
+		flow = "browser"
+	}
+	var attempt struct {
+		AttemptID string `json:"attemptId"`
+		Flow      string `json:"flow"`
+	}
+	err := o.call("setup/oidc-start", map[string]any{"flow": flow}, &attempt)
+	if err != nil || attempt.AttemptID == "" || len(attempt.AttemptID) > 256 {
+		return loginFailedMessage, browser && (err == nil || err == errVibeRefused)
+	}
+	if attempt.Flow == "device" {
+		browser = false
+	}
+	prompted := false
 	for {
 		var poll vibeLoginPoll
-		if err := call("setup/oidc-poll", map[string]any{"attemptId": attempt.AttemptID}, &poll); err != nil {
-			return false, loginFailedMessage
+		if err := o.call("setup/oidc-poll", map[string]any{"attemptId": attempt.AttemptID}, &poll); err != nil {
+			return loginFailedMessage, browser && !prompted && err == errVibeRefused
 		}
 		switch poll.Status {
 		case "completed":
 			if !prompted {
-				return false, loginNoPrompt
+				return loginNoPrompt, false
 			}
-			// Let it end by itself: it may still be writing its files.
-			_ = p.stdin.Close()
-			for grace := time.After(appServerExitGrace); ; {
-				select {
-				case _, open := <-replies:
-					if !open {
-						return true, ""
-					}
-				case <-grace:
-					return true, ""
+			return "", false
+		case "cancelled", "canceled":
+			return loginFailedMessage, false
+		case "failed":
+			return vibeLoginFailure(poll.ErrorReason), browser && !prompted
+		}
+		if !prompted && poll.hasPrompt() {
+			var page, code string
+			if browser && poll.AuthorizationURL != "" {
+				page = vibeBrowserURL(poll.AuthorizationURL)
+			} else {
+				// The server can also select device flow itself.
+				browser = false
+				page = signInURL(firstNonEmpty(poll.VerificationURIComplete, poll.VerificationURI), loginSpecs["vibe"])
+				code = poll.UserCode
+				if !userCodeRe.MatchString(code) {
+					return loginNoPrompt, false
 				}
 			}
-		case "failed":
-			return false, vibeLoginFailure(poll.ErrorReason)
-		}
-		page := signInURL(firstNonEmpty(poll.VerificationURIComplete, poll.VerificationURI), spec)
-		if !prompted && page != "" && userCodeRe.MatchString(poll.UserCode) {
+			if page == "" || !o.present(page, code, time.Duration(poll.ExpiresIn)*time.Second) {
+				return loginNoPrompt, browser
+			}
 			prompted = true
-			l.setPrompt(lg, &swarm.HarnessLoginPrompt{Kind: spec.kind, URL: page, UserCode: poll.UserCode}, spec.hint,
-				time.Duration(poll.ExpiresIn)*time.Second)
-		} else if !prompted && poll.UserCode != "" {
-			return false, loginNoPrompt
 		}
-		if _, err := wait(0, l.pollInterval); err != nil {
-			return false, loginFailedMessage
+		if o.pause() != nil {
+			return loginFailedMessage, false
 		}
 	}
+}
+
+func (p vibeLoginPoll) hasPrompt() bool {
+	return p.AuthorizationURL != "" || p.VerificationURIComplete != "" || p.VerificationURI != "" || p.UserCode != ""
 }
 
 func vibeLoginFailure(reason string) string {

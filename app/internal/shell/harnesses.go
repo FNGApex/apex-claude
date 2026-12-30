@@ -410,7 +410,6 @@ var managedHarnessSpecs = []harnessSpec{
 		pyPackage:   "mistral-vibe",
 		binRelPath:  filepath.Join("venv", venvBinDir(), "vibe-acp"),
 		authEnvKey:  "MISTRAL_API_KEY",
-		signInCmd:   "vibe-acp --setup",
 	},
 }
 
@@ -491,6 +490,8 @@ type HarnessManager struct {
 	trustToolPath func(string) bool // test override for host tool discovery
 	unlinkMarker  func(string) error
 	daemon        bool // set when serving HarnessLogins
+	openURL       func(string) error
+	vibeLogins    desktopVibeLogins
 
 	mu              sync.Mutex
 	hostOS          string // runtime.GOOS; tests set another
@@ -518,6 +519,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 		runCmd:         defaultRunCmd,
 		unlinkMarker:   os.Remove,
 		openGUI:        defaultLaunchTerminal,
+		openURL:        openInBrowser,
 		installs:       map[string]persistedHarnessInstall{},
 		activeAccounts: map[string]string{},
 	}
@@ -1442,6 +1444,9 @@ func (m *HarnessManager) removeAccount(harnessID, accountID string) (providerLog
 	if !ok {
 		return false, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
+	if spec.id == "vibe" {
+		m.vibeLogins.cancelAccount(accountID)
+	}
 	fl, err := m.lockAccount(spec.id, accountID, registryLockTimeout)
 	if err != nil {
 		return false, err
@@ -1529,6 +1534,9 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 	if accDir == "" {
 		return errors.New("account directory unavailable")
 	}
+	if spec.id == "vibe" {
+		m.vibeLogins.cancelAccount(accountID)
+	}
 	fl, err := m.lockAccount(spec.id, accountID, registryLockTimeout)
 	if err != nil {
 		return err
@@ -1554,7 +1562,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 	return nil
 }
 
-// LaunchAccountSignIn builds the isolated sign-in command for an account and opens a terminal on macOS.
+// LaunchAccountSignIn uses native OIDC for Vibe and a terminal for other harnesses.
 func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignInResult, error) {
 	spec, ok := specByID(harnessID)
 	if !ok {
@@ -1582,6 +1590,9 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 		if st, err := os.Stat(binPath); err != nil || st.IsDir() {
 			binPath = ""
 		}
+	}
+	if spec.id == "vibe" {
+		return m.launchVibeSignIn(accountID, accDir)
 	}
 	// Not during a sign-in from another machine, and none can start until the terminal is done: it waits for this lock
 	// and keeps it. Only a command that the operator runs by hand is not covered, see loginPromotion.undo.
@@ -1864,12 +1875,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		}
 	}
 	return acp.AgentConfig{
-		ID:      spec.id,
-		Name:    spec.name,
-		Badge:   spec.badge,
-		Command: binPath,
-		Args:    args,
-		Env:     env,
+		ID:             spec.id,
+		Name:           spec.name,
+		Badge:          spec.badge,
+		Command:        binPath,
+		Args:           args,
+		Env:            env,
+		OwnProcessTree: spec.id == "vibe",
 	}, nil
 }
 
@@ -2065,7 +2077,7 @@ func buildSignInCommand(spec harnessSpec, installDir, binPath, accDir string) st
 		}
 		return cmd
 
-	case "grok", "vibe":
+	case "grok":
 		return buildEnvSignInCommand(spec, installDir, binPath, accDir)
 
 	default:
@@ -2133,7 +2145,7 @@ func buildWindowsSignInCommand(spec harnessSpec, installDir, binPath, accDir str
 		}
 		return cmd
 
-	case "grok", "vibe":
+	case "grok":
 		return buildEnvSignInCommand(spec, installDir, binPath, accDir)
 
 	default:
@@ -2596,6 +2608,7 @@ func (s *HarnessService) RemoveCustomModel(harnessID, accountID, modelID string)
 
 // ServiceShutdown stops the background model discovery timer when the app quits.
 func (s *HarnessService) ServiceShutdown() error {
+	s.manager.vibeLogins.shutdown()
 	s.manager.StopModelDiscovery()
 	return nil
 }

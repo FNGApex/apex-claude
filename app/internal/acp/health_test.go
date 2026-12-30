@@ -3,9 +3,12 @@ package acp_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -179,4 +182,147 @@ func TestCheckHealthRefusesPackageRunnerWrappers(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("npx wrapper was executed despite refusal policy")
 	}
+}
+
+func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for PID file %s", path)
+	return 0
+}
+
+func isProbePIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").Output()
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid))
+	}
+	return exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil
+}
+
+func TestCheckHealthCancelKillsProbeAndChild(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "hang_probe.go")
+	probeBin := filepath.Join(dir, "hang-probe")
+	if runtime.GOOS == "windows" {
+		probeBin += ".exe"
+	}
+	const helperSrc = `package main
+
+import (
+	"os"
+	"os/exec"
+	"strconv"
+	"time"
+)
+
+func writeAtomic(path string, data string) {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(data), 0o600); err != nil {
+		os.Exit(2)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Exit(2)
+	}
+}
+
+func main() {
+	if os.Getenv("APEX_TEST_PROBE_ROLE") == "child" {
+		writeAtomic(os.Getenv("APEX_TEST_CHILD_PID_FILE"), strconv.Itoa(os.Getpid()))
+		time.Sleep(30 * time.Second)
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(2)
+	}
+	child := exec.Command(exe)
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	child.Env = append(os.Environ(), "APEX_TEST_PROBE_ROLE=child")
+	if err := child.Start(); err != nil {
+		os.Exit(2)
+	}
+	writeAtomic(os.Getenv("APEX_TEST_LEADER_PID_FILE"), strconv.Itoa(os.Getpid()))
+	time.Sleep(30 * time.Second)
+}
+`
+	if err := os.WriteFile(src, []byte(helperSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", probeBin, src)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build hang probe: %v\n%s", err, out)
+	}
+
+	leaderPIDFile := filepath.Join(dir, "leader.pid")
+	childPIDFile := filepath.Join(dir, "child.pid")
+	t.Setenv("APEX_TEST_LEADER_PID_FILE", leaderPIDFile)
+	t.Setenv("APEX_TEST_CHILD_PID_FILE", childPIDFile)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resCh := make(chan []acp.HarnessHealth, 1)
+	start := time.Now()
+	go func() {
+		resCh <- acp.CheckHealth(ctx, acp.HealthOptions{
+			Timeout: 30 * time.Second,
+			Agents: func() []acp.AgentConfig {
+				return []acp.AgentConfig{{ID: "hang", Name: "Hang", Badge: "HG", Command: probeBin}}
+			},
+			Lookup: func(id string) (acp.AgentConfig, error) {
+				return acp.AgentConfig{ID: id, Command: probeBin}, nil
+			},
+			HasHome: true,
+		})
+	}()
+
+	leaderPID := waitForPIDFile(t, leaderPIDFile, 10*time.Second)
+	childPID := waitForPIDFile(t, childPIDFile, 10*time.Second)
+	if !isProbePIDAlive(leaderPID) {
+		t.Fatalf("expected leader PID %d to be alive before cancel", leaderPID)
+	}
+	if !isProbePIDAlive(childPID) {
+		t.Fatalf("expected child PID %d to be alive before cancel", childPID)
+	}
+
+	cancel()
+
+	var res []acp.HarnessHealth
+	select {
+	case res = <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CheckHealth did not return promptly after ctx cancel")
+	}
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Fatalf("CheckHealth took %v, expected prompt cancellation", elapsed)
+	}
+	if len(res) != 1 || res[0].Status != acp.HealthError {
+		t.Fatalf("expected HealthError on cancelled probe, got %+v", res)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !isProbePIDAlive(leaderPID) && !isProbePIDAlive(childPID) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("orphaned probe process after ctx cancel: leaderPID=%d alive=%v, childPID=%d alive=%v",
+		leaderPID, isProbePIDAlive(leaderPID), childPID, isProbePIDAlive(childPID))
 }

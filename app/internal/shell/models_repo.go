@@ -482,6 +482,7 @@ func defaultProbeProviderModels(ctx context.Context, cfg acp.AgentConfig) (*acp.
 		// Otherwise Vibe starts the MCP servers of the user's config just to list the models.
 		cfg.Env = append(slices.Clone(cfg.Env), "VIBE_ENABLE_MCP=false", "VIBE_ENABLE_CONNECTORS=false")
 	}
+	cfg.OwnProcessTree = true
 	client, err := acp.Start(cfg, tmpDir, noopACPHandler{})
 	if err != nil {
 		return nil, err

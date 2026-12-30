@@ -2,15 +2,19 @@ package shell
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"apex/internal/swarm"
 )
@@ -109,6 +113,149 @@ func probeVibeAuth(accDir string) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// desktopVibeLogins tracks local attempts through process cleanup and model
+// discovery. Never wait for a login with the manager's registry mutex held.
+type desktopVibeLogins struct {
+	mu                                   sync.Mutex
+	closed                               bool
+	active                               map[string]*desktopVibeLogin
+	timeout, promptTimeout, pollInterval time.Duration // shortened by tests
+}
+
+type desktopVibeLogin struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (v *desktopVibeLogins) cancelAccount(id string) {
+	v.mu.Lock()
+	login := v.active[id]
+	v.mu.Unlock()
+	if login != nil {
+		login.cancel()
+		<-login.done
+	}
+}
+
+func (v *desktopVibeLogins) shutdown() {
+	v.mu.Lock()
+	v.closed = true
+	var pending []*desktopVibeLogin
+	for _, login := range v.active {
+		login.cancel()
+		pending = append(pending, login)
+	}
+	v.mu.Unlock()
+	for _, login := range pending {
+		<-login.done
+	}
+}
+
+func (m *HarnessManager) launchVibeSignIn(id, dir string) (SignInResult, error) {
+	if m.daemon || dir == "" || m.openURL == nil {
+		return SignInResult{Detail: loginNotStarted}, nil
+	}
+	v := &m.vibeLogins
+	v.mu.Lock()
+	if v.closed || v.active[id] != nil {
+		v.mu.Unlock()
+		return SignInResult{}, ErrAccountBusy
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	login := &desktopVibeLogin{cancel: cancel, done: make(chan struct{})}
+	if v.active == nil {
+		v.active = make(map[string]*desktopVibeLogin)
+	}
+	v.active[id] = login
+	v.mu.Unlock()
+
+	finish := func() {
+		cancel()
+		v.mu.Lock()
+		delete(v.active, id)
+		close(login.done)
+		v.mu.Unlock()
+	}
+	fl, err := m.lockAccount("vibe", id, 0)
+	if err != nil {
+		finish()
+		return SignInResult{}, err
+	}
+	if _, err := m.privateDir("accounts", "vibe", id); err != nil {
+		fl.Release()
+		finish()
+		return SignInResult{}, fmt.Errorf("account directory: %w", err)
+	}
+	if m.installIncomplete("vibe") {
+		fl.Release()
+		finish()
+		return SignInResult{}, errHarnessQuarantined
+	}
+
+	// Only the initial result goes to Settings. Never publish or persist
+	// the device code, the page or an error returned by the URL opener.
+	ready := make(chan SignInResult, 1)
+	go func() {
+		defer finish()
+		defer fl.Release()
+		m.runVibeSignIn(ctx, id, dir, ready)
+	}()
+	result := <-ready
+	if !result.Launched {
+		<-login.done
+	}
+	return result, nil
+}
+
+func (m *HarnessManager) runVibeSignIn(ctx context.Context, id, dir string, ready chan<- SignInResult) {
+	tools := m.hostTools()
+	bin, args, env := tools.loginCommand(m.installDir("vibe"), "vibe", "", dir)
+	if bin == "" || ctx.Err() != nil {
+		ready <- SignInResult{Detail: loginNotStarted}
+		return
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = os.TempDir()
+	cmd.Env = tools.loginEnviron(env)
+	v := &m.vibeLogins
+	login := vibeLogin{
+		stop: ctx.Done(), browser: true,
+		timeout: cmp.Or(v.timeout, loginTimeout), promptTimeout: cmp.Or(v.promptTimeout, 20*time.Second),
+		pollInterval: cmp.Or(v.pollInterval, 2*time.Second),
+	}
+	opened := false
+	login.present = func(page, code string, _ time.Duration) bool {
+		if ctx.Err() != nil || m.openURL(page) != nil {
+			return false
+		}
+		opened = true
+		detail := "Complete sign-in in your browser"
+		if code != "" {
+			detail = "Enter this code in your browser: " + code
+		}
+		ready <- SignInResult{Launched: true, Detail: detail}
+		return true
+	}
+	ok, msg := login.run(cmd)
+	if !opened {
+		if msg == loginNoPrompt {
+			msg = "Could not open a trusted Mistral sign-in page. Check your browser or update Vibe."
+		}
+		ready <- SignInResult{Detail: msg}
+		return
+	}
+	if !ok || ctx.Err() != nil || !savedLogin("vibe", dir) {
+		return
+	}
+	if authenticated, _ := probeVibeAuth(dir); !authenticated {
+		return
+	}
+	m.emitChanged()
+	discoverCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_, _ = m.DiscoverModels(discoverCtx, "vibe", id)
 }
 
 // buildEnvSignInCommand runs the harness's own sign-in with the account's environment.

@@ -1,13 +1,20 @@
 package acp_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +24,7 @@ import (
 
 func TestMain(m *testing.M) {
 	acptest.Intercept()
+	interceptLifecycleHelper()
 	os.Exit(m.Run())
 }
 
@@ -582,6 +590,331 @@ func TestLoadSessionCapabilityAndWireContract(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+}
+
+func TestRegistryOwnProcessTreeDefaults(t *testing.T) {
+	if (acp.AgentConfig{}).OwnProcessTree {
+		t.Fatal("AgentConfig zero value must have OwnProcessTree=false")
+	}
+	seenVibe := false
+	for _, a := range acp.Agents() {
+		want := a.ID == "vibe"
+		if a.ID == "vibe" {
+			seenVibe = true
+		}
+		if a.OwnProcessTree != want {
+			t.Fatalf("agent %q OwnProcessTree = %v, want %v", a.ID, a.OwnProcessTree, want)
+		}
+	}
+	if !seenVibe {
+		t.Fatal("vibe missing from registry")
+	}
+}
+
+const (
+	envLifecycleRole  = "APEX_ACP_TEST_LIFECYCLE_ROLE"
+	envLifecycleReady = "APEX_ACP_TEST_LIFECYCLE_READY"
+	envLifecycleStop  = "APEX_ACP_TEST_LIFECYCLE_STOP"
+)
+
+func interceptLifecycleHelper() {
+	role := os.Getenv(envLifecycleRole)
+	if role == "" {
+		return
+	}
+	readyPath := os.Getenv(envLifecycleReady)
+	stopPath := os.Getenv(envLifecycleStop)
+	switch role {
+	case "child":
+		runLifecycleChild(readyPath, stopPath)
+		os.Exit(0)
+	case "agent-exit", "agent-exit-inherit-stdout", "agent-stubborn":
+		runLifecycleAgent(role == "agent-stubborn", role == "agent-exit-inherit-stdout", readyPath, stopPath)
+		os.Exit(0)
+	default:
+		os.Exit(2)
+	}
+}
+
+func runLifecycleChild(readyPath, stopPath string) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		os.Exit(2)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(conn, "alive\n")
+			_ = conn.Close()
+		}
+	}()
+	tmp := readyPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(ln.Addr().String()), 0o644); err != nil {
+		os.Exit(2)
+	}
+	if err := os.Rename(tmp, readyPath); err != nil {
+		os.Exit(2)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(stopPath); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func runLifecycleAgent(stubborn, inheritStdout bool, readyPath, stopPath string) {
+	if stubborn {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^$")
+	if inheritStdout {
+		child.Stdout = os.Stdout
+	}
+	child.Env = append(os.Environ(),
+		envLifecycleRole+"=child",
+		envLifecycleReady+"="+readyPath,
+		envLifecycleStop+"="+stopPath,
+		"GORACE=atexit_sleep_ms=0",
+	)
+	if err := child.Start(); err != nil {
+		os.Exit(2)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			os.Exit(2)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	if stubborn {
+		time.Sleep(30 * time.Second)
+	}
+}
+
+func lifecycleChildAlive(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	return err == nil && strings.TrimSpace(line) == "alive"
+}
+
+func waitForReadyAddr(t *testing.T, readyPath string) string {
+	t.Helper()
+	var addr string
+	waitFor(t, func() bool {
+		b, err := os.ReadFile(readyPath)
+		if err != nil {
+			return false
+		}
+		addr = strings.TrimSpace(string(b))
+		return addr != ""
+	})
+	return addr
+}
+
+func TestDefaultExitLeavesDetachedChildRunning(t *testing.T) {
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "ready")
+	stopPath := filepath.Join(dir, "stop")
+
+	var addr string
+	t.Cleanup(func() {
+		_ = os.WriteFile(stopPath, nil, 0o644)
+		if addr != "" {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !lifecycleChildAlive(addr) {
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Errorf("detached child at %s did not exit cleanly after sentinel file was written", addr)
+		}
+	})
+
+	cfg := acp.AgentConfig{
+		ID:             "fake-default-exit",
+		Name:           "Fake Default Exit",
+		Command:        os.Args[0],
+		Args:           []string{"-test.run=^$"},
+		OwnProcessTree: false,
+		Env: []string{
+			envLifecycleRole + "=agent-exit",
+			envLifecycleReady + "=" + readyPath,
+			envLifecycleStop + "=" + stopPath,
+			"GORACE=atexit_sleep_ms=0",
+		},
+	}
+	c, err := acp.Start(cfg, dir, &handler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+
+	addr = waitForReadyAddr(t, readyPath)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("child at %s not alive before Close()", addr)
+	}
+
+	c.Close()
+	if err := c.ExitErr(); err != nil {
+		t.Fatalf("exit err = %v, want nil for normal EOF exit", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("detached child at %s was killed when default OwnProcessTree=false agent exited normally", addr)
+	}
+}
+
+func TestDefaultExitLeavesChildWithInheritedStdoutRunning(t *testing.T) {
+	// Ensure closeGrace expires before drainTimeout so Close would escalate if it waited on done instead of exited.
+	restore := acp.SetShutdownTimings(150*time.Millisecond, 150*time.Millisecond, 600*time.Millisecond)
+	t.Cleanup(restore)
+
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "ready")
+	stopPath := filepath.Join(dir, "stop")
+
+	var addr string
+	t.Cleanup(func() {
+		_ = os.WriteFile(stopPath, nil, 0o644)
+		if addr != "" {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !lifecycleChildAlive(addr) {
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Errorf("detached child at %s did not exit cleanly after sentinel file was written", addr)
+		}
+	})
+
+	cfg := acp.AgentConfig{
+		ID:             "fake-default-exit-stdout",
+		Name:           "Fake Default Exit Inherited Stdout",
+		Command:        os.Args[0],
+		Args:           []string{"-test.run=^$"},
+		OwnProcessTree: false,
+		Env: []string{
+			envLifecycleRole + "=agent-exit-inherit-stdout",
+			envLifecycleReady + "=" + readyPath,
+			envLifecycleStop + "=" + stopPath,
+			"GORACE=atexit_sleep_ms=0",
+		},
+	}
+	c, err := acp.Start(cfg, dir, &handler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+
+	addr = waitForReadyAddr(t, readyPath)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("child at %s not alive before Close()", addr)
+	}
+
+	c.Close()
+	if err := c.ExitErr(); err != nil {
+		t.Fatalf("exit err = %v, want nil for normal EOF exit", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("child holding inherited stdout at %s was killed when default OwnProcessTree=false agent exited normally", addr)
+	}
+}
+
+func TestDefaultForcedCloseKillsStubbornTree(t *testing.T) {
+	defer acp.SetShutdownTimings(100*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond)()
+
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "ready")
+	stopPath := filepath.Join(dir, "stop")
+
+	var addr string
+	t.Cleanup(func() {
+		_ = os.WriteFile(stopPath, nil, 0o644)
+	})
+
+	cfg := acp.AgentConfig{
+		ID:             "fake-default-stubborn",
+		Name:           "Fake Default Stubborn",
+		Command:        os.Args[0],
+		Args:           []string{"-test.run=^$"},
+		OwnProcessTree: false,
+		Env: []string{
+			envLifecycleRole + "=agent-stubborn",
+			envLifecycleReady + "=" + readyPath,
+			envLifecycleStop + "=" + stopPath,
+			"GORACE=atexit_sleep_ms=0",
+		},
+	}
+	c, err := acp.Start(cfg, dir, &handler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+
+	addr = waitForReadyAddr(t, readyPath)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("child at %s not alive before forced Close()", addr)
+	}
+
+	// Poison PATH with a decoy taskkill on Windows to prove forced close does not invoke bare "taskkill".
+	decoyMarker := filepath.Join(dir, "decoy-ran")
+	if runtime.GOOS == "windows" {
+		decoyDir := filepath.Join(dir, "decoy-bin")
+		if err := os.MkdirAll(decoyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		decoy := filepath.Join(decoyDir, "taskkill.cmd")
+		if err := os.WriteFile(decoy, []byte("@echo decoy > \""+decoyMarker+"\"\r\n@exit /b 1\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", decoyDir)
+	}
+
+	done := make(chan struct{})
+	go func() { c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close never returned for stubborn agent with OwnProcessTree=false")
+	}
+
+	if err := c.ExitErr(); err == nil {
+		t.Fatal("exit err = nil, want terminated process error")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !lifecycleChildAlive(addr) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if lifecycleChildAlive(addr) {
+		t.Fatalf("child at %s is still alive after forced Close() on OwnProcessTree=false agent", addr)
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(decoyMarker); err == nil {
+			t.Fatal("bare taskkill on PATH was executed during forced Close()")
+		}
+	}
 }
 
 func waitFor(t *testing.T, cond func() bool) {

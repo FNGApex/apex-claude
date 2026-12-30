@@ -33,7 +33,7 @@ const CODE_INTERNAL_ERROR = -32603;
 
 // How long a cancelled turn may take to end before its prompt is answered anyway.
 const CANCEL_TIMEOUT_MS = 10000;
-const SERVER_EXIT_TIMEOUT_MS = 3000;
+const SERVER_EXIT_TIMEOUT_MS = 1000;
 // Running command output is resent whole on every change, so it is sent at most this often and only its tail.
 const OUTPUT_INTERVAL_MS = 250;
 const MAX_OUTPUT_CHARS = 64 * 1024;
@@ -69,13 +69,35 @@ function callClient(method, params) {
   });
 }
 
+/** Every spawned `AppServer`, from `spawn()` until its `close`/`error` handler runs. @type {Set<AppServer>} */
+const activeServers = new Set();
+let closing = false;
+
+function safeVersion(value) {
+  return typeof value === 'string' && value.length <= 32 && /^\d+(?:\.\d+){0,3}$/.test(value) ? value : 'unknown';
+}
+
+function safeProtocol(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 999999 ? String(value) : 'unknown';
+}
+
+/** Terminates the child process directly; descendants stay in the ACP-owned process group or Job Object. */
+function killChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (process.platform === 'win32') child.kill();
+    else child.kill('SIGKILL');
+  } catch {
+    // already exited
+  }
+}
+
 /** One `vibe-app-server` process. It serves one session. */
 class AppServer {
   constructor() {
     this.nextId = 0;
     /** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void }>} */
     this.calls = new Map();
-    this.stderr = '';
     this.exited = false;
     this.version = '';
     /** @type {(method: string, params: any) => void} */
@@ -89,24 +111,24 @@ class AppServer {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    activeServers.add(this);
     this.done = new Promise((resolve) => {
       const finish = (reason) => {
         if (this.exited) return;
         this.exited = true;
-        const err = new Error(`vibe-app-server ${reason}${this.stderr ? `: ${this.stderr.trim()}` : ''}`);
+        activeServers.delete(this);
+        const err = new Error(`vibe-app-server ${reason}`);
         for (const call of this.calls.values()) call.reject(err);
         this.calls.clear();
         this.onExit(err);
         resolve(undefined);
       };
-      this.child.on('error', (err) => finish(`could not be started (${err.message})`));
+      this.child.on('error', () => finish('could not be started'));
       this.child.on('close', (code, signal) => finish(`exited with ${signal || `code ${code}`}`));
     });
     this.child.stdin.on('error', () => {}); // a closed pipe is reported by 'close'
-    this.child.stderr.setEncoding('utf8');
-    this.child.stderr.on('data', (chunk) => {
-      this.stderr = (this.stderr + chunk).slice(-2000);
-    });
+    // Drain stderr without buffering or forwarding it so provider secrets cannot leak.
+    this.child.stderr.resume();
     readline.createInterface({ input: this.child.stdout }).on('line', (line) => this.handleLine(line));
   }
 
@@ -124,7 +146,7 @@ class AppServer {
       if (msg.error) {
         const err = new Error(String(msg.error.message || msg.error.code || 'vibe-app-server error'));
         // Error codes are strings here, such as "conflict".
-        Object.assign(err, { code: msg.error.code, data: msg.error.data });
+        Object.assign(err, { code: msg.error.code, data: msg.error.data, fromServer: true });
         call.reject(err);
       } else {
         call.resolve(msg.result ?? {});
@@ -142,7 +164,7 @@ class AppServer {
   }
 
   write(msg) {
-    if (!this.exited) this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+    if (!this.exited && !this.child.stdin.writableEnded) this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
   }
 
   request(method, params) {
@@ -156,37 +178,90 @@ class AppServer {
 
   async handshake() {
     const init = await this.request('initialize', {
-      clientInfo: { name: 'apexcode', version: BRIDGE_VERSION },
+      clientInfo: { name: 'apexcode', version: BRIDGE_VERSION, entrypoint: 'acp' },
       capabilities: { callbackKinds: ['approval'] },
     });
-    this.version = String(init.serverInfo?.version ?? '');
+    this.version = safeVersion(init.serverInfo?.version);
     if (init.protocolVersion !== APP_SERVER_PROTOCOL_VERSION) {
-      throw new Error(
-        `The installed Mistral Vibe ${this.version} uses app-server protocol ${init.protocolVersion}, but this ApexCode ` +
+      const proto = safeProtocol(init.protocolVersion);
+      const err = new Error(
+        `The installed Mistral Vibe ${this.version} uses app-server protocol ${proto}, but this ApexCode ` +
           `supports only protocol ${APP_SERVER_PROTOCOL_VERSION} (checked with Vibe ${CHECKED_VIBE_VERSION}). ` +
           'Update ApexCode, or install that version of Vibe.',
       );
+      throw Object.assign(err, { safeBridgeError: true });
     }
     this.write({ method: 'initialized', params: {} });
     return this;
   }
 
-  /** Closing stdin ends the server; it is killed if that takes too long. */
+  /** Closing stdin ends the server; the child is killed if that takes too long. */
   async close() {
-    if (this.exited) return;
-    this.child.stdin.end();
-    const timer = setTimeout(() => this.child.kill(), SERVER_EXIT_TIMEOUT_MS);
-    await this.done;
-    clearTimeout(timer);
+    if (!this.exited) {
+      try {
+        this.child.stdin.end();
+      } catch {
+        // already closed
+      }
+      let timer;
+      const timedOut = await Promise.race([
+        this.done.then(() => false),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(true), SERVER_EXIT_TIMEOUT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (timedOut && !this.exited) {
+        killChild(this.child);
+        let killTimer;
+        await Promise.race([
+          this.done,
+          new Promise((resolve) => {
+            killTimer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+          }),
+        ]);
+        clearTimeout(killTimer);
+      }
+    }
+  }
+
+  /** Immediately kills the server without waiting for graceful exit. */
+  async forceClose() {
+    if (!this.exited) {
+      killChild(this.child);
+      try {
+        this.child.stdin.end();
+      } catch {
+        // already closed
+      }
+      let timer;
+      await Promise.race([
+        this.done,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
   }
 }
 
 async function startServer() {
+  if (closing) throw new Error('vibe-app-server bridge is shutting down');
   const server = new AppServer();
+  if (closing) {
+    await server.forceClose();
+    throw new Error('vibe-app-server bridge is shutting down');
+  }
   try {
-    return await server.handshake();
+    const ready = await server.handshake();
+    if (closing) {
+      await server.forceClose();
+      throw new Error('vibe-app-server bridge is shutting down');
+    }
+    return ready;
   } catch (err) {
-    void server.close();
+    await server.forceClose();
     throw err;
   }
 }
@@ -197,6 +272,10 @@ let spareServer = null;
 async function takeServer() {
   const server = spareServer;
   spareServer = null;
+  if (closing) {
+    if (server) await server.forceClose();
+    throw new Error('vibe-app-server bridge is shutting down');
+  }
   return server && !server.exited ? server : startServer();
 }
 
@@ -431,10 +510,10 @@ function projectInstructions(cwd) {
 
 function asAcpError(err) {
   if (err instanceof AcpError) return err;
-  const message = String(err?.message ?? err);
-  if (AUTH_ERROR_CODES.has(err?.code)) return new AcpError(CODE_AUTH_REQUIRED, message);
-  const detail = err?.data?.message ?? err?.data?.reason;
-  return new AcpError(CODE_INTERNAL_ERROR, typeof detail === 'string' && detail !== message ? `${message}: ${detail}` : message);
+  if (AUTH_ERROR_CODES.has(err?.code)) return new AcpError(CODE_AUTH_REQUIRED, 'Mistral Vibe authentication required');
+  if (err?.safeBridgeError === true) return new AcpError(CODE_INTERNAL_ERROR, String(err.message));
+  if (err?.fromServer === true) return new AcpError(CODE_INTERNAL_ERROR, 'vibe-app-server request failed');
+  return new AcpError(CODE_INTERNAL_ERROR, 'vibe-app-server request failed');
 }
 
 const PERMISSION_OPTIONS = {
@@ -501,9 +580,9 @@ class VibeSession {
       this.turnWaiters.clear();
       this.setIdle();
       // Without its server the session is lost. Exit, so that ApexCode sees it and can resume the session.
-      if (this.opened && sessions.get(this.id) === this) {
-        process.stderr.write(`${err.message}\n`);
-        setTimeout(() => process.exit(1), 50);
+      if (!closing && this.opened && sessions.get(this.id) === this) {
+        process.stderr.write('vibe-app-server exited unexpectedly\n');
+        process.exit(1);
       }
     };
   }
@@ -569,8 +648,8 @@ class VibeSession {
         sessionId: this.id,
         input: [{ type: 'text', text: `Project instructions (AGENTS.md) for this workspace:\n\n${text}` }],
       });
-    } catch (err) {
-      process.stderr.write(`could not add the project's AGENTS.md: ${err?.message ?? err}\n`);
+    } catch {
+      process.stderr.write('could not add the project AGENTS.md\n');
     }
   }
 
@@ -919,7 +998,7 @@ class VibeSession {
       if (turn.status === 'failed') {
         if (turn.error?.code === 'refusal') return 'refusal';
         const err = new Error(String(turn.error?.message || 'the Vibe turn failed'));
-        throw Object.assign(err, { code: turn.error?.code });
+        throw Object.assign(err, { code: turn.error?.code, safeBridgeError: true });
       }
       if (turn.stopReason === 'limit') return 'max_turn_requests';
       if (turn.stopReason === 'length') return 'max_tokens';
@@ -982,10 +1061,14 @@ class VibeSession {
     this.cancel();
     if (!this.server.exited && this.id) {
       // Saves the session. The process ends in any case.
+      let timer;
       await Promise.race([
         this.server.request('session/stop', { sessionId: this.id }).catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS)),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+        }),
       ]);
+      clearTimeout(timer);
     }
     await this.server.close();
   }
@@ -995,11 +1078,20 @@ class VibeSession {
 
 async function openSession(params, sessionId) {
   const cwd = path.resolve(String(params?.cwd || process.cwd()));
-  const session = new VibeSession(await takeServer(), cwd);
+  const server = await takeServer();
+  if (closing) {
+    await server.forceClose();
+    throw new Error('vibe-app-server bridge is shutting down');
+  }
+  const session = new VibeSession(server, cwd);
   try {
     await session.open(params?.mcpServers, sessionId);
+    if (closing) {
+      await session.server.forceClose();
+      throw new Error('vibe-app-server bridge is shutting down');
+    }
   } catch (err) {
-    void session.server.close();
+    await session.server.forceClose();
     throw err;
   }
   sessions.set(session.id, session);
@@ -1016,7 +1108,22 @@ const OPTION_IDS = { model: 'model', thought_level: 'thought_level', effort: 'th
 
 const METHODS = {
   async initialize() {
-    spareServer ??= await startServer();
+    let version;
+    if (!spareServer || spareServer.exited) {
+      const server = await startServer();
+      if (closing) {
+        await server.forceClose();
+        throw new Error('vibe-app-server bridge is shutting down');
+      }
+      version = server.version;
+      if (!spareServer || spareServer.exited) {
+        spareServer = server;
+      } else {
+        await server.forceClose();
+      }
+    } else {
+      version = spareServer.version;
+    }
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
       agentCapabilities: {
@@ -1026,7 +1133,7 @@ const METHODS = {
         sessionCapabilities: { close: {} },
         _meta: { steer: true, steering: { supported: true } },
       },
-      agentInfo: { name: 'mistral-vibe', version: spareServer.version },
+      agentInfo: { name: 'mistral-vibe', version },
     };
   },
 
@@ -1106,11 +1213,14 @@ async function handleMessage(line) {
   }
 }
 
-let closing = false;
 async function shutdown() {
   if (closing) return;
   closing = true;
-  await Promise.all([...[...sessions.values()].map((s) => s.close()), spareServer?.close()]);
+  spareServer = null;
+  const opened = [...sessions.values()];
+  const openedServers = new Set(opened.map((s) => s.server));
+  const pending = [...activeServers].filter((s) => !openedServers.has(s));
+  await Promise.allSettled([...opened.map((s) => s.close()), ...pending.map((s) => s.forceClose())]);
   process.exit(0);
 }
 

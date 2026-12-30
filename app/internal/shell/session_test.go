@@ -1066,6 +1066,45 @@ func TestResolveAgentForNonLocalWorkspaceGuestFallbackAndEnvStrip(t *testing.T) 
 		t.Fatalf("local env should preserve host config dirs, got %v", localResolved.Env)
 	}
 
+	// Non-local Vibe keeps OwnProcessTree=true whether resolved on the host or via guest fallback;
+	// non-Vibe controls keep OwnProcessTree=false on both paths.
+	guestVibeCfg, err := m.resolveAgentForWorkspace(vmWS.ID, "vibe", "")
+	if err != nil {
+		t.Fatalf("non-local vibe guest fallback failed: %v", err)
+	}
+	if guestVibeCfg.Command != "vibe-acp" || !guestVibeCfg.OwnProcessTree {
+		t.Fatalf("guestVibeCfg = %+v, want vibe-acp with OwnProcessTree=true", guestVibeCfg)
+	}
+	if guestCfg.OwnProcessTree {
+		t.Fatalf("non-vibe guest fallback must keep OwnProcessTree=false: %+v", guestCfg)
+	}
+	mVibe := NewSessionManager(rec, reg)
+	mVibe.SetEnvManager(envMgr)
+	mVibe.lookup = func(id string) (acp.AgentConfig, error) {
+		return acp.AgentConfig{
+			ID:             id,
+			Name:           id,
+			Command:        "/host/bin/" + id,
+			OwnProcessTree: id == "vibe",
+			Env:            []string{"VIBE_HOME=/host/vibe", "VIBE_TOKEN_STORE=file", "MISTRAL_API_KEY=mk-keep"},
+		}, nil
+	}
+	t.Cleanup(mVibe.Shutdown)
+	vmVibeResolved, err := mVibe.resolveAgentForWorkspace(vmWS.ID, "vibe", "")
+	if err != nil {
+		t.Fatalf("non-local host-resolved vibe failed: %v", err)
+	}
+	if !vmVibeResolved.OwnProcessTree {
+		t.Fatalf("non-local host-resolved vibe must keep OwnProcessTree=true: %+v", vmVibeResolved)
+	}
+	vmClaudeResolved, err := mVibe.resolveAgentForWorkspace(vmWS.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("non-local host-resolved claude failed: %v", err)
+	}
+	if vmClaudeResolved.OwnProcessTree {
+		t.Fatalf("non-local host-resolved claude must keep OwnProcessTree=false: %+v", vmClaudeResolved)
+	}
+
 	// 3. SessionManager-wired thread.remoteReadFile reads guest files and rejects traversal.
 	th := m2.newThread("t77", vmWS.ID, "vm-thread")
 	absPath, data, trunc, err := th.remoteReadFile(context.Background(), "/srv/remote", "src/app.go", 1024)
