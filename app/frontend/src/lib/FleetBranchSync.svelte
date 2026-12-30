@@ -44,7 +44,7 @@
 <div class="sync" role="group" aria-label="Fleet branch sync">
   {#if mismatch}
     <span>The swarm has already started. Sync leaves its starting commit unchanged.</span>
-    <span>Push the current branch from <code>{mismatch.repoPath}</code> only if it still points to
+    <span>Push the original branch from <code>{mismatch.repoPath}</code> to the same paired repository only if the branch still points to
       <code>{mismatch.expectedCommit?.slice(0, 12)}</code>.</span>
   {:else}
     <strong>Sync a branch with the default repository on this host</strong>

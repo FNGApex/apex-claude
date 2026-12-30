@@ -7554,7 +7554,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           if (host.id === local.id || !req.repoPath.trim()) {
             throw new Error('Choose a paired host and a local repository.');
           }
-          const branch = req.branch ?? (req.direction === 'push' && req.expectedCommit ? 'main' : '');
+          const branch = req.branch ?? (req.direction === 'push' && req.expectedSwarmId && req.expectedCommit ? 'main' : '');
           if (!branch.trim()) throw new Error('A branch is required.');
           return {
             ok: true, direction: req.direction, hostId: host.id, branch,

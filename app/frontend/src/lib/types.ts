@@ -2635,8 +2635,8 @@ export type FleetSyncBranchRequest = {
   hostId: string;
   repoPath: string;
 } & (
-  | { direction: 'push' | 'fetch'; branch: string; expectedCommit?: never }
-  | { direction: 'push'; branch?: never; expectedCommit: string }
+  | { direction: 'push' | 'fetch'; branch: string; expectedCommit?: never; expectedSwarmId?: never }
+  | { direction: 'push'; branch?: never; expectedCommit: string; expectedSwarmId: string }
 );
 
 export interface FleetSyncBranchResult {
