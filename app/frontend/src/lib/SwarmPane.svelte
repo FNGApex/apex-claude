@@ -1,6 +1,5 @@
 <script lang="ts">
   import { getContext, tick } from 'svelte';
-  import antigravityIcon from '../assets/icons/antigravity.svg';
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect, { type ApexSelectOption } from './ApexSelect.svelte';
   import { formatError, formatSafeError, type BackendClient } from './backend';
@@ -19,7 +18,6 @@
     loadSwarmZoom,
     mergeApexSwarmSnapshot,
     normalizeApexSwarm,
-    normalizeUnifiedSwarm,
     saveSwarmZoom,
     stepSwarmZoom,
     swarmHarnessBadge,
@@ -32,7 +30,6 @@
     swarmRoleTone,
     type NormalizedSwarmMember,
     type NormalizedSwarmSnapshot,
-    type UnifiedSwarmSnapshot,
   } from './swarm';
   import {
     buildSwarmRadialGraph,
@@ -49,9 +46,8 @@
   import { formatDisplayPath } from './paths';
   import type { ThreadsState } from './threads';
   import type {
-    AgySwarmLogEntry,
-    AgySwarmMemberState,
-    AgySwarmSnapshot,
+    SwarmLogEntry,
+    SwarmMemberState,
     ApexSwarmSnapshot,
     SwarmBoardPost,
     SwarmDaemonStatus,
@@ -71,14 +67,12 @@
     paneId: string;
     client: BackendClient;
     threads: ThreadsState;
-    agySwarms?: Record<string, AgySwarmSnapshot>;
     apexSwarms?: Record<string, ApexSwarmSnapshot>;
     watchdog?: SwarmHardwareSnapshot | null;
     usageSnapshot?: UsageSnapshot | null;
     daemonStatus?: SwarmDaemonStatus | null;
     rootThreadId?: string;
     onOpenThreadInPane: (paneId: string, threadId: string) => void;
-    onSwarmSnapshot?: (snap: AgySwarmSnapshot) => void;
     onApexSwarmSnapshot?: (snap: ApexSwarmSnapshot) => void;
     onRunImproveCycle?: (repoPath?: string, swarmId?: string) => void;
   }
@@ -87,14 +81,12 @@
     paneId,
     client,
     threads,
-    agySwarms = {},
     apexSwarms,
     watchdog,
     usageSnapshot,
     daemonStatus,
     rootThreadId = '',
     onOpenThreadInPane,
-    onSwarmSnapshot,
     onApexSwarmSnapshot,
     onRunImproveCycle,
   }: Props = $props();
@@ -139,20 +131,12 @@
       }
       list.push(normalizeApexSwarm(apex));
     }
-    for (const agy of Object.values(agySwarms)) {
-      if (!agy?.exists || !agy.live) continue;
-      if (rootThreadId && agy.threadId !== rootThreadId) {
-        continue;
-      }
-      list.push(normalizeUnifiedSwarm(agy));
-    }
     list.sort((a, b) => {
       const aTime = a.createdAt ? Date.parse(a.createdAt) : 0;
       const bTime = b.createdAt ? Date.parse(b.createdAt) : 0;
       if (aTime !== bTime && Number.isFinite(aTime) && Number.isFinite(bTime)) {
         return bTime - aTime;
       }
-      if (a.kind !== b.kind) return a.kind === 'apex' ? -1 : 1;
       return b.postCount - a.postCount;
     });
     // Enforce 1 swarm per TUI when scoped to a thread.
@@ -180,9 +164,6 @@
     );
     if (apexForThread) {
       return `apex:${apexForThread.swarmId}`;
-    }
-    if (agySwarms[root]?.exists) {
-      return `agy:${root}`;
     }
     return '';
   }
@@ -237,19 +218,13 @@
     (selectedSwarmKey && swarmByKey[selectedSwarmKey]) || availableSwarms[0] || null,
   );
 
-  let activeRawSwarm = $derived.by((): UnifiedSwarmSnapshot | null => {
-    const sw = activeSwarm;
-    if (!sw) return null;
-    if (sw.kind === 'apex') {
-      return effectiveApexSwarms[sw.swarmId] ?? null;
-    }
-    return agySwarms[sw.threadId] ?? null;
-  });
+  let activeRawSwarm = $derived<ApexSwarmSnapshot | null>(
+    activeSwarm ? (effectiveApexSwarms[activeSwarm.swarmId] ?? null) : null,
+  );
 
-  let isApex = $derived(activeSwarm?.kind === 'apex');
   let primaryRepoPath = $derived(activeSwarm?.repoPaths[0] ?? '');
   let activeHostId = $derived(activeSwarm?.hostId || 'local');
-  let isRemote = $derived(isApex && activeHostId !== 'local');
+  let isRemote = $derived(activeHostId !== 'local');
 
   let effectiveWatchdog = $derived<SwarmHardwareSnapshot | null>(
     activeSwarm?.watchdog ?? (isRemote ? null : localWatchdog ?? effectiveGlobalWatchdog ?? null),
@@ -270,7 +245,7 @@
   let localClientId = $derived(effectiveDaemonStatus?.clientId || fallbackClientId);
   let lockState = $derived(swarmLockState(lock, localClientId));
   // Legacy board and management RPCs only address swarms on the local daemon.
-  let boardReadOnly = $derived(isRemote || (isApex && lockState.status === 'other'));
+  let boardReadOnly = $derived(isRemote || lockState.status === 'other');
   let takeoverFor = $state('');
 
   $effect(() => {
@@ -283,7 +258,7 @@
   );
 
   $effect(() => {
-    if (!isApex || localClientId) return;
+    if (!activeSwarm || localClientId) return;
     let cancelled = false;
     void client.getSwarmDaemonStatus().then((status) => {
       if (!cancelled) fallbackClientId = status.clientId ?? '';
@@ -322,7 +297,7 @@
   $effect(() => {
     void lockChecks;
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || hostBusy) return;
+    if (!sw || hostBusy) return;
     const delay = swarmLockRecheckDelay(lock, { owned: lockState.status === 'owned' });
     if (delay === null) return;
     const hostId = activeHostId;
@@ -336,7 +311,7 @@
 
   async function handleHostAction(action: 'power' | 'auto' | 'lock' | 'release' | 'takeover', seconds?: number) {
     const sw = activeSwarm;
-    if (hostBusy || !sw || sw.kind !== 'apex') return;
+    if (hostBusy || !sw) return;
     const hostId = activeHostId;
     const id = sw.swarmId;
     const force = action === 'takeover';
@@ -403,10 +378,7 @@
     }
     if (snap.key !== initializedViewFor) {
       initializedViewFor = snap.key;
-      const hasOverviewContent =
-        snap.kind === 'apex' ||
-        Boolean(snap.plan?.goal || (snap.plan?.threads && snap.plan.threads.length > 0));
-      activeView = hasOverviewContent ? 'overview' : 'board';
+      activeView = 'overview';
       selectedPostSeq = null;
       inspectedMemberName = '';
       memberLogEntries = [];
@@ -424,7 +396,7 @@
       graphPanX = 0;
       graphPanY = 0;
       showFinishedGraph = false;
-      steerTarget = snap.kind === 'apex' ? resolveApexOrchName(snap.members) : 'coordinator';
+      steerTarget = resolveApexOrchName(snap.members);
       replaySeq = snap.posts.reduce((m, p) => (p.seq > m ? p.seq : m), 0);
     }
   });
@@ -432,7 +404,7 @@
   // Hydrate HITL inbox, reflection stats, watchdog telemetry, and tool requests for the active apex-swarmd swarm.
   $effect(() => {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || isRemote) {
+    if (!sw || isRemote) {
       hitlMessages = [];
       reflectionStats = null;
       toolRequests = [];
@@ -462,7 +434,7 @@
     availableSwarms.map((s) => ({
       value: s.key,
       label: s.title || s.swarmId || s.threadId,
-      detail: `${s.kind === 'apex' ? 'Cross-ACP' : 'AGY'} · ${s.live ? 'LIVE · ' : ''}${s.workingCount}w · #${s.postCount}`,
+      detail: `${s.live ? 'LIVE · ' : ''}${s.workingCount}w · #${s.postCount}`,
     })),
   );
 
@@ -487,7 +459,7 @@
         if (!late(updated)) {
           notifyApexSnapshot({ ...updated, hostId, hostName: updated.hostName || sw.hostName });
         }
-      } else if (sw.kind === 'apex') {
+      } else {
         const repo = sw.repoPaths[0] ?? '';
         const [snap, hitl, stats, wd, reqs] = await Promise.all([
           client.getApexSwarm(sw.swarmId),
@@ -501,9 +473,6 @@
         if (stats) reflectionStats = stats;
         if (wd) localWatchdog = wd;
         toolRequests = reqs;
-      } else {
-        const snap = await client.getAgySwarm(sw.threadId);
-        onSwarmSnapshot?.(snap);
       }
     } catch (err) {
       paneError = formatError(err);
@@ -532,7 +501,7 @@
 
   async function handleArchiveCheckpoint(): Promise<void> {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || !sw.live || boardReadOnly || archiving) return;
+    if (!sw || !sw.live || boardReadOnly || archiving) return;
     archiving = true;
     paneError = null;
     archiveNotice = null;
@@ -556,7 +525,7 @@
 
   async function handleConcludeSwarm(): Promise<void> {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || boardReadOnly || concluding) return;
+    if (!sw || boardReadOnly || concluding) return;
     concluding = true;
     paneError = null;
     try {
@@ -598,7 +567,7 @@
 
   async function handleAckHITL(): Promise<void> {
     const sw = activeSwarm;
-    if (!sw || sw.kind !== 'apex' || boardReadOnly || hitlBusy || hitlMessages.length === 0) return;
+    if (!sw || boardReadOnly || hitlBusy || hitlMessages.length === 0) return;
     hitlBusy = true;
     paneError = null;
     try {
@@ -629,7 +598,7 @@
     return m.task || activeSwarm?.plan?.tasks?.[m.name] || '';
   }
 
-  function effectiveMemberState(m: NormalizedSwarmMember): AgySwarmMemberState {
+  function effectiveMemberState(m: NormalizedSwarmMember): SwarmMemberState {
     return m.killed ? 'killed' : m.state;
   }
 
@@ -712,7 +681,7 @@
 
     const byRole = new Map<string, NormalizedSwarmMember[]>();
     for (const m of snap.members) {
-      const role = m.role || (m.name === 'coordinator' ? 'coordinator' : 'worker');
+      const role = m.role || 'swarm-worker';
       let list = byRole.get(role);
       if (!list) {
         list = [];
@@ -770,7 +739,7 @@
   interface BoardAgentDirectoryEntry {
     name: string;
     role: string;
-    state: AgySwarmMemberState;
+    state: SwarmMemberState;
     harness?: string;
     model: string;
     branch?: string;
@@ -802,13 +771,11 @@
   ]);
 
   function boardAgentSortRank(name: string, role: string): number {
-    const kind: 'apex' | 'agy' = isApex ? 'apex' : 'agy';
-    const core = detectCoreRole(name, role, kind);
+    const core = detectCoreRole(name, role);
     switch (core) {
       case 'hitl':
         return 0;
       case 'swarm-orchestrator':
-      case 'coordinator':
         return 1;
       case 'hardware-watchdog':
         return 2;
@@ -833,7 +800,6 @@
   let boardAgentDirectory = $derived.by<BoardAgentDirectoryEntry[]>(() => {
     const sw = activeSwarm;
     if (!sw) return [];
-    const kind: 'apex' | 'agy' = sw.kind === 'apex' ? 'apex' : 'agy';
     const counts = new Map<string, number>();
     for (const p of searchChannelPosts) {
       if (!p.agent) continue;
@@ -858,7 +824,7 @@
 
     for (const p of sw.posts) {
       if (!p.agent || map.has(p.agent)) continue;
-      const inferredRole = detectCoreRole(p.agent, undefined, kind) ?? '';
+      const inferredRole = detectCoreRole(p.agent, undefined) ?? '';
       map.set(p.agent, {
         name: p.agent,
         role: inferredRole,
@@ -929,7 +895,7 @@
       const agent = boardAgentByName[name] ?? {
         name,
         role: '',
-        state: 'stopped' as AgySwarmMemberState,
+        state: 'stopped' as SwarmMemberState,
         model: '',
         postCount: posts.length,
         killed: false,
@@ -976,7 +942,7 @@
   });
 
   // Steer / Request Swarm bar
-  let steerTarget = $state('coordinator');
+  let steerTarget = $state('');
   let steerText = $state('');
   let steering = $state(false);
   let steerError = $state<string | null>(null);
@@ -985,23 +951,14 @@
   let steerTargetOptions = $derived.by<ApexSelectOption[]>(() => {
     const sw = activeSwarm;
     if (!sw) return [];
-    if (sw.kind === 'apex') {
-      const orchName = apexOrchName;
-      const opts: ApexSelectOption[] = [
-        { value: '__feature__', label: '+ Feature Request' },
-        { value: orchName, label: `@${orchName}` },
-        { value: 'all', label: '@all' },
-      ];
-      for (const m of sw.members) {
-        if (!m.killed && m.name !== orchName) {
-          opts.push({ value: m.name, label: `@${m.name}` });
-        }
-      }
-      return opts;
-    }
-    const opts: ApexSelectOption[] = [{ value: 'coordinator', label: 'Coordinator' }];
+    const orchName = apexOrchName;
+    const opts: ApexSelectOption[] = [
+      { value: '__feature__', label: '+ Feature Request' },
+      { value: orchName, label: `@${orchName}` },
+      { value: 'all', label: '@all' },
+    ];
     for (const m of sw.members) {
-      if (!m.killed && m.name !== 'coordinator') {
+      if (!m.killed && m.name !== orchName) {
         opts.push({ value: m.name, label: `@${m.name}` });
       }
     }
@@ -1016,26 +973,20 @@
     steering = true;
     steerError = null;
     try {
-      if (sw.kind === 'apex') {
-        if (steerTarget === '__feature__') {
-          await client.submitSwarmRequest({
-            swarmId: sw.swarmId,
-            prompt: trimmed,
-            repoPath: sw.repoPaths[0] ?? '',
-          });
-        } else {
-          const hasMention = trimmed.startsWith('@');
-          const body = hasMention ? trimmed : `@${steerTarget} ${trimmed}`;
-          await client.postSwarmBoard(sw.swarmId, 'hitl', body, boardChannel || 'general');
-        }
-        steerText = '';
-        const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
-        if (updated) notifyApexSnapshot(updated);
+      if (steerTarget === '__feature__') {
+        await client.submitSwarmRequest({
+          swarmId: sw.swarmId,
+          prompt: trimmed,
+          repoPath: sw.repoPaths[0] ?? '',
+        });
       } else {
-        const payload = steerTarget === 'coordinator' ? trimmed : `@${steerTarget} ${trimmed}`;
-        await client.sendPrompt(sw.threadId, payload);
-        steerText = '';
+        const hasMention = trimmed.startsWith('@');
+        const body = hasMention ? trimmed : `@${steerTarget} ${trimmed}`;
+        await client.postSwarmBoard(sw.swarmId, 'hitl', body, boardChannel || 'general');
       }
+      steerText = '';
+      const updated = await client.getApexSwarm(sw.swarmId).catch(() => null);
+      if (updated) notifyApexSnapshot(updated);
     } catch (err) {
       steerError = formatError(err);
     } finally {
@@ -1046,11 +997,7 @@
   function focusSteerFor(target: string): void {
     if (boardReadOnly) return;
     activeView = 'board';
-    if (isApex) {
-      steerTarget = target || apexOrchName;
-    } else {
-      steerTarget = target && target !== 'coordinator' ? target : 'coordinator';
-    }
+    steerTarget = target || apexOrchName;
     void tick().then(() => steerInputEl?.focus());
   }
 
@@ -1066,7 +1013,7 @@
   let memberQuery = $state('');
   let showKilledMembers = $state(false);
   let inspectedMemberName = $state('');
-  let memberLogEntries = $state<AgySwarmLogEntry[]>([]);
+  let memberLogEntries = $state<SwarmLogEntry[]>([]);
   let memberLogLoading = $state(false);
   let memberLogError = $state<string | null>(null);
 
@@ -1083,7 +1030,6 @@
         m.tier ?? '',
         m.branch ?? '',
         memberTask(m),
-        m.workspaceMode ?? '',
       ]
         .join(' ')
         .toLowerCase()
@@ -1091,28 +1037,6 @@
     );
   });
 
-  // AGY grouping (preserved 100%)
-  let coordinatorMembers = $derived(
-    filteredMembers.filter((m) => !m.killed && (m.role === 'coordinator' || m.name === 'coordinator')),
-  );
-  let workingMembers = $derived(
-    filteredMembers.filter(
-      (m) =>
-        !m.killed &&
-        m.role !== 'coordinator' &&
-        m.name !== 'coordinator' &&
-        m.state === 'working',
-    ),
-  );
-  let standingByMembers = $derived(
-    filteredMembers.filter(
-      (m) =>
-        !m.killed &&
-        m.role !== 'coordinator' &&
-        m.name !== 'coordinator' &&
-        m.state !== 'working',
-    ),
-  );
   let killedMembers = $derived(filteredMembers.filter((m) => m.killed));
 
   // Cross-ACP role grouping
@@ -1164,10 +1088,7 @@
     memberLogError = null;
     memberLogEntries = [];
     try {
-      const entries =
-        sw.kind === 'apex'
-          ? await client.getSwarmMemberLog(sw.swarmId, memberName)
-          : await client.getAgySwarmMemberLog(sw.threadId, memberName);
+      const entries = await client.getSwarmMemberLog(sw.swarmId, memberName);
       if (inspectedMemberName === memberName) {
         memberLogEntries = entries;
       }
@@ -1185,7 +1106,6 @@
   // --- Tab 4: Expanding Radial Interaction-Tree Graph + Replay ---
 
   const EMPTY_RADIAL_GRAPH: SwarmRadialGraph = {
-    kind: 'agy',
     nodes: [],
     edges: [],
     maxSeq: 0,
@@ -1479,8 +1399,6 @@
         return 'WD';
       case 'merge-resolver':
         return 'MRG';
-      case 'coordinator':
-        return 'COORD';
       default:
         return 'HUB';
     }
@@ -1491,7 +1409,6 @@
       case 'hitl':
         return 'var(--ok)';
       case 'swarm-orchestrator':
-      case 'coordinator':
         return 'var(--accent)';
       case 'hardware-watchdog':
         return 'var(--warn)';
@@ -1588,7 +1505,7 @@
     return node.killed ? 0.42 : 1;
   }
 
-  function stateDotColor(state: AgySwarmMemberState): string {
+  function stateDotColor(state: SwarmMemberState): string {
     switch (state) {
       case 'working':
         return 'var(--ok)';
@@ -1622,30 +1539,19 @@
 <div
   class="swarm-pane"
   data-slot="swarm-pane"
-  aria-label={isApex ? 'Apex Persistent Swarm Board' : 'Antigravity Swarm Board'}
+  aria-label="Apex Persistent Swarm Board"
 >
   <header class="swarm-header" data-slot="swarm-header">
     <div class="header-row">
       <div class="header-left">
         <span class="brand-badge" aria-hidden="true">
-          {#if isApex}
-            <ApexLogo variant="mark" accentCore={true} size={13} />
-          {:else}
-            <img
-              src={antigravityIcon}
-              alt=""
-              class="brand-icon"
-              width="14"
-              height="14"
-              draggable="false"
-            />
-          {/if}
+          <ApexLogo variant="mark" accentCore={true} size={13} />
         </span>
         <span class="header-title truncate">
           {activeSwarm ? activeSwarm.title : 'Swarm Board'}
         </span>
 
-        {#if activeSwarm && isApex}
+        {#if activeSwarm}
           {#if isRemote}
             <span class="daemon-pill ok">Hosted</span>
           {:else if effectiveDaemonStatus === null || effectiveDaemonStatus.running}
@@ -1674,11 +1580,6 @@
           {:else}
             <span class="state-pill state-stopped">Concluded</span>
           {/if}
-        {:else if activeSwarm?.live}
-          <span class="live-pill">
-            <span class="live-dot" aria-hidden="true"></span>
-            Live
-          </span>
         {/if}
 
         {#if activeSwarm}
@@ -1707,7 +1608,7 @@
             options={swarmSelectOptions}
           />
         {/if}
-        {#if activeSwarm && isApex && activeSwarm.live}
+        {#if activeSwarm && activeSwarm.live}
           <button
             type="button"
             class="hdr-btn"
@@ -1818,7 +1719,7 @@
       </div>
     </div>
 
-    {#if activeSwarm && isApex}
+    {#if activeSwarm}
       {@const power = activeSwarm.powerState}
       {@const other = lockState.status === 'other'}
       <div class="host-bar">
@@ -1965,7 +1866,7 @@
         <div class="empty-title">No swarm detected</div>
         <p class="empty-copy">
           Run <code translate="no">/swarm &lt;task&gt;</code> in any Claude, Codex, Antigravity, Grok Build or Mistral Vibe thread
-          (or <code translate="no">/swarm --apex &lt;task&gt;</code> for a persistent cross-ACP swarm) to start one.
+          to start a persistent cross-ACP swarm.
         </p>
         {#if effectiveDaemonStatus && !effectiveDaemonStatus.running}
           <div class="empty-actions">
@@ -1986,7 +1887,7 @@
     {#if activeView === 'overview'}
     <div class="tab-scroll overview-view" role="tabpanel" aria-label="Swarm Overview">
       <section class="goal-card">
-        <span class="goal-card-label">{isApex ? 'Persistent Cross-ACP Swarm' : 'Goal'}</span>
+        <span class="goal-card-label">Persistent Cross-ACP Swarm</span>
         <h2 class="goal-card-title">
           {activeSwarm.plan?.goal?.title || activeSwarm.title || 'Swarm'}
         </h2>
@@ -1996,223 +1897,221 @@
         </p>
       </section>
 
-      {#if isApex}
-        {#if effectiveWatchdog}
-          <section class="watchdog-strip" class:throttled={effectiveWatchdog.throttled} aria-label="Hardware Watchdog telemetry">
-            <div class="watchdog-left">
-              <span class="role-pill tone-warn">Watchdog</span>
-              <span class="wd-metric" title={`Load 1m/5m/15m: ${effectiveWatchdog.load1.toFixed(2)} / ${effectiveWatchdog.load5.toFixed(2)} / ${effectiveWatchdog.load15.toFixed(2)}`}>
-                CPU {effectiveWatchdog.load1.toFixed(1)}/{effectiveWatchdog.cpuCount || '?'}c
-              </span>
-              <span class="counter-sep" aria-hidden="true">·</span>
-              <span class="wd-metric" title={`${effectiveWatchdog.ramFreeGb.toFixed(1)} GB free of ${effectiveWatchdog.ramTotalGb.toFixed(1)} GB`}>
-                RAM {Math.round(effectiveWatchdog.ramUsedPercent)}%
-              </span>
-              <span class="counter-sep" aria-hidden="true">·</span>
-              <span class="wd-metric" title={effectiveWatchdog.diskPath || 'Host disk'}>
-                Disk {effectiveWatchdog.diskFreeGb.toFixed(1)} GB free
-              </span>
-              <span class="counter-sep" aria-hidden="true">·</span>
-              <span class="wd-metric">
-                Leases {effectiveWatchdog.activeLeases}
-              </span>
-              <span class="counter-sep" aria-hidden="true">·</span>
-              <span class="wd-metric">
-                Checkouts {effectiveWatchdog.activeCheckouts}
-              </span>
-            </div>
-            {#if effectiveWatchdog.throttled}
-              <span
-                class="throttle-pill"
-                title={(effectiveWatchdog.reasons ?? []).join('; ') || 'Hardware backpressure active'}
-              >
-                Throttled{#if effectiveWatchdog.reasons?.length}: {effectiveWatchdog.reasons[0]}{/if}
-              </span>
-            {/if}
-          </section>
-        {/if}
-
-        <section class="reflections-strip" aria-label="Sign-off reflections">
-          <div class="reflections-left">
-            <span class="section-title">Reflections</span>
-            <span class="section-count">{pendingReflectionCount} pending</span>
-            {#if reflectionStats && reflectionStats.consumed > 0}
-              <span class="meta">{reflectionStats.consumed} consumed</span>
-            {/if}
+      {#if effectiveWatchdog}
+        <section class="watchdog-strip" class:throttled={effectiveWatchdog.throttled} aria-label="Hardware Watchdog telemetry">
+          <div class="watchdog-left">
+            <span class="role-pill tone-warn">Watchdog</span>
+            <span class="wd-metric" title={`Load 1m/5m/15m: ${effectiveWatchdog.load1.toFixed(2)} / ${effectiveWatchdog.load5.toFixed(2)} / ${effectiveWatchdog.load15.toFixed(2)}`}>
+              CPU {effectiveWatchdog.load1.toFixed(1)}/{effectiveWatchdog.cpuCount || '?'}c
+            </span>
+            <span class="counter-sep" aria-hidden="true">·</span>
+            <span class="wd-metric" title={`${effectiveWatchdog.ramFreeGb.toFixed(1)} GB free of ${effectiveWatchdog.ramTotalGb.toFixed(1)} GB`}>
+              RAM {Math.round(effectiveWatchdog.ramUsedPercent)}%
+            </span>
+            <span class="counter-sep" aria-hidden="true">·</span>
+            <span class="wd-metric" title={effectiveWatchdog.diskPath || 'Host disk'}>
+              Disk {effectiveWatchdog.diskFreeGb.toFixed(1)} GB free
+            </span>
+            <span class="counter-sep" aria-hidden="true">·</span>
+            <span class="wd-metric">
+              Leases {effectiveWatchdog.activeLeases}
+            </span>
+            <span class="counter-sep" aria-hidden="true">·</span>
+            <span class="wd-metric">
+              Checkouts {effectiveWatchdog.activeCheckouts}
+            </span>
           </div>
-          <button
-            type="button"
-            class="ctrl-btn"
-            disabled={boardReadOnly}
-            onclick={() => triggerImproveCycle(primaryRepoPath, activeSwarm.swarmId)}
-          >
-            Run Improvement Cycle
-          </button>
+          {#if effectiveWatchdog.throttled}
+            <span
+              class="throttle-pill"
+              title={(effectiveWatchdog.reasons ?? []).join('; ') || 'Hardware backpressure active'}
+            >
+              Throttled{#if effectiveWatchdog.reasons?.length}: {effectiveWatchdog.reasons[0]}{/if}
+            </span>
+          {/if}
         </section>
+      {/if}
 
-        {#if hitlMessages.length > 0 || activeSwarm.pendingHitlCount > 0}
-          <section class="overview-section">
-            <div class="section-head">
-              <span class="section-title">HITL Inbox</span>
-              <div class="section-head-actions">
-                <span class="section-count">{hitlMessages.length || activeSwarm.pendingHitlCount}</span>
-                {#if hitlMessages.length > 0}
-                  <button
-                    type="button"
-                    class="ctrl-btn"
-                    disabled={boardReadOnly || hitlBusy}
-                    onclick={() => void handleAckHITL()}
-                  >
-                    {hitlBusy ? 'Acknowledging…' : 'Acknowledge All'}
-                  </button>
+      <section class="reflections-strip" aria-label="Sign-off reflections">
+        <div class="reflections-left">
+          <span class="section-title">Reflections</span>
+          <span class="section-count">{pendingReflectionCount} pending</span>
+          {#if reflectionStats && reflectionStats.consumed > 0}
+            <span class="meta">{reflectionStats.consumed} consumed</span>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="ctrl-btn"
+          disabled={boardReadOnly}
+          onclick={() => triggerImproveCycle(primaryRepoPath, activeSwarm.swarmId)}
+        >
+          Run Improvement Cycle
+        </button>
+      </section>
+
+      {#if hitlMessages.length > 0 || activeSwarm.pendingHitlCount > 0}
+        <section class="overview-section">
+          <div class="section-head">
+            <span class="section-title">HITL Inbox</span>
+            <div class="section-head-actions">
+              <span class="section-count">{hitlMessages.length || activeSwarm.pendingHitlCount}</span>
+              {#if hitlMessages.length > 0}
+                <button
+                  type="button"
+                  class="ctrl-btn"
+                  disabled={boardReadOnly || hitlBusy}
+                  onclick={() => void handleAckHITL()}
+                >
+                  {hitlBusy ? 'Acknowledging…' : 'Acknowledge All'}
+                </button>
+              {/if}
+            </div>
+          </div>
+          <div class="hitl-list" role="list" aria-label="Pending HITL inbox messages">
+            {#each hitlMessages as msg (msg.seq)}
+              {@const isExpanded = Boolean(expandedHitlSeqs[msg.seq])}
+              {@const previewText = msg.summary || msg.body || ''}
+              {@const bodyText = msg.body || ''}
+              {@const showSummaryInBody = Boolean(msg.summary && bodyText.trim() && msg.summary.trim() !== bodyText.trim())}
+              <article class="hitl-row" class:expanded={isExpanded} role="listitem">
+                <button
+                  type="button"
+                  class="hitl-row-head"
+                  aria-expanded={isExpanded}
+                  onclick={() => toggleHitlRow(msg.seq)}
+                >
+                  <span class="seq-badge" translate="no">#{msg.seq}</span>
+                  <span class="role-pill tone-{hitlKindTone(msg.kind)}">{msg.kind.replace(/_/g, ' ')}</span>
+                  <span class="member-name" translate="no">@{msg.from}</span>
+                  {#if msg.featureId}
+                    <span class="ws-pill" translate="no">{msg.featureId}</span>
+                  {/if}
+                  {#if msg.createdAt}
+                    <span class="meta time-meta push-right">{formatShortTime(msg.createdAt)}</span>
+                  {/if}
+                  <span class="hitl-toggle-label" class:push-right={!msg.createdAt}>
+                    {isExpanded ? 'Show less' : 'Show more'}
+                    <svg
+                      class="toggle-chevron"
+                      class:expanded={isExpanded}
+                      viewBox="0 0 16 16"
+                      width="11"
+                      height="11"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="m6 4 4 4-4 4" />
+                    </svg>
+                  </span>
+                </button>
+                {#if !isExpanded && previewText}
+                  <div class="hitl-row-preview">{previewText}</div>
                 {/if}
-              </div>
-            </div>
-            <div class="hitl-list" role="list" aria-label="Pending HITL inbox messages">
-              {#each hitlMessages as msg (msg.seq)}
-                {@const isExpanded = Boolean(expandedHitlSeqs[msg.seq])}
-                {@const previewText = msg.summary || msg.body || ''}
-                {@const bodyText = msg.body || ''}
-                {@const showSummaryInBody = Boolean(msg.summary && bodyText.trim() && msg.summary.trim() !== bodyText.trim())}
-                <article class="hitl-row" class:expanded={isExpanded} role="listitem">
-                  <button
-                    type="button"
-                    class="hitl-row-head"
-                    aria-expanded={isExpanded}
-                    onclick={() => toggleHitlRow(msg.seq)}
-                  >
-                    <span class="seq-badge" translate="no">#{msg.seq}</span>
-                    <span class="role-pill tone-{hitlKindTone(msg.kind)}">{msg.kind.replace(/_/g, ' ')}</span>
-                    <span class="member-name" translate="no">@{msg.from}</span>
-                    {#if msg.featureId}
-                      <span class="ws-pill" translate="no">{msg.featureId}</span>
+                {#if isExpanded}
+                  <div class="hitl-row-body">
+                    {#if showSummaryInBody}
+                      <div class="hitl-row-summary">{msg.summary}</div>
                     {/if}
-                    {#if msg.createdAt}
-                      <span class="meta time-meta push-right">{formatShortTime(msg.createdAt)}</span>
-                    {/if}
-                    <span class="hitl-toggle-label" class:push-right={!msg.createdAt}>
-                      {isExpanded ? 'Show less' : 'Show more'}
-                      <svg
-                        class="toggle-chevron"
-                        class:expanded={isExpanded}
-                        viewBox="0 0 16 16"
-                        width="11"
-                        height="11"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.6"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="m6 4 4 4-4 4" />
-                      </svg>
-                    </span>
-                  </button>
-                  {#if !isExpanded && previewText}
-                    <div class="hitl-row-preview">{previewText}</div>
-                  {/if}
-                  {#if isExpanded}
-                    <div class="hitl-row-body">
-                      {#if showSummaryInBody}
-                        <div class="hitl-row-summary">{msg.summary}</div>
-                      {/if}
-                      <ChatMarkdown text={bodyText || msg.summary || ''} {client} />
-                    </div>
-                  {/if}
-                </article>
-              {/each}
-            </div>
-          </section>
-        {/if}
-
-        <section class="overview-section">
-          <div class="section-head">
-            <span class="section-title">Feature Combs</span>
-            <span class="section-count">{activeSwarm.features.length}</span>
-          </div>
-          {#if activeSwarm.features.length === 0}
-            <div class="empty-inline">No feature requests submitted yet. Use the Board bar or /swarm to submit one.</div>
-          {:else}
-            <div class="compact-list">
-              {#each activeSwarm.features as feat (feat.id)}
-                {@const mr = findMergeForFeature(feat)}
-                <article class="compact-row">
-                  <div class="compact-row-top">
-                    <span class="status-badge tone-{featureStatusTone(feat.status)}">
-                      {feat.status.replace(/_/g, ' ')}
-                    </span>
-                    <span class="group-title truncate">{feat.title || feat.id}</span>
-                    {#if feat.branch}
-                      <span class="branch-pill truncate" translate="no" title={feat.branch}>{feat.branch}</span>
-                    {/if}
-                    {#if feat.orchestratorName}
-                      <button
-                        type="button"
-                        class="member-link"
-                        translate="no"
-                        onclick={() => filterBoardFor(feat.orchestratorName!)}
-                      >
-                        @{feat.orchestratorName}
-                      </button>
-                    {/if}
-                    <span class="meta push-right">
-                      {(feat.workerNames?.length ?? 0)} {(feat.workerNames?.length ?? 0) === 1 ? 'worker' : 'workers'}
-                    </span>
-                    {#if mr}
-                      <span class="status-badge tone-{featureStatusTone(mr.status)}">
-                        MR: {mr.status}
-                      </span>
-                    {/if}
+                    <ChatMarkdown text={bodyText || msg.summary || ''} {client} />
                   </div>
-                  {#if feat.summary || feat.prompt}
-                    <div class="compact-row-summary truncate" title={feat.summary || feat.prompt}>
-                      {feat.summary || feat.prompt}
-                    </div>
-                  {/if}
-                </article>
-              {/each}
-            </div>
-          {/if}
-        </section>
-
-        <section class="overview-section">
-          <div class="section-head">
-            <span class="section-title">Merge Queue</span>
-            <span class="section-count">{activeSwarm.mergeQueue.length}</span>
+                {/if}
+              </article>
+            {/each}
           </div>
-          {#if activeSwarm.mergeQueue.length === 0}
-            <div class="empty-inline">Merge queue is empty.</div>
-          {:else}
-            <div class="compact-list">
-              {#each activeSwarm.mergeQueue as mr (mr.id)}
-                <article class="compact-row">
-                  <div class="compact-row-top">
-                    <span class="status-badge tone-{featureStatusTone(mr.status)}">{mr.status}</span>
-                    <span class="branch-pill truncate" translate="no">{mr.branch} → {mr.baseBranch || 'main'}</span>
-                    {#if mr.repoPath}
-                      <span class="ws-pill" title={mr.repoPath} translate="no">{shortRepoName(mr.repoPath)}</span>
-                    {/if}
-                    {#if mr.resolverName}
-                      <span class="meta" translate="no">@{mr.resolverName}</span>
-                    {/if}
-                    {#if mr.mergeCommit}
-                      <span class="seq-badge push-right" translate="no">{mr.mergeCommit.slice(0, 7)}</span>
-                    {/if}
-                  </div>
-                  {#if mr.verdictReason}
-                    <div class="compact-row-summary">{mr.verdictReason}</div>
-                  {/if}
-                </article>
-              {/each}
-            </div>
-          {/if}
         </section>
       {/if}
 
       <section class="overview-section">
         <div class="section-head">
-          <span class="section-title">{isApex ? 'Active Topology' : 'Work Groups'}</span>
+          <span class="section-title">Feature Combs</span>
+          <span class="section-count">{activeSwarm.features.length}</span>
+        </div>
+        {#if activeSwarm.features.length === 0}
+          <div class="empty-inline">No feature requests submitted yet. Use the Board bar or /swarm to submit one.</div>
+        {:else}
+          <div class="compact-list">
+            {#each activeSwarm.features as feat (feat.id)}
+              {@const mr = findMergeForFeature(feat)}
+              <article class="compact-row">
+                <div class="compact-row-top">
+                  <span class="status-badge tone-{featureStatusTone(feat.status)}">
+                    {feat.status.replace(/_/g, ' ')}
+                  </span>
+                  <span class="group-title truncate">{feat.title || feat.id}</span>
+                  {#if feat.branch}
+                    <span class="branch-pill truncate" translate="no" title={feat.branch}>{feat.branch}</span>
+                  {/if}
+                  {#if feat.orchestratorName}
+                    <button
+                      type="button"
+                      class="member-link"
+                      translate="no"
+                      onclick={() => filterBoardFor(feat.orchestratorName!)}
+                    >
+                      @{feat.orchestratorName}
+                    </button>
+                  {/if}
+                  <span class="meta push-right">
+                    {(feat.workerNames?.length ?? 0)} {(feat.workerNames?.length ?? 0) === 1 ? 'worker' : 'workers'}
+                  </span>
+                  {#if mr}
+                    <span class="status-badge tone-{featureStatusTone(mr.status)}">
+                      MR: {mr.status}
+                    </span>
+                  {/if}
+                </div>
+                {#if feat.summary || feat.prompt}
+                  <div class="compact-row-summary truncate" title={feat.summary || feat.prompt}>
+                    {feat.summary || feat.prompt}
+                  </div>
+                {/if}
+              </article>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+      <section class="overview-section">
+        <div class="section-head">
+          <span class="section-title">Merge Queue</span>
+          <span class="section-count">{activeSwarm.mergeQueue.length}</span>
+        </div>
+        {#if activeSwarm.mergeQueue.length === 0}
+          <div class="empty-inline">Merge queue is empty.</div>
+        {:else}
+          <div class="compact-list">
+            {#each activeSwarm.mergeQueue as mr (mr.id)}
+              <article class="compact-row">
+                <div class="compact-row-top">
+                  <span class="status-badge tone-{featureStatusTone(mr.status)}">{mr.status}</span>
+                  <span class="branch-pill truncate" translate="no">{mr.branch} → {mr.baseBranch || 'main'}</span>
+                  {#if mr.repoPath}
+                    <span class="ws-pill" title={mr.repoPath} translate="no">{shortRepoName(mr.repoPath)}</span>
+                  {/if}
+                  {#if mr.resolverName}
+                    <span class="meta" translate="no">@{mr.resolverName}</span>
+                  {/if}
+                  {#if mr.mergeCommit}
+                    <span class="seq-badge push-right" translate="no">{mr.mergeCommit.slice(0, 7)}</span>
+                  {/if}
+                </div>
+                {#if mr.verdictReason}
+                  <div class="compact-row-summary">{mr.verdictReason}</div>
+                {/if}
+              </article>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+      <section class="overview-section">
+        <div class="section-head">
+          <span class="section-title">Active Topology</span>
           <span class="section-count">{overviewGroups.length}</span>
         </div>
         <div class="groups-grid">
@@ -2241,11 +2140,9 @@
                       >
                         @{m.name}
                       </button>
-                      {#if isApex}
-                        <span class="role-pill tone-{swarmRoleTone(m.role)}">{swarmRoleLabel(m.role)}</span>
-                        {#if hBadge}
-                          <span class="harness-badge" translate="no">{hBadge}</span>
-                        {/if}
+                      <span class="role-pill tone-{swarmRoleTone(m.role)}">{swarmRoleLabel(m.role)}</span>
+                      {#if hBadge}
+                        <span class="harness-badge" translate="no">{hBadge}</span>
                       {/if}
                       <span class="state-pill compact state-{st}">{st}</span>
                       {#if m.model}
@@ -2392,7 +2289,7 @@
             >
               @{post.agent}
             </button>
-            {#if isApex && memberRole}
+            {#if memberRole}
               <span class="role-pill tone-{swarmRoleTone(memberRole)}">{swarmRoleLabel(memberRole)}</span>
             {/if}
             {#if post.kind}
@@ -2474,7 +2371,7 @@
                   <span class="member-dot small state-{entry.state}" aria-hidden="true"></span>
                   <span class="agent-rail-name truncate" translate="no">@{entry.name}</span>
                 </span>
-                {#if isApex && entry.role}
+                {#if entry.role}
                   <span class="agent-rail-role role-pill tone-{swarmRoleTone(entry.role)}">
                     {swarmRoleLabel(entry.role)}
                   </span>
@@ -2493,7 +2390,7 @@
               <div class="agent-summary-top">
                 <span class="member-dot state-{agentInfo?.state ?? 'stopped'}" aria-hidden="true"></span>
                 <span class="member-name" translate="no">@{boardMember}</span>
-                {#if isApex && agentInfo?.role}
+                {#if agentInfo?.role}
                   <span class="role-pill tone-{swarmRoleTone(agentInfo.role)}">
                     {swarmRoleLabel(agentInfo.role)}
                   </span>
@@ -2581,7 +2478,7 @@
                 <div class="board-agent-section-head">
                   <span class="member-dot small state-{group.agent.state}" aria-hidden="true"></span>
                   <span class="member-name" translate="no">@{group.name}</span>
-                  {#if isApex && group.agent.role}
+                  {#if group.agent.role}
                     <span class="role-pill tone-{swarmRoleTone(group.agent.role)}">
                       {swarmRoleLabel(group.agent.role)}
                     </span>
@@ -2632,17 +2529,13 @@
           class="steer-input"
           bind:value={steerText}
           disabled={boardReadOnly || steering}
-          placeholder={isApex
-            ? steerTarget === '__feature__'
-              ? 'Submit a new parallel feature request to apex-swarmd…'
-              : `Post directly to board for @${steerTarget}…`
-            : steerTarget === 'coordinator'
-              ? 'Send guidance to swarm coordinator…'
-              : `Message @${steerTarget} via coordinator…`}
+          placeholder={steerTarget === '__feature__'
+            ? 'Submit a new parallel feature request to apex-swarmd…'
+            : `Post directly to board for @${steerTarget}…`}
           aria-label="Steer swarm message"
         />
         <button type="submit" class="launch-btn" disabled={boardReadOnly || steering || !steerText.trim()}>
-          {steering ? 'Sending…' : isApex && steerTarget === '__feature__' ? 'Submit' : 'Send'}
+          {steering ? 'Sending…' : steerTarget === '__feature__' ? 'Submit' : 'Send'}
         </button>
       </form>
       {#if steerError}
@@ -2680,11 +2573,9 @@
               <div class="member-card-top">
                 <span class="member-dot state-{st}" aria-hidden="true"></span>
                 <span class="member-name" translate="no">@{m.name}</span>
-                {#if isApex}
-                  <span class="role-pill tone-{swarmRoleTone(m.role)}">{swarmRoleLabel(m.role)}</span>
-                  {#if hBadge}
-                    <span class="harness-badge" translate="no">{hBadge}</span>
-                  {/if}
+                <span class="role-pill tone-{swarmRoleTone(m.role)}">{swarmRoleLabel(m.role)}</span>
+                {#if hBadge}
+                  <span class="harness-badge" translate="no">{hBadge}</span>
                 {/if}
                 <span class="state-pill state-{st}" data-state={st}>{st}</span>
                 {#if m.model}
@@ -2697,8 +2588,6 @@
                   <span class="branch-pill truncate" title={m.worktreePath || m.branch} translate="no">
                     {m.branch}
                   </span>
-                {:else if m.workspaceMode}
-                  <span class="ws-pill">{m.workspaceMode}</span>
                 {/if}
                 <span class="meta seq-meta push-right" translate="no">
                   {#if m.lastReadSeq !== undefined}read #{m.lastReadSeq}{/if}
@@ -2708,7 +2597,7 @@
               {#if tsk}
                 <div class="member-task">{tsk}</div>
               {/if}
-              {#if isApex && m.worktreePath}
+              {#if m.worktreePath}
                 <div class="member-wt truncate" title={m.worktreePath} translate="no">{formatDisplayPath(m.worktreePath, { cwd: primaryRepoPath, workspaceRoots: activeSwarm?.repoPaths })}</div>
               {/if}
               <div class="member-actions">
@@ -2733,47 +2622,15 @@
             </article>
           {/snippet}
 
-          {#if isApex}
-            {#each apexRoleGroups as group (group.role)}
-              <section class="member-group">
-                <div class="section-head">
-                  <span class="section-title">{group.title}</span>
-                  <span class="section-count">{group.members.length}</span>
-                </div>
-                {#each group.members as m (m.name)}{@render memberRow(m)}{/each}
-              </section>
-            {/each}
-          {:else}
-            {#if coordinatorMembers.length > 0}
-              <section class="member-group">
-                <div class="section-head">
-                  <span class="section-title">Coordinator</span>
-                  <span class="section-count">{coordinatorMembers.length}</span>
-                </div>
-                {#each coordinatorMembers as m (m.name)}{@render memberRow(m)}{/each}
-              </section>
-            {/if}
-
-            {#if workingMembers.length > 0}
-              <section class="member-group">
-                <div class="section-head">
-                  <span class="section-title">Active</span>
-                  <span class="section-count">{workingMembers.length}</span>
-                </div>
-                {#each workingMembers as m (m.name)}{@render memberRow(m)}{/each}
-              </section>
-            {/if}
-
-            {#if standingByMembers.length > 0}
-              <section class="member-group">
-                <div class="section-head">
-                  <span class="section-title">Standing By</span>
-                  <span class="section-count">{standingByMembers.length}</span>
-                </div>
-                {#each standingByMembers as m (m.name)}{@render memberRow(m)}{/each}
-              </section>
-            {/if}
-          {/if}
+          {#each apexRoleGroups as group (group.role)}
+            <section class="member-group">
+              <div class="section-head">
+                <span class="section-title">{group.title}</span>
+                <span class="section-count">{group.members.length}</span>
+              </div>
+              {#each group.members as m (m.name)}{@render memberRow(m)}{/each}
+            </section>
+          {/each}
 
           {#if killedMembers.length > 0}
             <section class="member-group">
@@ -3551,12 +3408,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .brand-icon {
-    display: block;
-    object-fit: contain;
     flex-shrink: 0;
   }
 

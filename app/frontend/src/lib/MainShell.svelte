@@ -44,7 +44,6 @@
     focusOrOpenThreadScreen,
     getActiveWorkspaceTab,
     getScreenOwner,
-    isScreenEmpty,
     openSubagentAsOwnScreen,
     openSubagentInParentScreen,
     threadAncestry,
@@ -150,10 +149,10 @@
     resolveSwarmTabWorkingCount,
     worstQuotaStatus,
   } from './swarm';
+  import { pickSwarmBoardRoot, placeLaunchedThread, quickLaunch } from './swarmLaunch';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
-    AgySwarmSnapshot,
     ApexChangedEvent,
     ApexSwarmSnapshot,
     BrowserHostContext,
@@ -165,6 +164,7 @@
     ModelRepositorySnapshot,
     OnboardProjectResult,
     QuickLaunchOptions,
+    ThreadInfo,
     SessionEvent,
     SessionSnapshot,
     SwarmDaemonStatus,
@@ -217,7 +217,6 @@
   let agents = $state<AgentInfo[]>([]);
   let modelRepo = $state<ModelRepositorySnapshot | null>(null);
   let windows = $state<WindowInfo[]>([]);
-  let agySwarmsByThread = $state<Record<string, AgySwarmSnapshot>>({});
   let apexSwarmsById = $state<Record<string, ApexSwarmSnapshot>>({});
   let swarmDaemonStatus = $state<SwarmDaemonStatus | null>(null);
   let swarmWatchdog = $state<SwarmHardwareSnapshot | null>(null);
@@ -742,63 +741,6 @@
 
   const autoOpenedSwarms = new Set<string>();
 
-  function swarmDetectionKey(snap: AgySwarmSnapshot): string {
-    return `${snap.threadId}:${snap.swarmId || snap.sessionId}`;
-  }
-
-  function ensureSwarmTabForDetected(snap: AgySwarmSnapshot, onlyIfLive = false): void {
-    if (!snap.exists || !snap.threadId) return;
-    if (isPopout) {
-      if (snap.threadId !== popout?.initialThreadId) return;
-    } else if (otherWindows(windows).some((w) => w.threadId === snap.threadId)) {
-      return;
-    }
-    if (onlyIfLive && !snap.live) return;
-
-    const key = swarmDetectionKey(snap);
-    const label = snap.title || 'Swarm';
-    const tab = swarmTab(snap.threadId, label);
-
-    const existsInAnyTab = tabStrip.tabs.some(
-      (ws) => findPaneContainingTab(ws.layout.root, tab.id) !== null,
-    );
-    if (existsInAnyTab) {
-      autoOpenedSwarms.add(key);
-      updateAllLayouts((l) => {
-        const existingMeta = l.tabsById?.[tab.id];
-        if (!existingMeta || existingMeta.kind !== 'swarm' || existingMeta.label === label) {
-          return l;
-        }
-        return {
-          ...l,
-          tabsById: {
-            ...(l.tabsById ?? {}),
-            [tab.id]: { ...existingMeta, label },
-          },
-        };
-      });
-      return;
-    }
-
-    if (autoOpenedSwarms.has(key)) return;
-    autoOpenedSwarms.add(key);
-
-    const hostWsTab = findTabWithThread(tabStrip, snap.threadId);
-    if (hostWsTab) {
-      const hostPane = findPaneContainingTab(hostWsTab.layout.root, snap.threadId);
-      if (hostPane) {
-        tabStrip = {
-          ...tabStrip,
-          tabs: tabStrip.tabs.map((ws) =>
-            ws.id === hostWsTab.id
-              ? { ...ws, layout: openTabInPaneBackground(ws.layout, hostPane.id, tab) }
-              : ws,
-          ),
-        };
-      }
-    }
-  }
-
   function removeConcludedApexSwarmFromUI(swarmId: string, rootThreadId?: string): void {
     const existing = apexSwarmsById[swarmId];
     const resolvedRoot = rootThreadId || existing?.rootThreadId || '';
@@ -809,7 +751,7 @@
     }
     autoOpenedSwarms.delete(`apex:${swarmId}`);
     const idsToClose = new Set<string>([swarmId]);
-    if (resolvedRoot && !hasLiveSwarmForThread(resolvedRoot, apexSwarmsById, agySwarmsByThread)) {
+    if (resolvedRoot && !hasLiveSwarmForThread(resolvedRoot, apexSwarmsById)) {
       idsToClose.add(resolvedRoot);
     }
     updateAllLayouts((l) =>
@@ -834,22 +776,6 @@
       swarmWatchdog = snap.watchdog;
     }
     return merged;
-  }
-
-  function removeConcludedAgySwarmFromUI(threadId: string, swarmKey?: string): void {
-    if (threadId in agySwarmsByThread) {
-      const next = { ...agySwarmsByThread };
-      delete next[threadId];
-      agySwarmsByThread = next;
-    }
-    if (swarmKey) {
-      autoOpenedSwarms.delete(swarmKey);
-    }
-    if (!hasLiveSwarmForThread(threadId, apexSwarmsById, agySwarmsByThread)) {
-      updateAllLayouts((l) =>
-        pruneSwarmTabs(l, (tab) => (tab.rootThreadId || '') === threadId),
-      );
-    }
   }
 
   function ensureApexSwarmTabForDetected(snap: ApexSwarmSnapshot, onlyIfLive = false): void {
@@ -910,8 +836,14 @@
 
   function handleOpenSwarm(paneId?: string, rootThreadId?: string): void {
     const prevActiveScreenId = tabStrip.activeTabId;
+    const activeRootId = activeScreenOwner?.kind === 'thread' ? activeScreenOwner.threadId : '';
+    // An empty pane names no thread, so go to the screen that has a live swarm.
     const preferred =
-      rootThreadId || (activeScreenOwner?.kind === 'thread' ? activeScreenOwner.threadId : '');
+      rootThreadId ||
+      pickSwarmBoardRoot(Object.values(apexSwarmsById), activeRootId, (id) =>
+        Boolean(findTabWithThread(tabStrip, id)),
+      ) ||
+      activeRootId;
     const target = ensureTargetOwnedScreen(preferred || undefined, 'Swarm');
     if (!target) return;
     const targetScreen = tabStrip.tabs.find((t) => t.id === target.screenId);
@@ -927,8 +859,7 @@
       ? (apexSwarmsById[finalRootId]?.live ? apexSwarmsById[finalRootId] : undefined) ??
         Object.values(apexSwarmsById).find((s) => s.live && s.rootThreadId === finalRootId)
       : Object.values(apexSwarmsById).find((s) => s.live);
-    const matchedAgy = finalRootId && agySwarmsByThread[finalRootId]?.live ? agySwarmsByThread[finalRootId] : undefined;
-    const label = matchedAgy?.title || matchedApex?.title || 'Swarm';
+    const label = matchedApex?.title || 'Swarm';
     const tab = swarmTab(finalRootId, label);
     const targetPaneId =
       target.screenId === prevActiveScreenId && paneId ? paneId : target.paneId;
@@ -1134,7 +1065,7 @@
           state = mergeTabWorkState(state, 'error');
         }
       } else if (meta.kind === 'swarm') {
-        if (resolveSwarmTabWorkingCount(meta.rootThreadId, apexSwarmsById, agySwarmsByThread) > 0) {
+        if (resolveSwarmTabWorkingCount(meta.rootThreadId, apexSwarmsById) > 0) {
           state = mergeTabWorkState(state, 'working');
         }
       }
@@ -1410,7 +1341,6 @@
         winList,
         uiState,
         modelsSnap,
-        swarmList,
         envStatuses,
         vcStatus,
         pendingReqs,
@@ -1434,7 +1364,6 @@
             )
           : Promise.resolve(null),
         client.listModels().catch(() => null),
-        client.listAgySwarms().catch(() => [] as AgySwarmSnapshot[]),
         client.listEnvironmentStatuses().catch(() => [] as EnvironmentStatus[]),
         client.getVoiceStatus().catch(() => null),
         client.listPendingVaultRequests().catch(() => [] as VaultEntryRequest[]),
@@ -1480,15 +1409,6 @@
       }
       if (modelsSnap) {
         modelRepo = modelsSnap;
-      }
-      if (swarmList.length > 0) {
-        const nextSwarms: Record<string, AgySwarmSnapshot> = { ...agySwarmsByThread };
-        for (const snap of swarmList) {
-          if (snap.threadId) {
-            nextSwarms[snap.threadId] = snap;
-          }
-        }
-        agySwarmsByThread = nextSwarms;
       }
       workspaces = wsList;
       if (uiState) {
@@ -1563,14 +1483,6 @@
       }
 
       if (isInitialHydration) {
-        for (const snap of Object.values(agySwarmsByThread)) {
-          if (!snap.exists || !snap.threadId) continue;
-          if (!snap.live) {
-            autoOpenedSwarms.add(swarmDetectionKey(snap));
-          } else {
-            ensureSwarmTabForDetected(snap, true);
-          }
-        }
         for (const snap of Object.values(apexSwarmsById)) {
           if (!snap.swarmId || !snap.live) continue;
           ensureApexSwarmTabForDetected(snap, true);
@@ -1579,9 +1491,8 @@
         updateAllLayouts((l) =>
           pruneSwarmTabs(l, (tab) => {
             const tid = tab.rootThreadId || '';
-            if (!tid) return Object.values(apexSwarmsById).every((s) => !s.live) &&
-              Object.values(agySwarmsByThread).every((s) => !s.live);
-            return !hasLiveSwarmForThread(tid, apexSwarmsById, agySwarmsByThread);
+            if (!tid) return Object.values(apexSwarmsById).every((s) => !s.live);
+            return !hasLiveSwarmForThread(tid, apexSwarmsById);
           }),
         );
         lastSavedLayoutJson = serializeTabStrip(tabStrip);
@@ -1701,17 +1612,6 @@
     });
     const offModels = client.onModelsChanged((repo) => {
       modelRepo = repo;
-    });
-    const offSwarm = client.onAgySwarmChanged((snap) => {
-      if (!snap.threadId) return;
-      if (!snap.exists || !snap.live) {
-        removeConcludedAgySwarmFromUI(snap.threadId, swarmDetectionKey(snap));
-        return;
-      }
-      agySwarmsByThread = { ...agySwarmsByThread, [snap.threadId]: snap };
-      if (layoutHydrated) {
-        ensureSwarmTabForDetected(snap, false);
-      }
     });
     const offApexSwarm = client.onSwarmChanged((snap) => {
       const stored = storeApexSwarm(snap);
@@ -1847,7 +1747,6 @@
       offOpenFile();
       offHarnesses();
       offModels();
-      offSwarm();
       offApexSwarm();
       offSwarmWatchdog();
       offSwarmHITL();
@@ -1975,39 +1874,27 @@
   ): Promise<void> {
     globalError = null;
     try {
-      const info = await client.createThread({
-        workspaceId: opts.workspaceId,
-        scratch: opts.scratch,
-        harness: opts.harness,
-        accountId: opts.accountId,
-        model: opts.model,
-        effort: opts.effort,
+      await quickLaunch(client, opts, {
+        onThread: (info, prompt) => showLaunchedThread(paneId, info, prompt),
+        onDaemonStatus: (status) => (swarmDaemonStatus = status),
+        onSnapshot: (snap) => storeApexSwarm(snap),
+        // The user may have switched screens meanwhile, so take the pane from the owner screen.
+        onSwarmStarted: (rootThreadId) => handleOpenSwarm(undefined, rootThreadId),
+        onSwarmError: (message) => (globalError = message),
       });
-      if (opts.initialPrompt) {
-        pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: opts.initialPrompt };
-      }
-      threads = upsertThreadInfo(threads, info);
-      if (isScreenEmpty(activeWorkspaceTab)) {
-        tabStrip = {
-          ...tabStrip,
-          tabs: tabStrip.tabs.map((t) =>
-            t.id === activeWorkspaceTab.id
-              ? {
-                  ...t,
-                  ownerThreadId: info.threadId,
-                  layout: openThreadInPane(t.layout, paneId, info.threadId),
-                }
-              : t,
-          ),
-        };
-      } else {
-        tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
-      }
-      void ensureHydrated(info.threadId);
     } catch (err) {
       globalError = formatError(err);
       throw err;
     }
+  }
+
+  function showLaunchedThread(paneId: string, info: ThreadInfo, prompt: string | undefined): void {
+    if (prompt) {
+      pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: prompt };
+    }
+    threads = upsertThreadInfo(threads, info);
+    tabStrip = placeLaunchedThread(tabStrip, paneId, info.threadId);
+    void ensureHydrated(info.threadId);
   }
 
   /** True when `threadId` is the active Screen's owner or one of its descendants. */
@@ -3101,7 +2988,6 @@
       {detachedWindows}
       {activeThreadId}
       activeTabId={activeTab?.id ?? null}
-      agySwarms={agySwarmsByThread}
       {agents}
       {usageSnapshot}
       usageDisplay={uiPrefs.usageDisplay}
@@ -3152,12 +3038,7 @@
           hotkeysEnabled={!paletteOpen && !projectModalOpen && !fallbackSettingsOpen}
           zoomedPaneId={layout.zoomedPaneId}
           {threads}
-          agySwarms={agySwarmsByThread}
-          onSwarmSnapshot={(snap) => {
-            if (!snap.threadId) return;
-            agySwarmsByThread = { ...agySwarmsByThread, [snap.threadId]: snap };
-          }}
-          {workspaces}
+              {workspaces}
           {activeWorkspaceId}
           {envStatusByWorkspace}
           {filesTabPrefs}

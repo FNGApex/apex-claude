@@ -56,7 +56,7 @@ flowchart TB
   own PID and token.
 - Swarm state lives at `<stateDir>/swarms/<swarmId>/` using an Antigravity-inspired file layout (`swarm.json`, `members.json`, `plan.json`, `board.jsonl`, `features.json`, `merge_queue.json`, `watchdog.json`, `hitl_inbox.jsonl`).
 - If the TUI closes, crashes, or hot-swaps, `apex-swarmd` keeps every ACP agent running and buffers HITL updates until any TUI or CLI (`apex swarm`) reconnects.
-- Native swarm support for **Claude Code (`ultracode` / `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`)** and **Codex** is removed; **Antigravity (`agy`)** native swarm support remains intact alongside ApexCode's default cross-ACP swarm daemon.
+- Native swarm support for **Claude Code (`ultracode` / `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`)**, **Codex** and **Antigravity (`agy`)** is removed. `/swarm` routes only to the persistent cross-ACP `apex-swarmd`, on every harness.
 
 ## Host-Owned Swarms and Host ACP Sessions
 

@@ -1,12 +1,10 @@
 import { isOutgoingSwarmAgent } from './messages';
-import { isApexSwarmSnapshot, type UnifiedSwarmSnapshot } from './swarm';
 import type {
-  AgySwarmMemberState,
-  AgySwarmSnapshot,
   ApexSwarmSnapshot,
   SwarmBoardPost,
   SwarmFeatureTask,
   SwarmHardwareToolRequest,
+  SwarmMemberState,
   SwarmMergeRequest,
 } from './types';
 
@@ -14,8 +12,7 @@ export type SwarmCoreRole =
   | 'hitl'
   | 'swarm-orchestrator'
   | 'hardware-watchdog'
-  | 'merge-resolver'
-  | 'coordinator';
+  | 'merge-resolver';
 
 export type SwarmEdgeKind =
   | 'mention'
@@ -34,7 +31,7 @@ export interface RadialGraphOptions {
 export interface RadialGraphNode {
   name: string;
   role: string;
-  state: AgySwarmMemberState;
+  state: SwarmMemberState;
   model: string;
   harness?: string;
   featureId?: string;
@@ -65,7 +62,6 @@ export interface RadialGraphEdge {
 }
 
 export interface SwarmRadialGraph {
-  kind: 'apex' | 'agy';
   nodes: RadialGraphNode[];
   edges: RadialGraphEdge[];
   maxSeq: number;
@@ -126,7 +122,6 @@ const DEFAULT_VIEWBOX: RadialViewBox = { x: -380, y: -250, width: 760, height: 5
 const CORE_ROLE_ORDER: Record<SwarmCoreRole, number> = {
   hitl: 0,
   'swarm-orchestrator': 1,
-  coordinator: 1,
   'hardware-watchdog': 2,
   'merge-resolver': 3,
 };
@@ -136,7 +131,6 @@ const SATELLITE_ROLE_ORDER: Record<SwarmCoreRole, number> = {
   'merge-resolver': 1,
   'hardware-watchdog': 2,
   'swarm-orchestrator': 3,
-  coordinator: 3,
 };
 
 function makeEdgeKey(from: string, to: string): string {
@@ -150,13 +144,6 @@ function normalizeAngle(angle: number): number {
 
 function fmtCoord(value: number): string {
   return Number(value.toFixed(2)).toString();
-}
-
-function extractMemberModel(
-  member: AgySwarmSnapshot['members'][number] | ApexSwarmSnapshot['members'][number],
-): string {
-  const m = member as { appliedModel?: string; model?: string; desiredModel?: string };
-  return m.appliedModel || m.model || m.desiredModel || '';
 }
 
 function structuralPriority(kind: SwarmEdgeKind): number {
@@ -180,17 +167,9 @@ function structuralPriority(kind: SwarmEdgeKind): number {
 export function detectCoreRole(
   name: string,
   role: string | undefined,
-  kind: 'apex' | 'agy',
 ): SwarmCoreRole | undefined {
   const lowerName = name.trim().replace(/^@+/, '').trim().toLowerCase();
   const lowerRole = (role ?? '').trim().toLowerCase();
-
-  if (kind === 'agy') {
-    if (lowerRole === 'coordinator' || lowerName === 'coordinator') {
-      return 'coordinator';
-    }
-    return undefined;
-  }
 
   if (isOutgoingSwarmAgent(name) || isOutgoingSwarmAgent(lowerName) || lowerRole === 'hitl') {
     return 'hitl';
@@ -221,12 +200,12 @@ export function detectCoreRole(
 
 /**
  * Trims leading `@` and whitespace from an actor name, collapsing HITL aliases
- * (`hitl`, `operator`, `user`, `human`) to `'hitl'` in `apex` mode.
+ * (`hitl`, `operator`, `user`, `human`) to `'hitl'`.
  */
-export function normalizeGraphActorName(raw: string, kind: 'apex' | 'agy'): string {
+export function normalizeGraphActorName(raw: string): string {
   const clean = raw.trim().replace(/^@+/, '').trim();
   if (!clean) return '';
-  if (kind === 'apex' && isOutgoingSwarmAgent(clean)) {
+  if (isOutgoingSwarmAgent(clean)) {
     return 'hitl';
   }
   return clean;
@@ -248,7 +227,6 @@ function expandPostMentions(
   post: SwarmBoardPost,
   from: string,
   rosterNames: readonly string[],
-  kind: 'apex' | 'agy',
 ): Set<string> {
   const targets = new Set<string>();
   if (!post.mentions || post.mentions.length === 0) {
@@ -265,7 +243,7 @@ function expandPostMentions(
       }
       continue;
     }
-    const normalized = normalizeGraphActorName(clean, kind);
+    const normalized = normalizeGraphActorName(clean);
     if (normalized && normalized !== from) {
       targets.add(normalized);
     }
@@ -316,11 +294,10 @@ function findFeatureCompletionSeq(
   feat: SwarmFeatureTask,
   allSortedPosts: readonly SwarmBoardPost[],
   coreNodes: ReadonlyMap<string, RadialGraphNode>,
-  kind: 'apex' | 'agy',
 ): number | undefined {
   const cleanId = feat.id.trim();
   const idPattern = cleanId ? new RegExp(`\\b${escapeRegExp(cleanId)}\\b`, 'i') : null;
-  const foName = feat.orchestratorName ? normalizeGraphActorName(feat.orchestratorName, kind) : '';
+  const foName = feat.orchestratorName ? normalizeGraphActorName(feat.orchestratorName) : '';
 
   // (a) Prefer structured feature_completed posts matching feat.id in text,
   //     falling back to matching the feature's orchestrator name.
@@ -331,7 +308,7 @@ function findFeatureCompletionSeq(
       return post.seq;
     }
     if (foCompletedSeq === undefined && foName) {
-      const normAuthor = normalizeGraphActorName(post.agent, kind);
+      const normAuthor = normalizeGraphActorName(post.agent);
       if (normAuthor && normAuthor === foName) {
         foCompletedSeq = post.seq;
       }
@@ -347,9 +324,9 @@ function findFeatureCompletionSeq(
   let fallbackSeq: number | undefined;
   for (const post of allSortedPosts) {
     if (!idPattern.test(post.text) || !COMPLETION_TEXT_RE.test(post.text)) continue;
-    const normAuthor = normalizeGraphActorName(post.agent, kind);
+    const normAuthor = normalizeGraphActorName(post.agent);
     const authorCoreRole =
-      coreNodes.get(normAuthor)?.coreRole ?? detectCoreRole(normAuthor, undefined, kind);
+      coreNodes.get(normAuthor)?.coreRole ?? detectCoreRole(normAuthor, undefined);
     const isPreferred =
       (Boolean(foName) && normAuthor === foName) ||
       authorCoreRole === 'swarm-orchestrator' ||
@@ -365,12 +342,12 @@ function findFeatureCompletionSeq(
 }
 
 /**
- * Builds a radial interaction-tree graph from either an `ApexSwarmSnapshot` or an `AgySwarmSnapshot`.
+ * Builds a radial interaction-tree graph from an `ApexSwarmSnapshot`.
  *
  * When `opts.maxSeq` is provided (replay mode), non-core nodes only appear once they have authored
  * or been mentioned in at least one post with `seq <= opts.maxSeq`, while Core Hub nodes stay visible.
  *
- * By default (`showFinished: false`), Live mode hides completed apex features (and their non-core
+ * By default (`showFinished: false`), Live mode hides completed features (and their non-core
  * members/edges) as well as killed non-core nodes; Replay mode keeps features visible while active
  * and removes them once their completion post passes (`maxSeq >= completionSeq`). Passing
  * `showFinished: true` restores completed features and retired workers.
@@ -380,17 +357,15 @@ function findFeatureCompletionSeq(
  * with a mention edge, its kind is appended to `kinds` without inflating `mentionCount` or `count`.
  */
 export function buildSwarmRadialGraph(
-  snapshot: UnifiedSwarmSnapshot,
+  snapshot: ApexSwarmSnapshot,
   opts: RadialGraphOptions = {},
 ): SwarmRadialGraph {
-  const isApex = isApexSwarmSnapshot(snapshot);
-  const kind: 'apex' | 'agy' = isApex ? 'apex' : 'agy';
   const posts = snapshot.posts ?? [];
   const members = snapshot.members ?? [];
-  const features: readonly SwarmFeatureTask[] = isApex ? (snapshot.features ?? []) : [];
-  const mergeQueue: readonly SwarmMergeRequest[] = isApex ? (snapshot.mergeQueue ?? []) : [];
-  const watchdog = isApex ? snapshot.watchdog : undefined;
-  const pendingHitlCount = isApex ? (snapshot.pendingHitlCount ?? 0) : 0;
+  const features: readonly SwarmFeatureTask[] = snapshot.features ?? [];
+  const mergeQueue: readonly SwarmMergeRequest[] = snapshot.mergeQueue ?? [];
+  const watchdog = snapshot.watchdog;
+  const pendingHitlCount = snapshot.pendingHitlCount ?? 0;
 
   let maxSeq = 0;
   for (const post of posts) {
@@ -415,7 +390,7 @@ export function buildSwarmRadialGraph(
   const rosterNameSet = new Set<string>();
 
   const ensureHitlCore = (): RadialGraphNode => {
-    const hitlState: AgySwarmMemberState = pendingHitlCount > 0 ? 'working' : 'waiting';
+    const hitlState: SwarmMemberState = pendingHitlCount > 0 ? 'working' : 'waiting';
     let hitl = coreNodes.get('hitl');
     if (!hitl) {
       hitl = {
@@ -445,29 +420,26 @@ export function buildSwarmRadialGraph(
     return hitl;
   };
 
-  if (isApex) {
-    ensureHitlCore();
-  }
+  ensureHitlCore();
 
   // Classify snapshot members into core vs non-core.
   for (const member of members) {
     if (!member.name) continue;
-    const normName = normalizeGraphActorName(member.name, kind);
+    const normName = normalizeGraphActorName(member.name);
     if (!normName) continue;
     rosterNameSet.add(normName);
 
-    const apexFields = member as Partial<ApexSwarmSnapshot['members'][number]>;
-    const coreRole = detectCoreRole(normName, member.role, kind);
-    const model = extractMemberModel(member);
+    const coreRole = detectCoreRole(normName, member.role);
+    const model = member.model || '';
     const killed = Boolean(member.killed);
-    const state: AgySwarmMemberState = killed ? 'killed' : member.state;
+    const state: SwarmMemberState = killed ? 'killed' : member.state;
 
     if (coreRole) {
       if (coreRole === 'hitl') {
         const hitl = ensureHitlCore();
         if (model && !hitl.model) hitl.model = model;
-        if (apexFields.harness && !hitl.harness) hitl.harness = apexFields.harness;
-        if (apexFields.tier && !hitl.tier) hitl.tier = apexFields.tier;
+        if (member.harness && !hitl.harness) hitl.harness = member.harness;
+        if (member.tier && !hitl.tier) hitl.tier = member.tier;
         continue;
       }
       coreNodes.set(normName, {
@@ -475,10 +447,10 @@ export function buildSwarmRadialGraph(
         role: member.role || coreRole,
         state,
         model,
-        harness: isApex ? apexFields.harness : 'agy',
-        featureId: apexFields.featureId,
-        branch: apexFields.branch,
-        tier: apexFields.tier,
+        harness: member.harness,
+        featureId: member.featureId,
+        branch: member.branch,
+        tier: member.tier,
         postCount: 0,
         mentionCount: 0,
         isCore: true,
@@ -493,13 +465,13 @@ export function buildSwarmRadialGraph(
 
     nonCoreMemberMap.set(normName, {
       name: normName,
-      role: member.role || (isApex ? 'swarm-worker' : 'worker'),
+      role: member.role || 'swarm-worker',
       state,
       model,
-      harness: isApex ? apexFields.harness : 'agy',
-      featureId: apexFields.featureId,
-      branch: apexFields.branch,
-      tier: apexFields.tier,
+      harness: member.harness,
+      featureId: member.featureId,
+      branch: member.branch,
+      tier: member.tier,
       postCount: 0,
       mentionCount: 0,
       isCore: false,
@@ -510,8 +482,8 @@ export function buildSwarmRadialGraph(
     });
   }
 
-  // Synthesize watchdog core node & annotate watchdog metadata in apex mode.
-  if (isApex && watchdog) {
+  // Synthesize watchdog core node & annotate watchdog metadata.
+  if (watchdog) {
     const hasWatchdog = [...coreNodes.values()].some((n) => n.coreRole === 'hardware-watchdog');
     if (!hasWatchdog) {
       coreNodes.set('hw-watchdog', {
@@ -538,49 +510,25 @@ export function buildSwarmRadialGraph(
     }
   }
 
-  // Synthesize merge-resolver core nodes referenced by mergeQueue in apex mode.
-  if (isApex) {
-    for (const mr of mergeQueue) {
-      if (!mr.resolverName?.trim()) continue;
-      const resolver = normalizeGraphActorName(mr.resolverName, kind);
-      if (!resolver || coreNodes.has(resolver)) continue;
-      coreNodes.set(resolver, {
-        name: resolver,
-        role: 'merge-resolver',
-        state: mr.status === 'reviewing' ? 'working' : 'waiting',
-        model: '',
-        postCount: 0,
-        mentionCount: 0,
-        isCore: true,
-        coreRole: 'merge-resolver',
-        depth: 0,
-        firstSeenSeq: 0,
-        lastActiveSeq: 0,
-        killed: false,
-      });
-    }
-  }
-
-  // Synthesize coordinator for native AGY swarms when there are members or posts.
-  if (!isApex) {
-    const hasCoordinator = [...coreNodes.values()].some((n) => n.coreRole === 'coordinator');
-    if (!hasCoordinator && (members.length > 0 || posts.length > 0)) {
-      coreNodes.set('coordinator', {
-        name: 'coordinator',
-        role: 'coordinator',
-        state: 'waiting',
-        model: '',
-        harness: 'agy',
-        postCount: 0,
-        mentionCount: 0,
-        isCore: true,
-        coreRole: 'coordinator',
-        depth: 0,
-        firstSeenSeq: 0,
-        lastActiveSeq: 0,
-        killed: false,
-      });
-    }
+  // Synthesize merge-resolver core nodes referenced by mergeQueue.
+  for (const mr of mergeQueue) {
+    if (!mr.resolverName?.trim()) continue;
+    const resolver = normalizeGraphActorName(mr.resolverName);
+    if (!resolver || coreNodes.has(resolver)) continue;
+    coreNodes.set(resolver, {
+      name: resolver,
+      role: 'merge-resolver',
+      state: mr.status === 'reviewing' ? 'working' : 'waiting',
+      model: '',
+      postCount: 0,
+      mentionCount: 0,
+      isCore: true,
+      coreRole: 'merge-resolver',
+      depth: 0,
+      firstSeenSeq: 0,
+      lastActiveSeq: 0,
+      killed: false,
+    });
   }
 
   const rosterNames = [...rosterNameSet];
@@ -589,12 +537,12 @@ export function buildSwarmRadialGraph(
   const filteredPostActors = new Set<string>();
 
   for (const post of filteredPosts) {
-    const from = normalizeGraphActorName(post.agent, kind);
+    const from = normalizeGraphActorName(post.agent);
     if (from) {
       filteredPostActors.add(from);
       recordSeq(seenSeq, from, post.seq);
     }
-    const targets = expandPostMentions(post, from, rosterNames, kind);
+    const targets = expandPostMentions(post, from, rosterNames);
     for (const to of targets) {
       filteredPostActors.add(to);
       recordSeq(seenSeq, to, post.seq);
@@ -607,7 +555,7 @@ export function buildSwarmRadialGraph(
   // Ensure any core actor discovered via filteredPosts is placed in coreNodes.
   for (const actor of filteredPostActors) {
     if (coreNodes.has(actor)) continue;
-    const coreRole = detectCoreRole(actor, undefined, kind);
+    const coreRole = detectCoreRole(actor, undefined);
     if (!coreRole) continue;
     if (coreRole === 'hitl') {
       ensureHitlCore();
@@ -638,7 +586,7 @@ export function buildSwarmRadialGraph(
 
   for (const feat of features) {
     const foName = feat.orchestratorName
-      ? normalizeGraphActorName(feat.orchestratorName, kind)
+      ? normalizeGraphActorName(feat.orchestratorName)
       : '';
     if (foName && !coreNodes.has(foName)) {
       if (!featureNodeCandidates.has(foName)) {
@@ -650,7 +598,7 @@ export function buildSwarmRadialGraph(
       }
     }
     for (const rawWorker of feat.workerNames ?? []) {
-      const wName = normalizeGraphActorName(rawWorker, kind);
+      const wName = normalizeGraphActorName(rawWorker);
       if (!wName) continue;
       if (foName && wName !== foName && !featureOwnerByNode.has(wName)) {
         featureOwnerByNode.set(wName, foName);
@@ -669,37 +617,37 @@ export function buildSwarmRadialGraph(
     if (!memberNode.featureId) continue;
     const feat = featureById.get(memberNode.featureId);
     const foName = feat?.orchestratorName
-      ? normalizeGraphActorName(feat.orchestratorName, kind)
+      ? normalizeGraphActorName(feat.orchestratorName)
       : '';
     if (foName && foName !== memberNode.name && !featureOwnerByNode.has(memberNode.name)) {
       featureOwnerByNode.set(memberNode.name, foName);
     }
   }
 
-  // Identify finished features to hide in apex mode.
+  // Identify finished features to hide.
   const hiddenFinishedFeatureIds = new Set<string>();
   const hiddenFinishedNodeNames = new Set<string>();
 
-  if (isApex && !showFinished) {
+  if (!showFinished) {
     for (const feat of features) {
       if (feat.status !== 'completed') continue;
       let shouldHide = false;
       if (!replayMode) {
         shouldHide = true;
       } else {
-        const completionSeq = findFeatureCompletionSeq(feat, allSortedPosts, coreNodes, kind);
+        const completionSeq = findFeatureCompletionSeq(feat, allSortedPosts, coreNodes);
         shouldHide = completionSeq !== undefined && opts.maxSeq! >= completionSeq;
       }
       if (!shouldHide) continue;
       if (feat.id) hiddenFinishedFeatureIds.add(feat.id);
       if (feat.orchestratorName) {
-        const foName = normalizeGraphActorName(feat.orchestratorName, kind);
+        const foName = normalizeGraphActorName(feat.orchestratorName);
         if (foName && !coreNodes.has(foName)) {
           hiddenFinishedNodeNames.add(foName);
         }
       }
       for (const rawWorker of feat.workerNames ?? []) {
-        const wName = normalizeGraphActorName(rawWorker, kind);
+        const wName = normalizeGraphActorName(rawWorker);
         if (wName && !coreNodes.has(wName)) {
           hiddenFinishedNodeNames.add(wName);
         }
@@ -784,7 +732,7 @@ export function buildSwarmRadialGraph(
     }
     includeNonCore({
       name: actor,
-      role: meta?.role ?? (isApex ? 'swarm-worker' : 'worker'),
+      role: meta?.role ?? 'swarm-worker',
       state: 'stopped',
       model: '',
       featureId: meta?.featureId,
@@ -875,13 +823,13 @@ export function buildSwarmRadialGraph(
   // 1. Board @mention posts & per-node counters.
   const nodesWithIncomingMention = new Set<string>();
   for (const post of filteredPosts) {
-    const from = normalizeGraphActorName(post.agent, kind);
+    const from = normalizeGraphActorName(post.agent);
     if (from) {
       const authorNode = visibleNodeMap.get(from);
       if (authorNode) authorNode.postCount += 1;
     }
     if (!from) continue;
-    const targets = expandPostMentions(post, from, rosterNames, kind);
+    const targets = expandPostMentions(post, from, rosterNames);
     for (const to of targets) {
       const targetNode = visibleNodeMap.get(to);
       if (!targetNode) continue;
@@ -894,70 +842,58 @@ export function buildSwarmRadialGraph(
 
   const sortedCoreNodes = [...coreNodes.values()].sort(compareCoreNodes);
   const primarySwarmOrch = sortedCoreNodes.find((n) => n.coreRole === 'swarm-orchestrator');
-  const primaryCoordinator = sortedCoreNodes.find((n) => n.coreRole === 'coordinator');
-  const primaryHub = isApex
-    ? (primarySwarmOrch?.name ?? (visibleNodeMap.has('hitl') ? 'hitl' : sortedCoreNodes[0]?.name))
-    : (primaryCoordinator?.name ?? sortedCoreNodes[0]?.name);
+  const primaryHub =
+    primarySwarmOrch?.name ?? (visibleNodeMap.has('hitl') ? 'hitl' : sortedCoreNodes[0]?.name);
 
   // 2. Feature delegation edges.
-  if (isApex) {
-    if (primarySwarmOrch && visibleNodeMap.has('hitl')) {
-      addEdge('hitl', primarySwarmOrch.name, 'delegation', 0, false);
-    }
-    if (primarySwarmOrch) {
-      for (const node of visibleNodeMap.values()) {
-        if (!node.isCore && node.role.trim().toLowerCase() === 'feature-orchestrator') {
-          addEdge(primarySwarmOrch.name, node.name, 'delegation', 0, false);
-        }
-      }
-    }
-    for (const feat of features) {
-      const foName = feat.orchestratorName
-        ? normalizeGraphActorName(feat.orchestratorName, kind)
-        : '';
-      if (!foName) continue;
-      if (primarySwarmOrch && foName !== primarySwarmOrch.name) {
-        addEdge(primarySwarmOrch.name, foName, 'delegation', 0, false);
-      }
-      for (const rawWorker of feat.workerNames ?? []) {
-        const wName = normalizeGraphActorName(rawWorker, kind);
-        if (wName && wName !== foName) {
-          addEdge(foName, wName, 'delegation', 0, false);
-        }
-      }
-    }
+  if (primarySwarmOrch && visibleNodeMap.has('hitl')) {
+    addEdge('hitl', primarySwarmOrch.name, 'delegation', 0, false);
+  }
+  if (primarySwarmOrch) {
     for (const node of visibleNodeMap.values()) {
-      if (node.isCore || !node.featureId) continue;
-      const feat = featureById.get(node.featureId);
-      const foName = feat?.orchestratorName
-        ? normalizeGraphActorName(feat.orchestratorName, kind)
-        : '';
-      if (foName && foName !== node.name) {
-        addEdge(foName, node.name, 'delegation', 0, false);
-      }
-    }
-  } else if (primaryHub) {
-    for (const node of visibleNodeMap.values()) {
-      if (!node.isCore && !nodesWithIncomingMention.has(node.name)) {
-        addEdge(primaryHub, node.name, 'delegation', 0, false);
+      if (!node.isCore && node.role.trim().toLowerCase() === 'feature-orchestrator') {
+        addEdge(primarySwarmOrch.name, node.name, 'delegation', 0, false);
       }
     }
   }
-
-  // 3. Merge queue activity edges (apex only).
-  if (isApex) {
-    const firstMergeResolver =
-      sortedCoreNodes.find((n) => n.coreRole === 'merge-resolver')?.name ?? '';
-    for (const mr of mergeQueue) {
-      const rawSubmitter = mr.submittedBy || featureById.get(mr.featureId)?.orchestratorName || '';
-      const rawResolver = mr.resolverName || firstMergeResolver;
-      const submitter = rawSubmitter ? normalizeGraphActorName(rawSubmitter, kind) : '';
-      const resolver = rawResolver ? normalizeGraphActorName(rawResolver, kind) : '';
-      if (!submitter || !resolver || submitter === resolver) continue;
-      addEdge(submitter, resolver, 'merge-submit', 0, false);
-      if (mr.status === 'approved' || mr.status === 'rejected') {
-        addEdge(resolver, submitter, 'merge-verdict', 0, false);
+  for (const feat of features) {
+    const foName = feat.orchestratorName
+      ? normalizeGraphActorName(feat.orchestratorName)
+      : '';
+    if (!foName) continue;
+    if (primarySwarmOrch && foName !== primarySwarmOrch.name) {
+      addEdge(primarySwarmOrch.name, foName, 'delegation', 0, false);
+    }
+    for (const rawWorker of feat.workerNames ?? []) {
+      const wName = normalizeGraphActorName(rawWorker);
+      if (wName && wName !== foName) {
+        addEdge(foName, wName, 'delegation', 0, false);
       }
+    }
+  }
+  for (const node of visibleNodeMap.values()) {
+    if (node.isCore || !node.featureId) continue;
+    const feat = featureById.get(node.featureId);
+    const foName = feat?.orchestratorName
+      ? normalizeGraphActorName(feat.orchestratorName)
+      : '';
+    if (foName && foName !== node.name) {
+      addEdge(foName, node.name, 'delegation', 0, false);
+    }
+  }
+
+  // 3. Merge queue activity edges.
+  const firstMergeResolver =
+    sortedCoreNodes.find((n) => n.coreRole === 'merge-resolver')?.name ?? '';
+  for (const mr of mergeQueue) {
+    const rawSubmitter = mr.submittedBy || featureById.get(mr.featureId)?.orchestratorName || '';
+    const rawResolver = mr.resolverName || firstMergeResolver;
+    const submitter = rawSubmitter ? normalizeGraphActorName(rawSubmitter) : '';
+    const resolver = rawResolver ? normalizeGraphActorName(rawResolver) : '';
+    if (!submitter || !resolver || submitter === resolver) continue;
+    addEdge(submitter, resolver, 'merge-submit', 0, false);
+    if (mr.status === 'approved' || mr.status === 'rejected') {
+      addEdge(resolver, submitter, 'merge-verdict', 0, false);
     }
   }
 
@@ -965,7 +901,7 @@ export function buildSwarmRadialGraph(
   const primaryWatchdog = sortedCoreNodes.find((n) => n.coreRole === 'hardware-watchdog')?.name;
   if (primaryWatchdog && opts.toolRequests && opts.toolRequests.length > 0) {
     for (const req of opts.toolRequests) {
-      const requester = normalizeGraphActorName(req.requestedBy, kind);
+      const requester = normalizeGraphActorName(req.requestedBy);
       if (requester && requester !== primaryWatchdog) {
         addEdge(requester, primaryWatchdog, 'watchdog', 0, false);
       }
@@ -1155,7 +1091,6 @@ export function buildSwarmRadialGraph(
   );
 
   return {
-    kind,
     nodes,
     edges,
     maxSeq,
@@ -1199,7 +1134,7 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
     hubRadius = 56;
   } else if (coreNodes.length >= 2) {
     const centerCore = coreNodes.find(
-      (n) => n.coreRole === 'swarm-orchestrator' || n.coreRole === 'coordinator',
+      (n) => n.coreRole === 'swarm-orchestrator',
     );
     if (centerCore) {
       positionedCore.push({ ...centerCore, x: 0, y: 0, angle: 0, radius: 0, ring: 0 });
@@ -1397,14 +1332,14 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
     {
       depth: 0,
       radius: hubRadius,
-      label: graph.kind === 'apex' ? 'Core Hub' : 'Coordinator',
+      label: 'Core Hub',
     },
   ];
   for (let d = 1; d <= graph.maxDepth; d += 1) {
     rings.push({
       depth: d,
       radius: ringRadii[d],
-      label: d === 1 ? (graph.kind === 'apex' ? 'Features' : 'Workers') : `Depth ${d}`,
+      label: d === 1 ? 'Features' : `Depth ${d}`,
     });
   }
 
