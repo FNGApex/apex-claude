@@ -53,3 +53,12 @@ Before reporting completion (or when stopped/checkpointed), write a structured s
 
 - **Summary**, **Went Right**, **Went Wrong**, **Inconsistencies**, **Tooling Proposals**, **Evidence** (commit SHAs,
   worker IDs, board seqs, rejection reasons).
+
+## Windows PowerShell & WSL2 notes
+
+- **Env vars:** bash's `GOWORK=off go test ./...` fails in PowerShell. Set them as statements instead:
+  `$env:GOWORK='off'; $env:CGO_ENABLED='0'; go test ./...` (they persist for the rest of that shell).
+- **Linux tests:** where the repo ships `scripts/test-linux-wsl.ps1`, run Linux Go tests with it instead of
+  cross-compiling or calling `wsl` through Git Bash (which mangles paths):
+  `pwsh -NoProfile -File scripts/test-linux-wsl.ps1 -Packages ./internal/lease`.
+  `Get-Help ./scripts/test-linux-wsl.ps1 -Detailed` lists its options.

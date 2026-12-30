@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,24 +40,27 @@ func leaseCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 	asJSON := fs.Bool("json", false, "")
 
 	var pool, owner, id, priority, level, reason *string
-	var ttl, waitSec, pid, maxSlots, maxRuntime, minFreeVRAM *int
+	var pid, maxSlots, minFreeVRAM *int
+	// Duration flags take plain integer seconds or a Go duration string; see secondsFlag and waitFlag.
+	var ttl, maxRuntime secondsFlag
+	wait := waitFlag(2 * time.Hour)
 	var enforceMaxRuntime *bool
 
 	switch sub {
 	case "run":
 		pool = fs.String("pool", "", "")
 		owner = fs.String("owner", "", "")
-		ttl = fs.Int("ttl", 0, "")
-		waitSec = fs.Int("wait", 7200, "")
-		maxRuntime = fs.Int("max-runtime", 0, "")
+		fs.Var(&ttl, "ttl", "")
+		fs.Var(&wait, "wait", "")
+		fs.Var(&maxRuntime, "max-runtime", "")
 		enforceMaxRuntime = fs.Bool("enforce-max-runtime", false, "")
 		priority = fs.String("priority", "", "")
 	case "acquire":
 		pool = fs.String("pool", "", "")
 		owner = fs.String("owner", "", "")
-		ttl = fs.Int("ttl", 0, "")
+		fs.Var(&ttl, "ttl", "")
 		pid = fs.Int("pid", os.Getppid(), "")
-		waitSec = fs.Int("wait", 7200, "")
+		fs.Var(&wait, "wait", "")
 	case "release":
 		id = fs.String("id", "", "")
 	case "status", "reap":
@@ -64,7 +68,8 @@ func leaseCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		pool = fs.String("pool", "", "")
 		maxSlots = fs.Int("max", 0, "")
 		minFreeVRAM = fs.Int("min-free-vram", -1, "")
-		maxRuntime = fs.Int("max-runtime", -1, "")
+		maxRuntime = -1 // unset: leave the pool's max runtime alone
+		fs.Var(unsettableSecondsFlag{&maxRuntime}, "max-runtime", "")
 	case "set-priority":
 		level = fs.String("level", "", "")
 	case "pause":
@@ -107,9 +112,9 @@ func leaseCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		rc, err := m.Run(lease.RunOpts{
 			Pool:              *pool,
 			Owner:             *owner,
-			TTLSec:            *ttl,
-			WaitTimeout:       time.Duration(*waitSec) * time.Second,
-			MaxRuntimeSec:     *maxRuntime,
+			TTLSec:            int(ttl),
+			WaitTimeout:       time.Duration(wait),
+			MaxRuntimeSec:     int(maxRuntime),
 			EnforceMaxRuntime: *enforceMaxRuntime,
 			Priority:          *priority,
 			Dir:               dir,
@@ -123,11 +128,11 @@ func leaseCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		l, err := m.Acquire(lease.AcquireOpts{
 			Pool:        *pool,
 			Owner:       *owner,
-			TTLSec:      *ttl,
+			TTLSec:      int(ttl),
 			PID:         *pid,
 			Cmd:         "manual",
 			Managed:     false,
-			WaitTimeout: time.Duration(*waitSec) * time.Second,
+			WaitTimeout: time.Duration(wait),
 		})
 		if err != nil {
 			return 0, err
@@ -179,8 +184,9 @@ func leaseCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		if *minFreeVRAM >= 0 {
 			vramPtr = minFreeVRAM
 		}
-		if *maxRuntime >= 0 {
-			rtPtr = maxRuntime
+		if maxRuntime >= 0 {
+			v := int(maxRuntime)
+			rtPtr = &v
 		}
 		pc, err := m.SetLimit(*pool, *maxSlots, vramPtr, rtPtr)
 		if err != nil {
@@ -220,6 +226,76 @@ func leaseCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		return 0, nil
 	}
 	return 0, nil
+}
+
+// maxFlagSeconds is the largest second count that fits both an int and a time.Duration.
+const maxFlagSeconds = int64(min(uint64(math.MaxInt), uint64(math.MaxInt64/time.Second)))
+
+// parseLeaseDuration reads a lease duration flag: plain integer seconds ("1800", "0") or a Go duration string
+// ("30m", "1h", "90s", "2m30s"). Negative values are rejected.
+func parseLeaseDuration(s string) (time.Duration, error) {
+	// Base 0 matches flag.Int, so every integer spelling accepted before durations still means the same.
+	n, err := strconv.ParseInt(s, 0, 64)
+	if errors.Is(err, strconv.ErrRange) || (err == nil && n > maxFlagSeconds) {
+		return 0, errors.New("duration out of range")
+	}
+	d := time.Duration(n) * time.Second
+	if err != nil {
+		if d, err = time.ParseDuration(s); err != nil {
+			return 0, errors.New("want seconds (1800) or a duration (30m, 1h, 2m30s)")
+		}
+	}
+	if n < 0 || d < 0 {
+		return 0, errors.New("duration must not be negative")
+	}
+	return d, nil
+}
+
+// secondsFlag is a duration flag stored as whole seconds. A fraction rounds up, so a positive duration such as
+// 500ms never turns into 0, which means "pool default" (--ttl, run --max-runtime) or "no limit" (set-limit).
+type secondsFlag int
+
+func (f *secondsFlag) String() string { return strconv.Itoa(int(*f)) }
+
+func (f *secondsFlag) Set(s string) error {
+	d, err := parseLeaseDuration(s)
+	if err != nil {
+		return err
+	}
+	sec := int64(d / time.Second)
+	if d%time.Second != 0 {
+		sec++
+	}
+	if sec > maxFlagSeconds {
+		return errors.New("duration out of range")
+	}
+	*f = secondsFlag(sec)
+	return nil
+}
+
+// unsettableSecondsFlag is set-limit's --max-runtime, which also accepts the literal -1 for "leave unchanged".
+type unsettableSecondsFlag struct{ *secondsFlag }
+
+func (f unsettableSecondsFlag) Set(s string) error {
+	if s == "-1" {
+		*f.secondsFlag = -1
+		return nil
+	}
+	return f.secondsFlag.Set(s)
+}
+
+// waitFlag is --wait, which keeps the exact duration. Zero means the manager's default wait.
+type waitFlag time.Duration
+
+func (f *waitFlag) String() string { return time.Duration(*f).String() }
+
+func (f *waitFlag) Set(s string) error {
+	d, err := parseLeaseDuration(s)
+	if err != nil {
+		return err
+	}
+	*f = waitFlag(d)
+	return nil
 }
 
 func printLeaseStatus(w io.Writer, st lease.StatusReport) {

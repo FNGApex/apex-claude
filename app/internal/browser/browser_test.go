@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,6 +575,121 @@ func TestManagerUIAutofill(t *testing.T) {
 	resOTP, err := mgr.FillAuthCodeUI(ctx, tab.TabID, "")
 	if err != nil || !resOTP.Filled || !resOTP.Submitted {
 		t.Fatalf("FillAuthCodeUI failed: %+v, err=%v", resOTP, err)
+	}
+}
+
+// An engine event of the previous page that is still queued when a navigation commits must not move the snapshot epoch
+// afterwards: that drops the refs which an autofill is about to use.
+func TestManagerNavigateAfterQueuedNavigationEvent(t *testing.T) {
+	var hold atomic.Bool
+	held, release := make(chan struct{}), make(chan struct{})
+	mock := NewMockEngineDriver()
+	mgr := NewManager(ManagerConfig{Driver: mock, OnEvent: func(BrowserEvent) {
+		if hold.CompareAndSwap(true, false) {
+			close(held)
+			<-release
+		}
+	}})
+	defer mgr.Close()
+	ctx := context.Background()
+	const oldURL, newURL = "http://127.0.0.1:9000/login", "http://127.0.0.1:9000/2fa"
+	tab, err := mgr.Open(ctx, OpenTabOptions{URL: oldURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.syncEvents(ctx)
+
+	// Stop the event pump, and queue an event behind it.
+	hold.Store(true)
+	mock.EmitEvent(EngineEvent{Kind: "navigation", TabID: tab.TabID, URL: oldURL, Title: "Login"})
+	<-held
+	mock.EmitEvent(EngineEvent{Kind: "navigation", TabID: tab.TabID, URL: oldURL})
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	res, err := mgr.Navigate(ctx, NavigateOptions{TabID: tab.TabID, Action: NavGoto, URL: newURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt, _ := mgr.lookupTab(tab.TabID)
+	committed := mgr.snapshotTabInfo(mt).SnapshotEpoch
+	<-release
+	mgr.syncEvents(ctx)
+	if got := mgr.snapshotTabInfo(mt); got.SnapshotEpoch != committed || got.CommittedURL != newURL {
+		t.Fatalf("after %+v: epoch %d -> %d, URL %q", res, committed, got.SnapshotEpoch, got.CommittedURL)
+	}
+}
+
+func TestNavigatePreservesTerminalStateOnQueuedEvents(t *testing.T) {
+	cases := []struct {
+		name      string
+		event     EngineEvent
+		wantState TabState
+		wantErr   error
+	}{
+		{
+			name:      "crash",
+			event:     EngineEvent{Kind: "crash", Reason: "renderer crashed during navigate"},
+			wantState: StateCrashed,
+			wantErr:   ErrEngineUnavailable,
+		},
+		{
+			name:      "closed",
+			event:     EngineEvent{Kind: "closed"},
+			wantState: StateClosed,
+			wantErr:   ErrTabNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hold atomic.Bool
+			held, release := make(chan struct{}), make(chan struct{})
+			mock := NewMockEngineDriver()
+			mgr := NewManager(ManagerConfig{Driver: mock, OnEvent: func(BrowserEvent) {
+				if hold.CompareAndSwap(true, false) {
+					close(held)
+					<-release
+				}
+			}})
+			defer mgr.Close()
+
+			ctx := context.Background()
+			const oldURL, newURL = "http://127.0.0.1:9000/login", "http://127.0.0.1:9000/2fa"
+			tab, err := mgr.Open(ctx, OpenTabOptions{URL: oldURL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr.syncEvents(ctx)
+
+			// Pause the event pump with a non-terminal event, then queue the terminal event behind it
+			// so syncEvents inside Navigate drains it right before committing state.
+			hold.Store(true)
+			mock.EmitEvent(EngineEvent{Kind: "navigation", TabID: tab.TabID, URL: oldURL, Title: "Login"})
+			<-held
+			ev := tc.event
+			ev.TabID = tab.TabID
+			mock.EmitEvent(ev)
+			time.AfterFunc(50*time.Millisecond, func() { close(release) })
+
+			_, err = mgr.Navigate(ctx, NavigateOptions{TabID: tab.TabID, Action: NavGoto, URL: newURL})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Navigate error = %v, want errors.Is(_, %v)", err, tc.wantErr)
+			}
+
+			mt, ok := mgr.lookupTab(tab.TabID)
+			if !ok {
+				t.Fatalf("tab %q missing after %s event", tab.TabID, tc.name)
+			}
+			got := mgr.snapshotTabInfo(mt)
+			if got.State != tc.wantState {
+				t.Fatalf("tab state = %q, want %q", got.State, tc.wantState)
+			}
+			if got.CommittedURL != oldURL {
+				t.Fatalf("tab CommittedURL = %q, want %q (must not overwrite after %s)", got.CommittedURL, oldURL, tc.name)
+			}
+			if tc.wantState == StateCrashed && got.Error == "" {
+				t.Fatalf("expected non-empty crash error to be preserved")
+			}
+		})
 	}
 }
 
