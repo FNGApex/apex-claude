@@ -145,7 +145,11 @@ func accountCredentialNames(harness string) []string {
 // The interactive CLI writes directly in the account. In particular, Codex
 // inherits the parent defaults on first login but copies an existing auth.json DACL.
 func (m *HarnessManager) prepareAccountSignIn(harness, id string) error {
-	b := privatefs.NewRetryBudget(context.Background())
+	return m.prepareAccountSignInContext(context.Background(), harness, id)
+}
+
+func (m *HarnessManager) prepareAccountSignInContext(ctx context.Context, harness, id string) error {
+	b := privatefs.NewRetryBudget(ctx)
 	dir, err := m.credentialDirWith(b.MkdirAll, "accounts", harness, id)
 	if err != nil || runtime.GOOS != "windows" {
 		return err

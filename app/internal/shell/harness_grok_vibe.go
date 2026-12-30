@@ -183,7 +183,7 @@ func (m *HarnessManager) launchVibeSignIn(id, dir string) (SignInResult, error) 
 		finish()
 		return SignInResult{}, err
 	}
-	if _, err := m.privateDir("accounts", "vibe", id); err != nil {
+	if err := m.prepareAccountSignInContext(ctx, "vibe", id); err != nil {
 		fl.Release()
 		finish()
 		return SignInResult{}, fmt.Errorf("account directory: %w", err)
