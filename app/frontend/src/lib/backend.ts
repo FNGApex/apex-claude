@@ -2737,6 +2737,7 @@ const HOST_INSTALL_ERRORS = new Set([
   'harness installation timed out',
   'install Node.js and npm on this host and retry',
   'install uv on this host and retry',
+  'check that uv can set up managed Python 3.14 on this host and retry',
   'install curl and bash on this host and retry',
   'install PowerShell on this host and retry',
   'check harness data directory permissions on this host and retry',

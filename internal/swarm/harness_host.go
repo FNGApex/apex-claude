@@ -127,6 +127,7 @@ const (
 	HarnessInstallTimedOut         HarnessError = "harness installation timed out"
 	HarnessInstallNeedsNode        HarnessError = "install Node.js and npm on this host and retry"
 	HarnessInstallNeedsUV          HarnessError = "install uv on this host and retry"
+	HarnessInstallNeedsPython      HarnessError = "check that uv can set up managed Python 3.14 on this host and retry"
 	HarnessInstallNeedsCurl        HarnessError = "install curl and bash on this host and retry"
 	HarnessInstallNeedsPowerShell  HarnessError = "install PowerShell on this host and retry"
 	HarnessInstallPermissions      HarnessError = "check harness data directory permissions on this host and retry"
@@ -139,7 +140,7 @@ const (
 func SafeInstallError(message string) string {
 	switch HarnessError(message) {
 	case "", HarnessInstallUnknown, HarnessInstallAlreadyInstalled, HarnessInstallClosed, HarnessInstallFailed,
-		HarnessInstallTimedOut, HarnessInstallNeedsNode, HarnessInstallNeedsUV, HarnessInstallNeedsCurl,
+		HarnessInstallTimedOut, HarnessInstallNeedsNode, HarnessInstallNeedsUV, HarnessInstallNeedsPython, HarnessInstallNeedsCurl,
 		HarnessInstallNeedsPowerShell, HarnessInstallPermissions, HarnessInstallCancelled,
 		HarnessInstallUnsupported, HarnessInstallUnavailable:
 		return message
