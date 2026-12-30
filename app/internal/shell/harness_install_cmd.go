@@ -157,6 +157,9 @@ func (t harnessTools) hostInstallerCommand(name string, args ...string) (*exec.C
 		if tool("node") == "" {
 			return nil, swarm.HarnessInstallNeedsNode
 		}
+		// uv can execute candidates during discovery, before a venv exists
+		// to validate. Never probe PATH Python or inherit uv configuration.
+		args = append([]string{"--managed-python", "--no-config"}, args...)
 	case "sh":
 		// The install pipeline invokes both commands by name.
 		t.dirs = slices.DeleteFunc(slices.Clone(t.dirs), func(dir string) bool {
