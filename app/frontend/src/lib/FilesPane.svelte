@@ -3,6 +3,7 @@
   import { formatError, type BackendClient } from './backend';
   import { copyTextToClipboard } from './clipboard';
   import { isNonLocalTarget } from './env';
+  import { collectWorkspaceRoots, formatDisplayPath, type PathFormatContext } from './paths';
   import { highlightCode, type SyntaxToken } from './syntax';
   import { isTextEntryElement } from './tuiNav';
   import type { DirEntry, DirListing, FilePreview, Workspace } from './types';
@@ -326,6 +327,11 @@
       if (byId) return byId;
     }
     return matchWorkspaceByPath(rootPath) ?? matchWorkspaceByPath(currentDir);
+  });
+
+  let pathCtx = $derived<PathFormatContext>({
+    cwd: resolvedWorkspace?.roots[0] || rootPath,
+    workspaceRoots: collectWorkspaceRoots(workspaces),
   });
 
   let hasGuestEnv = $derived(
@@ -1508,7 +1514,7 @@
               </span>
             {/if}
             <span class="viewer-size">{formatSize(preview.size)}</span>
-            <span class="viewer-path" title={preview.path} translate="no">{preview.path}</span>
+            <span class="viewer-path" title={preview.path} translate="no">{formatDisplayPath(preview.path, pathCtx)}</span>
           </div>
           <div class="viewer-actions">
             {#if preview.kind === 'text'}

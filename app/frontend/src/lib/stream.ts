@@ -15,6 +15,8 @@ import type {
   ToolContent,
   ToolLocation,
 } from './types';
+import { relativizeEmbeddedPaths, type PathFormatContext } from './paths';
+import { extractSkillRead } from './skillRead';
 
 export interface UserBlock {
   id: string;
@@ -115,6 +117,10 @@ export interface ToolGroupCounts {
   pending: number;
   thoughts: number;
   diffs: number;
+  /** Tool calls in the group that read a skill file. */
+  skills: number;
+  /** Deduplicated skill names in read order. */
+  skillNames: string[];
 }
 
 export interface ToolGroupBlock {
@@ -228,18 +234,22 @@ export function extractToolSummary(rawInput: unknown): string {
 /**
  * Resolves the preferred human-readable title for displaying a tool call card
  * or collapsed tool-group preview, favoring an explicit agent-provided summary
- * while keeping canonical `[subagent]` labels intact.
+ * while keeping canonical `[subagent]` labels intact. With `pathCtx`, embedded absolute
+ * paths are shortened, except in shell tool calls.
  */
-export function toolDisplayTitle(block: Pick<ToolCallBlock, 'title' | 'rawInput'>): string {
+export function toolDisplayTitle(
+  block: Pick<ToolCallBlock, 'title' | 'rawInput'> & { toolKind?: string },
+  pathCtx?: PathFormatContext,
+): string {
   const title = (block.title || '').trim();
   if (title.toLowerCase().startsWith('[subagent]')) {
     return title;
   }
-  const summary = extractToolSummary(block.rawInput);
-  if (summary) {
-    return summary;
+  const resolved = extractToolSummary(block.rawInput) || block.title;
+  if (!pathCtx || block.toolKind === 'execute' || block.toolKind === 'terminal') {
+    return resolved;
   }
-  return block.title;
+  return relativizeEmbeddedPaths(resolved, pathCtx);
 }
 
 /**
@@ -251,6 +261,7 @@ export function groupToolBlocks(
   blocks: readonly StreamBlock[],
   groupCollapsedOverrides?: Readonly<Record<string, boolean>>,
   defaultCollapsed = true,
+  pathCtx?: PathFormatContext,
 ): DisplayBlock[] {
   if (blocks.length < 2) {
     return blocks.slice();
@@ -312,6 +323,8 @@ export function groupToolBlocks(
       pending: 0,
       thoughts: 0,
       diffs: 0,
+      skills: 0,
+      skillNames: [],
     };
 
     let lastRunningTitle = '';
@@ -321,8 +334,15 @@ export function groupToolBlocks(
 
     for (const item of included) {
       if (item.kind === 'tool_call') {
-        const displayTitle = toolDisplayTitle(item);
+        const displayTitle = toolDisplayTitle(item, pathCtx);
         lastToolTitle = displayTitle;
+        const skill = extractSkillRead(item, pathCtx);
+        if (skill) {
+          counts.skills++;
+          if (!counts.skillNames.includes(skill.name)) {
+            counts.skillNames.push(skill.name);
+          }
+        }
         switch (item.status) {
           case 'completed':
             counts.ok++;
@@ -347,6 +367,11 @@ export function groupToolBlocks(
       }
     }
 
+    const skillPreview =
+      counts.skills > 0 && counts.skills === counts.total
+        ? `${counts.skills} ${counts.skills === 1 ? 'skill' : 'skills'}: ${counts.skillNames.join(', ')}`
+        : '';
+
     const id = `tool_group:${included[0].id}`;
     const collapsed =
       groupCollapsedOverrides && Object.prototype.hasOwnProperty.call(groupCollapsedOverrides, id)
@@ -358,7 +383,8 @@ export function groupToolBlocks(
       kind: 'tool_group',
       blocks: included,
       counts,
-      previewTitle: lastRunningTitle || lastPendingTitle || lastFailedTitle || lastToolTitle,
+      previewTitle:
+        lastRunningTitle || lastPendingTitle || lastFailedTitle || skillPreview || lastToolTitle,
       collapsed,
       timestamp: included[included.length - 1].timestamp ?? included[0].timestamp,
     });
