@@ -1,0 +1,119 @@
+package shell
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"apex/app/internal/mcpbroker"
+	"apex/app/internal/swarmd"
+)
+
+func TestFleetSyncMCPAuthority(t *testing.T) {
+	root, _ := initFleetTestRepo(t)
+	outside, _ := initFleetTestRepo(t)
+	m := &SessionManager{
+		swarmSvc:   newRouterTestService(t, nil, nil),
+		workspaces: &WorkspaceRegistry{list: []*workspace{{id: "ws", roots: []string{root}}}},
+		threads: map[string]*thread{
+			"operator":     {cwd: root},
+			"orch":         {role: RoleOrchestrator, workspaceID: "ws", cwd: outside},
+			"worker":       {role: RoleWorker, cwd: root},
+			"swarm-worker": {role: "swarm-worker", cwd: root},
+			"worker-id":    {workerID: "w1", cwd: root},
+			"child":        {parentThreadID: "operator", role: RoleOrchestrator, cwd: root},
+			"launched":     {agentStarted: true, cwd: root},
+			"hardware":     {role: RoleFleetHardwareAgent, cwd: root},
+			"subagent":     {role: RoleSubagent, cwd: root},
+			"closed":       {closed: true, cwd: root},
+			"isolated":     {sandboxMode: "read-only", cwd: root},
+			"remote":       {envTarget: "ssh", cwd: root},
+		},
+	}
+	args := mcpbroker.FleetSyncBranchArgs{Direction: "push", HostID: "paired", RepoPath: root, Branch: "master"}
+	start := mcpbroker.SwarmStartArgs{Title: "Sync", HostPolicy: "auto", RepoPaths: []string{root}, SyncBranch: true}
+	for _, id := range []string{"worker", "swarm-worker", "worker-id", "child", "launched", "hardware", "subagent", "closed", "isolated", "remote", "missing"} {
+		if m.FleetSyncEnabled(id) {
+			t.Fatalf("%s can sync", id)
+		}
+		if _, err := m.FleetSyncBranch(t.Context(), id, args); err == nil || !strings.Contains(err.Error(), "unavailable for this thread") {
+			t.Fatalf("sync not denied for %s: %v", id, err)
+		}
+		if _, err := m.SwarmStart(t.Context(), id, start); err == nil {
+			t.Fatalf("syncBranch not denied for %s", id)
+		}
+	}
+	for _, id := range []string{"operator", "orch"} {
+		if _, err := m.fleetSyncRepo(id, root); err != nil {
+			t.Fatalf("authorized %s: %v", id, err)
+		}
+		for _, path := range []string{"", ".", outside, filepath.Join(root, ".git")} {
+			args.RepoPath, start.RepoPaths = path, []string{path}
+			if _, err := m.FleetSyncBranch(t.Context(), id, args); err == nil || strings.Contains(err.Error(), outside) || !strings.Contains(err.Error(), "authorized") {
+				t.Fatalf("unsafe sync repo for %s: %v", id, err)
+			}
+			if _, err := m.SwarmStart(t.Context(), id, start); err == nil || strings.Contains(err.Error(), outside) || !strings.Contains(err.Error(), "authorized") {
+				t.Fatalf("unsafe auto sync repo for %s: %v", id, err)
+			}
+		}
+	}
+	linked := filepath.Join(root, "linked")
+	runFleetTestGit(t, outside, "worktree", "add", "--detach", linked)
+	if _, err := m.fleetSyncRepo("operator", linked); err == nil {
+		t.Fatal("allowed linked checkout sharing references outside the caller root")
+	}
+	separate := filepath.Join(root, "separate")
+	runFleetTestGit(t, root, "init", "--separate-git-dir", filepath.Join(outside, "metadata"), separate)
+	if _, err := m.fleetSyncRepo("operator", separate); err == nil {
+		t.Fatal("allowed repository metadata outside the caller root")
+	}
+	args.RepoPath = root
+	for _, branch := range []string{"", " ", "HEAD", "-bad", "refs/heads/master", "../escape", " master", "main\n"} {
+		args.Branch = branch
+		if _, err := m.FleetSyncBranch(t.Context(), "operator", args); err == nil || !strings.Contains(err.Error(), "explicit branch") {
+			t.Fatalf("branch %q not rejected: %v", branch, err)
+		}
+	}
+}
+
+func TestFleetSyncMCPResult(t *testing.T) {
+	local, root := initFleetTestRepo(t)
+	remote := cloneFleetTestRepo(t, local)
+	d, err := swarmd.New(swarmd.Config{StateDir: t.TempDir(), DefaultRepoPath: remote, Token: "private-sync-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	m := &SessionManager{
+		swarmSvc: newFleetGitTestService(t, "paired", d.URL(), d.Info().Token),
+		threads:  map[string]*thread{"root": {role: RoleOrchestrator, cwd: local}},
+	}
+	runFleetTestGit(t, local, "branch", "topic/push")
+	runFleetTestGit(t, remote, "branch", "topic/fetch")
+	for _, direction := range []string{"push", "fetch"} {
+		args := mcpbroker.FleetSyncBranchArgs{Direction: direction, HostID: "paired", RepoPath: local, Branch: "topic/" + direction}
+		got, err := m.FleetSyncBranch(t.Context(), "root", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 7 || fields["ok"] != true ||
+			fields["direction"] != direction || fields["hostId"] != "paired" || fields["branch"] != args.Branch ||
+			fields["commitSha"] != root || fields["quarantineRef"] != "refs/apex-fleet/paired/"+args.Branch || fields["summary"] == "" || fields["summary"] == nil {
+			t.Fatalf("unexpected MCP result: %s (%v)", raw, err)
+		}
+		for _, secret := range []string{d.Info().Token, d.URL(), filepath.Base(filepath.Dir(local)), "bundleBase64", "repoPath"} {
+			if strings.Contains(string(raw), secret) {
+				t.Fatalf("sensitive data in %s result", direction)
+			}
+		}
+	}
+}
