@@ -52,6 +52,7 @@
     resolveWorkerRepoRoot,
     type ThreadsState,
   } from './threads';
+  import { collectWorkspaceRoots } from './paths';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
@@ -251,6 +252,7 @@
   let activeParentRec = $derived(
     activeParentThreadId ? (threads.byId[activeParentThreadId] ?? null) : null,
   );
+  let workspaceRoots = $derived(collectWorkspaceRoots(workspaces));
   let activeWorkerRepoRoot = $derived(
     activeThread && activeWorkerId
       ? resolveWorkerRepoRoot(activeThread.info, workspaces)
@@ -1240,6 +1242,7 @@
         envStatus={threadEnvStatus}
         workspaceEnvTarget={threadWs?.envTarget ?? ''}
         workspaceEnvSummary={threadWs?.envSummary ?? ''}
+        {workspaceRoots}
         {agents}
         focused={isActive && hotkeysEnabled}
         minimalChrome={true}
