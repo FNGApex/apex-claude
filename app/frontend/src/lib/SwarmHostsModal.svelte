@@ -409,7 +409,7 @@
       {#if info.version}<span>{info.version}</span>{/if}
       {#if previewOnly && info.watchdog}
         {@const hw = info.watchdog}
-        <span>CPU {Math.round(hw.cpuPercent)}% · RAM {Math.round(hw.ramUsedPercent)}% of {hw.ramTotalGb.toFixed(1)} GB</span>
+        <span>CPU {hw.cpuUnknown ? '—' : Math.round(hw.cpuPercent) + '%'} · RAM {hw.ramTotalGb > 0 ? Math.round(hw.ramUsedPercent) + '% of ' + hw.ramTotalGb.toFixed(1) + ' GB' : '—'}</span>
       {/if}
     {/if}
     <span>{count} {count === 1 ? 'swarm' : 'swarms'}</span>

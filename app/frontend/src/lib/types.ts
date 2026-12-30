@@ -2580,6 +2580,7 @@ export interface FleetTelemetrySnapshot {
 }
 
 export interface SwarmHardwareSnapshot {
+  cpuUnknown?: boolean;
   gpus?: GPUInfo[];
   topProcesses?: ProcessTelemetry[];
   slots?: WorkloadSlotOffer[];
