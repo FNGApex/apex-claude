@@ -19,7 +19,19 @@ On Windows, ApexCode and `apex-swarmd` repair permissions on nine existing files
 
 A repair warning means some files may still be exposed. Readable regular files remain usable. Windows rejects redirects such as symlinks and junctions. If daemon discovery is unreadable or invalid, automatic startup stops and local swarm commands cannot fall back to writing the store. A sandbox denied access to discovery cannot use it to reach the daemon. Updating the desktop and daemon separately preserves the pairing and discovery formats.
 
-If saved settings cannot be read, fix the affected file or move it aside and restart ApexCode. Keep a backup first. Moving the paired host registry or LAN token aside can require pairing again. Keep the vault and its key together. Losing the key can make the vault inaccessible.
+### Recovering unreadable settings
+
+If ApexCode cannot read a saved settings file at startup, it disables the affected MCP feature and leaves the file untouched. Trying to change those settings or rotate a token shows which feature is affected.
+
+| Setting | Saved file |
+| --- | --- |
+| Browser MCP | `browser_mcp.json` |
+| Vault MCP | `vault_mcp.json` |
+| Global MCP servers | `mcp_servers.json` |
+
+Close ApexCode and keep a private backup of the affected file. Repair the file or move it aside, then restart ApexCode. If you move it aside, you may need to reconfigure that feature. Leave `vault.enc` and `vault.key.dpapi` together and in place. Losing the key can make the vault inaccessible.
+
+Moving the paired host registry or LAN token aside can require pairing again.
 
 ## Built-in browser and temporary SSH credentials
 

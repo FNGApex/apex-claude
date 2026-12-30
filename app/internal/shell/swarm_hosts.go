@@ -377,7 +377,7 @@ func (s *SwarmService) updateSwarmHosts(change func(*swarmHostsDocument) bool) e
 	if err != nil {
 		return err
 	}
-	return privatefs.WriteFileAtomic(filepath.Join(s.stateDir, swarmHostsFile), append(data, '\n'))
+	return privatefs.WriteFileAtomicContext(s.sseCtx, filepath.Join(s.stateDir, swarmHostsFile), append(data, '\n'))
 }
 
 // loadSwarmHosts starts the saved hosts once. It is retried until the registry can be read.

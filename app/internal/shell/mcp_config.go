@@ -77,8 +77,8 @@ func (s *MCPStore) load() {
 	case errors.Is(err, os.ErrNotExist):
 		return
 	case err != nil:
-		s.loadErr = errors.New("apexcode: global MCP servers disabled because their configuration could not be read")
-		log.Print(s.loadErr)
+		s.loadErr = errors.New("Global MCP servers are disabled because ApexCode can't read their saved settings file")
+		log.Print("apexcode: global MCP servers disabled because their configuration could not be read")
 		return
 	}
 	s.nextID = f.NextID

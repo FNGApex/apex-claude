@@ -117,6 +117,7 @@ type BrowserManager struct {
 	stateDir string
 	browser  *browser.Manager
 	server   *browsermcp.Server
+	loadErr  error // fixed user-facing error, immutable after construction
 
 	opMu    sync.Mutex // serializes config mutations, token rotation, and shutdown
 	writeMu sync.Mutex // serializes atomic JSON persistence
@@ -178,8 +179,9 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 		// Keep the browser usable, but leave server nil so no listener,
 		// configuration update or token rotation can replace unread state.
 		m.cfg = BrowserMCPConfig{}
-		m.extErr = "apexcode: browser MCP disabled because its configuration could not be read"
-		log.Print(m.extErr)
+		m.loadErr = errors.New("Browser MCP is disabled because ApexCode can't read its saved settings file")
+		m.extErr = m.loadErr.Error()
+		log.Print("apexcode: browser MCP disabled because its configuration could not be read")
 		return m, nil
 	}
 	srv, err := browsermcp.Start(m.browser, browsermcp.Options{
@@ -380,11 +382,21 @@ func (m *BrowserManager) GetBrowserMCPStatus() BrowserMCPStatus {
 	return m.buildStatus(true)
 }
 
+func (m *BrowserManager) checkMCPAvailable() error {
+	if m != nil && m.loadErr != nil {
+		return m.loadErr
+	}
+	if m == nil || m.server == nil || m.browser == nil {
+		return errors.New("browser is unavailable")
+	}
+	return nil
+}
+
 // UpdateBrowserMCPConfig validates and persists cfg, immediately updating engine selection and
 // starting/stopping internal and external browser MCP listeners.
 func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMCPStatus, error) {
-	if m == nil || m.server == nil || m.browser == nil {
-		return BrowserMCPStatus{}, errors.New("browser is unavailable")
+	if err := m.checkMCPAvailable(); err != nil {
+		return BrowserMCPStatus{}, err
 	}
 	clean, err := normalizeBrowserMCPConfig(cfg)
 	if err != nil {
@@ -449,8 +461,8 @@ func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMC
 // RotateBrowserExternalToken generates a new 256-bit bearer token for external browser MCP,
 // persists browser_mcp.json (0600), and atomically swaps the token on the running external listener.
 func (m *BrowserManager) RotateBrowserExternalToken() (BrowserMCPStatus, error) {
-	if m == nil || m.server == nil {
-		return BrowserMCPStatus{}, errors.New("browser is unavailable")
+	if err := m.checkMCPAvailable(); err != nil {
+		return BrowserMCPStatus{}, err
 	}
 	newTok, err := browsermcp.GenerateToken()
 	if err != nil {
