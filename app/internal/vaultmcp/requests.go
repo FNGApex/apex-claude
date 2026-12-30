@@ -281,6 +281,51 @@ func validateAndBuildEntryRequest(callerID, defaultScope string, rawArgs json.Ra
 	}, nil
 }
 
+func sanitizeRequestEntryError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrRequestBrokerUnavailable):
+		return ErrRequestBrokerUnavailable
+	case errors.Is(err, ErrServerClosed):
+		return ErrServerClosed
+	case errors.Is(err, ErrInternalDisabled):
+		return ErrInternalDisabled
+	case errors.Is(err, context.Canceled):
+		return errors.New("vault entry request cancelled")
+	case errors.Is(err, context.DeadlineExceeded):
+		return errors.New("vault entry request timed out")
+	}
+	switch err.Error() {
+	case "vault is unavailable":
+		return errors.New("vault is unavailable")
+	case "too many pending vault entry requests":
+		return errors.New("too many pending vault entry requests")
+	}
+	return errors.New("vault entry request failed")
+}
+
+func callRequestEntryBroker(
+	ctx context.Context,
+	broker func(context.Context, VaultEntryRequest) (VaultEntryRequestResult, error),
+	req VaultEntryRequest,
+) (out VaultEntryRequestResult, err error) {
+	panicked := true
+	defer func() {
+		if r := recover(); r != nil || panicked {
+			out = VaultEntryRequestResult{}
+			err = errors.New("vault entry request failed")
+		}
+	}()
+	res, callErr := broker(ctx, req)
+	panicked = false
+	if callErr != nil {
+		return VaultEntryRequestResult{}, sanitizeRequestEntryError(callErr)
+	}
+	return res, nil
+}
+
 func (s *Server) handleRequestEntry(ctx context.Context, callerID string, rawArgs json.RawMessage) (any, *rpcError) {
 	req, err := validateAndBuildEntryRequest(callerID, s.workspaceForCaller(callerID), rawArgs)
 	if err != nil {
@@ -292,7 +337,7 @@ func (s *Server) handleRequestEntry(ctx context.Context, callerID string, rawArg
 		return toolOutcome(nil, ErrRequestBrokerUnavailable), nil
 	}
 
-	res, err := broker(ctx, req)
+	res, err := callRequestEntryBroker(ctx, broker, req)
 	if err != nil {
 		return toolOutcome(nil, err), nil
 	}
