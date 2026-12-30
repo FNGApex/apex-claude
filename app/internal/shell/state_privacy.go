@@ -54,6 +54,21 @@ func legacyStateTemp(name string) bool {
 	return err == nil && (len(n) == 1 || n[0] != '0')
 }
 
+// Keep the version and size checks of readVersionedJSON while reading the
+// private file through the handle validated by privatefs.
+func readPrivateJSON[T any](path string, maxBytes int64, versionOf func(T) int) (T, error) {
+	var out T
+	data, err := privatefs.ReadFileLimit(path, maxBytes)
+	if err != nil {
+		return out, err
+	}
+	if json.Unmarshal(data, &out) != nil || versionOf(out) != stateFileVersion {
+		var zero T
+		return zero, errors.New("apexcode: invalid private configuration")
+	}
+	return out, nil
+}
+
 func writePrivateJSON(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {

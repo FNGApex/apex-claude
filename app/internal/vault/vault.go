@@ -79,8 +79,16 @@ func NewStore(stateDir string, keyProvider KeyProvider) (*Store, error) {
 		return s, nil
 	}
 
-	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
-		return nil, fmt.Errorf("vault: failed to create state dir: %w", err)
+	// Check the encrypted file before asking a provider to create a key.
+	// Only a confirmed absence permits initialization of an empty store.
+	data, readErr := privatefs.ReadFile(filepath.Join(cleanDir, vaultFilename))
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return nil, errors.New("vault: cannot read encrypted vault")
+	}
+	if readErr != nil {
+		if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+			return nil, errors.New("vault: failed to create state directory")
+		}
 	}
 	if keyProvider == nil {
 		keyProvider = DefaultKeyProvider(cleanDir)
@@ -96,23 +104,17 @@ func NewStore(stateDir string, keyProvider KeyProvider) (*Store, error) {
 	s.key = key
 	s.storageBackend = providerBackendName(keyProvider)
 
-	if err := s.loadEncryptedLocked(); err != nil {
-		return nil, err
+	if readErr == nil {
+		if err := s.loadEncryptedLocked(data); err != nil {
+			return nil, err
+		}
 	}
 	s.loadAuditLocked()
 	s.initialized = true
 	return s, nil
 }
 
-func (s *Store) loadEncryptedLocked() error {
-	path := filepath.Join(s.stateDir, vaultFilename)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("vault: failed to read %s: %w", vaultFilename, err)
-	}
+func (s *Store) loadEncryptedLocked(data []byte) error {
 	plain, err := decryptEnvelope(s.key, data)
 	if err != nil {
 		return err
