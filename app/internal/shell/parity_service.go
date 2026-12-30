@@ -141,6 +141,13 @@ type ParityService struct {
 // It initializes prwatch (defaulting to GHFetcher), scheduler, and htmlpreview managers.
 func NewParityService(stateDir string, emitter Emitter, workspaces *WorkspaceRegistry) *ParityService {
 	dir := strings.TrimSpace(stateDir)
+	if dir != "" && !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return &ParityService{initErr: errors.New("parity: cannot resolve state directory")}
+		}
+		dir = abs
+	}
 	s := &ParityService{
 		stateDir:       dir,
 		emitter:        emitter,
