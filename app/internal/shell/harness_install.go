@@ -261,7 +261,6 @@ func (m *HarnessManager) validateHostInstall(binPath string, spec harnessSpec) e
 			return swarm.HarnessInstallPermissions
 		}
 	}
-	// Allow npm's relative .bin links, but never a target outside this installation.
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return swarm.HarnessInstallPermissions
@@ -294,11 +293,7 @@ func (m *HarnessManager) validateHostInstall(binPath string, spec harnessSpec) e
 		}
 	}
 	for _, p := range paths {
-		rel, err := filepath.Rel(dir, p)
-		if err != nil || filepath.Clean(p) != p || !filepath.IsLocal(rel) || !trustedManagedInstallPath(dir, rel) {
-			return swarm.HarnessInstallPermissions
-		}
-		if info, err := root.Stat(rel); err != nil || !info.Mode().IsRegular() {
+		if !trustedManagedProgram(root, p) {
 			return swarm.HarnessInstallPermissions
 		}
 	}
@@ -308,4 +303,28 @@ func (m *HarnessManager) validateHostInstall(binPath string, spec harnessSpec) e
 		}
 	}
 	return nil
+}
+
+// Allow npm's relative .bin links, but never a target outside this installation.
+func trustedManagedProgram(root *os.Root, path string) bool {
+	rel, err := filepath.Rel(root.Name(), path)
+	if err != nil || filepath.Clean(path) != path || !filepath.IsLocal(rel) || !trustedManagedInstallPath(root.Name(), rel) {
+		return false
+	}
+	info, err := root.Stat(rel)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// Optional programs can appear after validateHostInstall. Check the exact
+// selection again for daemon callers, including the script passed to node.
+func (t harnessTools) canUseProgram(dir, path string) bool {
+	if t.trusted == nil {
+		return true
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	return trustedManagedProgram(root, path)
 }
