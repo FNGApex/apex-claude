@@ -407,6 +407,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 	}
 	m.probeAuth = m.defaultProbeAccountAuth
 	m.hostOS = runtime.GOOS
+	m.repairHarnessPrivacy()
 	m.load()
 	return m
 }
@@ -1221,7 +1222,7 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string, created *ownD
 				return rec, err
 			}
 		}
-		if _, err := m.privateDir("accounts", harnessID); err != nil {
+		if _, err := m.credentialDir("accounts", harnessID); err != nil {
 			return rec, fmt.Errorf("create account dir: %w", err)
 		}
 		err := os.Mkdir(dir, 0o700)
@@ -1235,6 +1236,9 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string, created *ownD
 				if err := m.checkHostAccount(harnessID, rec.ID); err != nil {
 					return rec, err
 				}
+			}
+			if err := protectCredentialDir(dir); err != nil {
+				return rec, err
 			}
 			break
 		}
@@ -1418,7 +1422,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		return err
 	}
 	defer fl.Release()
-	if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
+	if _, err := m.credentialDir("accounts", spec.id, accountID); err != nil {
 		return fmt.Errorf("account directory: %w", err)
 	}
 	envPath := filepath.Join(accDir, "env.json")
@@ -1430,7 +1434,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		if err != nil {
 			return err
 		}
-		if err := store.WriteMode(accDir, filepath.Base(envPath), payload, 0o600, os.Rename); err != nil {
+		if err := writeCredential(envPath, payload); err != nil {
 			return err
 		}
 	}
@@ -1475,7 +1479,7 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	}
 	defer fl.Release()
 	if accDir != "" {
-		if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
+		if err := m.prepareAccountSignIn(spec.id, accountID); err != nil {
 			return SignInResult{}, fmt.Errorf("account directory: %w", err)
 		}
 	}
@@ -1638,10 +1642,12 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		accDir = m.accountDir(spec.id, accountID)
 	}
 	m.mu.Unlock()
-	if needAccount && err == nil && accDir != "" {
-		_, err = m.privateDir("accounts", spec.id, accountID)
-	} else if !needAccount && m.daemon && accDir != "" {
+	if !needAccount && m.daemon && accDir != "" {
 		err = m.checkHostAccount(spec.id, accountID)
+	}
+	syncSkills := accDir != ""
+	if err == nil && accDir != "" {
+		syncSkills, err = m.prepareAccountSession(spec.id, accountID, needAccount)
 	}
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
@@ -1651,7 +1657,7 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
 	}
-	if accDir != "" {
+	if syncSkills {
 		SyncAccountGlobalSkills(spec.id, accDir)
 	}
 	env := sessionAccountEnv(spec.id, accDir, accEnv)

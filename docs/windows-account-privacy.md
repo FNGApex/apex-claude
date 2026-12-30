@@ -1,0 +1,33 @@
+# Windows privacy for managed harness accounts
+
+ApexCode restricts access to the accounts it manages under `harnesses/accounts`, the temporary login homes under `harnesses/sign-ins`, and the rollback copies under `harnesses/sign-in-backups`. It leaves installed programs under `harnesses/bin` and the user's own homes such as `~/.codex` and `~/.claude` alone.
+
+On Windows, the harness manager repairs existing directories and files at startup, including unregistered accounts, nested provider data and old backups. A protected DACL blocks inherited permissions and grants full control to the launching user, SYSTEM and Administrators. Directory entries also supply private defaults to new children. ApexCode protects the destination before sign-in and its own temporary files before writing credentials. [Codex's Windows auth writer](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/login/src/auth/storage_file_windows.rs) uses the parent defaults for a first login but copies the existing DACL on replacement. That is why the repair covers each existing `auth.json` individually.
+
+The repair refuses redirects such as junctions and symlinks, skips unsafe files and continues with siblings. A fixed warning means some entries may still be exposed. An existing login remains available subject to the normal host trust checks. New credential writes fail if ApexCode cannot secure their destination. POSIX account directories and credentials retain their existing creation modes of 0700 and 0600.
+
+## Codex tools
+
+Codex manages its own `.sandbox`, `.sandbox-bin` and `.sandbox-secrets` trees directly inside a managed Codex home. ApexCode leaves those permissions alone. See [Codex sandbox provisioning](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs).
+
+If the local `CodexSandboxUsers` group exists, ApexCode grants it read and execute access on two real directory trees in managed Codex accounts. It grants no write access and adds no group entry to the account directory, `tmp`, `config.toml` or credentials.
+
+- `skills` contains [skill packages](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/ext/skills/src/tools/read.rs), including synced files and scripts. **Everything inside is readable by the sandbox. Never put secrets in skills.**
+- `tmp/arg0-windows` contains [generated command aliases](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/arg0/src/lib.rs) for `apply_patch` and their empty lifecycle lock files. Reserve it for those files.
+
+ApexCode prepares these directories before launching a session. It never creates the group. Creating or recreating the group after preparation can leave the grant absent or tied to an old SID until the next session preparation or startup repair. A running sandbox may need a fresh session.
+
+## Which commands can still read private files?
+
+[Codex ACP 2.17.0](https://github.com/agentclientprotocol/codex-acp/blob/v2.17.0/src/CodexJsonRpcConnection.ts) starts the Codex server as the launching user. It can read login, configuration, rules and session data. ApexCode does not force a Windows sandbox backend. This table describes the [Codex 0.179.0 sources](https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs/windows-sandbox-rs/src). Installed versions and policy may differ.
+
+| Command mode | Identity | Protection from this DACL |
+| --- | --- | --- |
+| Elevated Windows sandbox | Dedicated CodexSandboxOffline or CodexSandboxOnline account | Yes, while the permissions remain intact |
+| Unelevated Windows sandbox | Launching user with a write-restricted token | No. The user retains read access. |
+| Full access | Launching user | No. The user has full control. |
+| [MXC](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/mxc-sandbox/README.md) | Launching user in a process container | No independent DACL barrier. Access depends on container policy. |
+
+A protected DACL stops inheritance. An authorized process can still change it directly. [Codex setup refresh](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/windows-sandbox-rs/src/setup.rs) can grant access again to selected roots, including a working directory, temporary directory or explicit permission grant. Keep private paths and their aliases out of those selections. Startup repair cannot prevent later grants. A protected file can resist an ancestor grant while new files inherit the changed defaults.
+
+Changing permissions cannot revoke already-open handles. ApexCode leaves ownership unchanged, so an unexpected owner may be able to restore access even after repair.

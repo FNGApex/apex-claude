@@ -109,7 +109,7 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 	}
 	// Left behind if the daemon was killed during a sign-in. Each on its own: new ones get their directories beside them.
 	l.undeleted = map[string]ownDir{}
-	staging, err := l.m.privateDir(stagingName)
+	staging, err := l.m.credentialDir(stagingName)
 	if err == nil {
 		var old []os.DirEntry
 		old, err = os.ReadDir(staging)
@@ -122,7 +122,7 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 	if err != nil {
 		log.Print("apex-swarmd: the directory of harness sign-ins cannot be read")
 	}
-	if left, _ := filepath.Glob(filepath.Join(l.m.root, backupsName, "*", backupPrefix+"*")); len(left) > 0 {
+	if l.m.hasLoginBackups() {
 		log.Print("apex-swarmd: a harness sign-in ended while it replaced a login; the previous files are in harnesses/sign-in-backups until the account is signed in again or removed")
 	}
 	data, err := os.ReadFile(l.file)
@@ -450,7 +450,7 @@ func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error)
 	if err != nil {
 		return none, harnessRequestError(err)
 	}
-	if _, err := l.m.privateDir("accounts", harnessID, accountID); err != nil {
+	if _, err := l.m.credentialDir("accounts", harnessID, accountID); err != nil {
 		return none, swarm.HarnessError("the directory of this account on the host is a link or cannot be used")
 	}
 	if harnessID == "codex" && codexUsesOtherStore(accDir) {

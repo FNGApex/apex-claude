@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"apex/internal/store"
+	"apex/internal/privatefs"
 )
 
 const loginFileLimit = 32 << 20
@@ -59,12 +59,15 @@ func (m *HarnessManager) ownDir(parts ...string) (ownDir, error) {
 
 // newStagedDir makes the directory for a sign-in command.
 func (m *HarnessManager) newStagedDir(harnessID string) (ownDir, error) {
-	staging, err := m.privateDir(stagingName)
+	staging, err := m.credentialDir(stagingName)
 	if err != nil {
 		return ownDir{}, err
 	}
 	path, err := os.MkdirTemp(staging, harnessID+"-")
 	if err != nil {
+		return ownDir{}, err
+	}
+	if err := protectCredentialDir(path); err != nil {
 		return ownDir{}, err
 	}
 	return m.ownDir(stagingName, filepath.Base(path))
@@ -109,7 +112,7 @@ const (
 )
 
 func (m *HarnessManager) backupsDir(harnessID, accountID string) (string, error) {
-	return m.privateDir(backupsName, harnessID+"-"+accountID)
+	return m.credentialDir(backupsName, harnessID+"-"+accountID)
 }
 
 // loginBackups returns the backups of an account.
@@ -293,13 +296,22 @@ func (p *loginPromotion) promote(staged ownDir) error {
 	if err := p.m.checkHostAccount(p.t.harness, p.account); err != nil {
 		return err
 	}
-	if _, err := p.m.privateDir("accounts", p.t.harness, p.account); err != nil {
+	if _, err := p.m.credentialDir("accounts", p.t.harness, p.account); err != nil {
 		return err
+	}
+	if err := staged.check(); err != nil {
+		return err
+	}
+	if err := privatefs.ProtectTree(staged.path(), nil); err != nil {
+		return errCredentialProtection
 	}
 	var files []promotedFile
 	add := func(name string, change func(login, old []byte) ([]byte, error)) error {
 		login, err := readPlainFile(staged.path(), name)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := protectExistingCredential(filepath.Join(p.t.accDir, name)); err != nil {
 			return err
 		}
 		old, err := readPlainFile(p.t.accDir, name) // replacing a link would cut the account off from its target
@@ -349,16 +361,19 @@ func (p *loginPromotion) promote(staged ownDir) error {
 	if p.backup, err = p.m.ownDir(backupsName, filepath.Base(backups), filepath.Base(dir)); err != nil {
 		return err
 	}
+	if err := protectCredentialDir(dir); err != nil {
+		return err
+	}
 	for _, f := range files {
 		if f.old == nil {
 			continue
 		}
-		if err := store.WriteMode(dir, filepath.Base(f.name), f.old, 0o600, os.Rename); err != nil {
+		if err := writeCredential(filepath.Join(dir, filepath.Base(f.name)), f.old); err != nil {
 			return err
 		}
 	}
 	for _, f := range files {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(f.dir, f.name)), 0o700); err != nil {
+		if err := prepareCredentialParents(f.dir, f.name); err != nil {
 			return err
 		}
 		p.changes = append(p.changes, f) // before the change: undoing nothing does no harm
@@ -377,7 +392,7 @@ func (p *loginPromotion) undo() error {
 	if err := p.m.checkHostAccount(p.t.harness, p.account); err != nil {
 		return err
 	}
-	if _, err := p.m.privateDir("accounts", p.t.harness, p.account); err != nil {
+	if _, err := p.m.credentialDir("accounts", p.t.harness, p.account); err != nil {
 		return err
 	}
 	var errs []error
@@ -392,8 +407,7 @@ func (p *loginPromotion) undo() error {
 }
 
 func (f promotedFile) write(data []byte) error {
-	path := filepath.Join(f.dir, f.name)
-	return store.WriteMode(filepath.Dir(path), filepath.Base(path), data, 0o600, os.Rename)
+	return writeCredential(filepath.Join(f.dir, f.name), data)
 }
 
 // restore puts the old file back, unless another program changed it to something that keep accepts, or deleted it.
