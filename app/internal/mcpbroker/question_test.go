@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -580,4 +582,524 @@ func TestRequestSecretClientDisconnectCancelsTheCall(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing.T) {
+	const canarySecret = "sk_env_Canary_S3cr3t!+/=424242"
+
+	type envSecretResult struct {
+		ID       string `json:"id"`
+		Label    string `json:"label"`
+		Approved bool   `json:"approved"`
+		Status   string `json:"status"`
+		Delivery string `json:"delivery"`
+		EnvVar   string `json:"envVar"`
+		Value    string `json:"value"`
+	}
+	prodEnvResult := envSecretResult{
+		ID:       "sreq-env-101",
+		Label:    "Deploy Token",
+		Approved: true,
+		Status:   "approved",
+		Delivery: "env",
+		EnvVar:   "DEPLOY_TOKEN",
+		Value:    canarySecret,
+	}
+
+	t.Run("env_delivery_streaming_leaks_nothing_in_keepalive_or_progress_and_adds_zero_copies", func(t *testing.T) {
+		// Baseline: non-streamed JSON response (master behavior).
+		jsonBroker := questionBroker(t, secretStreamBackend{
+			requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				return prodEnvResult, nil
+			},
+		})
+		const envCallWithToken = `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"env","envVar":"DEPLOY_TOKEN"},"_meta":{"progressToken":"env-prog-1"}}}`
+		jsonResp := postAs(t, context.Background(), jsonBroker, "top", "application/json", envCallWithToken)
+		if ct := jsonResp.Header.Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("JSON Content-Type = %q, want application/json", ct)
+		}
+		baselineBytes, err := io.ReadAll(jsonResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baselineJSON := string(baselineBytes)
+		baselineCount := strings.Count(baselineJSON, canarySecret)
+		if baselineCount == 0 {
+			t.Fatalf("expected approved env result in baseline JSON response: %s", baselineJSON)
+		}
+
+		// 1. Streamed with progressToken: comments and notifications/progress must NEVER contain canarySecret;
+		// only the single terminal event: message JSON-RPC response carries prodEnvResult.
+		releaseProg := make(chan struct{})
+		progBroker := questionBroker(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, _ string, args RequestSecretArgs) (any, error) {
+				if args.Delivery != "env" || args.EnvVar != "DEPLOY_TOKEN" {
+					t.Errorf("unexpected args: %+v", args)
+				}
+				select {
+				case <-releaseProg:
+					return prodEnvResult, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		})
+		progBroker.keepAlive = 5 * time.Millisecond
+
+		sseResp := postAs(t, context.Background(), progBroker, "top", "application/json, text/event-stream", envCallWithToken)
+		if ct := sseResp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Fatalf("SSE Content-Type = %q, want text/event-stream", ct)
+		}
+		var (
+			fullWire          strings.Builder
+			comments          []string
+			progressFrames    []string
+			terminalResponses []string
+			released          bool
+		)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			fullWire.WriteString(line)
+			fullWire.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				assertNoSecretValueLeak(t, "sse_keepalive_comment", line, canarySecret)
+				comments = append(comments, line)
+				continue
+			}
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			if strings.Contains(data, `"method":"notifications/progress"`) {
+				assertNoSecretValueLeak(t, "sse_progress_notification", data, canarySecret)
+				progressFrames = append(progressFrames, data)
+				if !released && len(progressFrames) == 2 {
+					released = true
+					close(releaseProg)
+				}
+			} else {
+				terminalResponses = append(terminalResponses, data)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE: %v", err)
+		}
+		if len(comments) < 1 || len(progressFrames) < 2 {
+			t.Fatalf("expected >=1 comment and >=2 progress frames, got comments=%d progress=%d", len(comments), len(progressFrames))
+		}
+		if len(terminalResponses) != 1 {
+			t.Fatalf("expected exactly 1 terminal JSON-RPC response, got %d: %q", len(terminalResponses), terminalResponses)
+		}
+		if terminalResponses[0] != baselineJSON {
+			t.Fatalf("terminal SSE response differs from baseline JSON:\ngot:  %s\nwant: %s", terminalResponses[0], baselineJSON)
+		}
+		if gotCount := strings.Count(fullWire.String(), canarySecret); gotCount != baselineCount {
+			t.Fatalf("streaming added extra secret copies: got %d occurrences on wire, want %d", gotCount, baselineCount)
+		}
+
+		// 2. Streamed without progressToken (periodic comment keepalives).
+		releaseComments := make(chan struct{})
+		commentBroker := questionBroker(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				select {
+				case <-releaseComments:
+					return prodEnvResult, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		})
+		commentBroker.keepAlive = 5 * time.Millisecond
+		const envCallNoToken = `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"env","envVar":"DEPLOY_TOKEN"}}}`
+		cResp := postAs(t, context.Background(), commentBroker, "top", "text/event-stream", envCallNoToken)
+		var (
+			cWire     strings.Builder
+			cComments int
+			cTerminal []string
+			cReleased bool
+		)
+		cScan := bufio.NewScanner(cResp.Body)
+		for cScan.Scan() {
+			line := cScan.Text()
+			cWire.WriteString(line)
+			cWire.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				assertNoSecretValueLeak(t, "periodic_keepalive_comment", line, canarySecret)
+				cComments++
+				if !cReleased && cComments >= 3 {
+					cReleased = true
+					close(releaseComments)
+				}
+				continue
+			}
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				cTerminal = append(cTerminal, data)
+			}
+		}
+		if err := cScan.Err(); err != nil {
+			t.Fatalf("scan comment SSE: %v", err)
+		}
+		if cComments < 3 || len(cTerminal) != 1 {
+			t.Fatalf("expected >=3 comments and 1 terminal response, got comments=%d terminal=%d", cComments, len(cTerminal))
+		}
+		if gotCount := strings.Count(cWire.String(), canarySecret); gotCount != baselineCount {
+			t.Fatalf("comment streaming added extra secret copies: got %d, want %d", gotCount, baselineCount)
+		}
+	})
+
+	t.Run("backend_error_sanitization_never_leaks_canary", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want string
+		}{
+			{
+				name: "unexpected_backend_error",
+				err:  fmt.Errorf("keychain write failed for value=%s", canarySecret),
+				want: "secret request failed",
+			},
+			{
+				name: "wrapped_canceled_with_canary",
+				err:  fmt.Errorf("aborted while holding %s: %w", canarySecret, context.Canceled),
+				want: "secret request cancelled",
+			},
+			{
+				name: "wrapped_deadline_exceeded_with_canary",
+				err:  fmt.Errorf("expired while holding %s: %w", canarySecret, context.DeadlineExceeded),
+				want: "secret request timed out",
+			},
+			{
+				name: "invalid_delivery_mode_with_canary",
+				err:  fmt.Errorf("parity: invalid secret delivery mode %q", canarySecret),
+				want: `parity: invalid secret delivery mode (must be \"env\" or \"file\")`,
+			},
+		}
+		for _, tc := range cases {
+			for _, accept := range []string{"application/json", "text/event-stream"} {
+				t.Run(tc.name+"_"+accept, func(t *testing.T) {
+					b := questionBroker(t, secretStreamBackend{
+						requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
+							return nil, tc.err
+						},
+					})
+					b.keepAlive = 5 * time.Millisecond
+					call := `{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"env"}}}`
+					resp := postAs(t, context.Background(), b, "top", accept, call)
+					rawBytes, err := io.ReadAll(resp.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wire := string(rawBytes)
+					assertNoSecretValueLeak(t, tc.name, wire, canarySecret)
+					if !strings.Contains(wire, `"isError":true`) || !strings.Contains(wire, tc.want) {
+						t.Fatalf("expected sanitized error %q in response, got:\n%s", tc.want, wire)
+					}
+				})
+			}
+		}
+	})
+}
+
+type failingSSEWriter struct {
+	mu             sync.Mutex
+	header         http.Header
+	status         int
+	writes         int
+	failOnWrite    int
+	writeErr       error
+	flushErr       error
+	deadlineSet    bool
+	writesAfterErr int
+}
+
+func newFailingSSEWriter(failOnWrite int, writeErr, flushErr error) *failingSSEWriter {
+	return &failingSSEWriter{
+		header:      make(http.Header),
+		failOnWrite: failOnWrite,
+		writeErr:    writeErr,
+		flushErr:    flushErr,
+	}
+}
+
+func (w *failingSSEWriter) Header() http.Header { return w.header }
+
+func (w *failingSSEWriter) WriteHeader(statusCode int) {
+	w.mu.Lock()
+	w.status = statusCode
+	w.mu.Unlock()
+}
+
+func (w *failingSSEWriter) SetWriteDeadline(deadline time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !deadline.IsZero() {
+		w.deadlineSet = true
+	}
+	return nil
+}
+
+func (w *failingSSEWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writes++
+	if w.failOnWrite > 0 && w.writes >= w.failOnWrite && w.writeErr != nil {
+		if w.writes > w.failOnWrite {
+			w.writesAfterErr++
+		}
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+
+func (w *failingSSEWriter) FlushError() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.failOnWrite > 0 && w.writes >= w.failOnWrite && w.flushErr != nil {
+		return w.flushErr
+	}
+	return nil
+}
+
+type nonFlusherWriter struct {
+	header http.Header
+	buf    strings.Builder
+}
+
+func (w *nonFlusherWriter) Header() http.Header         { return w.header }
+func (w *nonFlusherWriter) WriteHeader(int)             {}
+func (w *nonFlusherWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
+
+func TestEventStreamAcceptQWeightProgressTokenWriteErrorsAndPanicRecovery(t *testing.T) {
+	t.Run("accept_header_numeric_q_parsing", func(t *testing.T) {
+		b := questionBroker(t, secretStreamBackend{
+			requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				return map[string]any{"approved": true, "delivery": "file", "filePath": "/tmp/s"}, nil
+			},
+		})
+		call := `{"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"K","delivery":"file"}}}`
+
+		for _, rejectAccept := range []string{
+			"text/event-stream;q=0",
+			"text/event-stream;q=0.0",
+			"text/event-stream;q=0.000",
+			"application/json, text/event-stream;q=0.0",
+			"text/event-stream;q=-0.1",
+			"text/event-stream;q=NaN",
+			"text/event-stream;q=Inf",
+			"text/event-stream;q=1.5",
+			"text/event-stream;q=bogus",
+		} {
+			resp := postAs(t, context.Background(), b, "top", rejectAccept, call)
+			if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+				t.Fatalf("Accept %q: Content-Type = %q, want application/json", rejectAccept, ct)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(body), "event: message") {
+				t.Fatalf("Accept %q unexpectedly streamed SSE: %s", rejectAccept, string(body))
+			}
+		}
+
+		for _, okAccept := range []string{
+			"text/event-stream;q=0.5",
+			"application/json;q=0.9, text/event-stream;q=0.1",
+			"text/event-stream;q=0.0, text/event-stream;q=0.8",
+			"text/event-stream;q=1.000",
+		} {
+			resp := postAs(t, context.Background(), b, "top", okAccept, call)
+			if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+				t.Fatalf("Accept %q: Content-Type = %q, want text/event-stream", okAccept, ct)
+			}
+		}
+	})
+
+	t.Run("progress_token_rejects_non_primitives_without_reflection", func(t *testing.T) {
+		const reflectCanary = "reflect_canary_token_98765"
+		for _, badToken := range []string{
+			`{"canary":"` + reflectCanary + `"}`,
+			`["` + reflectCanary + `",1]`,
+			`true`,
+			`false`,
+			`null`,
+			`1e9999`,
+		} {
+			release := make(chan struct{})
+			b := questionBroker(t, secretStreamBackend{
+				requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+					select {
+					case <-release:
+						return map[string]any{"approved": true, "delivery": "file", "filePath": "/tmp/ok"}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				},
+			})
+			b.keepAlive = 5 * time.Millisecond
+
+			call := `{"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"K","delivery":"file"},"_meta":{"progressToken":` + badToken + `}}}`
+			resp := postAs(t, context.Background(), b, "top", "text/event-stream", call)
+			if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+				t.Fatalf("badToken=%s: Content-Type = %q, want text/event-stream", badToken, ct)
+			}
+			var (
+				wire     strings.Builder
+				comments int
+				messages []string
+				released bool
+			)
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				line := sc.Text()
+				wire.WriteString(line)
+				wire.WriteByte('\n')
+				if strings.HasPrefix(line, ":") {
+					comments++
+					if !released && comments >= 3 {
+						released = true
+						close(release)
+					}
+					continue
+				}
+				if data, ok := strings.CutPrefix(line, "data: "); ok {
+					messages = append(messages, data)
+				}
+			}
+			if err := sc.Err(); err != nil {
+				t.Fatalf("badToken=%s scan: %v", badToken, err)
+			}
+			if strings.Contains(wire.String(), "notifications/progress") || strings.Contains(wire.String(), reflectCanary) {
+				t.Fatalf("badToken=%s was reflected in SSE stream:\n%s", badToken, wire.String())
+			}
+			if len(messages) != 1 || !strings.Contains(messages[0], `"id":302`) {
+				t.Fatalf("badToken=%s unexpected messages: %q", badToken, messages)
+			}
+		}
+	})
+
+	t.Run("write_and_flush_errors_cancel_call_and_unsupported_deadlines_ignored", func(t *testing.T) {
+		// 1. Initial comment write error prevents backend execution.
+		called := false
+		wInit := newFailingSSEWriter(1, errors.New("broken pipe"), nil)
+		serveEventStream(context.Background(), wInit, json.RawMessage("1"), nil, 5*time.Millisecond, func(context.Context) rpcResponse {
+			called = true
+			return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: map[string]any{}}
+		})
+		if called {
+			t.Fatal("backend call should not run when initial SSE write fails")
+		}
+		if !wInit.deadlineSet {
+			t.Fatal("expected SetWriteDeadline to be set")
+		}
+
+		// 2. Keepalive/progress write failure cancels callCtx immediately.
+		for _, mode := range []string{"write_err", "flush_err"} {
+			var wFail *failingSSEWriter
+			if mode == "write_err" {
+				wFail = newFailingSSEWriter(2, errors.New("write reset"), nil)
+			} else {
+				wFail = newFailingSSEWriter(2, nil, errors.New("flush reset"))
+			}
+			cancelled := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				serveEventStream(context.Background(), wFail, json.RawMessage("2"), json.RawMessage(`"tok"`), 5*time.Millisecond, func(callCtx context.Context) rpcResponse {
+					<-callCtx.Done()
+					close(cancelled)
+					return rpcErrResp(json.RawMessage("2"), codeInternalError, "cancelled")
+				})
+			}()
+			select {
+			case <-cancelled:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: callCtx was not cancelled after SSE failure", mode)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: serveEventStream did not return after SSE failure", mode)
+			}
+			wFail.mu.Lock()
+			extra := wFail.writesAfterErr
+			wFail.mu.Unlock()
+			if extra != 0 {
+				t.Fatalf("%s: unexpected %d writes after write failure", mode, extra)
+			}
+		}
+
+		// 3. httptest.ResponseRecorder (SetWriteDeadline -> ErrUnsupported) and non-Flusher writers work cleanly.
+		rec := httptest.NewRecorder()
+		serveEventStream(context.Background(), rec, json.RawMessage("3"), nil, 5*time.Millisecond, func(context.Context) rpcResponse {
+			return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("3"), Result: map[string]string{"ok": "yes"}}
+		})
+		if !strings.Contains(rec.Body.String(), `"ok":"yes"`) {
+			t.Fatalf("ResponseRecorder body = %s", rec.Body.String())
+		}
+
+		nf := &nonFlusherWriter{header: make(http.Header)}
+		serveEventStream(context.Background(), nf, json.RawMessage("4"), nil, 5*time.Millisecond, func(context.Context) rpcResponse {
+			return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("4"), Result: map[string]string{"nf": "yes"}}
+		})
+		if !strings.Contains(nf.buf.String(), `"nf":"yes"`) {
+			t.Fatalf("nonFlusherWriter body = %s", nf.buf.String())
+		}
+	})
+
+	t.Run("panic_in_streamed_backend_returns_generic_32603_without_leaking_panic", func(t *testing.T) {
+		const panicCanary = "panic_S3cr3t_Canary!+/=888"
+		shouldPanic := true
+		b := questionBroker(t, secretStreamBackend{
+			requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				if shouldPanic {
+					panic("fatal backend crash with secret " + panicCanary)
+				}
+				return map[string]any{"approved": true, "delivery": "file", "filePath": "/tmp/recovered"}, nil
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		call := `{"jsonrpc":"2.0","id":"req-panic-7","method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Key","delivery":"file"}}}`
+		resp := postAs(t, context.Background(), b, "top", "text/event-stream", call)
+		rawBytes, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire := string(rawBytes)
+		assertNoSecretValueLeak(t, "sse_panic_recovery", wire, panicCanary)
+
+		var lastData string
+		for _, line := range strings.Split(wire, "\n") {
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				lastData = data
+			}
+		}
+		var rpcResp struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Error   *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lastData), &rpcResp); err != nil {
+			t.Fatalf("unmarshal panic SSE response %q: %v", lastData, err)
+		}
+		if string(rpcResp.ID) != `"req-panic-7"` || rpcResp.Error == nil || rpcResp.Error.Code != -32603 || rpcResp.Error.Message != "internal error" {
+			t.Fatalf("unexpected panic JSON-RPC response: %s", lastData)
+		}
+
+		// Server remains healthy for subsequent calls.
+		shouldPanic = false
+		okResp := postAs(t, context.Background(), b, "top", "text/event-stream", `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Key","delivery":"file"}}}`)
+		okBytes, err := io.ReadAll(okResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(okBytes), `"/tmp/recovered"`) {
+			t.Fatalf("broker did not recover cleanly after panic: %s", string(okBytes))
+		}
+	})
 }

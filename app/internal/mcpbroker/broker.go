@@ -51,6 +51,7 @@ const (
 	codeInvalidRequest = -32600
 	codeMethodNotFound = -32601
 	codeInvalidParams  = -32602
+	codeInternalError  = -32603
 )
 
 // Tool names exposed by the broker.
@@ -1091,9 +1092,9 @@ func (b *Broker) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 		return
 	}
 
-	if token, ok := streamedToolCall(r, trimmed); ok {
-		serveEventStream(w, token, b.keepAlive, func() rpcResponse {
-			resp, _ := b.processOne(r.Context(), callerID, trimmed)
+	if reqID, token, ok := streamedToolCall(r, trimmed); ok {
+		serveEventStream(r.Context(), w, reqID, token, b.keepAlive, func(callCtx context.Context) rpcResponse {
+			resp, _ := b.processOne(callCtx, callerID, trimmed)
 			return resp
 		})
 		return
@@ -1415,7 +1416,13 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		case ToolHTMLRender:
 			return invoke(ctx, callerID, name, rawArgs, p.HTMLRender)
 		case ToolRequestSecret:
-			return invoke(ctx, callerID, name, rawArgs, p.RequestSecret)
+			return invoke(ctx, callerID, name, rawArgs, func(ctx context.Context, caller string, args RequestSecretArgs) (any, error) {
+				res, err := p.RequestSecret(ctx, caller, args)
+				if err != nil {
+					return nil, sanitizeRequestSecretError(err)
+				}
+				return res, nil
+			})
 		}
 	}
 	if p, ok := b.backend.(BackgroundCommandBackend); ok {

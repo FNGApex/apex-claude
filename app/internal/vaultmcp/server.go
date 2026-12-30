@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -59,7 +60,10 @@ const (
 
 	listenerShutdownTimeout = 2 * time.Second
 	sseKeepAlive            = 15 * time.Second
+	sseWriteTimeout         = 10 * time.Second
 )
+
+var sseKeepAliveComment = []byte(": waiting for the operator\n\n")
 
 var supportedProtocolVersions = []string{
 	"2025-06-18",
@@ -73,6 +77,7 @@ const (
 	codeInvalidRequest = -32600
 	codeMethodNotFound = -32601
 	codeInvalidParams  = -32602
+	codeInternalError  = -32603
 )
 
 // Tool names exposed by apexcode-vault.
@@ -732,9 +737,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 		return
 	}
 
-	if token, ok := streamedToolCall(r, trimmed); ok {
-		serveEventStream(w, token, s.keepAlive, func() rpcResponse {
-			resp, _ := s.processOne(r.Context(), callerID, trimmed)
+	if reqID, token, ok := streamedToolCall(r, trimmed); ok {
+		serveEventStream(r.Context(), w, reqID, token, s.keepAlive, func(callCtx context.Context) rpcResponse {
+			resp, _ := s.processOne(callCtx, callerID, trimmed)
 			return resp
 		})
 		return
@@ -752,23 +757,67 @@ func acceptsEventStream(h http.Header) bool {
 	for _, line := range h.Values("Accept") {
 		for _, part := range strings.Split(line, ",") {
 			mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(part))
-			if err == nil && mediaType == "text/event-stream" {
-				if strings.TrimSpace(params["q"]) == "0" {
+			if err != nil || mediaType != "text/event-stream" {
+				continue
+			}
+			if rawQ, hasQ := params["q"]; hasQ {
+				q, err := strconv.ParseFloat(strings.TrimSpace(rawQ), 64)
+				if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 || q > 1 {
 					continue
 				}
-				return true
 			}
+			return true
 		}
 	}
 	return false
 }
 
-// streamedToolCall reports whether raw is a vault_request_entry call whose client accepts an event stream, and the
-// client's progress token if it sent one. Claude Code drops a tool call that has sent no response bytes for 60s, so
-// waits for the operator have to be streamed.
-func streamedToolCall(r *http.Request, raw json.RawMessage) (progressToken json.RawMessage, ok bool) {
+// validProgressToken accepts only MCP-compliant JSON string or finite JSON number tokens.
+// Objects, arrays, booleans, null, and non-finite numbers return nil so they are never reflected.
+func validProgressToken(raw json.RawMessage) json.RawMessage {
+	tok := bytes.TrimSpace(raw)
+	if len(tok) == 0 {
+		return nil
+	}
+	switch tok[0] {
+	case '"':
+		var s string
+		dec := json.NewDecoder(bytes.NewReader(tok))
+		if err := dec.Decode(&s); err != nil {
+			return nil
+		}
+		var trailing any
+		if !errors.Is(dec.Decode(&trailing), io.EOF) {
+			return nil
+		}
+		return tok
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		dec := json.NewDecoder(bytes.NewReader(tok))
+		dec.UseNumber()
+		var num json.Number
+		if err := dec.Decode(&num); err != nil {
+			return nil
+		}
+		var trailing any
+		if !errors.Is(dec.Decode(&trailing), io.EOF) {
+			return nil
+		}
+		f, err := strconv.ParseFloat(num.String(), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil
+		}
+		return json.RawMessage(num.String())
+	default:
+		return nil
+	}
+}
+
+// streamedToolCall reports whether raw is a vault_request_entry call whose client accepts an event stream, returning
+// the request ID and validated progress token (if any). Claude Code drops a tool call that has sent no response bytes
+// for 60s, so waits for the operator have to be streamed.
+func streamedToolCall(r *http.Request, raw json.RawMessage) (reqID, progressToken json.RawMessage, ok bool) {
 	if !acceptsEventStream(r.Header) {
-		return nil, false
+		return nil, nil, false
 	}
 	var env struct {
 		JSONRPC string          `json:"jsonrpc"`
@@ -783,67 +832,125 @@ func streamedToolCall(r *http.Request, raw json.RawMessage) (progressToken json.
 	}
 	if json.Unmarshal(raw, &env) != nil || env.JSONRPC != "2.0" || env.Method != "tools/call" ||
 		env.Params.Name != ToolVaultRequestEntry {
-		return nil, false
+		return nil, nil, false
 	}
 	id := bytes.TrimSpace(env.ID)
 	if len(id) == 0 || string(id) == "null" {
-		return nil, false
+		return nil, nil, false
 	}
-	if tok := bytes.TrimSpace(env.Params.Meta.ProgressToken); len(tok) > 0 && string(tok) != "null" {
-		progressToken = tok
-	}
-	return progressToken, true
+	return id, validProgressToken(env.Params.Meta.ProgressToken), true
 }
 
-// serveEventStream runs call and writes its response as one SSE message, sending generic non-sensitive progress
-// notifications (or SSE keepalive comments when the client gave no token) every interval until then.
-func serveEventStream(w http.ResponseWriter, progressToken json.RawMessage, interval time.Duration, call func() rpcResponse) {
+// serveEventStream runs call with a cancellable child context and writes its response as one SSE message, sending
+// generic non-sensitive progress notifications (or SSE keepalive comments when the client gave no valid token) every
+// interval until then. Any write/flush failure or client disconnect cancels callCtx immediately, and panics in call
+// are converted into a generic -32603 JSON-RPC error without leaking panic values.
+func serveEventStream(
+	ctx context.Context,
+	w http.ResponseWriter,
+	reqID json.RawMessage,
+	progressToken json.RawMessage,
+	interval time.Duration,
+	call func(context.Context) rpcResponse,
+) {
 	if interval <= 0 {
 		interval = sseKeepAlive
 	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	rc := http.NewResponseController(w)
+	writeFrame := func(data []byte) error {
+		if err := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return err
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return err
+		}
+		return nil
+	}
+	writeEvent := func(v any) error {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		frame := make([]byte, 0, len("event: message\ndata: \n\n")+len(data))
+		frame = append(frame, "event: message\ndata: "...)
+		frame = append(frame, data...)
+		frame = append(frame, "\n\n"...)
+		return writeFrame(frame)
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(": waiting for the operator\n\n"))
-	_ = rc.Flush()
-
-	event := func(v any) {
-		data, err := json.Marshal(v)
-		if err != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
-		_ = rc.Flush()
+	if err := writeFrame(sseKeepAliveComment); err != nil {
+		cancel()
+		return
 	}
+
+	normID := normalizeID(bytes.TrimSpace(reqID))
 	done := make(chan rpcResponse, 1)
-	go func() { done <- call() }()
+	go func() {
+		panicked := true
+		defer func() {
+			if r := recover(); r != nil || panicked {
+				done <- rpcErrResp(normID, codeInternalError, "internal error")
+			}
+		}()
+		resp := call(callCtx)
+		panicked = false
+		done <- resp
+	}()
+
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for n := 1; ; n++ {
 		select {
 		case resp := <-done:
-			event(resp)
+			if err := writeEvent(resp); err != nil {
+				cancel()
+				return
+			}
+			_ = rc.SetWriteDeadline(time.Time{})
+			return
+		case <-callCtx.Done():
+			cancel()
 			return
 		case <-tick.C:
 			select {
 			case resp := <-done:
-				event(resp)
+				if err := writeEvent(resp); err != nil {
+					cancel()
+					return
+				}
+				_ = rc.SetWriteDeadline(time.Time{})
+				return
+			case <-callCtx.Done():
+				cancel()
 				return
 			default:
 			}
 			if progressToken == nil {
-				_, _ = w.Write([]byte(": waiting for the operator\n\n"))
-				_ = rc.Flush()
+				if err := writeFrame(sseKeepAliveComment); err != nil {
+					cancel()
+					return
+				}
 				continue
 			}
-			event(map[string]any{
+			if err := writeEvent(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "notifications/progress",
 				"params": map[string]any{
 					"progressToken": progressToken, "progress": n, "message": "Waiting for the operator",
 				},
-			})
+			}); err != nil {
+				cancel()
+				return
+			}
 		}
 	}
 }
