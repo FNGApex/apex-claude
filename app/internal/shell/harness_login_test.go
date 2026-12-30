@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"apex/app/internal/acp"
+	"apex/internal/privatefs"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -965,7 +966,7 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	}
 	noBackups := func(what string) {
 		t.Helper()
-		if left := r.m.loginBackups("claude", acc); len(left) > 0 {
+		if left := r.m.loginBackups(privatefs.NewRetryBudget(t.Context()), "claude", acc); len(left) > 0 {
 			t.Errorf("%s: backups are left: %v", what, left)
 		}
 	}
@@ -983,7 +984,7 @@ func TestHarnessLoginRollsBack(t *testing.T) {
 	if st := signIn(); st.State != swarm.HarnessLoginFailed || st.Message != loginNotRestored {
 		t.Fatalf("final: %+v", st)
 	}
-	kept := r.m.loginBackups("claude", acc)
+	kept := r.m.loginBackups(privatefs.NewRetryBudget(t.Context()), "claude", acc)
 	if len(kept) != 1 {
 		t.Fatalf("backups: %v", kept)
 	}
@@ -1052,7 +1053,7 @@ func testUndoKeeps(t *testing.T, newer string) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != newer {
 		t.Errorf("the newer login: %s %v", got, err)
 	}
-	kept := r.m.loginBackups("codex", acc)
+	kept := r.m.loginBackups(privatefs.NewRetryBudget(t.Context()), "codex", acc)
 	if len(kept) != 1 {
 		t.Fatalf("backups: %v", kept)
 	}
@@ -1345,7 +1346,8 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := NewHarnessManager(installTestDir(t), nil)
-			staged, err := m.newStagedDir("agy")
+			budget := privatefs.NewRetryBudget(t.Context())
+			staged, err := m.newStagedDir(budget, "agy")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1367,7 +1369,7 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 				}
 			}
 			p := loginPromotion{m: m, t: loginTarget{spec: loginSpecs["agy"], harness: "agy", accDir: accDir}, account: "acc-1"}
-			err = p.promote(staged)
+			err = p.promote(budget, staged)
 			if (err == nil) != tc.ok {
 				t.Fatal(err)
 			}
@@ -1526,7 +1528,8 @@ func TestHarnessLoginRefusesUnsafePromotionAndUndo(t *testing.T) {
 	r, _ := newInstallRig(t)
 	id := r.account("codex")
 	dir := r.m.accountDir("codex", id)
-	staged, err := r.m.newStagedDir("codex")
+	budget := privatefs.NewRetryBudget(t.Context())
+	staged, err := r.m.newStagedDir(budget, "codex")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1536,7 +1539,7 @@ func TestHarnessLoginRefusesUnsafePromotionAndUndo(t *testing.T) {
 	}
 	target := loginTarget{spec: loginSpecs["codex"], harness: "codex", accDir: dir}
 	p := loginPromotion{m: r.m, t: target, account: id}
-	if err := p.promote(staged); err != nil {
+	if err := p.promote(budget, staged); err != nil {
 		t.Fatal(err)
 	}
 	// A writable replacement with identical content must not be touched even by rollback.
@@ -1552,7 +1555,7 @@ func TestHarnessLoginRefusesUnsafePromotionAndUndo(t *testing.T) {
 		t.Fatalf("undo: %v", err)
 	}
 	next := loginPromotion{m: r.m, t: target, account: id}
-	if err := next.promote(staged); err != swarm.HarnessInstallPermissions || next.backup.info != nil {
+	if err := next.promote(privatefs.NewRetryBudget(t.Context()), staged); err != swarm.HarnessInstallPermissions || next.backup.info != nil {
 		t.Fatalf("promote: %v", err)
 	}
 	if got, err := os.ReadFile(file); err != nil || string(got) != login {
@@ -1645,7 +1648,7 @@ func TestHarnessLoginChecksWhatItSaves(t *testing.T) {
 			if got, err := os.ReadFile(filepath.Join(dir, "auth.json")); err != nil || string(got) != old {
 				t.Errorf("the old login: %s %v", got, err)
 			}
-			if left := r.m.loginBackups("codex", acc); len(left) > 0 {
+			if left := r.m.loginBackups(privatefs.NewRetryBudget(t.Context()), "codex", acc); len(left) > 0 {
 				t.Errorf("backups: %v", left)
 			}
 		})
@@ -1978,7 +1981,7 @@ func TestCodexLoginNeedsFileStore(t *testing.T) {
 		if got := codexUsesOtherStore(filepath.Dir(config)); got != other {
 			t.Errorf("%q: %v", content, got)
 		}
-		if _, err := r.l.target("codex", acc); (err != nil) != other {
+		if _, err := r.l.target(privatefs.NewRetryBudget(t.Context()), "codex", acc); (err != nil) != other {
 			t.Errorf("%q: %v", content, err)
 		}
 	}

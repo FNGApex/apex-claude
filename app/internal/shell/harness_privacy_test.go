@@ -61,7 +61,8 @@ func TestHarnessPrivacyLogin(t *testing.T) {
 		t.Setenv("GOTMPDIR", app)
 	}
 	m, acc := privacyAccount(t, "agy")
-	staged, err := m.newStagedDir("agy")
+	budget := privatefs.NewRetryBudget(t.Context())
+	staged, err := m.newStagedDir(budget, "agy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +81,7 @@ func TestHarnessPrivacyLogin(t *testing.T) {
 		}
 	}
 	p := loginPromotion{m: m, t: target, account: acc.ID}
-	if err := p.promote(staged); err != nil {
+	if err := p.promote(budget, staged); err != nil {
 		t.Fatal(err)
 	}
 	if !m.hasLoginBackups() {

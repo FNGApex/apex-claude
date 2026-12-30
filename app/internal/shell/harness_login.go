@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"apex/internal/privatefs"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -47,7 +48,8 @@ type HarnessLogins struct {
 	emit     func(event string, payload any)
 	seq      int64
 	latest   map[loginKey]*harnessLogin
-	ended    []swarm.HarnessLogin // no longer in latest, but how they ended can still be asked for
+	starting map[loginKey]*harnessLogin // reserved while validating the target outside mu
+	ended    []swarm.HarnessLogin       // no longer in latest, but how they ended can still be asked for
 	removing map[loginKey]bool
 	open     bool
 
@@ -71,21 +73,31 @@ type loginKey struct{ harness, account string }
 type harnessLogin struct {
 	st swarm.HarnessLogin // guarded by HarnessLogins.mu
 
-	stop       chan struct{} // closed to end it early
+	stop       <-chan struct{} // closed to end it early
+	cancel     context.CancelFunc
+	budget     *privatefs.RetryBudget
 	stopReason swarm.HarnessLoginState
 	stopMsg    string
 	stopped    bool // guarded by HarnessLogins.mu, like the two above
-	committed  bool // the new login is being saved: too late to stop; guarded by HarnessLogins.mu
+	committed  bool // the new login was saved and verified; guarded by HarnessLogins.mu
 	input      chan string
 	lock       *store.FileLock // of the account
 	done       chan struct{}   // closed once st is final
+}
+
+func newHarnessLogin() *harnessLogin {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &harnessLogin{
+		stop: ctx.Done(), cancel: cancel, budget: privatefs.NewRetryBudget(ctx),
+		input: make(chan string, 1), done: make(chan struct{}),
+	}
 }
 
 // NewHarnessLogins serves the accounts of m. Call Start before using it.
 func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
 	m.daemon = true
 	l := &HarnessLogins{
-		m: m, latest: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
+		m: m, latest: map[loginKey]*harnessLogin{}, starting: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
 		timeout: loginTimeout, promptTimeout: loginPromptTimeout, unknownPage: loginUnknownPage, pollInterval: 2 * time.Second,
 		sweepInterval:  time.Minute,
 		installTimeout: 15 * time.Minute,
@@ -161,6 +173,9 @@ func (l *HarnessLogins) Close() {
 		l.cancelInstalls()
 	}
 	l.open = false
+	for _, lg := range l.starting {
+		l.stopLocked(lg, swarm.HarnessLoginCancelled, loginStoppedByHost)
+	}
 	for _, lg := range l.latest {
 		l.stopLocked(lg, swarm.HarnessLoginCancelled, loginStoppedByHost)
 	}
@@ -352,6 +367,9 @@ func (l *HarnessLogins) RemoveAccountWithResult(harnessID, accountID string) (sw
 	l.mu.Lock()
 	l.removing[key] = true // no new sign-in may start in the directory from here on
 	lg := l.latest[key]
+	if pending := l.starting[key]; pending != nil {
+		lg = pending
+	}
 	if lg != nil {
 		l.stopLocked(lg, swarm.HarnessLoginCancelled, loginRemoved)
 	}
@@ -434,7 +452,7 @@ type loginTarget struct {
 	harness, accDir, binPath string
 }
 
-func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error) {
+func (l *HarnessLogins) target(b *privatefs.RetryBudget, harnessID, accountID string) (loginTarget, error) {
 	var none loginTarget
 	install, ok := l.m.harnessInstall(harnessID)
 	if !ok {
@@ -450,7 +468,7 @@ func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error)
 	if err != nil {
 		return none, harnessRequestError(err)
 	}
-	if _, err := l.m.credentialDir("accounts", harnessID, accountID); err != nil {
+	if _, err := l.m.credentialDirWith(b.MkdirAll, "accounts", harnessID, accountID); err != nil {
 		return none, swarm.HarnessError("the directory of this account on the host is a link or cannot be used")
 	}
 	if harnessID == "codex" && codexUsesOtherStore(accDir) {
@@ -467,44 +485,62 @@ func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error)
 	return loginTarget{spec: loginSpecs[harnessID], harness: harnessID, accDir: accDir, binPath: install.BinPath}, nil
 }
 
+func (l *HarnessLogins) canStartLocked(key loginKey) error {
+	switch old := l.latest[key]; {
+	case !l.open:
+		return swarm.HarnessError("the host's apex-swarmd is shutting down")
+	case l.removing[key]:
+		return swarm.HarnessError("this account is being removed")
+	case old != nil && !old.st.State.Final():
+		return &swarm.HarnessLoginActiveError{Current: old.st}
+	case l.starting[key] != nil:
+		return harnessRequestError(ErrAccountBusy)
+	}
+	return nil
+}
+
 // StartLogin starts the harness's own sign-in command for an account. An account has at most one running sign-in; a
 // second start returns a *swarm.HarnessLoginActiveError. Sessions that already use the account keep what they loaded.
 func (l *HarnessLogins) StartLogin(harnessID, accountID string) (swarm.HarnessLogin, error) {
 	key := loginKey{harnessID, accountID}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	t, err := l.target(harnessID, accountID)
-	if err != nil {
+	if err := l.canStartLocked(key); err != nil {
+		l.mu.Unlock()
 		return swarm.HarnessLogin{}, err
 	}
-	switch old := l.latest[key]; {
-	case !l.open:
-		return swarm.HarnessLogin{}, swarm.HarnessError("the host's apex-swarmd is shutting down")
-	case l.removing[key]:
-		return swarm.HarnessLogin{}, swarm.HarnessError("this account is being removed")
-	case old != nil && !old.st.State.Final():
-		return swarm.HarnessLogin{}, &swarm.HarnessLoginActiveError{Current: old.st}
+	// Keep exclusion local to the account while either target check waits.
+	lg := newHarnessLogin()
+	l.starting[key] = lg
+	l.running.Add(1)
+	l.mu.Unlock()
+
+	t, err := l.target(lg.budget, harnessID, accountID)
+	if err == nil {
+		if lg.lock, err = l.m.lockAccount(harnessID, accountID, 0); err != nil {
+			err = harnessRequestError(err)
+		} else {
+			t, err = l.target(lg.budget, harnessID, accountID) // another process may have changed it before the lock
+		}
 	}
-	lock, err := l.m.lockAccount(harnessID, accountID, 0)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.starting, key)
+	err = cmp.Or(l.canStartLocked(key), err)
 	if err != nil {
-		return swarm.HarnessLogin{}, harnessRequestError(err)
-	}
-	if t, err = l.target(harnessID, accountID); err != nil { // another process may have changed it before the lock
-		lock.Release()
+		lg.cancel()
+		lg.lock.Release()
+		close(lg.done)
+		l.running.Done()
 		return swarm.HarnessLogin{}, err
 	}
 	now := time.Now().UTC()
-	lg := &harnessLogin{
-		st: swarm.HarnessLogin{
-			LoginID: randomSwarmID("login-", 16), Harness: harnessID, AccountID: accountID,
-			State: swarm.HarnessLoginStarting, StartedAt: now.Format(time.RFC3339),
-			ExpiresAt: now.Add(l.timeout).Format(time.RFC3339),
-		},
-		stop: make(chan struct{}), input: make(chan string, 1), done: make(chan struct{}), lock: lock,
+	lg.st = swarm.HarnessLogin{
+		LoginID: randomSwarmID("login-", 16), Harness: harnessID, AccountID: accountID,
+		State: swarm.HarnessLoginStarting, StartedAt: now.Format(time.RFC3339),
+		ExpiresAt: now.Add(l.timeout).Format(time.RFC3339),
 	}
 	l.retireLocked(key)
 	l.latest[key] = lg
-	l.running.Add(1)
 	l.publishLocked(lg)
 	l.saveLocked()
 	go l.run(lg, t)
@@ -555,7 +591,7 @@ func (l *HarnessLogins) stopLocked(lg *harnessLogin, reason swarm.HarnessLoginSt
 		return
 	}
 	lg.stopped, lg.stopReason, lg.stopMsg = true, reason, msg
-	close(lg.stop)
+	lg.cancel()
 }
 
 // publishLocked stamps a change of lg and emits it.
@@ -588,6 +624,7 @@ func (l *HarnessLogins) saveLocked() {
 
 func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
 	defer l.running.Done()
+	defer lg.cancel()
 	state, msg := l.attempt(lg, t)
 	lg.lock.Release()
 	l.mu.Lock()
@@ -605,8 +642,13 @@ func (l *HarnessLogins) run(lg *harnessLogin, t loginTarget) {
 // The command writes its login to an empty directory of its own, and only a confirmed one is moved into the account.
 // So an account keeps its login whatever happens to the command, and an old login is not taken for a new one.
 func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessLoginState, string) {
-	staged, err := l.m.newStagedDir(t.harness)
+	staged, err := l.m.newStagedDir(lg.budget, t.harness)
 	if err != nil {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if lg.stopped {
+			return lg.stopReason, lg.stopMsg
+		}
 		return swarm.HarnessLoginFailed, loginNoDirectory
 	}
 	defer l.discard(staged)
@@ -658,17 +700,17 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 		defer l.mu.Unlock()
 		return lg.stopReason, lg.stopMsg
 	}
-	lg.committed = seen
 	l.mu.Unlock()
 	if !seen {
 		return swarm.HarnessLoginFailed, loginNotSeen
 	}
-	return l.saveLogin(t, lg.st.AccountID, staged)
+	return l.saveLogin(t, lg, staged)
 }
 
 // saveLogin promotes a verified staged login under the account lock. Keep earlier
 // backups until the replacement has also passed the account's own probe.
-func (l *HarnessLogins) saveLogin(t loginTarget, accountID string, staged ownDir) (swarm.HarnessLoginState, string) {
+func (l *HarnessLogins) saveLogin(t loginTarget, lg *harnessLogin, staged ownDir) (swarm.HarnessLoginState, string) {
+	accountID := lg.st.AccountID
 	if _, err := l.m.currentAccountDir(t.harness, accountID); errors.Is(err, ErrUnknownAccount) {
 		return swarm.HarnessLoginCancelled, loginRemoved // by a program that does not know the account's lock
 	} else if err != nil {
@@ -676,15 +718,19 @@ func (l *HarnessLogins) saveLogin(t loginTarget, accountID string, staged ownDir
 	}
 	_, err := os.Stat(filepath.Join(t.accDir, t.spec.files[0]))
 	replaced := err == nil
-	backups := l.m.loginBackups(t.harness, accountID) // of earlier sign-ins that could not be undone
+	backups := l.m.loginBackups(lg.budget, t.harness, accountID) // of earlier sign-ins that could not be undone
 	p := loginPromotion{m: l.m, t: t, account: accountID}
 	msg := ""
-	if err := p.promote(staged); err != nil {
+	if err := p.promote(lg.budget, staged); err != nil {
 		msg = loginNotSaved
-	} else if !l.probeLogin(t.harness, p.account, t.accDir, nil) || !savedLogin(t.harness, t.accDir) {
+	} else if !l.probeLogin(t.harness, p.account, t.accDir, lg.stop) || !savedLogin(t.harness, t.accDir) {
 		msg = loginNotSeen
 	}
-	if msg != "" {
+	l.mu.Lock()
+	lg.committed = msg == "" && !lg.stopped
+	stopped, reason, stopMsg := lg.stopped, lg.stopReason, lg.stopMsg
+	l.mu.Unlock()
+	if msg != "" || stopped {
 		switch err := p.undo(); { // the backup stays after an error
 		case errors.Is(err, errLoginFilesChanged):
 			return swarm.HarnessLoginFailed, loginFilesChanged
@@ -693,6 +739,9 @@ func (l *HarnessLogins) saveLogin(t loginTarget, accountID string, staged ownDir
 		}
 		if p.backup.info != nil {
 			l.discard(p.backup)
+		}
+		if stopped {
+			return reason, stopMsg
 		}
 		return swarm.HarnessLoginFailed, msg
 	}
