@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	"apex/app/internal/acp"
 )
 
 //go:embed vibe_app_server_acp.mjs
@@ -21,12 +19,12 @@ var vibeBridgeScript []byte
 // vibeBridgeLaunch returns the command for a managed Mistral Vibe session: ApexCode's ACP bridge over the app server
 // of the installed Vibe. Vibe also has an ACP server of its own (`vibe-acp`), but that one cannot steer a running turn.
 // WSL, SSH and sandbox guests use it, because the bridge is not copied there. Grok Build needs no bridge.
-func vibeBridgeLaunch(installDir string) (command string, args []string, err error) {
-	server := resolveManagedBin(installDir, filepath.Join("venv", venvBinDir(), "vibe-app-server"))
+func (t harnessTools) vibeBridgeLaunch(installDir string) (command string, args []string, err error) {
+	server := vibeServerPath(installDir)
 	if server == "" {
 		return "", nil, fmt.Errorf("%w: Mistral Vibe has no vibe-app-server; update it in Settings → Models", ErrHarnessNotInstalled)
 	}
-	node, err := acp.Resolve("node", acp.FallbackDirs())
+	node, err := t.node()
 	if err != nil {
 		return "", nil, fmt.Errorf("node runtime not found for the Mistral Vibe bridge: %w", err)
 	}
@@ -37,6 +35,10 @@ func vibeBridgeLaunch(installDir string) (command string, args []string, err err
 		}
 	}
 	return node, []string{bridge, server}, nil
+}
+
+func vibeServerPath(installDir string) string {
+	return resolveManagedBin(installDir, filepath.Join("venv", venvBinDir(), "vibe-app-server"))
 }
 
 // grokLogin reports whether $GROK_HOME/auth.json holds an account login, and its email if there is one. The file maps

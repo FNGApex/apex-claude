@@ -39,7 +39,7 @@ type loginRig struct {
 // newLoginRig runs HarnessLogins with the mock CLIs in the given scenario.
 func newLoginRig(t *testing.T, scenario string) *loginRig {
 	t.Helper()
-	r := &loginRig{t: t, stateDir: t.TempDir(), approve: t.TempDir()}
+	r := &loginRig{t: t, stateDir: installTestDir(t), approve: t.TempDir()}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -1998,7 +1998,7 @@ func TestKnownLoginMessages(t *testing.T) {
 func TestLoginEnviron(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "host-token")
 	t.Setenv("DISPLAY", ":0")
-	env := loginEnviron("/opt/x/claude", []string{"CLAUDE_CONFIG_DIR=/acc"})
+	env := NewHarnessManager(t.TempDir(), nil).hostTools().loginEnviron([]string{"CLAUDE_CONFIG_DIR=/acc"})
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "CLAUDE_CODE_OAUTH_TOKEN=") || strings.HasPrefix(kv, "DISPLAY=") {
 			t.Errorf("kept %s", kv)

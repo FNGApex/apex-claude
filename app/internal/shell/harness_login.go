@@ -83,6 +83,7 @@ type harnessLogin struct {
 
 // NewHarnessLogins serves the accounts of m. Call Start before using it.
 func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
+	m.daemon = true
 	l := &HarnessLogins{
 		m: m, latest: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
 		timeout: loginTimeout, promptTimeout: loginPromptTimeout, unknownPage: loginUnknownPage, pollInterval: 2 * time.Second,
@@ -212,7 +213,7 @@ func (l *HarnessLogins) hostHarness(h ManagedHarnessStatus) swarm.HostHarness {
 	}
 	out := swarm.HostHarness{
 		OnPath: hostCLIOnPath(h.ID), Installing: state.active, InstallError: state.message,
-		ID: h.ID, Name: h.Name, Badge: h.Badge, Installed: h.Installed, BinPath: h.BinPath, Version: h.Version,
+		ID: h.ID, Name: h.Name, Badge: h.Badge, Installed: h.Installed, Version: h.Version,
 		ActiveAccountID: h.ActiveAccountID, Accounts: []swarm.HostHarnessAccount{},
 	}
 	if h.Installed {
@@ -594,13 +595,18 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	}
 	defer l.discard(staged)
 	dir := staged.path()
-	bin, args, env := l.m.loginCommand(t.harness, t.binPath, dir)
+	install, _ := l.m.harnessInstall(t.harness)
+	if !install.Installed || install.BinPath != t.binPath {
+		return swarm.HarnessLoginFailed, loginNotStarted
+	}
+	tools := l.m.hostTools()
+	bin, args, env := tools.loginCommand(l.m.installDir(t.harness), t.harness, t.binPath, dir)
 	if bin == "" {
 		return swarm.HarnessLoginFailed, loginNotStarted
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = os.TempDir()
-	cmd.Env = loginEnviron(bin, env)
+	cmd.Env = tools.loginEnviron(env)
 
 	var ok bool
 	var msg string

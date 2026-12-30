@@ -18,7 +18,7 @@ import (
 
 func newInstallRig(t *testing.T) (*loginRig, chan swarm.HostHarness) {
 	t.Helper()
-	state := t.TempDir()
+	state := installTestDir(t)
 	t.Setenv("HOME", state)
 	t.Setenv("USERPROFILE", state)
 	m := NewHarnessManager(state, nil)
@@ -60,6 +60,11 @@ func mockInstallFile(m *HarnessManager, id string) error {
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
+	}
+	if id == "vibe" {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(p), "vibe-app-server"), []byte("mock"), 0700); err != nil {
+			return err
+		}
 	}
 	return os.WriteFile(p, []byte("mock"), 0700)
 }
@@ -234,7 +239,7 @@ func TestHarnessInstallPath(t *testing.T) {
 		}
 	}
 	for tool, want := range map[string]swarm.HarnessError{"npm": swarm.HarnessInstallNeedsNode, "uv": swarm.HarnessInstallNeedsUV, "sh": swarm.HarnessInstallNeedsCurl, "powershell.exe": swarm.HarnessInstallNeedsPowerShell, "other": swarm.HarnessInstallFailed} {
-		if _, err := hostInstallerCommand(nil, tool); err != want {
+		if _, err := (harnessTools{trusted: trustedInstallPath}).hostInstallerCommand(tool); err != want {
 			t.Errorf("%s: %v", tool, err)
 		}
 	}

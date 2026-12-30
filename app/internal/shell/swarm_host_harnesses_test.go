@@ -19,6 +19,7 @@ func newHarnessHost(t *testing.T) (*testSwarmHost, *SwarmService, *captureEmitte
 	t.Setenv(mockLoginEnv, "ok")
 	t.Setenv(mockLoginDir, t.TempDir())
 	host := startTestSwarmHost(t, func(cfg *swarmd.Config) {
+		cfg.StateDir = installTestDir(t)
 		installMockHarnesses(t, cfg.StateDir)
 		m := NewHarnessManager(cfg.StateDir, nil)
 		m.hostOS = "linux"

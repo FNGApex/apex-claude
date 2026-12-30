@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"apex/app/internal/acp"
 	"apex/internal/swarm"
 )
 
@@ -71,20 +70,23 @@ var loginSpecs = map[string]loginSpec{
 // loginCommand returns the sign-in command of a harness that writes its login to dir. An empty bin means that the
 // program is missing.
 func (m *HarnessManager) loginCommand(harnessID, binPath, dir string) (bin string, args, env []string) {
-	installDir := m.installDir(harnessID)
+	return m.hostTools().loginCommand(m.installDir(harnessID), harnessID, binPath, dir)
+}
+
+func (t harnessTools) loginCommand(installDir, harnessID, binPath, dir string) (bin string, args, env []string) {
 	switch harnessID {
 	case "codex":
-		bin, args = resolveCodexCLI(installDir)
+		bin, args = t.resolveCodexCLI(installDir)
 		args = append(slices.Clone(args), "-c", `cli_auth_credentials_store="file"`, "login", "--device-auth")
 		env = []string{"CODEX_HOME=" + dir}
 	case "claude":
-		bin, args = resolveClaudeCLI(installDir), []string{"auth", "login"}
+		bin, args = t.resolveClaudeCLI(installDir), []string{"auth", "login"}
 		env = []string{"CLAUDE_CONFIG_DIR=" + dir, "CLAUDE_CODE_FULL_SIGN_IN_LINK=1"}
 	case "grok":
 		bin, args = binPath, []string{"--no-auto-update", "login", "--device-auth"}
 		env = []string{"GROK_HOME=" + dir}
 	case "vibe":
-		bin = resolveManagedBin(installDir, filepath.Join("venv", venvBinDir(), "vibe-app-server"))
+		bin = vibeServerPath(installDir)
 		env = vibeAccountEnv(dir)
 	case "agy":
 		bin, args = binPath, append(append([]string{"acp"}, accountArgs("agy", dir)...), "--login")
@@ -151,12 +153,8 @@ var loginEnvDrop = []string{
 	"GROK_AUTH_PROVIDER_COMMAND", "VIBE_AUTH_MECHANISM", "AGY_ADC_AUTH", "DISPLAY", "WAYLAND_DISPLAY", "BROWSER",
 }
 
-func loginEnviron(bin string, extra []string) []string {
-	dirs := []string{filepath.Dir(bin)}
-	if node, err := acp.Resolve("node", acp.FallbackDirs()); err == nil {
-		dirs = append(dirs, filepath.Dir(node))
-	}
-	env := slices.DeleteFunc(acp.EnrichedEnviron(dirs...), func(kv string) bool {
+func (t harnessTools) loginEnviron(extra []string) []string {
+	env := slices.DeleteFunc(t.environ(), func(kv string) bool {
 		key, _, _ := strings.Cut(kv, "=")
 		return slices.ContainsFunc(loginEnvDrop, func(drop string) bool { return strings.EqualFold(key, drop) })
 	})
