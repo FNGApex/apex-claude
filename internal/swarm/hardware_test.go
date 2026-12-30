@@ -87,6 +87,10 @@ func TestGPUParsing(t *testing.T) {
 
 func TestProcessPrivacy(t *testing.T) {
 	for _, arg := range []string{"--token x", "--token=x", "-p x", "KEY=x", "SECRET=x", "PASSWORD=x", "Authorization: Bearer x", "https://user:x@example.invalid", "plain-secret"} {
+		cmd := "/usr/bin/go\x00test\x00" + strings.ReplaceAll(arg, " ", "\x00") + "\x00"
+		if safeCommand("go", []byte(cmd)) != "go test" || safeCommand("go", []byte(cmd+strings.Repeat("x", 5000)+"\x00")) != "go" {
+			t.Error("unsafe command", arg)
+		}
 		raw := "go " + strings.Repeat("a", 155) + arg
 		ps := topProcesses([]ProcessTelemetry{{Name: "go", Command: raw}, {Name: raw, Command: raw}})
 		if ps[0].Command != "go" || ps[1].Name != "process" || ps[1].Command != "process" {
@@ -110,6 +114,8 @@ func BenchmarkHostTelemetry(b *testing.B) {
 		w := NewWatchdog(WatchdogPolicy{})
 		w.probeLease = func(string) (int, int, map[string]string) { return 0, 0, nil }
 		p, s := w.HostTelemetry("")
+		gpuData, _ := json.Marshal(s.GPUs)
+		b.Logf("GPU readings %s", gpuData)
 		b.Logf("%s %s %d CPUs score %.0f load %.1f%% unknown=%t RAM %.1f/%.1f GB disk %.1f/%.1f GB GPUs=%d processes=%d slots=%+v", p.OS, p.CPUModel, p.CPUCores, p.CPUScore, s.CPUPercent, s.CPUUnknown, s.RAMFreeGB, p.RAMTotalGB, p.DiskFreeGB, p.DiskTotalGB, len(p.GPUs), len(s.TopProcesses), s.Slots)
 	}
 }
@@ -129,5 +135,32 @@ func TestHostTelemetryRepoPath(t *testing.T) {
 		if p.CPUModel != "" || p.CPUScore != 0 || s.CPUPercent != 25 || len(s.GPUs)+len(s.TopProcesses) != 0 {
 			t.Fatal("real probes enabled", p, s)
 		}
+	}
+}
+
+func TestCommandAllowlist(t *testing.T) {
+	for _, v := range []struct{ name, argv, want string }{
+		{"npm", "npm\x00run\x00build\x00--token=abc\x00", "npm run build"},
+		{"git", "git\x00status\x00", "git status"},
+		{"go", "go\x00test", "go"},
+		{"go", "git\x00status\x00", "go"},
+		{"go", "go\x00--token\x00test\x00", "go"},
+		{"node", "node\x00script\x00", "node"},
+	} {
+		if got := safeCommand(v.name, []byte(v.argv)); got != v.want {
+			t.Error(got, v.want)
+		}
+	}
+}
+
+func TestVMStatUnknown(t *testing.T) {
+	const header = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
+	for _, data := range []string{"", header, header + "Pages free: abc.\nPages inactive: 12."} {
+		if free, total := parseVMStat(gibBytes, data); free != 0 || total != 0 {
+			t.Error(free, total)
+		}
+	}
+	if free, total := parseVMStat(gibBytes, header+"Pages free: 65536.\nPages inactive: 65536."); free != 0.5 || total != 1 {
+		t.Error(free, total)
 	}
 }

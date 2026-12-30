@@ -1,10 +1,11 @@
 package swarm
 
 type WorkloadOverrides struct {
-	PreferLinux       bool
-	Tags              []string
-	CPUWeight         float64
-	MaxCPUHeavySlots  int
+	PreferLinux      bool
+	Tags             []string
+	CPUWeight        float64
+	MaxCPUHeavySlots int
+	// MaxAgentSlots caps general and linux_dev independently. They share capacity.
 	MaxAgentSlots     int
 	AutoRouteDisabled bool
 }

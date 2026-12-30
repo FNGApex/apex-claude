@@ -54,7 +54,9 @@ func liveHardware() ([]GPUInfo, []ProcessTelemetry) {
 		apps = probeCommand(ctx, path, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits")
 	}
 	<-done
-	return gpus, mergeGPUApps(processes, apps)
+	processes = topProcesses(mergeGPUApps(processes, apps))
+	addProcessCommands(ctx, processes)
+	return gpus, processes
 }
 
 func csvRows(data string, n int) [][]string {
@@ -123,7 +125,7 @@ func mergeGPUApps(ps []ProcessTelemetry, data string) []ProcessTelemetry {
 	return ps
 }
 
-// Never collect argv. Reject ambiguous names in full before bounding output.
+// Reject ambiguous names in full before bounding output.
 var executableName = regexp.MustCompile("^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,79}$")
 
 func topProcesses(ps []ProcessTelemetry) []ProcessTelemetry {

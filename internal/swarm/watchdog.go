@@ -67,7 +67,6 @@ func WithProbes(
 		w.hardware.injected = true
 		if loadFn != nil {
 			w.probeLoad = loadFn
-
 		}
 		if ramFn != nil {
 			w.probeRAM = ramFn
