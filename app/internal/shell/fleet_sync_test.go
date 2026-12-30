@@ -50,11 +50,27 @@ func TestFleetSyncBranchLoopback(t *testing.T) {
 	if runFleetTestGit(t, remote, "rev-parse", result.QuarantineRef) != tip || runFleetTestGit(t, remote, "rev-parse", "HEAD") != root {
 		t.Fatal("push changed HEAD or failed to create quarantine ref")
 	}
+	if retry, err := svc.SyncFleetBranch(req); err != nil || retry != result {
+		t.Fatalf("push retry: %+v %v", retry, err)
+	}
+	runFleetTestGit(t, local, "commit", "--allow-empty", "-m", "advance")
+	tip = runFleetTestGit(t, local, "rev-parse", "HEAD")
+	req.ExpectedCommit = tip
+	if next, err := svc.SyncFleetBranch(req); err != nil || !next.OK || next.CommitSHA != tip || next.QuarantineRef != result.QuarantineRef {
+		t.Fatalf("advance push: %+v %v", next, err)
+	}
+	if runFleetTestGit(t, remote, "rev-parse", result.QuarantineRef) != tip ||
+		runFleetTestGit(t, remote, "rev-parse", "HEAD") != root || runFleetTestGit(t, remote, "status", "--porcelain") != "" {
+		t.Fatal("push failed to advance quarantine or changed checkout")
+	}
 	runFleetTestGit(t, remote, "branch", "feat/result")
 	req.Direction, req.Branch, req.ExpectedCommit = "fetch", "feat/result", ""
 	result, err = svc.SyncFleetBranch(req)
 	if err != nil || !result.OK || result.CommitSHA != root || result.QuarantineRef != "refs/apex-fleet/paired/feat/result" {
 		t.Fatalf("fetch: %+v %v", result, err)
+	}
+	if retry, err := svc.SyncFleetBranch(req); err != nil || retry != result {
+		t.Fatalf("fetch retry: %+v %v", retry, err)
 	}
 	if runFleetTestGit(t, local, "rev-parse", result.QuarantineRef) != root || runFleetTestGit(t, local, "rev-parse", "HEAD") != tip {
 		t.Fatal("fetch changed HEAD or failed to create quarantine ref")
@@ -69,6 +85,8 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 	const ref = "refs/apex-fleet/paired/master"
 	for _, route := range []string{"auto", "paired"} {
 		t.Run(route, func(t *testing.T) {
+			remote := cloneFleetTestRepo(t, local)
+			runFleetTestGit(t, remote, "update-ref", "refs/heads/master", root)
 			var pushes atomic.Int32
 			self := newFakeFleetHostServer(t, fakeFleetHostConfig{
 				token: "self-secret", hostInfo: healthyHostInfo("windows", 8, 80, 20, 16, 32, []string{"claude"}, ""),
@@ -77,7 +95,7 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 				hostInfo: healthyHostInfo("linux", 16, 150, 10, 48, 64, []string{"claude"}, remotePath),
 				repoInfo: &swarm.GitRepoInfo{RepoPath: remotePath, HeadCommit: root, RootCommits: []string{root}, HeadBranch: "master"},
 				onCreateParams: func(params map[string]any) {
-					if pushes.Load() != 3 || fmt.Sprint(params["repoPaths"]) != "["+remotePath+"]" || params["rootThreadId"] != nil || params["syncBranch"] != nil {
+					if pushes.Load() != 4 || fmt.Sprint(params["repoPaths"]) != "["+remotePath+"]" || params["rootThreadId"] != nil || params["syncBranch"] != nil {
 						t.Errorf("unexpected create after %d pushes: %v", pushes.Load(), params)
 					}
 				},
@@ -102,6 +120,10 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 				if strings.Contains(string(raw), string(encodedLocal)) {
 					t.Error("local path leaked to remote")
 				}
+				if rpc.Method == "swarm.create" && pushes.Load() == 3 {
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":"create failed"}}`, rpc.ID)
+					return
+				}
 				if rpc.Method != "repo.bundle.push" {
 					r.Body = io.NopCloser(bytes.NewReader(raw))
 					peer.srv.Config.Handler.ServeHTTP(w, r)
@@ -122,6 +144,14 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 					return
 				case 2:
 					ack.QuarantineRef = ref + "/unexpected"
+				default:
+					ack, err = swarm.ImportBranchBundle(r.Context(), remote, p.Branch, data, swarm.GitBundleImportOptions{
+						HostID: p.HostID, ExpectedCommit: p.ExpectedCommit,
+					})
+					if err != nil {
+						t.Errorf("import before create: %v", err)
+						return
+					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": ack})
 			}))
@@ -135,13 +165,18 @@ func TestFleetSyncBranchCreateOrdering(t *testing.T) {
 					t.Fatalf("failed push %d: %v, pushes=%d, creates=%d", attempt, err, pushes.Load(), peer.createN.Load())
 				}
 			}
+			// Creation fails after a real import. Retrying must reuse that tip.
+			if _, err := svc.CreateSwarmOnHost(route, req); err == nil || !strings.Contains(err.Error(), "create failed") ||
+				runFleetTestGit(t, remote, "rev-parse", ref) != tip || runFleetTestGit(t, remote, "rev-parse", "HEAD") != root {
+				t.Fatalf("expected failed creation after successful push: %v", err)
+			}
 			snap, err := svc.CreateSwarmOnHost(route, req)
 			p := snap.Placement
 			if err != nil || peer.createN.Load() != 1 || self.createN.Load() != 0 || p == nil || p.CommitsMatch == nil || *p.CommitsMatch ||
 				p.LocalHeadCommit != tip || p.RemoteHeadCommit != root || !strings.Contains(p.RepoSyncNote, ref) || !strings.Contains(p.RepoSyncNote, "unchanged") {
 				t.Fatalf("sync placement = %+v, err=%v", p, err)
 			}
-			for i := 3; i < len(svc.fleetSyncAttempts); i++ {
+			for i := 4; i < len(svc.fleetSyncAttempts); i++ {
 				if err := svc.reserveFleetSync(time.Now()); err != nil {
 					t.Fatal(err)
 				}

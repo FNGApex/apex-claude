@@ -44,7 +44,7 @@ func (s *SwarmService) reserveFleetSync(now time.Time) error {
 	return errors.New("fleet sync rate limit reached, retry in a minute")
 }
 
-// SyncFleetBranch transfers one branch to a create-only quarantine ref.
+// SyncFleetBranch transfers one branch to a fast-forward-only quarantine ref.
 // RepoPath is always local. Only the paired host's default is sent over RPC.
 func (s *SwarmService) SyncFleetBranch(req FleetSyncBranchRequest) (FleetSyncBranchResult, error) {
 	var none FleetSyncBranchResult
@@ -172,7 +172,7 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 	}
 	if err != nil || imported.QuarantineRef != ref || swarm.ValidateGitCommitSHA(imported.Commit) != nil || redact(imported.Commit) != imported.Commit {
 		// Never reflect raw Git diagnostics, paths or peer errors into UI/MCP.
-		return none, errors.New("fleet bundle transfer failed or quarantine ref already exists")
+		return none, errors.New("fleet bundle transfer failed or quarantine ref cannot be safely advanced")
 	}
 	return FleetSyncBranchResult{
 		OK: true, Direction: req.Direction, HostID: req.HostID, Branch: req.Branch,

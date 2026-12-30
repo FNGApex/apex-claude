@@ -212,7 +212,7 @@ func mapRepoRPCError(method string, err error) *daemonRPCError {
 	case errors.Is(err, swarm.ErrGitBundleInvalid):
 		return &daemonRPCError{Code: -32000, Message: "bundle verification failed"}
 	case errors.Is(err, swarm.ErrGitQuarantineCollision):
-		return &daemonRPCError{Code: -32000, Message: "quarantine ref collision"}
+		return &daemonRPCError{Code: -32000, Message: "quarantine ref collision or non-fast-forward update"}
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return &daemonRPCError{Code: -32000, Message: "repository operation timed out or canceled"}
 	default:

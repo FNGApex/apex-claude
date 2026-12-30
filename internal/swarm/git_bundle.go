@@ -24,7 +24,7 @@ const (
 	// staying comfortably inside swarmd's 8 MiB request and 16 MiB response RPC caps.
 	DefaultMaxGitBundleBytes int64 = 4 << 20
 
-	// QuarantineRefPrefix isolates all imported fleet bundles from local branches and HEAD.
+	// QuarantineRefPrefix isolates unique legacy imports from host tracking refs.
 	QuarantineRefPrefix = "refs/apex-fleet/incoming/"
 
 	defaultGitCommandTimeout = 60 * time.Second
@@ -50,7 +50,7 @@ var (
 	ErrGitBundleTooLarge      = errors.New("git bundle exceeds maximum size")
 	ErrGitBundleInvalid       = errors.New("invalid git bundle")
 	ErrGitBundlePathInvalid   = errors.New("invalid git bundle file path")
-	ErrGitQuarantineCollision = errors.New("quarantine ref already exists")
+	ErrGitQuarantineCollision = errors.New("unsafe or conflicting quarantine ref")
 	ErrGitUnavailable         = errors.New("git executable unavailable")
 )
 
@@ -90,12 +90,12 @@ type GitBundleExport struct {
 type GitBundleImportOptions struct {
 	MaxBytes       int64
 	ExpectedCommit string
-	// HostID selects a stable create-only ref. Empty preserves unique legacy imports.
+	// HostID selects a fast-forward-only tracking ref. Empty keeps legacy imports create-only.
 	HostID string
 }
 
 // GitBundleImport reports the quarantine ref populated from an imported bundle.
-// Imported commits are untrusted and are never merged, checked out, or applied to existing refs.
+// Imported commits are untrusted and are never merged or checked out.
 type GitBundleImport struct {
 	Branch        string `json:"branch"`
 	Commit        string `json:"commit"`
@@ -152,7 +152,7 @@ func ValidateFleetHostID(hostID string) error {
 	return nil
 }
 
-// FleetQuarantineRef builds the exact create-only destination for a paired host.
+// FleetQuarantineRef builds the exact tracking ref for a paired host.
 func FleetQuarantineRef(hostID, branch string) (string, error) {
 	if err := ValidateFleetHostID(hostID); err != nil {
 		return "", err
@@ -539,8 +539,8 @@ func ExportBranchBundleToFile(ctx context.Context, repoPath, branch, bundlePath 
 	return exp, nil
 }
 
-// ImportBranchBundle verifies a single-branch bundle and creates a new quarantine
-// ref (host-scoped or unique legacy) without modifying HEAD or any existing ref.
+// ImportBranchBundle verifies a single-branch bundle and stores it in a unique
+// legacy ref or a fast-forward-only host ref without changing the checkout.
 func ImportBranchBundle(ctx context.Context, repoPath, branch string, bundle []byte, opts GitBundleImportOptions) (GitBundleImport, error) {
 	maxBytes := normalizeMaxBundleBytes(opts.MaxBytes)
 	if len(bundle) == 0 {
@@ -613,8 +613,7 @@ func ImportBranchBundleFromFile(ctx context.Context, repoPath, branch, bundlePat
 // ImportBranchBundleFromReader streams r into a private 0600 temp file (aborting immediately if
 // it exceeds MaxBytes), verifies the bundle contains ONLY refs/heads/<branch>, runs git bundle
 // verify, unpacks the embedded packfile via git index-pack --strict --fix-thin --stdin, verifies
-// the target object is strictly a commit, and atomically creates a unique quarantine ref without
-// modifying HEAD or any existing ref.
+// the target object is strictly a commit, and only then publishes the quarantine tip.
 func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, r io.Reader, opts GitBundleImportOptions) (GitBundleImport, error) {
 	ctx, cancel := ensureGitContext(ctx)
 	defer cancel()
@@ -739,47 +738,18 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 		return GitBundleImport{}, fmt.Errorf("%w: imported object failed commit verification", ErrGitBundleInvalid)
 	}
 
-	// 5. Create only. Even a dangling symbolic ref counts as a collision.
+	// 5. Even a retry must pass every bundle and object check above.
 	if quarantineRef == "" {
 		quarantineRef, err = newQuarantineRef(branch)
 		if err != nil {
 			return GitBundleImport{}, err
 		}
 	}
-	if opts.HostID != "" {
-		head, code, _ := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "-q", "HEAD")
-		if code != 1 && (code != 0 || strings.EqualFold(strings.TrimSpace(head), quarantineRef)) {
-			return GitBundleImport{}, ErrGitQuarantineCollision
-		}
+	git := func(args ...string) (string, int, error) {
+		return runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, args...)
 	}
-	if _, code, _ := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "--no-recurse", "-q", quarantineRef); code != 1 {
-		return GitBundleImport{}, ErrGitQuarantineCollision
-	}
-	exists, err := gitRefExists(ctx, gitPath, resolved, hooksDir, quarantineRef)
-	if err != nil {
+	if err := storeQuarantineTip(git, quarantineRef, advertisedSHA, opts.HostID != ""); err != nil {
 		return GitBundleImport{}, err
-	}
-	if exists {
-		return GitBundleImport{}, fmt.Errorf("%w: %s", ErrGitQuarantineCollision, quarantineRef)
-	}
-	if _, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
-		"update-ref", "--no-deref", "--", quarantineRef, advertisedSHA, ""); err != nil {
-		if existsAfter, eErr := gitRefExists(ctx, gitPath, resolved, hooksDir, quarantineRef); eErr == nil && existsAfter {
-			return GitBundleImport{}, fmt.Errorf("%w: %s", ErrGitQuarantineCollision, quarantineRef)
-		}
-		return GitBundleImport{}, fmt.Errorf("%w: create quarantine ref failed", ErrGitBundleInvalid)
-	}
-
-	// 6. Confirm the imported quarantine ref resolves to the exact advertised commit SHA.
-	gotOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
-		"show-ref", "--verify", "--hash", "--", quarantineRef)
-	if err != nil || strings.TrimSpace(gotOut) != advertisedSHA {
-		_, _, _ = runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
-			"update-ref", "-d", "--no-deref", "--", quarantineRef, advertisedSHA)
-		if err != nil {
-			return GitBundleImport{}, fmt.Errorf("%w: verify imported quarantine ref", ErrGitBundleInvalid)
-		}
-		return GitBundleImport{}, fmt.Errorf("%w: imported commit mismatch", ErrGitBundleInvalid)
 	}
 
 	return GitBundleImport{
@@ -897,16 +867,46 @@ func newQuarantineRef(branch string) (string, error) {
 	return QuarantineRefPrefix + branch + "/" + ts + "-" + hex.EncodeToString(buf), nil
 }
 
-func gitRefExists(ctx context.Context, gitPath, repoPath, hooksDir, fullRef string) (bool, error) {
-	_, exitCode, err := runHardenedGitOutput(ctx, gitPath, repoPath, hooksDir,
-		"show-ref", "--verify", "--quiet", "--", fullRef)
-	if err == nil {
-		return true, nil
+func storeQuarantineTip(git func(...string) (string, int, error), ref, tip string, hostScoped bool) error {
+	// Reject even dangling symrefs. Conversely, HEAD or master could themselves
+	// point through a chain of aliases to this otherwise direct quarantine ref.
+	if _, code, _ := git("symbolic-ref", "--no-recurse", "-q", ref); code != 1 {
+		return ErrGitQuarantineCollision
 	}
-	if exitCode == 1 && ctx.Err() == nil {
-		return false, nil
+	for _, protected := range []string{"HEAD", "refs/heads/master"} {
+		target, code, _ := git("symbolic-ref", "-q", protected)
+		if code != 1 && (code != 0 || strings.EqualFold(strings.TrimSpace(target), ref)) {
+			return ErrGitQuarantineCollision
+		}
 	}
-	return false, err
+
+	// Require the exact spelling (including on case-insensitive filesystems)
+	// and a direct commit. Never peel a tag for the ancestry check.
+	out, _, err := git("for-each-ref", "--count=1", "--format=%(refname) %(objecttype) %(objectname) %(symref)", "--", ref)
+	if err != nil {
+		return fmt.Errorf("%w: inspect quarantine ref", ErrGitBundleInvalid)
+	}
+	old := ""
+	if out != "" {
+		fields := strings.Fields(out)
+		if !hostScoped || len(fields) != 3 || fields[0] != ref || fields[1] != "commit" || ValidateGitCommitSHA(fields[2]) != nil {
+			return ErrGitQuarantineCollision
+		}
+		old = fields[2]
+		if old == tip {
+			return nil
+		}
+		if _, _, err := git("merge-base", "--is-ancestor", old, tip); err != nil {
+			return fmt.Errorf("%w: cannot verify fast-forward", ErrGitQuarantineCollision)
+		}
+	}
+
+	// Empty old requires absence. Otherwise Git must still see the exact tip
+	// checked above. End at the atomic update so no cleanup can delete a winner.
+	if _, _, err := git("update-ref", "--no-deref", "--", ref, tip, old); err != nil {
+		return fmt.Errorf("%w: cannot update quarantine ref", ErrGitQuarantineCollision)
+	}
+	return nil
 }
 
 func validateBundleFilePath(bundlePath string, mustExist bool) (string, error) {

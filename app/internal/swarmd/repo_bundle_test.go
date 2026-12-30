@@ -269,7 +269,7 @@ func TestRepoBundlePushAndFetchRPC(t *testing.T) {
 		t.Fatalf("repoB HEAD moved: %s != %s", got, repoBHeadBefore)
 	}
 
-	// Scoped imports bind the known branch tip to an exact create-only host ref.
+	// Scoped imports bind the known branch tip to an exact fast-forward-only host ref.
 	scoped := map[string]any{"branch": fetched.Branch, "bundleBase64": fetched.BundleBase64, "hostId": "paired"}
 	for _, tc := range []struct{ host, sha string }{
 		{"paired", ""}, {"../escape", featSHA}, {"nested/id", featSHA}, {"paired", baseSHA}, {"", featSHA},
@@ -283,8 +283,29 @@ func TestRepoBundlePushAndFetchRPC(t *testing.T) {
 	if err := clientB.Call(ctx, "repo.bundle.push", scoped, &pushed); err != nil || pushed.QuarantineRef != "refs/apex-fleet/paired/feat/rpc-test" || pushed.Commit != featSHA {
 		t.Fatalf("scoped push: %+v, %v", pushed, err)
 	}
-	if err := clientB.Call(ctx, "repo.bundle.push", scoped, nil); err == nil || !strings.Contains(err.Error(), "collision") {
-		t.Fatalf("repeated scoped push: %v", err)
+	var retry swarm.GitBundleImport
+	if err := clientB.Call(ctx, "repo.bundle.push", scoped, &retry); err != nil || retry != pushed {
+		t.Fatalf("repeated scoped push: %+v %v", retry, err)
+	}
+	runRepoTestGit(t, repoA, "commit", "--allow-empty", "-m", "advance")
+	var next repoBundleFetchResult
+	if err := clientA.Call(ctx, "repo.bundle.fetch", map[string]any{
+		"branch": fetched.Branch, "baseCommit": featSHA,
+	}, &next); err != nil {
+		t.Fatal(err)
+	}
+	advance := map[string]any{"branch": next.Branch, "bundleBase64": next.BundleBase64, "hostId": "paired", "expectedCommit": next.Commit}
+	if err := clientB.Call(ctx, "repo.bundle.push", advance, &retry); err != nil || retry.Commit != next.Commit || retry.QuarantineRef != pushed.QuarantineRef {
+		t.Fatalf("advance: %+v %v", retry, err)
+	}
+	if err := clientB.Call(ctx, "repo.bundle.push", scoped, nil); err == nil || !strings.Contains(err.Error(), "non-fast-forward") || strings.Contains(err.Error(), repoB) {
+		t.Fatalf("rewind: %v", err)
+	}
+	if runRepoTestGit(t, repoB, "rev-parse", pushed.QuarantineRef) != next.Commit ||
+		runRepoTestGit(t, repoB, "rev-parse", "HEAD") != repoBHeadBefore ||
+		runRepoTestGit(t, repoB, "rev-parse", "refs/heads/master") != baseSHA ||
+		runRepoTestGit(t, repoB, "status", "--porcelain") != "" {
+		t.Fatal("rewind moved quarantine or sync changed checkout")
 	}
 
 	// 3. Oversized base64 push must be rejected BEFORE decoding with safe error.
