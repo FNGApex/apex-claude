@@ -287,6 +287,7 @@ export const SWARM_METHODS = {
   removeHostHarnessAccount: `${SWARM_SERVICE_FQN}.RemoveHostHarnessAccount`,
   setActiveHostHarnessAccount: `${SWARM_SERVICE_FQN}.SetActiveHostHarnessAccount`,
   startHostHarnessLogin: `${SWARM_SERVICE_FQN}.StartHostHarnessLogin`,
+  startNewHostHarnessLogin: `${SWARM_SERVICE_FQN}.StartNewHostHarnessLogin`,
   hostHarnessLogins: `${SWARM_SERVICE_FQN}.HostHarnessLogins`,
   submitHostHarnessLogin: `${SWARM_SERVICE_FQN}.SubmitHostHarnessLogin`,
   cancelHostHarnessLogin: `${SWARM_SERVICE_FQN}.CancelHostHarnessLogin`,
@@ -973,6 +974,7 @@ export interface BackendClient {
   removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<HostHarnessAccountRemoval>;
   setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
   startHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin>;
+  startNewHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin>;
   hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]>;
   submitHostHarnessLogin(hostId: string, loginId: string, input: string): Promise<HostHarnessLogin>;
   cancelHostHarnessLogin(hostId: string, loginId: string): Promise<HostHarnessLogin>;
@@ -2809,6 +2811,7 @@ function safeSignInUrl(raw: unknown): string {
   return url.protocol === 'https:' && !url.username && !url.password ? raw : '';
 }
 
+const HOST_LOGIN_ACTIVE = 'a sign-in is already running for this account';
 const HOST_LOGIN_STATES: ReadonlySet<string> = new Set<HostHarnessLoginState>([
   'starting', 'waiting', 'verifying', 'succeeded', 'failed', 'cancelled', 'timed-out',
 ]);
@@ -6919,6 +6922,18 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
         await adapter.callByName(SWARM_METHODS.startHostHarnessLogin, hostId, harness, accountId));
     },
 
+    async startNewHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin> {
+      let raw: unknown;
+      try {
+        raw = await adapter.callByName(SWARM_METHODS.startNewHostHarnessLogin, hostId, harness, accountId);
+      } catch (err) {
+        throw new Error(formatError(err) === HOST_LOGIN_ACTIVE ? HOST_LOGIN_ACTIVE : 'could not confirm sign-in on this host');
+      }
+      const login = requireHostHarnessLogin(raw);
+      if (login.harness !== harness || login.accountId !== accountId) throw new Error('Invalid sign-in response');
+      return login;
+    },
+
     async hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]> {
       return normalizeHostHarnessLogins(await adapter.callByName(SWARM_METHODS.hostHarnessLogins, hostId));
     },
@@ -7658,12 +7673,14 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           emit(EVENT_SWARM_HOST_HARNESS, { hostId, harness: owner });
           return;
         }
+        case SWARM_METHODS.startNewHostHarnessLogin:
         case SWARM_METHODS.startHostHarnessLogin: {
           const [hostId, id, accountId] = args.map(String);
           if (!getHostHarness(hostId, id).accounts.some((a) => a.id === accountId)) {
             throw new Error('this account no longer exists on the host');
           }
           const running = getHostHarnesses(hostId).logins.find((l) => l.harness === id && l.accountId === accountId && l.prompt);
+          if (running && methodName === SWARM_METHODS.startNewHostHarnessLogin) throw new Error(HOST_LOGIN_ACTIVE);
           if (running) return running;
           return changeHostLogin(hostId, {
             loginId: `login-${++nextId}`, harness: id, accountId, state: 'waiting', seq: 0, acceptsInput: false,

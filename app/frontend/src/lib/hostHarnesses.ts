@@ -59,10 +59,14 @@ export function isUnencryptedHost(url: string): boolean {
 const MAX_ID_LENGTH = 200;
 /** Far more sign-ins than an operator starts while the window is open. */
 const MAX_KNOWN_LOGINS = 500;
+type LoginIdentity = Pick<HostHarnessLogin, 'loginId' | 'accountId' | 'harness'>;
 
 export interface HostHarnessWatch {
   reload(): Promise<void>;
   install(harness: string): Promise<void>;
+  /** Check and bind the ID without publishing a prompt, even after teardown. */
+  bindStart(hostId: string, login: LoginIdentity): boolean;
+  retire(login: LoginIdentity): void;
   /** Adds the answer of a sign-in call. */
   received(login: HostHarnessLogin): void;
   stop(): void;
@@ -85,8 +89,9 @@ export function watchHostHarnesses(
   let arrived: HostHarnessLogin[] = [];
   /** The account of each sign-in. A host that names another one later is wrong: codes would reach the wrong account. */
   const accounts = new Map<string, string>();
+  const retired = new Set<string>();
 
-  function fits(login: HostHarnessLogin): boolean {
+  function bind(login: LoginIdentity): boolean {
     if ([login.loginId, login.harness, login.accountId].some((id) => id.length > MAX_ID_LENGTH)) return false;
     const account = JSON.stringify([login.harness, login.accountId]);
     const known = accounts.get(login.loginId);
@@ -95,6 +100,19 @@ export function watchHostHarnesses(
     if (accounts.size >= MAX_KNOWN_LOGINS) return false;
     accounts.set(login.loginId, account);
     return true;
+  }
+
+  function fits(login: HostHarnessLogin): boolean {
+    if (retired.has(login.loginId) && (login.prompt || login.acceptsInput || hostLoginRunning(login))) return false;
+    return bind(login);
+  }
+
+  function retire(login: LoginIdentity) {
+    if (stopped || !bind(login)) return;
+    // Both snapshots and events can predate cancellation. Keep only the ID in the bounded history.
+    retired.add(login.loginId);
+    arrived = arrived.filter(fits);
+    update({ logins: view.logins.filter(fits) });
   }
 
   function update(change: Partial<HostHarnessView>) {
@@ -129,7 +147,7 @@ export function watchHostHarnesses(
   }
 
   function received(login: HostHarnessLogin) {
-    if (!fits(login)) return;
+    if (stopped || !fits(login)) return;
     if (running) arrived = mergeHostLogin(arrived, login);
     update({ logins: mergeHostLogin(view.logins, login) });
   }
@@ -149,13 +167,15 @@ export function watchHostHarnesses(
       // The list waits for the host's login checks. A running sign-in should show up before that.
       const logins = client.hostHarnessLogins(hostId)
         .then((list) => {
+          if (stopped) return;
           snapshot(list);
-          arrived = list.filter(fits).reduce(mergeHostLogin, arrived); // the list below can be older
+          if (!stopped) arrived = list.filter(fits).reduce(mergeHostLogin, arrived); // the list below can be older
         })
         .catch(() => {});
       try {
         const list = await client.listHostHarnesses(hostId);
         await logins;
+        if (stopped) return;
         for (const [id] of checking) starting.delete(id);
         for (const h of list.harnesses) {
           if (h.installed || h.installing || h.installError) failures.delete(h.id);
@@ -169,6 +189,7 @@ export function watchHostHarnesses(
         update({ error: formatSafeError(err) });
         await logins; // an answer that comes later would undo newer changes
       }
+      arrived = [];
     } while (again && !stopped); // the list can be older than a change that arrived meanwhile
     update({ loading: false });
   }
@@ -211,9 +232,13 @@ export function watchHostHarnesses(
   return {
     reload,
     install,
+    bindStart: (id, login) => id === hostId && !retired.has(login.loginId) && bind(login),
+    retire,
     received,
     stop() {
       stopped = true;
+      view = emptyHostHarnessView();
+      arrived = [];
       clearTimeout(recheck);
       off();
     },
