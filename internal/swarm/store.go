@@ -400,6 +400,7 @@ func (s *Store) loadSwarmFromDirLocked(dir string) (SwarmSnapshot, error) {
 		Features:       nonNilFeatures(features),
 		MergeQueue:     nonNilMergeRequests(mergeQueue),
 		Watchdog:       wdState.Latest,
+		ToolRequests:   hardwareToolStatuses(wdState.ToolRequests),
 
 		PowerState:        meta.PowerState,
 		SleepingAt:        meta.SleepingAt,
@@ -1249,7 +1250,7 @@ func (s *Store) SubmitMergeRequest(swarmID string, opts SubmitMergeRequestOpts) 
 
 	status := MergeStatusReviewing
 	for _, existing := range queue {
-		if normalizeRepoPath(existing.RepoPath) == repoPath && existing.Status == MergeStatusReviewing {
+		if normalizeRepoPath(existing.RepoPath) == repoPath && existing.Status == MergeStatusReviewing && !existing.Hold {
 			status = MergeStatusQueued
 			break
 		}
@@ -1267,16 +1268,19 @@ func (s *Store) SubmitMergeRequest(swarmID string, opts SubmitMergeRequestOpts) 
 	now := s.stamp()
 	maxMergeNum := max(nextNumericID(mergeIDs(queue)), meta.LastMergeNum)
 	mr := MergeRequest{
-		ID:           fmt.Sprintf("mr-%03d", maxMergeNum+1),
-		FeatureID:    ft.ID,
-		RepoPath:     repoPath,
-		Branch:       branch,
-		BaseBranch:   baseBranch,
-		SubmittedBy:  submittedBy,
-		ResolverName: resolver,
-		Status:       status,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:                fmt.Sprintf("mr-%03d", maxMergeNum+1),
+		FeatureID:         ft.ID,
+		RepoPath:          repoPath,
+		Branch:            branch,
+		BaseBranch:        baseBranch,
+		SubmittedBy:       submittedBy,
+		ResolverName:      resolver,
+		ReviewedCommitSHA: strings.TrimSpace(opts.ReviewedCommitSHA),
+		ReviewedTreeSHA:   strings.TrimSpace(opts.ReviewedTreeSHA),
+		ReviewedBy:        strings.TrimSpace(opts.ReviewedBy),
+		Status:            status,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	queue = append(queue, mr)
 
@@ -1293,9 +1297,83 @@ func (s *Store) SubmitMergeRequest(swarmID string, opts SubmitMergeRequestOpts) 
 	return mr, nil
 }
 
+// advanceMergeQueue promotes the oldest eligible request without preempting an active review.
+func advanceMergeQueue(queue []MergeRequest, repoKey, resolver, now string) *MergeRequest {
+	var next *MergeRequest
+	for i := range queue {
+		mr := &queue[i]
+		if mr.Hold || normalizeRepoPath(mr.RepoPath) != repoKey {
+			continue
+		}
+		if mr.Status == MergeStatusReviewing {
+			return nil
+		}
+		if next == nil && mr.Status == MergeStatusQueued {
+			next = mr
+		}
+	}
+	if next != nil {
+		next.Status = MergeStatusReviewing
+		next.UpdatedAt = now
+		if next.ResolverName == "" {
+			next.ResolverName = resolver
+		}
+	}
+	return next
+}
+
+// SetMergeHold parks a request in its original FIFO position or releases it.
+// The second result is the newly active request, if the resolver needs waking.
+func (s *Store) SetMergeHold(swarmID, mrID, actor string, hold bool, reason string) (MergeRequest, *MergeRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dir, err := s.requireSwarmDir(swarmID)
+	if err != nil {
+		return MergeRequest{}, nil, err
+	}
+	mf, err := readMembersFile(dir)
+	if err != nil {
+		return MergeRequest{}, nil, err
+	}
+	if m, ok := mf.Members[actor]; !ok || m.Killed || m.Role != RoleSwarmOrchestrator {
+		return MergeRequest{}, nil, fmt.Errorf("%w: only a swarm orchestrator may change merge holds", exit.Transition)
+	}
+	queue, err := readMergeQueueFile(dir)
+	if err != nil {
+		return MergeRequest{}, nil, err
+	}
+	idx := slices.IndexFunc(queue, func(m MergeRequest) bool { return m.ID == mrID })
+	if idx < 0 {
+		return MergeRequest{}, nil, fmt.Errorf("%w: merge request %q", exit.NotFound, mrID)
+	}
+	mr := &queue[idx]
+	if mr.Status != MergeStatusQueued && mr.Status != MergeStatusReviewing {
+		return MergeRequest{}, nil, fmt.Errorf("%w: merge request %q is %s", exit.Transition, mrID, mr.Status)
+	}
+	mr.Hold = hold
+	mr.HoldReason = ""
+	if hold {
+		mr.Status = MergeStatusQueued
+		mr.HoldReason = strings.TrimSpace(reason)
+	}
+	mr.UpdatedAt = s.stamp()
+	repo := normalizeRepoPath(mr.RepoPath)
+	next := advanceMergeQueue(queue, repo, findMergeResolver(mf.Members, repo), mr.UpdatedAt)
+	if err := writeJSONAtomic(dir, fileMergeQueue, queue); err != nil {
+		return MergeRequest{}, nil, err
+	}
+	return *mr, next, nil
+}
+
 // ResolveMergeRequest records a merge-resolver verdict (approved or rejected) on the active reviewing
 // MergeRequest, notifies the Feature Orchestrator on the board, and advances the next queued MR for that repo.
 func (s *Store) ResolveMergeRequest(swarmID, mrID, resolverName, verdict, reason, mergeCommit string) (MergeRequest, *MergeRequest, error) {
+	return s.ResolveMergeRequestWithReview(swarmID, mrID, resolverName, verdict, reason, mergeCommit, MergeReview{})
+}
+
+// ResolveMergeRequestWithReview preserves submitted review fields omitted from an approval.
+func (s *Store) ResolveMergeRequestWithReview(swarmID, mrID, resolverName, verdict, reason, mergeCommit string, review MergeReview) (MergeRequest, *MergeRequest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1324,15 +1402,12 @@ func (s *Store) ResolveMergeRequest(swarmID, mrID, resolverName, verdict, reason
 	if err != nil {
 		return MergeRequest{}, nil, err
 	}
-	mrIdx := -1
-	for i := range queue {
-		if queue[i].ID == mrID {
-			mrIdx = i
-			break
-		}
-	}
+	mrIdx := slices.IndexFunc(queue, func(m MergeRequest) bool { return m.ID == mrID })
 	if mrIdx < 0 {
 		return MergeRequest{}, nil, fmt.Errorf("%w: merge request %q", exit.NotFound, mrID)
+	}
+	if queue[mrIdx].Hold {
+		return MergeRequest{}, nil, fmt.Errorf("%w: merge request %q is on hold", exit.Transition, mrID)
 	}
 	if queue[mrIdx].Status != MergeStatusReviewing {
 		return MergeRequest{}, nil, fmt.Errorf("%w: merge request %q is %s (must be reviewing)", exit.Transition, mrID, queue[mrIdx].Status)
@@ -1343,26 +1418,18 @@ func (s *Store) ResolveMergeRequest(swarmID, mrID, resolverName, verdict, reason
 	queue[mrIdx].ResolverName = resolverName
 	queue[mrIdx].VerdictReason = strings.TrimSpace(reason)
 	if verdict == MergeStatusApproved {
-		queue[mrIdx].MergeCommit = strings.TrimSpace(mergeCommit)
+		mr := &queue[mrIdx]
+		mr.MergeCommit = strings.TrimSpace(mergeCommit)
+		mr.ReviewedCommitSHA = firstNonEmptyStr(review.ReviewedCommitSHA, mr.ReviewedCommitSHA)
+		mr.ReviewedTreeSHA = firstNonEmptyStr(review.ReviewedTreeSHA, mr.ReviewedTreeSHA)
+		mr.ReviewedBy = firstNonEmptyStr(review.ReviewedBy, mr.ReviewedBy)
 	}
 	queue[mrIdx].UpdatedAt = now
 	resolved := queue[mrIdx]
 
 	// Advance oldest queued MR for the same repo.
-	var nextReviewing *MergeRequest
 	repoKey := normalizeRepoPath(resolved.RepoPath)
-	for i := range queue {
-		if normalizeRepoPath(queue[i].RepoPath) == repoKey && queue[i].Status == MergeStatusQueued {
-			queue[i].Status = MergeStatusReviewing
-			if queue[i].ResolverName == "" {
-				queue[i].ResolverName = resolverName
-			}
-			queue[i].UpdatedAt = now
-			cp := queue[i]
-			nextReviewing = &cp
-			break
-		}
-	}
+	nextReviewing := advanceMergeQueue(queue, repoKey, resolverName, now)
 
 	features, err := readFeaturesFile(dir)
 	if err != nil {

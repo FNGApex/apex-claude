@@ -275,6 +275,8 @@ type SwarmSnapshot struct {
 	PendingHITLCount int               `json:"pendingHitlCount"`
 	ReflectionCount  int               `json:"reflectionCount"`
 
+	ToolRequests []HardwareToolStatus `json:"toolRequests,omitempty"`
+
 	PowerState        string              `json:"powerState,omitempty"`
 	SleepingAt        string              `json:"sleepingAt,omitempty"`
 	SleepReason       string              `json:"sleepReason,omitempty"`
@@ -410,18 +412,23 @@ type FeatureTask struct {
 
 // MergeRequest tracks a feature branch submitted to a repository's sequential Merge Resolver.
 type MergeRequest struct {
-	ID            string `json:"id"`
-	FeatureID     string `json:"featureId"`
-	RepoPath      string `json:"repoPath"`
-	Branch        string `json:"branch"`
-	BaseBranch    string `json:"baseBranch"`
-	SubmittedBy   string `json:"submittedBy"`
-	ResolverName  string `json:"resolverName,omitempty"`
-	Status        string `json:"status"`
-	VerdictReason string `json:"verdictReason,omitempty"`
-	MergeCommit   string `json:"mergeCommit,omitempty"`
-	CreatedAt     string `json:"createdAt"`
-	UpdatedAt     string `json:"updatedAt"`
+	ID                string `json:"id"`
+	FeatureID         string `json:"featureId"`
+	RepoPath          string `json:"repoPath"`
+	Branch            string `json:"branch"`
+	BaseBranch        string `json:"baseBranch"`
+	SubmittedBy       string `json:"submittedBy"`
+	ResolverName      string `json:"resolverName,omitempty"`
+	Status            string `json:"status"`
+	VerdictReason     string `json:"verdictReason,omitempty"`
+	MergeCommit       string `json:"mergeCommit,omitempty"`
+	Hold              bool   `json:"hold,omitempty"`
+	HoldReason        string `json:"holdReason,omitempty"`
+	ReviewedCommitSHA string `json:"reviewedCommitSha,omitempty"`
+	ReviewedTreeSHA   string `json:"reviewedTreeSha,omitempty"`
+	ReviewedBy        string `json:"reviewedBy,omitempty"`
+	CreatedAt         string `json:"createdAt"`
+	UpdatedAt         string `json:"updatedAt"`
 }
 
 // HardwareToolRequest represents an on-demand request for hardware-intensive tooling/wrappers
@@ -434,6 +441,8 @@ type HardwareToolRequest struct {
 	Purpose      string `json:"purpose"`
 	Command      string `json:"command,omitempty"`
 	Pool         string `json:"pool,omitempty"`
+	CommitSHA    string `json:"commitSha,omitempty"`
+	ExpiresAt    string `json:"expiresAt,omitempty"`
 	Status       string `json:"status"`
 	DecisionNote string `json:"decisionNote,omitempty"`
 	CreatedAt    string `json:"createdAt"`
@@ -633,12 +642,22 @@ type CreateFeatureOpts struct {
 
 // SubmitMergeRequestOpts configures Store.SubmitMergeRequest.
 type SubmitMergeRequestOpts struct {
-	FeatureID    string `json:"featureId"`
-	RepoPath     string `json:"repoPath,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	BaseBranch   string `json:"baseBranch,omitempty"`
-	SubmittedBy  string `json:"submittedBy,omitempty"`
-	ResolverName string `json:"resolverName,omitempty"`
+	FeatureID         string `json:"featureId"`
+	RepoPath          string `json:"repoPath,omitempty"`
+	Branch            string `json:"branch,omitempty"`
+	BaseBranch        string `json:"baseBranch,omitempty"`
+	SubmittedBy       string `json:"submittedBy,omitempty"`
+	ResolverName      string `json:"resolverName,omitempty"`
+	ReviewedCommitSHA string `json:"reviewedCommitSha,omitempty"`
+	ReviewedTreeSHA   string `json:"reviewedTreeSha,omitempty"`
+	ReviewedBy        string `json:"reviewedBy,omitempty"`
+}
+
+// MergeReview records optional clearance supplied with a merge approval.
+type MergeReview struct {
+	ReviewedCommitSHA string `json:"reviewedCommitSha,omitempty"`
+	ReviewedTreeSHA   string `json:"reviewedTreeSha,omitempty"`
+	ReviewedBy        string `json:"reviewedBy,omitempty"`
 }
 
 type WorkloadClass string
