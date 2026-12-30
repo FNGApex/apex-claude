@@ -134,7 +134,6 @@ type thread struct {
 	revokeVaultMCP   func(threadID string)                         // revokes thread's vault MCP bearer token; nil for none
 	revokeBrowserMCP func(threadID string)                         // revokes thread's browser MCP bearer token; nil for none
 	onTurnDone     func(t *thread, outcome turnOutcome)          // called after an active turn completes; nil for none
-	onSwarmHint    func()                                        // called when an agy tool call hints at swarm activity; nil for none
 	onUsage        func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64)
 	onRateLimit    func(harness, accountID, model string, retryAfter time.Duration, reason string)
 	onLimits       func(harness, accountID string, limits []acp.AccountLimit)
@@ -2812,7 +2811,6 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 	}
 	var (
 		agentTitle        string
-		swarmHint         bool
 		steerClient       *acp.Client
 		steerSID          string
 		steerMethod       string
@@ -2883,9 +2881,6 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			ev.Kind = EvToolCall
 			if u.Kind == acp.UpdateToolCallUpdate {
 				ev.Kind = EvToolUpdate
-			}
-			if strings.EqualFold(t.harness, "agy") && isAgySwarmToolHint(ev.ToolCallID, ev.Title, ev.ToolKind) {
-				swarmHint = true
 			}
 			prevActive := len(t.activeTools)
 			var readEvs []SessionEvent
@@ -3055,9 +3050,6 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 	}
 	if agentTitle != "" && t.onTitle != nil {
 		t.onTitle(agentTitle)
-	}
-	if swarmHint && t.onSwarmHint != nil {
-		t.onSwarmHint()
 	}
 	if usageRec != nil && t.onUsage != nil {
 		t.onUsage(usageRec.harness, usageRec.accountID, usageRec.model, usageRec.tokDelta, 0, usageRec.costDelta)

@@ -181,7 +181,6 @@ func main() {
 	shell.InstallAppGuide(stateDir)
 	sessions.SetCommsInstructions(shell.CommsSessionPreamble())
 	sessions.StartIdleReaper(initialIdleTimeout(), time.Minute)
-	sessions.StartSwarmWatcher(time.Second)
 	if err := sessions.StartMCPBroker(); err != nil {
 		log.Fatal(err)
 	}
