@@ -95,6 +95,9 @@ func (t harnessTools) resolveClaudeCLI(installDir string) string {
 	// Prefer the version-matched native binary bundled inside @anthropic-ai/claude-agent-sdk
 	// so sign-in, auth status, and logout stay consistent with the managed SDK runtime.
 	if managed := resolveManagedClaudeCLI(installDir); managed != "" || t.trusted != nil {
+		if managed != "" && !t.canUseProgram(installDir, managed) {
+			return ""
+		}
 		return managed
 	}
 	if p, err := acp.Resolve("claude", acp.FallbackDirs()); err == nil {
@@ -116,6 +119,9 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 		codexJS := codexCLIPath(installDir)
 		if st, err := os.Stat(codexJS); err == nil && !st.IsDir() {
 			if nodePath, nErr := t.node(); nErr == nil {
+				if !t.canUseProgram(installDir, codexJS) {
+					return "", nil
+				}
 				return nodePath, []string{codexJS}
 			}
 			if t.trusted != nil {
@@ -123,6 +129,9 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 			}
 		}
 		if managedBin := resolveManagedBin(installDir, filepath.Join("node_modules", ".bin", "codex")); managedBin != "" {
+			if !t.canUseProgram(installDir, managedBin) {
+				return "", nil
+			}
 			return managedBin, nil
 		}
 	}
@@ -868,7 +877,12 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 		for _, a := range specAccounts {
 			accDir := m.accountDir(spec.id, a.ID)
 			accessible := !m.daemon || m.checkHostAccount(spec.id, a.ID) == nil
-			hasKey := accessible && accountHasAPIKey(accDir)
+			var hasKey bool
+			if accessible {
+				env, err := accountEnv(spec, accDir, m.daemon)
+				accessible = err == nil
+				hasKey = accountHasAPIKey(env)
+			}
 			status := "auth-needed"
 			authDetail := ""
 			if !accessible {
@@ -1339,6 +1353,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 	if err != nil {
 		return err
 	}
+	var logoutWarning error
 	if accDir != "" {
 		// The registry transaction may have waited for another writer. Recheck before logout and deletion.
 		if m.daemon && m.checkHostAccount(spec.id, accountID) != nil {
@@ -1347,7 +1362,9 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		}
 		// A link in place of the directory is only deleted itself.
 		if fi, err := os.Lstat(accDir); spec.id == "claude" && err == nil && fi.IsDir() {
-			if !m.daemon {
+			if !m.daemon && m.installIncomplete(spec.id) {
+				logoutWarning = errors.New("the account was removed locally, but you were not signed out at the provider because the installation is incomplete. Sign out with Claude directly")
+			} else if !m.daemon {
 				harnessTools{}.logoutClaudeAccount(m.installDir("claude"), accDir)
 			} else if h, _ := m.harnessInstall("claude"); h.Installed {
 				m.hostTools().logoutClaudeAccount(m.installDir("claude"), accDir)
@@ -1362,7 +1379,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		}
 	}
 	m.emitChanged()
-	return err
+	return errors.Join(logoutWarning, err)
 }
 
 // SetAccountAPIKey saves (or clears when value is empty) an account-scoped API key in <accountDir>/env.json (0600).
@@ -1401,14 +1418,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 	if value == "" {
 		_ = os.Remove(envPath)
 	} else {
-		envMap := map[string]string{spec.authEnvKey: value}
-		if spec.id == "agy" {
-			envMap["GEMINI_API_KEY"] = value
-		}
-		if spec.id == "vibe" {
-			envMap["VIBE_AUTH_MECHANISM"] = "api_key" // otherwise a Mistral sign-in wins over the key
-		}
-		payload, err := json.Marshal(envMap)
+		payload, err := json.Marshal(spec.apiKeyEnv(value))
 		if err != nil {
 			return err
 		}
@@ -1441,6 +1451,9 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	if !found {
 		return SignInResult{}, fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 	}
+	if m.installIncomplete(spec.id) {
+		return SignInResult{}, errHarnessQuarantined
+	}
 	if binPath != "" {
 		if st, err := os.Stat(binPath); err != nil || st.IsDir() {
 			binPath = ""
@@ -1457,6 +1470,9 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 		if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
 			return SignInResult{}, fmt.Errorf("account directory: %w", err)
 		}
+	}
+	if m.installIncomplete(spec.id) {
+		return SignInResult{}, errHarnessQuarantined
 	}
 	fullCmd := buildSignInCommand(spec, m.installDir(spec.id), binPath, accDir)
 
@@ -1623,13 +1639,18 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
 	}
 
+	accEnv, err := accountEnv(spec, accDir, needAccount || m.daemon)
+	if err != nil {
+		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
+	}
 	if accDir != "" {
 		SyncAccountGlobalSkills(spec.id, accDir)
 	}
+	env := sessionAccountEnv(spec.id, accDir, accEnv)
 	if override {
 		cfg, err := tools.lookup(spec.id, true)
 		cfg.Args = append(cfg.Args, accountArgs(spec.id, accDir)...)
-		cfg.Env = append(slices.Clone(cfg.Env), sessionAccountEnv(spec.id, accDir)...)
+		cfg.Env = append(slices.Clone(cfg.Env), env...)
 		return cfg, err
 	}
 
@@ -1660,7 +1681,9 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		if err != nil {
 			return acp.AgentConfig{}, fmt.Errorf("node runtime not found for Claude Agent SDK: %w", err)
 		}
-		env := sessionAccountEnv(spec.id, accDir)
+		if !tools.canUseProgram(dir, bridgePath) || !tools.canUseProgram(dir, claudeSDKEntryPath(dir)) {
+			return acp.AgentConfig{}, swarm.HarnessInstallPermissions
+		}
 		args := append([]string{bridgePath}, spec.defaultArgs...)
 		args = append(args, accountArgs(spec.id, accDir)...)
 		return acp.AgentConfig{
@@ -1680,11 +1703,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		return acp.AgentConfig{}, fmt.Errorf("%w: %s (%v)", ErrHarnessNotInstalled, spec.name, err)
 	}
 
-	env := sessionAccountEnv(spec.id, accDir)
 	if spec.id == "codex" {
 		if indexJS := codexACPIndexPath(m.installDir(spec.id)); indexJS != "" {
 			if st, err := os.Stat(indexJS); err == nil && !st.IsDir() {
 				if nodePath, nErr := tools.node(); nErr == nil {
+					if !tools.canUseProgram(m.installDir(spec.id), indexJS) {
+						return acp.AgentConfig{}, swarm.HarnessInstallPermissions
+					}
 					args := append([]string{indexJS}, spec.defaultArgs...)
 					args = append(args, accountArgs(spec.id, accDir)...)
 					return acp.AgentConfig{
@@ -1705,8 +1730,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 	args = append(args, accountArgs(spec.id, accDir)...)
 	if spec.id == "vibe" {
 		var err error
-		if binPath, args, err = tools.vibeBridgeLaunch(m.installDir(spec.id)); err != nil {
+		dir := m.installDir(spec.id)
+		if binPath, args, err = tools.vibeBridgeLaunch(dir); err != nil {
 			return acp.AgentConfig{}, err
+		}
+		// The bridge selects the server again, including Windows shim extensions.
+		if !tools.canUseProgram(dir, args[0]) || !tools.canUseProgram(dir, args[1]) {
+			return acp.AgentConfig{}, swarm.HarnessInstallPermissions
 		}
 	}
 	return acp.AgentConfig{
@@ -1720,9 +1750,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 }
 
 // sessionAccountEnv makes a session use the login or the saved API key of an account.
-func sessionAccountEnv(harnessID, accDir string) []string {
-	env := accountEnvPairs(harnessID, accDir)
-	accEnv := readAccountEnvFile(accDir)
+func sessionAccountEnv(harnessID, accDir string, accEnv map[string]string) []string {
+	var env []string
+	if harnessID == "vibe" && accDir != "" {
+		env = vibeAccountEnvWithKey(accDir, accEnv["MISTRAL_API_KEY"])
+	} else {
+		env = accountEnvPairs(harnessID, accDir)
+	}
 	if len(accEnv) > 0 {
 		env = append(env, "APEXCODE_EXPLICIT_API_KEY=1")
 		for k, v := range accEnv {
@@ -1981,8 +2015,8 @@ func readAccountEnvFile(accDir string) map[string]string {
 	return m
 }
 
-func accountHasAPIKey(accDir string) bool {
-	for _, v := range readAccountEnvFile(accDir) {
+func accountHasAPIKey(env map[string]string) bool {
+	for _, v := range env {
 		if strings.TrimSpace(v) != "" {
 			return true
 		}

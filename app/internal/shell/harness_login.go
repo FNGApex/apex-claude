@@ -450,7 +450,12 @@ func (l *HarnessLogins) target(harnessID, accountID string) (loginTarget, error)
 	if harnessID == "codex" && codexUsesOtherStore(accDir) {
 		return none, swarm.HarnessError("the config.toml of this account keeps the Codex login in another store than its files; remove cli_auth_credentials_store there")
 	}
-	if accountHasAPIKey(accDir) {
+	spec, _ := specByID(harnessID)
+	env, err := accountEnv(spec, accDir, true)
+	if err != nil {
+		return none, err
+	}
+	if accountHasAPIKey(env) {
 		return none, swarm.HarnessError("this account uses a saved API key, which would win over a sign-in; add another account")
 	}
 	return loginTarget{spec: loginSpecs[harnessID], harness: harnessID, accDir: accDir, binPath: install.BinPath}, nil

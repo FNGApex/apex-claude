@@ -87,7 +87,11 @@ func (t harnessTools) loginCommand(installDir, harnessID, binPath, dir string) (
 		env = []string{"GROK_HOME=" + dir}
 	case "vibe":
 		bin = vibeServerPath(installDir)
-		env = vibeAccountEnv(dir)
+		if !t.canUseProgram(installDir, bin) {
+			return "", nil, nil
+		}
+		// The sign-in directory is empty and has no saved API key.
+		env = vibeAccountEnvWithKey(dir, "")
 	case "agy":
 		bin, args = binPath, append(append([]string{"acp"}, accountArgs("agy", dir)...), "--login")
 		env = agyFileStorageEnv()
