@@ -371,7 +371,11 @@ type SwarmRequestArgs struct {
 
 // SwarmStatusArgs are the arguments to swarm_status.
 type SwarmStatusArgs struct {
-	SwarmID string `json:"swarmId,omitempty"`
+	SwarmID       string `json:"swarmId,omitempty"`
+	Compact       *bool  `json:"compact,omitempty"`
+	IncludePosts  bool   `json:"includePosts,omitempty"`
+	IncludeKilled bool   `json:"includeKilled,omitempty"`
+	PostLimit     int    `json:"postLimit,omitempty"`
 }
 
 // SwarmPostArgs are the arguments to swarm_post.
@@ -1501,6 +1505,9 @@ func (b *Broker) callSwarmQuotaTool(ctx context.Context, sq SwarmQuotaBackend, c
 			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_status arguments: " + err.Error()}
 		}
 		res, err := sq.SwarmStatus(ctx, callerID, args)
+		if strings.TrimSpace(args.SwarmID) == "" {
+			res = map[string]any{"swarms": res}
+		}
 		return toolOutcome(res, err), nil
 	case ToolSwarmPost:
 		var args SwarmPostArgs
@@ -2342,11 +2349,15 @@ func swarmQuotaToolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        ToolSwarmStatus,
-			Description: "Inspect one persistent swarm (by swarmId) or list all swarms.",
+			Description: "Inspect one persistent swarm (by swarmId) or list all in {swarms}. Includes pending and recent hardware requests. Compact by default.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"swarmId": map[string]any{"type": "string", "description": "Optional swarm id."},
+					"swarmId":       map[string]any{"type": "string", "description": "Optional swarm id."},
+					"compact":       map[string]any{"type": "boolean", "description": "Summarize active work without prompts (default true). Set false for details and telemetry."},
+					"includePosts":  map[string]any{"type": "boolean", "description": "Include recent board previews (default false). Use swarm_read for complete posts."},
+					"includeKilled": map[string]any{"type": "boolean", "description": "Include killed members (default false)."},
+					"postLimit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Recent posts per swarm when includePosts is true (default 5, maximum 50)."},
 				},
 				"additionalProperties": false,
 			},
@@ -2367,7 +2378,7 @@ func swarmQuotaToolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        ToolSwarmRead,
-			Description: "Read messages from a persistent swarm board.",
+			Description: "Read messages from a persistent swarm board. Returns {posts, count}.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

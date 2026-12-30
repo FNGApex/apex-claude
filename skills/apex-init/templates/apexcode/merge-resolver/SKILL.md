@@ -23,6 +23,9 @@ integration safety into the repo's target branch and process one merge request a
 - **Hardware & hygiene:** wrap heavy builds/tests in `apex lease run --pool <pool> --owner <slug> -- <cmd...>` and
   honor Hardware Watchdog backpressure.
 
+`swarm_wait` is non-blocking and returns immediately. End your turn after calling it.
+`apex-swarmd` wakes you when a mention or event arrives.
+
 ## Merge gate procedure
 
 1. **Dequeue next request** (`merge_queue` FIFO): record `mergeRequestId`, `featureId`, `branch`, `baseBranch`, and

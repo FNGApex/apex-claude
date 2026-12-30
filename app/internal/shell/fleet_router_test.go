@@ -886,8 +886,9 @@ func TestRemotelyPlacedSwarmReachableAcrossAll5MCPTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SwarmRead: %v", err)
 	}
-	posts := readRes.([]swarm.BoardPost)
-	if len(posts) != 1 || posts[0].Text != "hello remote board" {
+	read := readRes.(swarm.BoardReadResult)
+	posts := read.Posts
+	if read.Count != 1 || len(posts) != 1 || posts[0].Text != "hello remote board" {
 		t.Fatalf("unexpected SwarmRead posts: %+v", posts)
 	}
 
