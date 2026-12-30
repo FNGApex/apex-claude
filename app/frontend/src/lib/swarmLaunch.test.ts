@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendClient } from './backend';
+import { createInitialLayout, findLeaf } from './layout';
 import {
+  addWorkspaceTab,
+  createInitialTabStrip,
+  findTabWithThread,
+  getActiveWorkspaceTab,
+} from './tabs';
+import {
+  parseComposerCommand,
   parseSwarmCommand,
+  placeLaunchedThread,
   pickSwarmBoardRoot,
   resolveLauncherSwarm,
+  skillsAfterSwarm,
   startPersistentSwarm,
 } from './swarmLaunch';
 import type { ApexSwarmSnapshot } from './types';
@@ -114,5 +124,81 @@ describe('pickSwarmBoardRoot', () => {
 
   it('is empty when no live swarm is open', () => {
     expect(pickSwarmBoardRoot([swarm('t-9', '2026-01-01')], 't-1', open('t-1'))).toBe('');
+  });
+});
+
+describe('composer /swarm with skill chips', () => {
+  const skills = ['main', 'review'];
+
+  it('puts the chips into the daemon task only', async () => {
+    const command = parseComposerCommand('/swarm --apex fix auth', skills);
+    expect(command).toEqual({ kind: 'swarm', goal: '/main /review\nfix auth' });
+
+    const { client, calls } = fakeClient();
+    const swarm = parseSwarmCommand(command?.kind === 'swarm' ? command.goal : '');
+    expect(swarm.action).toBe('task');
+    await startPersistentSwarm(client, {
+      rootThreadId: 't-1',
+      harness: 'claude',
+      goal: swarm.action === 'task' ? swarm.task : '',
+    });
+
+    expect(calls.submitSwarmRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: '/main /review\nfix auth' }),
+    );
+    expect(calls.sendPrompt).not.toHaveBeenCalled();
+    expect(calls.submitPrompt).not.toHaveBeenCalled();
+  });
+
+  it('keeps the task and its chips in a saved draft', () => {
+    expect(parseComposerCommand('/swarm /main /review\nfix auth', [])).toEqual({
+      kind: 'swarm',
+      goal: '/main /review\nfix auth',
+    });
+  });
+
+  it('still opens the board', () => {
+    expect(parseComposerCommand('/swarm board', skills)).toEqual({ kind: 'swarm', goal: 'board' });
+    expect(parseComposerCommand('/swarm', skills)).toEqual({ kind: 'swarm', goal: '' });
+  });
+
+  it('leaves other text with chips as a prompt', () => {
+    expect(parseComposerCommand('/clear', skills)).toBeNull();
+    expect(parseComposerCommand('fix auth', skills)).toBeNull();
+  });
+
+  it('uses up the sent chips only when a task was queued', () => {
+    expect(skillsAfterSwarm(['main', 'later'], ['main'], true)).toEqual(['later']);
+    expect(skillsAfterSwarm(['main'], ['main'], false)).toEqual(['main']);
+  });
+});
+
+describe('placeLaunchedThread', () => {
+  it('uses the launcher pane while its screen is still active', () => {
+    const strip = createInitialTabStrip();
+    const paneId = getActiveWorkspaceTab(strip).layout.activePaneId;
+    const placed = placeLaunchedThread(strip, paneId, 't-1');
+
+    expect(findTabWithThread(placed, 't-1')?.id).toBe(strip.activeTabId);
+  });
+
+  it('still places the thread after a switch to another screen', () => {
+    const first = createInitialTabStrip();
+    const paneId = getActiveWorkspaceTab(first).layout.activePaneId;
+    // A second empty screen whose only pane is not the launcher's.
+    const layout = createInitialLayout();
+    const switched = addWorkspaceTab(first, {
+      ...layout,
+      root: { kind: 'leaf', id: 'p7', tabs: [], activeTabId: null },
+      activePaneId: 'p7',
+      nextId: 8,
+    });
+    const other = getActiveWorkspaceTab(switched);
+    expect(findLeaf(other.layout.root, paneId)).toBeNull();
+
+    const placed = placeLaunchedThread(switched, paneId, 't-1');
+    const host = findTabWithThread(placed, 't-1');
+    expect(host).not.toBeNull();
+    expect(findLeaf(host!.layout.root, host!.layout.activePaneId)).not.toBeNull();
   });
 });
