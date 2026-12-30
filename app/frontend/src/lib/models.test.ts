@@ -6,6 +6,8 @@ import {
   effortsForAccountModel,
   effortsForHarness,
   effortsForModel,
+  formatReportedModel,
+  formatStatuslineModel,
   modelsForAccount,
   modelsForHarness,
   normalizeDefaultEffort,
@@ -199,5 +201,37 @@ describe('splitModelAndEffort', () => {
 
     expect(modelsForAccount('claude', 'acc-1', repo)).toEqual([{ value: 'claude-opus-5-5', label: 'Opus 5.5' }]);
     expect(modelsForAccount('claude', 'acc-2', repo)).toEqual([{ value: 'claude-fable-5-2', label: 'Fable 5.2' }]);
+  });
+});
+
+describe('formatReportedModel and formatStatuslineModel', () => {
+  it('formats reported models and optional effort', () => {
+    expect(formatReportedModel('claude-opus-4-6')).toBe('claude-opus-4-6');
+    expect(formatReportedModel('claude-opus-4-6', 'high')).toBe('claude-opus-4-6 (high)');
+    expect(formatReportedModel('  gpt-5  ', '  xhigh  ')).toBe('gpt-5 (xhigh)');
+    expect(formatReportedModel('gpt-5', '   ')).toBe('gpt-5');
+  });
+
+  it('shows "not reported" when the session model is empty or blank', () => {
+    expect(formatReportedModel('')).toBe('not reported');
+    expect(formatReportedModel('   ')).toBe('not reported');
+    expect(formatReportedModel(null)).toBe('not reported');
+    expect(formatReportedModel(undefined)).toBe('not reported');
+    expect(formatReportedModel('', 'high')).toBe('not reported (high)');
+  });
+
+  it('shows "not reported" in the statusline for active sessions and omits when stopped/starting with no model or effort', () => {
+    expect(formatStatuslineModel('gpt-5', '', 'running')).toBe('gpt-5');
+    expect(formatStatuslineModel('gpt-5', 'high', 'idle')).toBe('gpt-5 (high)');
+    expect(formatStatuslineModel('', '', 'idle')).toBe('not reported');
+    expect(formatStatuslineModel('', '', 'running')).toBe('not reported');
+    expect(formatStatuslineModel('', '', 'waiting-permission')).toBe('not reported');
+    expect(formatStatuslineModel('', '', 'error')).toBe('not reported');
+    expect(formatStatuslineModel('   ', '   ', 'running')).toBe('not reported');
+    expect(formatStatuslineModel('', 'high', 'running')).toBe('not reported (high)');
+    expect(formatStatuslineModel('', 'high', 'starting')).toBe('not reported (high)');
+    expect(formatStatuslineModel('', '', 'stopped')).toBe('');
+    expect(formatStatuslineModel('', '', 'starting')).toBe('');
+    expect(formatStatuslineModel('claude-opus-4-6', '', 'stopped')).toBe('claude-opus-4-6');
   });
 });
