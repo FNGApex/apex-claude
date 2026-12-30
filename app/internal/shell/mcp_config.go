@@ -408,7 +408,7 @@ func (s *MCPStore) persist(nextID int, servers []GlobalMCPServer) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return writeAtomicJSON(path, mcpServersFile{
+	return writePrivateJSON(path, mcpServersFile{
 		Version: mcpServersFileVersion,
 		NextID:  nextID,
 		Servers: servers,

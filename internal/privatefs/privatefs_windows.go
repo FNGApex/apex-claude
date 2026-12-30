@@ -110,12 +110,17 @@ func createTemp(dir, pattern string, private bool) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := p.descriptor(false, false)
-	if err != nil {
-		return nil, err
-	}
 	var file *os.File
-	err = withParent(dir, false, func(parent syscall.Handle, name string) error {
+	err = p.withTempDir(dir, private, func(root syscall.Handle) error {
+		var createErr error
+		file, createErr = p.createTempAt(root, dir, pattern, 0)
+		return createErr
+	})
+	return file, err
+}
+
+func (p *permissions) withTempDir(dir string, private bool, fn func(syscall.Handle) error) error {
+	return withParent(dir, false, func(parent syscall.Handle, name string) error {
 		var access uint32
 		if private {
 			access = repairAccess
@@ -131,23 +136,32 @@ func createTemp(dir, pattern string, private bool) (*os.File, error) {
 				return errProtect
 			}
 		}
-		for range 100 {
-			leaf := tempName(pattern)
-			h, _, err := openAt(root, leaf, syscall.GENERIC_READ|syscall.GENERIC_WRITE, fileCreate, fileNonDirectory, d)
-			if err == os.ErrExist {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err := d.verify(h, p.user); err != nil {
-				syscall.CloseHandle(h)
-				return err
-			}
-			file = os.NewFile(uintptr(h), filepath.Join(dir, leaf))
-			return nil
-		}
-		return errProtect
+		return fn(root)
 	})
-	return file, err
+}
+
+func (p *permissions) createTempAt(root syscall.Handle, dir, pattern string, extraAccess uint32) (*os.File, error) {
+	d, err := p.descriptor(false, false)
+	if err != nil {
+		return nil, err
+	}
+	for range 100 {
+		leaf := tempName(pattern)
+		h, _, err := openAt(root, leaf, syscall.GENERIC_READ|syscall.GENERIC_WRITE|extraAccess, fileCreate, fileNonDirectory, d)
+		if err == os.ErrExist {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := d.verify(h, p.user); err != nil {
+			if extraAccess&deleteAccess != 0 {
+				discardTemp(h)
+			}
+			syscall.CloseHandle(h)
+			return nil, err
+		}
+		return os.NewFile(uintptr(h), filepath.Join(dir, leaf)), nil
+	}
+	return nil, errProtect
 }

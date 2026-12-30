@@ -267,7 +267,7 @@ func (m *BrowserManager) persistConfig(cfg BrowserMCPConfig, extTok string) erro
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	return writeAtomicJSON(path, browserMCPFile{
+	return writePrivateJSON(path, browserMCPFile{
 		Version:       browserMCPFileVersion,
 		Config:        cfg,
 		ExternalToken: extTok,
