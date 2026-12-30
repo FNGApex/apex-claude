@@ -11,11 +11,17 @@ import (
 // The approved common directory alone does not constrain Git's reads. Check
 // storage before traversing history, including during repo identity checks.
 func (dirs fleetGitDirs) checkStorage(ctx context.Context) error {
-	if plainGitPath(dirs.common, "packed-refs", false) != nil ||
-		plainGitPath(dirs.common, "objects/info", true) != nil {
+	return CheckFleetGitStorage(ctx, dirs.common)
+}
+
+// CheckFleetGitStorage applies the transfer storage checks to a canonical
+// common directory after the caller has authorized its location.
+func CheckFleetGitStorage(ctx context.Context, commonDir string) error {
+	if plainGitPath(commonDir, "packed-refs", false) != nil ||
+		plainGitPath(commonDir, "objects/info", true) != nil {
 		return ErrGitRepoInvalid
 	}
-	objects := filepath.Join(dirs.common, "objects")
+	objects := filepath.Join(commonDir, "objects")
 	// Even a regular alternates file can introduce further object databases.
 	// Only absence is safe, including on case-insensitive filesystems.
 	for _, name := range []string{"alternates", "http-alternates"} {

@@ -71,7 +71,9 @@ func approveRepo(path string) (repoApproval, bool) {
 	if err != nil {
 		return repoApproval{}, false
 	}
-	gitDir, commonDir, err := swarm.ResolveFleetGitDirs(context.Background(), root)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	gitDir, commonDir, err := swarm.ResolveFleetGitDirs(ctx, root)
 	if err != nil {
 		return repoApproval{}, false
 	}
@@ -80,6 +82,9 @@ func approveRepo(path string) (repoApproval, bool) {
 		if err != nil || rel == "." || !filepath.IsLocal(rel) || filepath.Join(root, rel) != dir {
 			return repoApproval{}, false
 		}
+	}
+	if err := swarm.CheckFleetGitStorage(ctx, commonDir); err != nil {
+		return repoApproval{}, false
 	}
 	return repoApproval{root, gitDir, commonDir}, true
 }

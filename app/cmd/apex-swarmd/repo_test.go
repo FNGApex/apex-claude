@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -106,19 +107,61 @@ func TestRepoFlagsMissingOrInvalid(t *testing.T) {
 		c    *swarm.Client
 		path string
 	}{{none, ""}, {none, repo}, {partial, ""}, {partial, missing}} {
-		for _, method := range []string{"repo.bundle.push", "repo.bundle.fetch"} {
-			params := map[string]string{"repoPath": tc.path, "branch": "master"}
-			if method == "repo.bundle.push" {
-				params["bundleBase64"] = "YWJjZA=="
-			}
-			err := tc.c.Call(t.Context(), method, params, nil)
-			var rpc *swarm.RPCError
-			if !errors.As(err, &rpc) || rpc.Code != -32000 || rpc.Message != "repository is not allowed on this host" {
-				t.Fatalf("%s on %q: %v", method, tc.path, err)
-			}
-		}
+		requireRepoRefusal(t, tc.c, tc.path)
 	}
 	if err := partial.Call(t.Context(), "repo.bundle.fetch", map[string]string{"repoPath": repo, "branch": "master"}, nil); err != nil {
 		t.Fatalf("valid path after invalid flag: %v", err)
 	}
+}
+
+func requireRepoRefusal(t *testing.T, c *swarm.Client, path string) {
+	t.Helper()
+	for _, method := range []string{"repo.bundle.push", "repo.bundle.fetch"} {
+		params := map[string]string{"repoPath": path, "branch": "master"}
+		if method == "repo.bundle.push" {
+			params["bundleBase64"] = "YWJjZA=="
+		}
+		err := c.Call(t.Context(), method, params, nil)
+		var rpc *swarm.RPCError
+		if !errors.As(err, &rpc) || rpc.Code != -32000 || rpc.Message != "repository is not allowed on this host" {
+			t.Fatalf("%s on %q: %v", method, path, err)
+		}
+	}
+}
+
+func TestRepoFlagsInvalidStorageRequiresRestart(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	for _, repo := range []string{first, second} {
+		repoGit(t, repo, "init", "-b", "master")
+		repoGit(t, repo, "commit", "--allow-empty", "-m", filepath.Base(repo))
+	}
+	alternates := filepath.Join(first, ".git", "objects", "info", "alternates")
+	if err := os.WriteFile(alternates, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--repo", first, "--repo", second}
+	var warnings strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&warnings)
+	defer log.SetOutput(previous)
+	c := startRepoFlags(t, args...)
+	log.SetOutput(previous)
+	if !strings.Contains(warnings.String(), "warning: ignoring invalid or unavailable --repo "+strconv.Quote(first)+" until restart") {
+		t.Errorf("missing storage warning: %s", warnings.String())
+	}
+	if err := os.Remove(alternates); err != nil {
+		t.Fatal(err)
+	}
+	requireRepoRefusal(t, c, "")
+	requireRepoRefusal(t, c, first)
+	checkFetch := func(client *swarm.Client, path, want string) {
+		t.Helper()
+		var fetched struct{ Commit string }
+		err := client.Call(t.Context(), "repo.bundle.fetch", map[string]string{"repoPath": path, "branch": "master"}, &fetched)
+		if err != nil || fetched.Commit != want {
+			t.Fatalf("fetch %q: got %q, want %q, err %v", path, fetched.Commit, want, err)
+		}
+	}
+	checkFetch(c, second, repoGit(t, second, "rev-parse", "HEAD"))
+	checkFetch(startRepoFlags(t, args...), "", repoGit(t, first, "rev-parse", "HEAD"))
 }
