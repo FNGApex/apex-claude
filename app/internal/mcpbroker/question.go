@@ -1,10 +1,12 @@
 package mcpbroker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -183,28 +185,52 @@ func (b *Broker) callAskQuestion(ctx context.Context, callerID string, rawArgs j
 	})
 }
 
-// askQuestionStream reports whether raw is an ask_question call whose client accepts an event stream, and the
-// client's progress token if it sent one. Claude Code drops a tool call that has sent no response bytes for 60s, so
-// the wait for the operator has to be streamed.
-func askQuestionStream(r *http.Request, raw json.RawMessage) (progressToken json.RawMessage, ok bool) {
-	if !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+func acceptsEventStream(h http.Header) bool {
+	for _, line := range h.Values("Accept") {
+		for _, part := range strings.Split(line, ",") {
+			mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+			if err == nil && mediaType == "text/event-stream" {
+				if strings.TrimSpace(params["q"]) == "0" {
+					continue
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// streamedToolCall reports whether raw is an operator-wait tool call (ask_question or request_secret) whose client
+// accepts an event stream, and the client's progress token if it sent one. Claude Code drops a tool call that has sent
+// no response bytes for 60s, so waits for the operator have to be streamed.
+func streamedToolCall(r *http.Request, raw json.RawMessage) (progressToken json.RawMessage, ok bool) {
+	if !acceptsEventStream(r.Header) {
 		return nil, false
 	}
 	var env struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  struct {
 			Name string `json:"name"`
 			Meta struct {
 				ProgressToken json.RawMessage `json:"progressToken"`
 			} `json:"_meta"`
 		} `json:"params"`
 	}
-	if json.Unmarshal(raw, &env) != nil || env.Method != "tools/call" || env.Params.Name != ToolAskQuestion ||
-		len(env.ID) == 0 || string(env.ID) == "null" {
+	if json.Unmarshal(raw, &env) != nil || env.JSONRPC != "2.0" || env.Method != "tools/call" {
 		return nil, false
 	}
-	if tok := env.Params.Meta.ProgressToken; len(tok) > 0 && string(tok) != "null" {
+	switch env.Params.Name {
+	case ToolAskQuestion, ToolRequestSecret:
+	default:
+		return nil, false
+	}
+	id := bytes.TrimSpace(env.ID)
+	if len(id) == 0 || string(id) == "null" {
+		return nil, false
+	}
+	if tok := bytes.TrimSpace(env.Params.Meta.ProgressToken); len(tok) > 0 && string(tok) != "null" {
 		progressToken = tok
 	}
 	return progressToken, true
@@ -213,6 +239,9 @@ func askQuestionStream(r *http.Request, raw json.RawMessage) (progressToken json
 // serveEventStream runs call and writes its response as one SSE message, sending progress notifications (or comments
 // when the client gave no token) every interval until then.
 func serveEventStream(w http.ResponseWriter, progressToken json.RawMessage, interval time.Duration, call func() rpcResponse) {
+	if interval <= 0 {
+		interval = sseKeepAlive
+	}
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -238,6 +267,12 @@ func serveEventStream(w http.ResponseWriter, progressToken json.RawMessage, inte
 			event(resp)
 			return
 		case <-tick.C:
+			select {
+			case resp := <-done:
+				event(resp)
+				return
+			default:
+			}
 			if progressToken == nil {
 				_, _ = w.Write([]byte(": waiting for the operator\n\n"))
 				_ = rc.Flush()
@@ -247,7 +282,7 @@ func serveEventStream(w http.ResponseWriter, progressToken json.RawMessage, inte
 				"jsonrpc": "2.0",
 				"method":  "notifications/progress",
 				"params": map[string]any{
-					"progressToken": progressToken, "progress": n, "message": "Waiting for the operator to answer",
+					"progressToken": progressToken, "progress": n, "message": "Waiting for the operator",
 				},
 			})
 		}

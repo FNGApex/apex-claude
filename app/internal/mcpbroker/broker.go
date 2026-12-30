@@ -35,6 +35,8 @@ const (
 
 	maxRequestBytes = 1 << 20 // 1 MiB
 	tokenBytes      = 32      // 256-bit random secret
+
+	listenerShutdownTimeout = 2 * time.Second
 )
 
 var supportedProtocolVersions = []string{
@@ -889,25 +891,43 @@ func (b *Broker) RevokeAll() {
 	b.mu.Unlock()
 }
 
-// Close revokes all tokens, cancels in-flight request contexts, closes the localhost listener, and shuts down the HTTP
-// server. It is idempotent and safe for concurrent calls.
+// Close revokes all tokens, cancels in-flight request contexts, shuts down the HTTP server, and closes the localhost
+// listener. It is idempotent and safe for concurrent calls.
 func (b *Broker) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), listenerShutdownTimeout)
+	defer cancel()
+	return b.shutdownContext(ctx)
+}
+
+// shutdownContext tears the broker down once; repeated and concurrent calls wait for that teardown and return its
+// result. Connections still open when ctx ends are force-closed and the context error is returned.
+func (b *Broker) shutdownContext(ctx context.Context) error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		b.closed = true
 		clear(b.threadTokens)
 		b.mu.Unlock()
 
-		b.baseCancel()
-		_ = b.ln.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		err := b.srv.Shutdown(ctx)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
-			b.closeErr = err
+		if b.baseCancel != nil {
+			b.baseCancel()
 		}
+		// http.Server closes the listeners it serves, so it has to go first.
+		err := ignoreClosed(b.srv.Shutdown(ctx))
+		if err != nil {
+			err = errors.Join(err, ignoreClosed(b.srv.Close()))
+		}
+		// Shutdown does not know about ln if Serve has not registered it yet.
+		b.closeErr = errors.Join(err, ignoreClosed(b.ln.Close()))
 	})
 	return b.closeErr
+}
+
+// ignoreClosed drops the error from closing an already closed listener or connection.
+func ignoreClosed(err error) error {
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 func (b *Broker) authenticate(authHeader string) (string, bool) {
@@ -1071,7 +1091,7 @@ func (b *Broker) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 		return
 	}
 
-	if token, ok := askQuestionStream(r, trimmed); ok {
+	if token, ok := streamedToolCall(r, trimmed); ok {
 		serveEventStream(w, token, b.keepAlive, func() rpcResponse {
 			resp, _ := b.processOne(r.Context(), callerID, trimmed)
 			return resp

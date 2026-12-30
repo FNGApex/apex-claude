@@ -3,10 +3,13 @@ package mcpbroker
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -241,6 +244,327 @@ func TestAskQuestionClientDisconnectCancelsTheCall(t *testing.T) {
 			}
 			req.Header.Set("Authorization", "Bearer "+tok)
 			req.Header.Set("Accept", accept)
+			go func() {
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+			}()
+			<-started
+			cancel()
+			select {
+			case <-cancelled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the backend call outlived its client")
+			}
+		})
+	}
+}
+
+type secretStreamBackend struct {
+	Backend
+	requestSecret func(context.Context, string, RequestSecretArgs) (any, error)
+}
+
+func (s secretStreamBackend) LinkPullRequest(context.Context, string, LinkPRArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) WatchPullRequest(context.Context, string, WatchPRArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) CILogs(context.Context, string, CILogsArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) CIRerun(context.Context, string, CIRerunArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) ScheduleTask(context.Context, string, ScheduleTaskArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) HTMLPreview(context.Context, string, HTMLPreviewArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) HTMLRender(context.Context, string, HTMLRenderArgs) (any, error) {
+	return nil, nil
+}
+
+func (s secretStreamBackend) RequestSecret(ctx context.Context, caller string, args RequestSecretArgs) (any, error) {
+	return s.requestSecret(ctx, caller, args)
+}
+
+func assertNoSecretValueLeak(t *testing.T, label, wire, secret string) {
+	t.Helper()
+	for _, needle := range []string{
+		secret,
+		base64.StdEncoding.EncodeToString([]byte(secret)),
+		base64.RawStdEncoding.EncodeToString([]byte(secret)),
+		base64.URLEncoding.EncodeToString([]byte(secret)),
+		base64.RawURLEncoding.EncodeToString([]byte(secret)),
+		url.QueryEscape(secret),
+		url.PathEscape(secret),
+	} {
+		if needle != "" && strings.Contains(wire, needle) {
+			t.Fatalf("%s leaked secret variant %q in wire payload:\n%s", label, needle, wire)
+		}
+	}
+}
+
+func TestRequestSecretStreamsProgressKeepAliveAndJSONFallbackWithoutLeakingSecret(t *testing.T) {
+	const operatorSecret = "sk_live_Op3r4t0r_S3cr3t!+/=987654321"
+
+	t.Run("progress_notifications_with_token", func(t *testing.T) {
+		release := make(chan struct{})
+		var storedOutOfBand string
+		b := questionBroker(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, caller string, args RequestSecretArgs) (any, error) {
+				if caller != "top" || args.Label != "Deploy Token" {
+					t.Errorf("unexpected caller=%q args=%+v", caller, args)
+				}
+				select {
+				case <-release:
+					storedOutOfBand = operatorSecret
+					return map[string]any{
+						"approved": true,
+						"delivery": "file",
+						"filePath": "/tmp/ephemeral-secrets/secret-1.tmp",
+					}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		call := `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"},"_meta":{"progressToken":"sec-tok-1"}}}`
+		resp := postAs(t, context.Background(), b, "top", "application/json, text/event-stream", call)
+		if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+		}
+
+		var (
+			raw      strings.Builder
+			comments int
+			messages []string
+			released bool
+		)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			raw.WriteString(line)
+			raw.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				comments++
+				continue
+			}
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			messages = append(messages, data)
+			if !released && len(messages) == 2 {
+				released = true
+				close(release)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE: %v", err)
+		}
+		if comments < 1 {
+			t.Fatalf("expected initial keepalive comment, got %d", comments)
+		}
+		if len(messages) < 3 {
+			t.Fatalf("expected >= 2 progress notifications + final response, got %d: %q", len(messages), messages)
+		}
+		for i := range 2 {
+			if !strings.Contains(messages[i], `"method":"notifications/progress"`) ||
+				!strings.Contains(messages[i], `"progressToken":"sec-tok-1"`) ||
+				!strings.Contains(messages[i], `"message":"Waiting for the operator"`) {
+				t.Fatalf("progress[%d] = %s", i, messages[i])
+			}
+		}
+		last := messages[len(messages)-1]
+		if !strings.Contains(last, `"id":19`) || !strings.Contains(last, `"approved":true`) {
+			t.Fatalf("final message = %s", last)
+		}
+		if storedOutOfBand != operatorSecret {
+			t.Fatalf("expected operator secret handled out-of-band")
+		}
+		assertNoSecretValueLeak(t, "progress_with_token", raw.String(), operatorSecret)
+	})
+
+	t.Run("keepalive_comments_without_progress_token", func(t *testing.T) {
+		release := make(chan struct{})
+		b := questionBroker(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				select {
+				case <-release:
+					return map[string]any{
+						"approved": true,
+						"delivery": "file",
+						"filePath": "/tmp/ephemeral-secrets/secret-2.tmp",
+					}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		call := `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}}`
+		resp := postAs(t, context.Background(), b, "top", "text/event-stream", call)
+		if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+		}
+
+		var (
+			raw      strings.Builder
+			comments int
+			messages []string
+			released bool
+		)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			raw.WriteString(line)
+			raw.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				comments++
+				if !released && comments >= 3 {
+					released = true
+					close(release)
+				}
+				continue
+			}
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				messages = append(messages, data)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE: %v", err)
+		}
+		if comments < 3 {
+			t.Fatalf("expected initial + >= 2 periodic SSE keepalive comments, got %d", comments)
+		}
+		if len(messages) != 1 {
+			t.Fatalf("expected only final JSON-RPC message without progressToken, got %d: %q", len(messages), messages)
+		}
+		if strings.Contains(raw.String(), "notifications/progress") {
+			t.Fatalf("unexpected progress notification without progressToken:\n%s", raw.String())
+		}
+		if !strings.Contains(messages[0], `"id":20`) || !strings.Contains(messages[0], `"approved":true`) {
+			t.Fatalf("final message = %s", messages[0])
+		}
+		assertNoSecretValueLeak(t, "keepalive_without_token", raw.String(), operatorSecret)
+	})
+
+	t.Run("error_over_sse_never_leaks_secret", func(t *testing.T) {
+		release := make(chan struct{})
+		b := questionBroker(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				select {
+				case <-release:
+					return nil, errors.New("secret request timed out waiting for operator")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		call := `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token"},"_meta":{"progressToken":99}}}`
+		resp := postAs(t, context.Background(), b, "top", "text/event-stream", call)
+
+		var (
+			raw      strings.Builder
+			messages []string
+			released bool
+		)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			raw.WriteString(line)
+			raw.WriteByte('\n')
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				messages = append(messages, data)
+				if !released && len(messages) == 2 {
+					released = true
+					close(release)
+				}
+			}
+		}
+		if len(messages) < 3 {
+			t.Fatalf("messages = %q", messages)
+		}
+		last := messages[len(messages)-1]
+		if !strings.Contains(last, `"id":21`) || !strings.Contains(last, `"isError":true`) {
+			t.Fatalf("final error message = %s", last)
+		}
+		assertNoSecretValueLeak(t, "error_over_sse", raw.String(), operatorSecret)
+	})
+
+	t.Run("json_fallback_without_event_stream_accept", func(t *testing.T) {
+		b := questionBroker(t, secretStreamBackend{
+			requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				return map[string]any{
+					"approved": true,
+					"delivery": "file",
+					"filePath": "/tmp/ephemeral-secrets/secret-json.tmp",
+				}, nil
+			},
+		})
+		call := `{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"},"_meta":{"progressToken":"tok"}}}`
+		for _, accept := range []string{"", "application/json"} {
+			resp := postAs(t, context.Background(), b, "top", accept, call)
+			if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+				t.Fatalf("accept=%q: Content-Type = %q, want application/json", accept, ct)
+			}
+			bodyBytes, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := string(bodyBytes)
+			if !strings.Contains(body, `"id":22`) || !strings.Contains(body, `"approved":true`) || strings.Contains(body, "event: message") {
+				t.Fatalf("accept=%q: unexpected body %s", accept, body)
+			}
+			assertNoSecretValueLeak(t, "json_fallback", body, operatorSecret)
+		}
+	})
+}
+
+func TestRequestSecretClientDisconnectCancelsTheCall(t *testing.T) {
+	for _, accept := range []string{"", "text/event-stream"} {
+		t.Run(fmt.Sprintf("accept=%s", accept), func(t *testing.T) {
+			started, cancelled := make(chan struct{}), make(chan struct{})
+			b := questionBroker(t, secretStreamBackend{
+				requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+					close(started)
+					<-ctx.Done()
+					close(cancelled)
+					return nil, ctx.Err()
+				},
+			})
+			tok, err := b.IssueToken("top")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			call := `{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Key"}}}`
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.URL(), strings.NewReader(call))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Content-Type", "application/json")
+			if accept != "" {
+				req.Header.Set("Accept", accept)
+			}
 			go func() {
 				if resp, err := http.DefaultClient.Do(req); err == nil {
 					_, _ = io.Copy(io.Discard, resp.Body)

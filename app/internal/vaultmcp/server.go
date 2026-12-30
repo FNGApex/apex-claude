@@ -58,6 +58,7 @@ const (
 	maxHTTPTimeout     = 120 * time.Second
 
 	listenerShutdownTimeout = 2 * time.Second
+	sseKeepAlive            = 15 * time.Second
 )
 
 var supportedProtocolVersions = []string{
@@ -231,6 +232,7 @@ type Server struct {
 	requestEntryBroker func(ctx context.Context, req VaultEntryRequest) (VaultEntryRequestResult, error)
 	baseCtx            context.Context
 	baseCancel         context.CancelFunc
+	keepAlive          time.Duration // interval between writes on a vault_request_entry event stream
 
 	mu            sync.RWMutex
 	closed        bool
@@ -280,6 +282,7 @@ func Start(backend Backend, opts Options) (*Server, error) {
 		requestEntryBroker: opts.RequestEntryBroker,
 		baseCtx:            baseCtx,
 		baseCancel:         baseCancel,
+		keepAlive:          sseKeepAlive,
 		threadTokens:       make(map[string]string),
 	}
 	if opts.InternalEnabled {
@@ -729,12 +732,120 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, callerID str
 		return
 	}
 
+	if token, ok := streamedToolCall(r, trimmed); ok {
+		serveEventStream(w, token, s.keepAlive, func() rpcResponse {
+			resp, _ := s.processOne(r.Context(), callerID, trimmed)
+			return resp
+		})
+		return
+	}
+
 	resp, hasResp := s.processOne(r.Context(), callerID, trimmed)
 	if !hasResp {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func acceptsEventStream(h http.Header) bool {
+	for _, line := range h.Values("Accept") {
+		for _, part := range strings.Split(line, ",") {
+			mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+			if err == nil && mediaType == "text/event-stream" {
+				if strings.TrimSpace(params["q"]) == "0" {
+					continue
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// streamedToolCall reports whether raw is a vault_request_entry call whose client accepts an event stream, and the
+// client's progress token if it sent one. Claude Code drops a tool call that has sent no response bytes for 60s, so
+// waits for the operator have to be streamed.
+func streamedToolCall(r *http.Request, raw json.RawMessage) (progressToken json.RawMessage, ok bool) {
+	if !acceptsEventStream(r.Header) {
+		return nil, false
+	}
+	var env struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  struct {
+			Name string `json:"name"`
+			Meta struct {
+				ProgressToken json.RawMessage `json:"progressToken"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(raw, &env) != nil || env.JSONRPC != "2.0" || env.Method != "tools/call" ||
+		env.Params.Name != ToolVaultRequestEntry {
+		return nil, false
+	}
+	id := bytes.TrimSpace(env.ID)
+	if len(id) == 0 || string(id) == "null" {
+		return nil, false
+	}
+	if tok := bytes.TrimSpace(env.Params.Meta.ProgressToken); len(tok) > 0 && string(tok) != "null" {
+		progressToken = tok
+	}
+	return progressToken, true
+}
+
+// serveEventStream runs call and writes its response as one SSE message, sending generic non-sensitive progress
+// notifications (or SSE keepalive comments when the client gave no token) every interval until then.
+func serveEventStream(w http.ResponseWriter, progressToken json.RawMessage, interval time.Duration, call func() rpcResponse) {
+	if interval <= 0 {
+		interval = sseKeepAlive
+	}
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(": waiting for the operator\n\n"))
+	_ = rc.Flush()
+
+	event := func(v any) {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
+		_ = rc.Flush()
+	}
+	done := make(chan rpcResponse, 1)
+	go func() { done <- call() }()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for n := 1; ; n++ {
+		select {
+		case resp := <-done:
+			event(resp)
+			return
+		case <-tick.C:
+			select {
+			case resp := <-done:
+				event(resp)
+				return
+			default:
+			}
+			if progressToken == nil {
+				_, _ = w.Write([]byte(": waiting for the operator\n\n"))
+				_ = rc.Flush()
+				continue
+			}
+			event(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/progress",
+				"params": map[string]any{
+					"progressToken": progressToken, "progress": n, "message": "Waiting for the operator",
+				},
+			})
+		}
+	}
 }
 
 func (s *Server) processOne(ctx context.Context, callerID string, raw json.RawMessage) (rpcResponse, bool) {
