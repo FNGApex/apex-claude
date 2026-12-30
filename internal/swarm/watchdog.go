@@ -20,6 +20,7 @@ import (
 // enforces admission control for worktree checkouts/spawns, and manages the
 // persisted HardwareToolRequest queue.
 type Watchdog struct {
+	hardware        hardwareCache
 	mu              sync.Mutex
 	store           *Store
 	swarmID         string
@@ -64,6 +65,7 @@ func WithProbes(
 	return func(w *Watchdog) {
 		if loadFn != nil {
 			w.probeLoad = loadFn
+			w.hardware.customLoad = true
 		}
 		if ramFn != nil {
 			w.probeRAM = ramFn
@@ -113,8 +115,8 @@ func NewWatchdog(policy WatchdogPolicy, opts ...WatchdogOption) *Watchdog {
 	w := &Watchdog{
 		policy:     policy,
 		probeCPU:   runtime.NumCPU,
-		probeLoad:  probeLoadAvg,
-		probeRAM:   probeRAM,
+		probeLoad:  safeLoad,
+		probeRAM:   safeRAM,
 		probeDisk:  probeDisk,
 		probeLease: defaultLeaseProbe,
 		now:        time.Now,
@@ -172,6 +174,10 @@ func (w *Watchdog) Snapshot(repoPath string) HardwareSnapshot {
 		cpus = 1
 	}
 	load1, load5, load15 := probeLoad()
+	unknown := load1 < 0
+	if unknown {
+		load1 = 0
+	}
 	freeRAM, totalRAM := probeRAM()
 	freeDisk, totalDisk := probeDisk(diskPath)
 	activeLeases, waiters, paused := probeLease(repoPath)
@@ -184,6 +190,7 @@ func (w *Watchdog) Snapshot(repoPath string) HardwareSnapshot {
 	}
 
 	snap := HardwareSnapshot{
+		CPUUnknown:      unknown,
 		Timestamp:       now().UTC().Format(time.RFC3339Nano),
 		CPUCount:        cpus,
 		Load1:           round2(load1),
