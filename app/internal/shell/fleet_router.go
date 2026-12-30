@@ -364,8 +364,13 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 		}
 	} else if created.SwarmID == "" || created.SwarmID != remoteReq.SwarmID {
 		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched swarmId")
-	} else if hasLocalRepo && !slices.Equal(created.RepoPaths, remoteReq.RepoPaths) {
-		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched repository")
+	} else if hasLocalRepo {
+		// Older hosts can include extra paths or omit the list. Only retain
+		// the repository verified by the placement probe and sent to create.
+		if len(created.RepoPaths) > 0 && created.RepoPaths[0] != remoteReq.RepoPaths[0] {
+			return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched repository")
+		}
+		created.RepoPaths = slices.Clone(remoteReq.RepoPaths)
 	}
 	s.recordSwarmHost(created.SwarmID, hostID)
 	s.recordSwarmRepos(created.SwarmID, created.RepoPaths)
