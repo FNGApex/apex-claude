@@ -684,14 +684,25 @@ type HTMLRenderArgs struct {
 	PreviewID string `json:"previewId"`
 }
 
+// SecretDelivery distinguishes an omitted delivery from an explicit JSON null.
+type SecretDelivery string
+
+func (d *SecretDelivery) UnmarshalJSON(raw []byte) error {
+	var mode *string
+	if err := json.Unmarshal(raw, &mode); err != nil || mode == nil || (*mode != "" && *mode != "file") {
+		return errors.New(SecretDeliveryError)
+	}
+	*d = "file"
+	return nil
+}
+
 // RequestSecretArgs are the arguments to request_secret.
 type RequestSecretArgs struct {
-	Label       string `json:"label"`
-	Prompt      string `json:"prompt,omitempty"`
-	Delivery    string `json:"delivery,omitempty"` // "env" | "file"
-	EnvVar      string `json:"envVar,omitempty"`
-	SaveToVault bool   `json:"saveToVault,omitempty"`
-	TimeoutSec  int    `json:"timeoutSec,omitempty"`
+	Label       string         `json:"label"`
+	Prompt      string         `json:"prompt,omitempty"`
+	Delivery    SecretDelivery `json:"delivery,omitempty"`
+	SaveToVault bool           `json:"saveToVault,omitempty"`
+	TimeoutSec  int            `json:"timeoutSec,omitempty"`
 }
 
 // ToolsParityBackend is an optional Backend extension; its tools are listed only when implemented.
@@ -1420,7 +1431,13 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		case ToolHTMLRender:
 			return invoke(ctx, callerID, name, rawArgs, p.HTMLRender)
 		case ToolRequestSecret:
-			return invoke(ctx, callerID, name, rawArgs, func(ctx context.Context, caller string, args RequestSecretArgs) (out any, err error) {
+			var args *RequestSecretArgs
+			if err := decodeStrict(rawArgs, &args); err != nil || args == nil {
+				// Decoder errors can include untrusted field names.
+				return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid request_secret arguments. " + SecretDeliveryError}
+			}
+			args.Delivery = "file"
+			res, err := func() (out any, err error) {
 				panicked := true
 				defer func() {
 					if r := recover(); r != nil || panicked {
@@ -1428,13 +1445,14 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 						err = errors.New("secret request failed")
 					}
 				}()
-				res, callErr := p.RequestSecret(ctx, caller, args)
+				res, callErr := p.RequestSecret(ctx, callerID, *args)
 				panicked = false
 				if callErr != nil {
 					return nil, sanitizeRequestSecretError(callErr)
 				}
 				return res, nil
-			})
+			}()
+			return toolOutcome(res, err), nil
 		}
 	}
 	if p, ok := b.backend.(BackgroundCommandBackend); ok {
@@ -2151,6 +2169,8 @@ func orchestrationToolDefinitions() []toolDefinition {
 }
 
 func parityToolDefinitions() []toolDefinition {
+	delivery := prop("string", "Return only the path to a temporary file.", "file")
+	delivery["default"] = "file"
 	return []toolDefinition{
 		{ToolLinkPullRequest, "Link one or more pull requests to your thread.", objectSchema(map[string]any{
 			"url":  prop("string", "Pull request URL."),
@@ -2191,11 +2211,12 @@ func parityToolDefinitions() []toolDefinition {
 		{ToolHTMLRender, "Show a created HTML preview to the user.", objectSchema(map[string]any{
 			"previewId": prop("string", "Id returned by html_preview."),
 		}, "previewId")},
-		{ToolRequestSecret, "Ask the user for a secret without exposing it in chat.", objectSchema(map[string]any{
+		{ToolRequestSecret, "Ask the user for a secret. On approval, this tool returns only the path to a temporary file " +
+			"(private mode 0600 on Unix, inherited permissions on Windows), never the secret value. " +
+			"Pass the path to the program. Do not read or print the file contents because that puts the secret in your model context.", objectSchema(map[string]any{
 			"label":       prop("string", "Short label."),
 			"prompt":      prop("string", "Why it is needed."),
-			"delivery":    prop("string", "How the secret is delivered.", "env", "file"),
-			"envVar":      prop("string", "Environment variable name."),
+			"delivery":    delivery,
 			"saveToVault": prop("boolean", "Also store it in the vault."),
 			"timeoutSec":  prop("integer", "How long to wait."),
 		}, "label")},

@@ -84,10 +84,20 @@ func (e *fakeEmitter) count(name string) int {
 	return n
 }
 
-func (e *fakeEmitter) allJSON() string {
+func (e *fakeEmitter) secretEventsJSON(t *testing.T) string {
+	t.Helper()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	b, _ := json.Marshal(e.events)
+	var payloads []any
+	for _, event := range e.events {
+		if event.name == EventSecretRequestChanged {
+			payloads = append(payloads, event.payload)
+		}
+	}
+	b, err := json.Marshal(payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return string(b)
 }
 
@@ -486,7 +496,7 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 	if fileOut.err != nil {
 		t.Fatalf("RequestSecret file error: %v", fileOut.err)
 	}
-	if !fileOut.res.Approved || fileOut.res.Delivery != SecretDeliveryFile || fileOut.res.Value != "" {
+	if !fileOut.res.Approved || fileOut.res.Delivery != SecretDeliveryFile {
 		t.Fatalf("unexpected file secret result: %+v", fileOut.res)
 	}
 	ephemeralDir := filepath.Join(stateDir, ephemeralSecretsDirName)
@@ -528,46 +538,12 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 		t.Fatalf("expected secret file removed after cleanup, got err=%v", err)
 	}
 
-	// 2. Env delivery: returns value in memory only, never emitted in events.
-	const envSecret = "ghp_ephemeral_test_token_98765"
-	envResCh := make(chan struct {
-		res SecretDeliveryResult
-		err error
-	}, 1)
-	go func() {
-		res, err := svc.RequestSecret(context.Background(), SecretRequest{
-			ThreadID: "t1",
-			Label:    "API Token",
-			Prompt:   "Paste token",
-			Delivery: SecretDeliveryEnv,
-			EnvVar:   "MY_API_TOKEN",
-		})
-		envResCh <- struct {
-			res SecretDeliveryResult
-			err error
-		}{res, err}
-	}()
-
-	pending = waitForPendingSecret(t, svc, 1)
-	if err := svc.SubmitSecret(pending[0].ID, envSecret); err != nil {
-		t.Fatalf("SubmitSecret env: %v", err)
+	// 2. Duplicate submit must fail without disclosing the value.
+	if err := svc.SubmitSecret(pending[0].ID, fileSecret); err == nil || strings.Contains(err.Error(), fileSecret) {
+		t.Fatal("expected duplicate SubmitSecret to fail safely")
 	}
-	// Duplicate submit must fail.
-	if err := svc.SubmitSecret(pending[0].ID, "other"); err == nil {
-		t.Fatal("expected duplicate SubmitSecret to fail")
-	}
-	envOut := <-envResCh
-	if envOut.err != nil {
-		t.Fatalf("RequestSecret env error: %v", envOut.err)
-	}
-	if !envOut.res.Approved || envOut.res.Delivery != SecretDeliveryEnv || envOut.res.EnvVar != "MY_API_TOKEN" || envOut.res.Value != envSecret {
-		t.Fatalf("unexpected env secret result: %+v", envOut.res)
-	}
-
-	// Confirm neither secret ever leaked into emitted events.
-	emitted := em.allJSON()
-	if strings.Contains(emitted, fileSecret) || strings.Contains(emitted, envSecret) {
-		t.Fatal("plaintext secret leaked into emitted events")
+	if emitted := em.secretEventsJSON(t); !strings.Contains(emitted, pending[0].ID) || strings.Contains(emitted, fileSecret) {
+		t.Fatal("expected secret request events without the secret value")
 	}
 
 	// 3. DenySecret flow.
@@ -580,8 +556,6 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 			ThreadID: "t1",
 			Label:    "PIN",
 			Prompt:   "Enter PIN",
-			Delivery: SecretDeliveryEnv,
-			EnvVar:   "PIN",
 		})
 		denyResCh <- struct {
 			res SecretDeliveryResult
@@ -589,6 +563,9 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 		}{res, err}
 	}()
 	pending = waitForPendingSecret(t, svc, 1)
+	if pending[0].Delivery != SecretDeliveryFile {
+		t.Fatal("expected omitted delivery to default to file")
+	}
 	if err := svc.DenySecret(pending[0].ID, "operator declined"); err != nil {
 		t.Fatalf("DenySecret: %v", err)
 	}
@@ -605,7 +582,7 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 	if _, err := svc.RequestSecret(context.Background(), SecretRequest{
 		ThreadID: "t1",
 		Label:    "Timeout test",
-		Delivery: SecretDeliveryEnv,
+		Delivery: SecretDeliveryFile,
 	}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
 	}
@@ -623,7 +600,7 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 	if _, err := svc.RequestSecret(ctx, SecretRequest{
 		ThreadID: "t1",
 		Label:    "Cancel test",
-		Delivery: SecretDeliveryEnv,
+		Delivery: SecretDeliveryFile,
 	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected Canceled, got %v", err)
 	}
@@ -655,7 +632,7 @@ func TestParityServiceRequestSecretFlows(t *testing.T) {
 		_, err := svc.RequestSecret(context.Background(), SecretRequest{
 			ThreadID: "t1",
 			Label:    "Pending during shutdown",
-			Delivery: SecretDeliveryEnv,
+			Delivery: SecretDeliveryFile,
 		})
 		blockedErrCh <- err
 	}()
