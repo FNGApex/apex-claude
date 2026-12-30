@@ -128,6 +128,21 @@ describe('paired host installs', () => {
     expect(old).toContain('Sign In');
   });
 
+  it('shows only the fixed permission guidance and disables actions for the affected account', () => {
+    const hint = 'check the permissions of this account directory on the host';
+    const html = panel(list({ ...harness, accounts: [
+      { ...account, authDetail: hint },
+      { ...account, id: 'acc-2', label: 'Other', authDetail: hint + ' /private/path' },
+    ] }));
+    const [work, other] = html.split('data-account="acc-2"');
+    expect(work).toContain('For <bdi>Work</bdi>, ' + hint);
+    expect(work).toMatch(/<button[^>]*disabled[^>]*>\s*Sign In/);
+    expect(work).toMatch(/<button[^>]*disabled[^>]*>Remove/);
+    expect(other).not.toContain(hint);
+    expect(other).not.toContain('disabled');
+    expect(html).not.toContain('/private/path');
+  });
+
   it('refuses unsupported hosts and IDs, absent rows and installed harnesses', async () => {
     const old = fakeHost({ harnesses: [missing] });
     await old.watch.reload();

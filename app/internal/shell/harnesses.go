@@ -22,6 +22,7 @@ import (
 
 	"apex/app/internal/acp"
 	"apex/internal/store"
+	"apex/internal/swarm"
 )
 
 //go:embed claude_sdk_acp.mjs
@@ -562,6 +563,9 @@ func (m *HarnessManager) resolveAccountDir(harnessID, accountID string) string {
 	}
 	for _, a := range m.accounts {
 		if a.Harness == harnessID && a.ID == accountID {
+			if m.daemon && m.checkHostAccount(harnessID, accountID) != nil {
+				return ""
+			}
 			return m.accountDir(harnessID, a.ID)
 		}
 	}
@@ -619,6 +623,9 @@ func (m *HarnessManager) sessionAccountLocked(harnessID, accountID string) (stri
 	}
 	if m.accountIndexLocked(harnessID, accountID) < 0 {
 		return "", fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+	}
+	if err := m.checkHostAccount(harnessID, accountID); err != nil {
+		return "", err
 	}
 	return accountID, nil
 }
@@ -865,7 +872,7 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 			status := "auth-needed"
 			authDetail := ""
 			if !accessible {
-				authDetail = "check the permissions of this account directory on the host"
+				authDetail = accountPermissionsDetail
 			} else if hasKey {
 				status = "ready"
 				authDetail = "api key"
@@ -1002,20 +1009,22 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 	if !ok {
 		return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, id)
 	}
-	lock, err := m.lockDesktopInstall(spec.id)
-	if err != nil {
-		return ManagedHarnessStatus{}, err
-	}
-	defer lock.Release()
-	return m.installHarnessLocked(ctx, spec, sourcePath)
-}
-
-// The daemon already holds the same lock across directory claim, install and publication or rollback.
-func (m *HarnessManager) installHarnessLocked(ctx context.Context, spec harnessSpec, sourcePath string) (ManagedHarnessStatus, error) {
-	if err := ctx.Err(); err != nil {
-		return ManagedHarnessStatus{}, err
-	}
 	hostDir, remote := ctx.Value(hostInstallKey{}).(hostInstall)
+	if remote {
+		// installOnHost holds the lock for this manager and directory through publication or rollback.
+		if sourcePath != "" || hostDir.m != m || id != spec.id || !slices.Equal(hostDir.parts, []string{"bin", id}) {
+			return ManagedHarnessStatus{}, swarm.HarnessInstallPermissions
+		}
+	} else {
+		lock, err := m.lockDesktopInstall(spec.id)
+		if err != nil {
+			return ManagedHarnessStatus{}, err
+		}
+		defer lock.Release()
+		if err := ctx.Err(); err != nil {
+			return ManagedHarnessStatus{}, err
+		}
+	}
 	dir := m.installDir(spec.id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return ManagedHarnessStatus{}, fmt.Errorf("create harness dir: %w", err)
@@ -1310,11 +1319,19 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		if idx < 0 {
 			return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 		}
+		if m.daemon {
+			if err := m.checkHostAccount(spec.id, accountID); err != nil {
+				return err
+			}
+		}
 		m.accounts = slices.Delete(m.accounts, idx, idx+1)
 		if m.activeAccounts[spec.id] == accountID {
 			delete(m.activeAccounts, spec.id)
-			if next := slices.IndexFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }); next >= 0 {
-				m.activeAccounts[spec.id] = m.accounts[next].ID
+			for _, a := range m.accounts {
+				if a.Harness == spec.id && (!m.daemon || m.checkHostAccount(spec.id, a.ID) == nil) {
+					m.activeAccounts[spec.id] = a.ID
+					break
+				}
 			}
 		}
 		return nil
@@ -1323,12 +1340,21 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		return err
 	}
 	if accDir != "" {
+		// The registry transaction may have waited for another writer. Recheck before logout and deletion.
+		if m.daemon && m.checkHostAccount(spec.id, accountID) != nil {
+			m.emitChanged()
+			return ErrAccountFilesLeft
+		}
 		// A link in place of the directory is only deleted itself.
 		if fi, err := os.Lstat(accDir); spec.id == "claude" && err == nil && fi.IsDir() {
 			if !m.daemon {
 				harnessTools{}.logoutClaudeAccount(m.installDir("claude"), accDir)
 			} else if h, _ := m.harnessInstall("claude"); h.Installed {
 				m.hostTools().logoutClaudeAccount(m.installDir("claude"), accDir)
+				if m.checkHostAccount(spec.id, accountID) != nil {
+					m.emitChanged()
+					return ErrAccountFilesLeft
+				}
 			}
 		}
 		if err = errors.Join(m.removePrivate("accounts", spec.id, accountID), m.removePrivate(backupsName, spec.id+"-"+accountID)); err != nil {
@@ -1589,9 +1615,9 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 	}
 	m.mu.Unlock()
 	if needAccount && err == nil && accDir != "" {
-		if err = m.checkHostAccount(spec.id, accountID); err == nil {
-			_, err = m.privateDir("accounts", spec.id, accountID)
-		}
+		_, err = m.privateDir("accounts", spec.id, accountID)
+	} else if !needAccount && m.daemon && accDir != "" {
+		err = m.checkHostAccount(spec.id, accountID)
 	}
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)

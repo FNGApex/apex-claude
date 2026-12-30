@@ -233,10 +233,11 @@ func (l *HarnessLogins) hostHarness(h ManagedHarnessStatus) swarm.HostHarness {
 
 var authDetailRe = regexp.MustCompile(`^(?:[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}|oauth|oauth-personal|google oauth|credentials|chatgpt|api key|claude\.ai|xAI login|xAI login \(used instead of the saved API key\)|Mistral account)$`)
 
-// safeAuthDetail returns detail if it is an email address or a known kind of login. The probes take it from what the
-// CLIs print.
+const accountPermissionsDetail = "check the permissions of this account directory on the host"
+
+// Accept only the fixed permissions hint, an email address or a known kind of login from a probe.
 func safeAuthDetail(detail string) string {
-	if authDetailRe.MatchString(detail) {
+	if detail == accountPermissionsDetail || authDetailRe.MatchString(detail) {
 		return detail
 	}
 	return ""
@@ -337,6 +338,10 @@ func (l *HarnessLogins) SetActiveAccount(harnessID, accountID string) error {
 
 // RemoveAccount cancels the account's sign-in, if one runs, and deletes the account with its credentials.
 func (l *HarnessLogins) RemoveAccount(harnessID, accountID string) error {
+	// Refuse an unsafe account before cancelling its sign-in or changing any saved state.
+	if _, err := l.m.currentAccountDir(harnessID, accountID); err != nil {
+		return harnessRequestError(err)
+	}
 	key := loginKey{harnessID, accountID}
 	l.mu.Lock()
 	l.removing[key] = true // no new sign-in may start in the directory from here on
@@ -636,7 +641,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	lg.st.State, lg.st.Prompt, lg.st.AcceptsInput, lg.st.Message = swarm.HarnessLoginVerifying, nil, false, ""
 	l.publishLocked(lg)
 	l.mu.Unlock()
-	seen := savedLogin(t.harness, dir) && l.probeLogin(t.harness, dir, lg.stop)
+	seen := savedLogin(t.harness, dir) && l.probeLogin(t.harness, "", dir, lg.stop)
 	l.mu.Lock()
 	if lg.stopped {
 		defer l.mu.Unlock()
@@ -659,7 +664,7 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	msg = ""
 	if err := p.promote(staged); err != nil {
 		msg = loginNotSaved
-	} else if !l.probeLogin(t.harness, t.accDir, nil) || !savedLogin(t.harness, t.accDir) {
+	} else if !l.probeLogin(t.harness, p.account, t.accDir, nil) || !savedLogin(t.harness, t.accDir) {
 		msg = loginNotSeen
 	}
 	if msg != "" {
@@ -683,8 +688,8 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	return swarm.HarnessLoginSucceeded, ""
 }
 
-// probeLogin asks the usual auth probe whether dir holds a login of its own.
-func (l *HarnessLogins) probeLogin(harnessID, dir string, stop <-chan struct{}) bool {
+// probeLogin asks whether dir holds a login of its own. Only the staged login has no account ID.
+func (l *HarnessLogins) probeLogin(harnessID, accountID, dir string, stop <-chan struct{}) bool {
 	for try := range 3 { // a probe runs the CLI with a short timeout, which a busy host can miss
 		if try > 0 {
 			select {
@@ -693,7 +698,13 @@ func (l *HarnessLogins) probeLogin(harnessID, dir string, stop <-chan struct{}) 
 				return false
 			}
 		}
+		if accountID != "" && l.m.checkHostAccount(harnessID, accountID) != nil {
+			return false
+		}
 		if ok, detail := l.m.probeAuth(harnessID, dir); ok && (harnessID != "claude" || detail != claudeFileOnly) {
+			if accountID != "" && l.m.checkHostAccount(harnessID, accountID) != nil {
+				return false
+			}
 			return !sharedLogin(HarnessAccount{Harness: harnessID, ConfigDir: dir, AuthStatus: "ready"})
 		}
 	}
