@@ -198,11 +198,11 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 			tok, genErr := browsermcp.GenerateToken()
 			if genErr != nil {
 				m.extErr = genErr.Error()
+			} else if err := m.persistConfig(m.cfg, tok); err != nil {
+				m.extErr = "Browser MCP could not save its external token"
+				log.Print(m.extErr)
 			} else {
 				m.extTok = tok
-				if persistErr := m.persistConfig(m.cfg, m.extTok); persistErr != nil {
-					log.Printf("apexcode: failed to persist browser_mcp.json: %v", persistErr)
-				}
 			}
 		}
 		if browsermcp.IsValidToken(m.extTok) {
@@ -422,6 +422,11 @@ func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMC
 		extTok = tok
 	}
 
+	// Leave the engine and both listeners untouched while replacement retries.
+	if err := m.persistConfig(clean, extTok); err != nil {
+		return BrowserMCPStatus{}, err
+	}
+
 	var opErrs []error
 	if cfgErr := m.browser.Configure(clean.Engine, clean.CustomBinaryPath); cfgErr != nil {
 		opErrs = append(opErrs, cfgErr)
@@ -447,10 +452,6 @@ func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMC
 	m.extTok = extTok
 	m.extErr = extErrStr
 	m.mu.Unlock()
-
-	if persistErr := m.persistConfig(clean, extTok); persistErr != nil {
-		opErrs = append(opErrs, persistErr)
-	}
 
 	fullStatus := m.buildStatus(true)
 	broadcastStatus := m.buildStatus(false)
@@ -480,23 +481,21 @@ func (m *BrowserManager) RotateBrowserExternalToken() (BrowserMCPStatus, error) 
 		return BrowserMCPStatus{}, browsermcp.ErrServerClosed
 	}
 
-	if m.server.ExternalRunning() {
-		if setErr := m.server.SetExternalToken(newTok); setErr != nil {
-			return BrowserMCPStatus{}, setErr
-		}
-	}
 	if persistErr := m.persistConfig(cfg, newTok); persistErr != nil {
 		return BrowserMCPStatus{}, persistErr
 	}
 
 	m.mu.Lock()
+	if m.server.ExternalRunning() {
+		err = m.server.SetExternalToken(newTok)
+	}
 	m.extTok = newTok
 	m.mu.Unlock()
 
 	fullStatus := m.buildStatus(true)
 	broadcastStatus := m.buildStatus(false)
 	m.emit(EventBrowserConfigChanged, broadcastStatus)
-	return fullStatus, nil
+	return fullStatus, err
 }
 
 // MCPServerForThread issues a per-thread Streamable HTTP MCP descriptor for apexcode-browser when internal MCP is enabled.
