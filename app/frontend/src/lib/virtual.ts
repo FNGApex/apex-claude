@@ -1,4 +1,5 @@
 import { parseLegacyA2AEnvelope, parseSwarmSystemBlock } from './messages';
+import { extractSkillRead } from './skillRead';
 import { isCollapsibleBlock, type DisplayBlock } from './stream';
 
 export const VIRTUAL_ROW_GAP = 6;
@@ -130,6 +131,13 @@ export function estimateBlockHeight(block: DisplayBlock, lineHeight = 20): numbe
     case 'tool_call': {
       if (block.collapsed) {
         raw = 28 + VIRTUAL_ROW_GAP;
+        break;
+      }
+      const skill = extractSkillRead(block);
+      if (skill) {
+        // Header strip, optional description, clamped body, raw toggle.
+        const bodyLines = skill.body ? Math.min(20, estimateWrappedLines(skill.body, 78)) : 0;
+        raw = 36 + (skill.description ? 20 : 0) + bodyLines * 18 + 28 + VIRTUAL_ROW_GAP;
       } else {
         let extraLines = 2;
         for (const item of block.content) {

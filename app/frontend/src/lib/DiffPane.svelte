@@ -10,6 +10,7 @@
   } from './apex';
   import { parseApexError, type BackendClient } from './backend';
   import { formatBytes, parseUnifiedDiff, type ParsedDiffLine } from './diff';
+  import { formatDisplayPath } from './paths';
   import type {
     ApexChangedEvent,
     GitPolicy,
@@ -134,6 +135,7 @@
   let parsedWorkingTree = $derived(
     diffData?.workingTree.diff ? parseUnifiedDiff(diffData.workingTree.diff) : [],
   );
+  let pathCtx = $derived({ cwd: repoPath });
   let visibleParsedFiles = $derived(
     selectedFilePath
       ? parsedFiles.filter((f) => f.path === selectedFilePath || f.oldPath === selectedFilePath)
@@ -535,7 +537,7 @@
       </div>
       <ul class="conflict-list">
         {#each conflictFiles as file (file)}
-          <li translate="no">{file}</li>
+          <li title={file} translate="no">{formatDisplayPath(file, pathCtx)}</li>
         {/each}
       </ul>
     </div>
@@ -665,7 +667,9 @@
                     title={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
                     translate="no"
                   >
-                    {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
+                    {f.oldPath
+                      ? `${formatDisplayPath(f.oldPath, pathCtx)} → ${formatDisplayPath(f.path, pathCtx)}`
+                      : formatDisplayPath(f.path, pathCtx)}
                   </span>
                   <span class="file-stats">
                     {#if f.binary}
@@ -695,7 +699,9 @@
             <article class="diff-file">
               <div class="diff-file-head">
                 <span class="diff-file-path truncate" title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} translate="no">
-                  {file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+                  {file.oldPath
+                    ? `${formatDisplayPath(file.oldPath, pathCtx)} → ${formatDisplayPath(file.path, pathCtx)}`
+                    : formatDisplayPath(file.path, pathCtx)}
                 </span>
                 <span class="diff-file-counts">
                   {#if file.binary}
@@ -737,7 +743,7 @@
                 {#each diffData.workingTree.files as wf (wf.path)}
                   <li>
                     <span class="wt-status" translate="no">{wf.status || '?'}</span>
-                    <span class="truncate" translate="no">{wf.path}</span>
+                    <span class="truncate" title={wf.path} translate="no">{formatDisplayPath(wf.path, pathCtx)}</span>
                   </li>
                 {/each}
               </ul>
@@ -745,7 +751,7 @@
             {#each parsedWorkingTree as file (file.path)}
               <article class="diff-file">
                 <div class="diff-file-head">
-                  <span class="diff-file-path truncate" translate="no">{file.path}</span>
+                  <span class="diff-file-path truncate" title={file.path} translate="no">{formatDisplayPath(file.path, pathCtx)}</span>
                   <span class="meta-pill">Working tree</span>
                 </div>
                 {@render hunkBlock(file.hunks)}

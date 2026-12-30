@@ -2,19 +2,34 @@
   import { copyTextToClipboard } from './clipboard';
   import CollapsibleBlock from './CollapsibleBlock.svelte';
   import HighlightedText from './HighlightedText.svelte';
-  import { countMatchesInText, formatToolJsonForSearch } from './search';
+  import {
+    formatDisplayPath,
+    formatLocationsDisplay,
+    formatLocationsRaw,
+    type PathFormatContext,
+    type WorkspaceRootEntry,
+  } from './paths';
+  import {
+    computeDiffSearchOffsets,
+    computeSkillSearchOffsets,
+    computeToolSearchOffsets,
+    countMatchesInText,
+    formatToolJsonForSearch,
+  } from './search';
+  import { extractSkillRead } from './skillRead';
   import {
     computeLineDiff,
     toolDisplayTitle,
     toolStatusLabel,
     type DisplayCollapsibleBlock,
-    type ToolCallBlock,
   } from './stream';
 
   interface Props {
     block: DisplayCollapsibleBlock;
     focused: boolean;
     focusedBlockId?: string | null;
+    cwd?: string;
+    workspaceRoots?: readonly (string | WorkspaceRootEntry)[];
     searchQuery?: string;
     blockMatchOffset?: number;
     blockMatchCount?: number;
@@ -29,6 +44,8 @@
     block,
     focused,
     focusedBlockId = null,
+    cwd = '',
+    workspaceRoots = [],
     searchQuery = '',
     blockMatchOffset = 0,
     blockMatchCount = 0,
@@ -68,56 +85,40 @@
     return `${first.slice(0, maxLen - 1)}…`;
   }
 
-  function formatLocations(tool: ToolCallBlock): string {
-    return tool.locations
-      .map((loc) => (loc.line !== undefined ? `${loc.path}:${loc.line}` : loc.path))
-      .join(', ');
-  }
+  let pathCtx = $derived<PathFormatContext>({ cwd, workspaceRoots });
+
+  let skillInfo = $derived(block.kind === 'tool_call' ? extractSkillRead(block, pathCtx) : null);
+  let skillOffsets = $derived(
+    skillInfo && block.kind === 'tool_call'
+      ? computeSkillSearchOffsets(block, skillInfo, blockMatchOffset, searchQuery)
+      : null,
+  );
+
+  let rawDetailsOpen = $state(false);
+  let showRawDetails = $derived(
+    rawDetailsOpen || (Boolean(searchQuery.trim()) && (skillOffsets?.rawMatchCount ?? 0) > 0),
+  );
+
+  let diffDisplayPath = $derived(
+    block.kind === 'diff' ? formatDisplayPath(block.path, pathCtx) : '',
+  );
 
   let diffData = $derived(
     block.kind === 'diff' ? computeLineDiff(block.oldText, block.newText) : null,
   );
 
-  // Precompute sub-field match offsets matching `getBlockSearchTexts(block)` in `search.ts`.
-  let toolOffsets = $derived.by(() => {
-    if (block.kind !== 'tool_call') {
-      return { title: 0, input: 0, content: [] as number[], output: 0 };
-    }
-    let cursor = blockMatchOffset;
-    const title = cursor;
-    cursor += countMatchesInText(toolDisplayTitle(block), searchQuery);
+  // Sub-field match offsets matching `getBlockSearchTexts(block)` in `search.ts`.
+  let toolOffsets = $derived(
+    block.kind === 'tool_call' && !skillInfo
+      ? computeToolSearchOffsets(block, blockMatchOffset, searchQuery, pathCtx)
+      : { title: 0, input: 0, content: [] as number[], output: 0 },
+  );
 
-    const input = cursor;
-    if (block.rawInput !== undefined && block.rawInput !== null) {
-      cursor += countMatchesInText(formatToolJsonForSearch(block.rawInput), searchQuery);
-    }
-
-    const content: number[] = [];
-    for (const item of block.content) {
-      content.push(cursor);
-      if (item.type === 'text' && item.text) {
-        cursor += countMatchesInText(item.text, searchQuery);
-      }
-    }
-
-    const output = cursor;
-    return { title, input, content, output };
-  });
-
-  let diffOffsets = $derived.by(() => {
-    if (block.kind !== 'diff' || !diffData) {
-      return { path: 0, lines: [] as number[] };
-    }
-    let cursor = blockMatchOffset;
-    const path = cursor;
-    cursor += countMatchesInText(block.path, searchQuery);
-    const lines: number[] = [];
-    for (const line of diffData.lines) {
-      lines.push(cursor);
-      cursor += countMatchesInText(line.text, searchQuery);
-    }
-    return { path, lines };
-  });
+  let diffOffsets = $derived(
+    block.kind === 'diff' && diffData
+      ? computeDiffSearchOffsets(block, diffData.lines, blockMatchOffset, searchQuery, pathCtx)
+      : { path: 0, lines: [] as number[] },
+  );
 
   let a2aBodyOffset = $derived(
     block.kind === 'a2a_message'
@@ -133,6 +134,17 @@
       .join('\n');
   });
 </script>
+
+{#snippet skillIcon()}
+  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+    <path
+      d="M6 3C5 2.2 3.6 2 1.8 2.2V9.4C3.6 9.2 5 9.4 6 10.2C7 9.4 8.4 9.2 10.2 9.4V2.2C8.4 2 7 2.2 6 3ZM6 3V10.2"
+      stroke="currentColor"
+      stroke-width="1.15"
+      stroke-linejoin="round"
+    />
+  </svg>
+{/snippet}
 
 <div
   class="block"
@@ -169,7 +181,12 @@
     </span>
 
     {#if block.kind === 'tool_group'}
-      <span class="pill pill-tool">Tools</span>
+      {@const skillsOnly = block.counts.skills > 0 && block.counts.skills === block.counts.total}
+      {#if skillsOnly}
+        <span class="pill pill-skill">{@render skillIcon()}Skills</span>
+      {:else}
+        <span class="pill pill-tool">Tools</span>
+      {/if}
       <span class="meta tabular-nums">{block.counts.total}</span>
       <span class="group-counts">
         {#if block.counts.running > 0}
@@ -193,8 +210,17 @@
           </span>
         {/if}
       </span>
+      {#if block.counts.skills > 0 && !skillsOnly}
+        {@const skillSummary = `${block.counts.skills} ${block.counts.skills === 1 ? 'skill' : 'skills'}: ${block.counts.skillNames.join(', ')}`}
+        <span class="skill-group-chip" title={skillSummary}>{skillSummary}</span>
+      {/if}
       {#if block.previewTitle}
-        <span class="summary-text muted">{block.previewTitle}</span>
+        <span
+          class="summary-text muted"
+          title={skillsOnly ? block.counts.skillNames.join(', ') : undefined}
+        >
+          {block.previewTitle}
+        </span>
       {/if}
       {#if block.collapsed && blockMatchCount > 0}
         <span class="match-pill tabular-nums">
@@ -212,6 +238,34 @@
         </span>
       {/if}
       <span class="meta tabular-nums">{block.text.length}c</span>
+    {:else if block.kind === 'tool_call' && skillInfo && skillOffsets}
+      <span class="pill pill-skill">{@render skillIcon()}Skill</span>
+      <span class="skill-name">
+        <HighlightedText
+          text={skillInfo.name}
+          query={searchQuery}
+          baseMatchIndex={skillOffsets.name}
+          {activeMatchIndex}
+        />
+      </span>
+      <span class="scope-chip scope-{skillInfo.scope}">{skillInfo.scope}</span>
+      <span class="summary-text mono" title={skillInfo.rawPath}>
+        <HighlightedText
+          text={skillInfo.displayPath}
+          query={searchQuery}
+          baseMatchIndex={skillOffsets.path}
+          {activeMatchIndex}
+        />
+      </span>
+      {#if block.collapsed && blockMatchCount > 0}
+        <span class="match-pill tabular-nums">
+          {blockMatchCount} {blockMatchCount === 1 ? 'hit' : 'hits'}
+        </span>
+      {/if}
+      <span class="status-pill status-{block.status}">
+        <span class="dot" aria-hidden="true"></span>
+        {toolStatusLabel(block.status)}
+      </span>
     {:else if block.kind === 'tool_call'}
       <span class="status-pill status-{block.status}">
         <span class="dot" aria-hidden="true"></span>
@@ -220,7 +274,7 @@
       {#if block.toolKind}
         <span class="kind-pill">{block.toolKind}</span>
       {/if}
-      {@const displayTitle = toolDisplayTitle(block)}
+      {@const displayTitle = toolDisplayTitle(block, pathCtx)}
       <span class="summary-text" title={displayTitle !== block.title ? block.title : undefined}>
         <HighlightedText
           text={displayTitle}
@@ -235,13 +289,15 @@
         </span>
       {/if}
       {#if block.locations.length > 0}
-        <span class="meta mono truncate-meta">{formatLocations(block)}</span>
+        <span class="meta mono truncate-meta" title={formatLocationsRaw(block.locations)}>
+          {formatLocationsDisplay(block.locations, pathCtx)}
+        </span>
       {/if}
     {:else if block.kind === 'diff'}
       <span class="pill pill-diff">Diff</span>
-      <span class="summary-text mono">
+      <span class="summary-text mono" title={block.path}>
         <HighlightedText
-          text={block.path}
+          text={diffDisplayPath}
           query={searchQuery}
           baseMatchIndex={diffOffsets.path}
           {activeMatchIndex}
@@ -291,6 +347,8 @@
             block={child}
             focused={focusedBlockId === child.id}
             {focusedBlockId}
+            {cwd}
+            {workspaceRoots}
             {searchQuery}
             blockMatchOffset={blockMatchOffsets[child.id] ?? 0}
             blockMatchCount={blockMatchCounts[child.id] ?? 0}
@@ -308,11 +366,146 @@
             baseMatchIndex={blockMatchOffset}
             {activeMatchIndex}
           /></div>
+      {:else if block.kind === 'tool_call' && skillInfo && skillOffsets}
+        <div class="skill-header">
+          <div class="skill-header-row">
+            <span class="skill-name">{skillInfo.name}</span>
+            <span class="scope-chip scope-{skillInfo.scope}">{skillInfo.scope}</span>
+            {#if skillInfo.supportingFile}
+              <span class="meta-chip" title={skillInfo.supportingFile}>
+                {skillInfo.supportingFile}
+              </span>
+            {:else if skillInfo.hasFrontmatter}
+              <span class="meta-chip">frontmatter</span>
+            {/if}
+            <span class="skill-path" title={skillInfo.rawPath}>{skillInfo.displayPath}</span>
+            <button
+              type="button"
+              class="copy-btn"
+              class:copied={copiedKey === 'skill-path'}
+              aria-label="Copy skill file path"
+              onclick={() => void handleCopy('skill-path', skillInfo.rawPath)}
+            >
+              {copiedKey === 'skill-path' ? 'Copied' : 'Copy Path'}
+            </button>
+          </div>
+          {#if skillInfo.description}
+            <div class="skill-description">
+              <HighlightedText
+                text={skillInfo.description}
+                query={searchQuery}
+                baseMatchIndex={skillOffsets.description}
+                {activeMatchIndex}
+              />
+            </div>
+          {/if}
+        </div>
+
+        {#if skillInfo.body}
+          {@const bodyLabel = block.status === 'failed' ? 'Output' : 'Instructions'}
+          <div class="detail-section">
+            <div class="section-bar">
+              <span class="label">{bodyLabel}</span>
+              <button
+                type="button"
+                class="copy-btn"
+                class:copied={copiedKey === 'skill-body'}
+                aria-label="Copy skill {bodyLabel.toLowerCase()}"
+                onclick={() => void handleCopy('skill-body', skillInfo.body)}
+              >
+                {copiedKey === 'skill-body' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <pre class="pre skill-body"><HighlightedText
+                text={skillInfo.body}
+                query={searchQuery}
+                baseMatchIndex={skillOffsets.body}
+                {activeMatchIndex}
+              /></pre>
+          </div>
+        {/if}
+
+        {@const hasRawInput = block.rawInput !== undefined && block.rawInput !== null}
+        {@const hasRawOutput = block.rawOutput !== undefined && block.rawOutput !== null}
+        {#if hasRawInput || hasRawOutput}
+          <div class="detail-section">
+            <button
+              type="button"
+              class="raw-toggle"
+              aria-expanded={showRawDetails}
+              onclick={() => (rawDetailsOpen = !rawDetailsOpen)}
+            >
+              <span class="caret" class:open={showRawDetails} aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                  <path
+                    d="M4.5 3L7.5 6L4.5 9"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+              Raw Input / Result
+              {#if skillOffsets.rawMatchCount > 0}
+                <span class="match-pill tabular-nums">
+                  {skillOffsets.rawMatchCount} {skillOffsets.rawMatchCount === 1 ? 'hit' : 'hits'}
+                </span>
+              {/if}
+            </button>
+            {#if showRawDetails}
+              {#if hasRawInput}
+                {@const inputText = formatToolJsonForSearch(block.rawInput)}
+                <div class="section-bar">
+                  <span class="label">Input</span>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    class:copied={copiedKey === 'input'}
+                    aria-label="Copy tool input"
+                    onclick={() => void handleCopy('input', inputText)}
+                  >
+                    {copiedKey === 'input' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre class="pre"><HighlightedText
+                    text={inputText}
+                    query={searchQuery}
+                    baseMatchIndex={skillOffsets.input}
+                    {activeMatchIndex}
+                  /></pre>
+              {/if}
+              {#if hasRawOutput}
+                {@const resultText = formatToolJsonForSearch(block.rawOutput)}
+                <div class="section-bar">
+                  <span class="label">Result</span>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    class:copied={copiedKey === 'result'}
+                    aria-label="Copy tool result"
+                    onclick={() => void handleCopy('result', resultText)}
+                  >
+                    {copiedKey === 'result' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre class="pre"><HighlightedText
+                    text={resultText}
+                    query={searchQuery}
+                    baseMatchIndex={skillOffsets.output}
+                    {activeMatchIndex}
+                  /></pre>
+              {/if}
+            {/if}
+          </div>
+        {/if}
       {:else if block.kind === 'tool_call'}
         {#if block.locations.length > 0}
           <div class="detail-row">
             <span class="label">Files</span>
-            <span class="value mono">{formatLocations(block)}</span>
+            <span class="value mono" title={formatLocationsRaw(block.locations)}>
+              {formatLocationsDisplay(block.locations, pathCtx)}
+            </span>
           </div>
         {/if}
 
@@ -365,7 +558,9 @@
                     {activeMatchIndex}
                   /></pre>
               {:else if item.type === 'diff'}
-                <div class="muted note">Diff: {item.path ?? '(file)'} — see diff block below</div>
+                <div class="muted note" title={item.path || undefined}>
+                  Diff: {item.path ? formatDisplayPath(item.path, pathCtx) : '(file)'} — see diff block below
+                </div>
               {:else if item.type === 'terminal'}
                 <div class="muted note">Terminal: {item.terminalId ?? 'attached'}</div>
               {/if}
@@ -562,6 +757,126 @@
 
   .pill-a2a.a2a-out {
     color: var(--accent);
+  }
+
+  .pill-skill {
+    gap: 4px;
+    color: var(--accent);
+  }
+
+  .skill-name {
+    min-width: 0;
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .scope-chip,
+  .meta-chip,
+  .skill-group-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 1.5;
+    padding: 0 6px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--fg-muted);
+    flex-shrink: 0;
+  }
+
+  .meta-chip,
+  .skill-group-chip {
+    min-width: 0;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .skill-group-chip {
+    flex-shrink: 1;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .scope-repo {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .scope-user {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
+  .scope-builtin {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+
+  .scope-external {
+    color: var(--fg-dim);
+  }
+
+  .skill-header {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+  }
+
+  .skill-header-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--text-sm);
+  }
+
+  .skill-path {
+    flex: 1;
+    min-width: 120px;
+    color: var(--fg-dim);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    word-break: break-all;
+  }
+
+  .skill-description {
+    color: var(--fg-muted);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    word-break: break-word;
+  }
+
+  .raw-toggle {
+    display: inline-flex;
+    align-self: flex-start;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--fg-dim);
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  .raw-toggle:hover {
+    background: transparent;
+    color: var(--fg);
   }
 
   .group-counts {
