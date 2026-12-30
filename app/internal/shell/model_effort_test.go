@@ -749,7 +749,8 @@ func TestCodexAutoResumeWithoutOptionsDropsPersistent(t *testing.T) {
 	}
 }
 
-func TestEffortIsNotPersistedBeforeTheHandshake(t *testing.T) {
+// The effort asked for survives a start that fails or is interrupted, apart from the confirmed one.
+func TestEffortIsOnlyRequestedBeforeTheHandshake(t *testing.T) {
 	for _, tc := range []struct {
 		name, env, effort string
 		state             RunState
@@ -766,18 +767,18 @@ func TestEffortIsNotPersistedBeforeTheHandshake(t *testing.T) {
 		id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: tc.effort}).ThreadID
 		waitThreadState(t, m, id, tc.state)
 		th, _ := m.get(id)
-		if got := th.persistedMeta().Effort; got != "" {
-			t.Errorf("%s %s: persisted %q", tc.name, tc.effort, got)
+		if got := th.persistedMeta(); got.Effort != "" || got.RequestedEffort != tc.effort || th.Snapshot().Effort != "" {
+			t.Errorf("%s %s: persisted %q, requested %q", tc.name, tc.effort, got.Effort, got.RequestedEffort)
 		}
 		m.Shutdown()
 
 		env.Store(&[]string{codexAccount})
 		m = open()
 		th, _ = m.get(id)
-		if got := th.persistedMeta().Effort; got != "" {
-			t.Errorf("%s %s: reloaded %q", tc.name, tc.effort, got)
+		if got := th.persistedMeta(); got.Effort != "" || got.RequestedEffort != tc.effort {
+			t.Errorf("%s %s: reloaded %q, requested %q", tc.name, tc.effort, got.Effort, got.RequestedEffort)
 		}
-		if _, requested := resumeAndRequested(t, m, id); requested != "high" {
+		if _, requested := resumeAndRequested(t, m, id); requested != tc.effort {
 			t.Errorf("%s %s: resume requested %q", tc.name, tc.effort, requested)
 		}
 	}
