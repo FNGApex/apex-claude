@@ -467,7 +467,8 @@ func TestEffortUnconfirmed(t *testing.T) {
 }
 
 // envSparse runs the test binary as an agent whose session/set_config_option succeeds with a reply that confirms less
-// than asked: "empty" lists no option, "model" only the model option.
+// than asked: "empty" lists no option, "model" only the model option, "effort" only the effort option.
+// "none" offers no option at all.
 const envSparse = "APEX_TEST_SPARSE_REPLY"
 
 func init() {
@@ -485,6 +486,9 @@ func init() {
 			"currentValue": current, "options": opts}
 	}
 	modelOpt := func() map[string]any { return option("model", "model", model, "gpt-6.2-astra", "gpt-6.3-astra") }
+	effortOpt := func() map[string]any {
+		return option("reasoning_effort", "thought_level", "medium", "medium", "high", "persistent")
+	}
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	for {
 		var m struct {
@@ -507,10 +511,14 @@ func init() {
 			result["protocolVersion"] = 1
 		case "session/new":
 			result["sessionId"] = "sparse-1"
-			result["configOptions"] = []any{modelOpt(),
-				option("reasoning_effort", "thought_level", "medium", "medium", "high", "persistent")}
+			if mode != "none" {
+				result["configOptions"] = []any{modelOpt(), effortOpt()}
+			}
 		case "session/set_config_option":
 			options := []any{}
+			if mode == "effort" {
+				options = append(options, effortOpt())
+			}
 			if mode == "model" {
 				if m.Params.ConfigID == "model" {
 					model = m.Params.Value
@@ -571,6 +579,37 @@ func TestCodexSparseReplyAtStartConfirmsNothing(t *testing.T) {
 		if noticed != (tc.harness == "codex") {
 			t.Errorf("%s %s: notice = %v", tc.harness, tc.mode, noticed)
 		}
+	}
+}
+
+// A reply that lists only the effort neither confirms the model asked for nor loses the one last reported.
+func TestEffortOnlyReplyAtStartKeepsReportedModel(t *testing.T) {
+	for _, harness := range []string{"codex", "custom"} {
+		th := sparseThread(t, harness, "effort", "gpt-6.3-astra", "")
+		snap, meta := th.Snapshot(), th.persistedMeta()
+		if snap.Model != "gpt-6.2-astra" || meta.Model != "gpt-6.2-astra" {
+			t.Errorf("%s: model %q, persisted %q", harness, snap.Model, meta.Model)
+		}
+		if meta.RequestedModel != "gpt-6.3-astra" {
+			t.Errorf("%s: requested %q", harness, meta.RequestedModel)
+		}
+		if got := currentValue(snap, "model"); got != "gpt-6.2-astra" {
+			t.Errorf("%s: model option shows %q", harness, got)
+		}
+		if err := th.SetConfigOption(t.Context(), "reasoning_effort", "high"); err != nil {
+			t.Fatal(err)
+		}
+		if got := currentValue(th.Snapshot(), "model"); got != "gpt-6.2-astra" {
+			t.Errorf("%s: model option shows %q after an effort change", harness, got)
+		}
+	}
+}
+
+// An agent that reports no model leaves it unknown.
+func TestUnreportedModelStaysUnknown(t *testing.T) {
+	th := sparseThread(t, "custom", "none", "gpt-6.3-astra", "")
+	if snap, meta := th.Snapshot(), th.persistedMeta(); snap.Model != "" || meta.Model != "" || meta.RequestedModel != "gpt-6.3-astra" {
+		t.Errorf("model %q, persisted %q, requested %q", snap.Model, meta.Model, meta.RequestedModel)
 	}
 }
 

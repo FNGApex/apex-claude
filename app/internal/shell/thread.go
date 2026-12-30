@@ -1269,7 +1269,7 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 				if next, cfgErr := client.SetConfigOption(ctx, sessID, opt.ID, targetVal); cfgErr == nil {
 					appliedMode = targetVal
 					if len(next) > 0 {
-						sessConfig = next
+						sessConfig = keepModelOption(sessConfig, next)
 					} else {
 						opt.CurrentValue = targetVal
 					}
@@ -1314,12 +1314,11 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		if len(sessConfig) > 0 {
 			t.configOptions = convertConfigOptions(sessConfig)
 		}
-		if appliedModel != "" {
-			t.model = appliedModel
-		} else if sessModels != nil && sessModels.CurrentModelID != "" {
+		// Only what the session reports counts, here and in syncFromConfigOptionsLocked below. The model asked for stays
+		// in requestedModel; unconfirmed, the model is unknown.
+		t.model = appliedModel
+		if t.model == "" && sessModels != nil {
 			t.model = sessModels.CurrentModelID
-		} else if t.requestedModel != "" {
-			t.model = t.requestedModel
 		}
 		if appliedEffort != "" {
 			t.effort = appliedEffort

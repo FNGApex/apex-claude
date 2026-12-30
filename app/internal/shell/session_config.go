@@ -239,7 +239,7 @@ func applyInitialSessionConfig(
 			if !strings.EqualFold(opt.CurrentValue, target) {
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
-						updatedConfig = next
+						updatedConfig = keepModelOption(updatedConfig, next)
 					}
 					appliedModel = confirmedOptionValue(next, target, "model")
 				} else {
@@ -270,7 +270,7 @@ func applyInitialSessionConfig(
 			if !strings.EqualFold(opt.CurrentValue, target) {
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
-						updatedConfig = next
+						updatedConfig = keepModelOption(updatedConfig, next)
 					}
 					appliedEffort = confirmedOptionValue(next, target, "thought_level", "effort")
 				} else {
@@ -282,6 +282,16 @@ func applyInitialSessionConfig(
 		}
 	}
 	return appliedModel, appliedEffort, updatedConfig, err
+}
+
+// keepModelOption returns next, with the model option of prev if next reports none: a reply that only lists other
+// options does not take back the model the agent last reported.
+func keepModelOption(prev, next []acp.ConfigOption) []acp.ConfigOption {
+	old := findConfigOption(prev, "model")
+	if old == nil || findConfigOption(next, "model") != nil {
+		return next
+	}
+	return append([]acp.ConfigOption{*old}, next...)
 }
 
 // confirmedOptionValue is want if opts report it as the current value of the named option, and "" otherwise.
@@ -344,7 +354,17 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 			return nil
 		}
 		if len(next) > 0 {
-			t.configOptions = convertConfigOptions(next)
+			converted := convertConfigOptions(next)
+			if findConfigOption(next, "model") == nil {
+				// keepModelOption, for the converted options that the thread holds.
+				for _, o := range t.configOptions {
+					if strings.EqualFold(o.Category, "model") || strings.EqualFold(o.ID, "model") {
+						converted = append([]ConfigOption{o}, converted...)
+						break
+					}
+				}
+			}
+			t.configOptions = converted
 		} else if quota.NormalizeHarness(t.harness) == quota.HarnessCodex || NormalizeEffort(value) == quota.EffortPersistent {
 			// An empty reply confirms nothing, so the last confirmed values stay.
 			return []SessionEvent{t.stateEventLocked()}
@@ -363,7 +383,7 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 				break
 			}
 		}
-		if cat == "model" {
+		if cat == "model" && t.model != "" {
 			t.requestedModel = t.model
 		}
 		return []SessionEvent{t.stateEventLocked()}
