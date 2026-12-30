@@ -1,7 +1,14 @@
 import type { BackendClient } from './backend';
 import { formatError } from './backend';
 import { parseSlashCommand, type SlashCommand } from './commands';
+import { findLeaf, openThreadInPane } from './layout';
 import { cleanSwarmGoal, isSwarmBoardCommand } from './swarm';
+import {
+  focusOrOpenThreadScreen,
+  getActiveWorkspaceTab,
+  isScreenEmpty,
+  type TabStripState,
+} from './tabs';
 import type {
   ApexSwarmSnapshot,
   QuickLaunchOptions,
@@ -192,4 +199,27 @@ export function skillsAfterSwarm(
   queued: boolean,
 ): string[] {
   return queued ? selected.filter((s) => !sent.includes(s)) : [...selected];
+}
+
+/**
+ * Puts a launched thread into the launcher's pane while that pane is still on an empty active
+ * screen. The user may have switched screens during the launch; the thread then gets a screen.
+ */
+export function placeLaunchedThread(
+  strip: TabStripState,
+  paneId: string,
+  threadId: string,
+): TabStripState {
+  const active = getActiveWorkspaceTab(strip);
+  if (!isScreenEmpty(active) || !findLeaf(active.layout.root, paneId)) {
+    return focusOrOpenThreadScreen(strip, threadId);
+  }
+  return {
+    ...strip,
+    tabs: strip.tabs.map((t) =>
+      t.id === active.id
+        ? { ...t, ownerThreadId: threadId, layout: openThreadInPane(t.layout, paneId, threadId) }
+        : t,
+    ),
+  };
 }

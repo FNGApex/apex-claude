@@ -1,8 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendClient } from './backend';
+import { createInitialLayout, findLeaf } from './layout';
+import {
+  addWorkspaceTab,
+  createInitialTabStrip,
+  findTabWithThread,
+  getActiveWorkspaceTab,
+} from './tabs';
 import {
   parseComposerCommand,
   parseSwarmCommand,
+  placeLaunchedThread,
   pickSwarmBoardRoot,
   resolveLauncherSwarm,
   skillsAfterSwarm,
@@ -162,5 +170,35 @@ describe('composer /swarm with skill chips', () => {
   it('uses up the sent chips only when a task was queued', () => {
     expect(skillsAfterSwarm(['main', 'later'], ['main'], true)).toEqual(['later']);
     expect(skillsAfterSwarm(['main'], ['main'], false)).toEqual(['main']);
+  });
+});
+
+describe('placeLaunchedThread', () => {
+  it('uses the launcher pane while its screen is still active', () => {
+    const strip = createInitialTabStrip();
+    const paneId = getActiveWorkspaceTab(strip).layout.activePaneId;
+    const placed = placeLaunchedThread(strip, paneId, 't-1');
+
+    expect(findTabWithThread(placed, 't-1')?.id).toBe(strip.activeTabId);
+  });
+
+  it('still places the thread after a switch to another screen', () => {
+    const first = createInitialTabStrip();
+    const paneId = getActiveWorkspaceTab(first).layout.activePaneId;
+    // A second empty screen whose only pane is not the launcher's.
+    const layout = createInitialLayout();
+    const switched = addWorkspaceTab(first, {
+      ...layout,
+      root: { kind: 'leaf', id: 'p7', tabs: [], activeTabId: null },
+      activePaneId: 'p7',
+      nextId: 8,
+    });
+    const other = getActiveWorkspaceTab(switched);
+    expect(findLeaf(other.layout.root, paneId)).toBeNull();
+
+    const placed = placeLaunchedThread(switched, paneId, 't-1');
+    const host = findTabWithThread(placed, 't-1');
+    expect(host).not.toBeNull();
+    expect(findLeaf(host!.layout.root, host!.layout.activePaneId)).not.toBeNull();
   });
 });

@@ -42,7 +42,6 @@
     focusOrOpenThreadScreen,
     getActiveWorkspaceTab,
     getScreenOwner,
-    isScreenEmpty,
     openSubagentAsOwnScreen,
     openSubagentInParentScreen,
     threadAncestry,
@@ -148,7 +147,7 @@
     resolveSwarmTabWorkingCount,
     worstQuotaStatus,
   } from './swarm';
-  import { pickSwarmBoardRoot, quickLaunch } from './swarmLaunch';
+  import { pickSwarmBoardRoot, placeLaunchedThread, quickLaunch } from './swarmLaunch';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
@@ -1868,7 +1867,8 @@
         onThread: (info, prompt) => showLaunchedThread(paneId, info, prompt),
         onDaemonStatus: (status) => (swarmDaemonStatus = status),
         onSnapshot: (snap) => storeApexSwarm(snap),
-        onSwarmStarted: (rootThreadId) => handleOpenSwarm(paneId, rootThreadId),
+        // The user may have switched screens meanwhile, so take the pane from the owner screen.
+        onSwarmStarted: (rootThreadId) => handleOpenSwarm(undefined, rootThreadId),
         onSwarmError: (message) => (globalError = message),
       });
     } catch (err) {
@@ -1882,22 +1882,7 @@
       pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: prompt };
     }
     threads = upsertThreadInfo(threads, info);
-    if (isScreenEmpty(activeWorkspaceTab)) {
-      tabStrip = {
-        ...tabStrip,
-        tabs: tabStrip.tabs.map((t) =>
-          t.id === activeWorkspaceTab.id
-            ? {
-                ...t,
-                ownerThreadId: info.threadId,
-                layout: openThreadInPane(t.layout, paneId, info.threadId),
-              }
-            : t,
-        ),
-      };
-    } else {
-      tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
-    }
+    tabStrip = placeLaunchedThread(tabStrip, paneId, info.threadId);
     void ensureHydrated(info.threadId);
   }
 
