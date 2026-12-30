@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"apex/internal/swarm"
 )
 
 //go:embed vibe_app_server_acp.mjs
@@ -139,22 +141,35 @@ func uvVenvDir(installDir string) string { return filepath.Join(installDir, "ven
 
 // installUVPackage installs a harness from PyPI into its own virtual environment. uv itself is never installed.
 func (m *HarnessManager) installUVPackage(ctx context.Context, spec harnessSpec, dir string, upgrade bool) (string, error) {
-	venv := uvVenvDir(dir)
-	install := []string{"pip", "install", "--python", venv}
-	if upgrade {
-		install = append(install, "--upgrade")
-	}
-	for _, args := range [][]string{
-		{"venv", "--allow-existing", "--python", uvPythonVersion, venv},
-		append(install, spec.pyPackage),
-	} {
+	run := func(args ...string) error {
 		out, err := m.runCmd(ctx, "uv", args...)
 		if err != nil {
 			if msg := strings.TrimSpace(string(out)); msg != "" {
-				return "", fmt.Errorf("uv %s for %s failed: %w (%s)", args[0], spec.pyPackage, err, msg)
+				return fmt.Errorf("uv %s for %s failed: %w (%s)", args[0], spec.pyPackage, err, msg)
 			}
-			return "", fmt.Errorf("uv %s for %s failed: %w", args[0], spec.pyPackage, err)
+			return fmt.Errorf("uv %s for %s failed: %w", args[0], spec.pyPackage, err)
 		}
+		return nil
+	}
+	venv := uvVenvDir(dir)
+	if err := run("venv", "--allow-existing", "--python", uvPythonVersion, venv); err != nil {
+		return "", err
+	}
+	python := venv
+	if host, ok := ctx.Value(hostInstallKey{}).(hostInstall); ok {
+		// pip can execute Python before the final install validation. Pin
+		// the exact interpreter checked here instead of asking uv to find it.
+		if host.check() != nil || !validateVibeInterpreter(dir) {
+			return "", swarm.HarnessInstallPermissions
+		}
+		python = filepath.Join(dir, vibeInterpreterRel())
+	}
+	install := []string{"pip", "install", "--python", python}
+	if upgrade {
+		install = append(install, "--upgrade")
+	}
+	if err := run(append(install, spec.pyPackage)...); err != nil {
+		return "", err
 	}
 	binPath := resolveManagedBin(dir, spec.binRelPath)
 	if binPath == "" {
