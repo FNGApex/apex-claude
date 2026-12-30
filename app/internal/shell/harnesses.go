@@ -88,6 +88,93 @@ func resolveManagedClaudeCLI(installDir string) string {
 	return ""
 }
 
+// resolveRealPath resolves symlinks (and NTFS directory junctions on Windows)
+// and normalizes the resulting path. Missing paths or resolution errors fail closed.
+func resolveRealPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" {
+		return filepath.EvalSymlinks(abs)
+	}
+	// On Go 1.23+ on Windows, os.Lstat reports NTFS directory junctions with ModeIrregular
+	// rather than ModeSymlink, causing filepath.EvalSymlinks to fail when traversing them or
+	// leave a trailing junction unresolved. Resolve symlinks and junctions explicitly, then
+	// normalize volume and casing via filepath.EvalSymlinks.
+	cur := filepath.Clean(abs)
+	for hops := 0; hops < 64; hops++ {
+		vol := filepath.VolumeName(cur)
+		rest := strings.TrimPrefix(cur[len(vol):], string(os.PathSeparator))
+		if rest == "" {
+			return filepath.EvalSymlinks(cur)
+		}
+		parts := strings.Split(rest, string(os.PathSeparator))
+		prefix := vol + string(os.PathSeparator)
+		rewritten := false
+		for i, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			prefix = filepath.Join(prefix, part)
+			fi, err := os.Lstat(prefix)
+			if err != nil {
+				return "", err
+			}
+			if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				target, rErr := os.Readlink(prefix)
+				if rErr != nil {
+					return "", rErr
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(prefix), target)
+				}
+				tail := parts[i+1:]
+				if len(tail) > 0 {
+					cur = filepath.Clean(filepath.Join(append([]string{target}, tail...)...))
+				} else {
+					cur = filepath.Clean(target)
+				}
+				rewritten = true
+				break
+			}
+		}
+		if !rewritten {
+			return filepath.EvalSymlinks(cur)
+		}
+	}
+	return "", errors.New("too many symlink or junction hops")
+}
+
+// isWithinResolvedDir resolves symlinks on both dir and target and reports whether
+// target stays strictly inside dir. Missing paths or resolution errors fail closed.
+func isWithinResolvedDir(dir, target string) bool {
+	if dir == "" || target == "" {
+		return false
+	}
+	resolvedDir, err := resolveRealPath(dir)
+	if err != nil {
+		return false
+	}
+	resolvedTarget, err := resolveRealPath(target)
+	if err != nil {
+		return false
+	}
+	resolvedDir, err = filepath.Abs(filepath.Clean(resolvedDir))
+	if err != nil {
+		return false
+	}
+	resolvedTarget, err = filepath.Abs(filepath.Clean(resolvedTarget))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(resolvedDir, resolvedTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "" && rel != "." && filepath.IsLocal(rel)
+}
+
 func resolveClaudeCLI(installDir string) string {
 	return harnessTools{}.resolveClaudeCLI(installDir)
 }
@@ -96,8 +183,13 @@ func (t harnessTools) resolveClaudeCLI(installDir string) string {
 	// Prefer the version-matched native binary bundled inside @anthropic-ai/claude-agent-sdk
 	// so sign-in, auth status, and logout stay consistent with the managed SDK runtime.
 	if managed := resolveManagedClaudeCLI(installDir); managed != "" || t.trusted != nil {
-		if managed != "" && !t.canUseProgram(installDir, managed) {
-			return ""
+		if managed != "" {
+			if !t.canUseProgram(installDir, managed) {
+				return ""
+			}
+			if testing.Testing() && testHostCLI == nil && !isWithinResolvedDir(installDir, managed) {
+				return ""
+			}
 		}
 		return managed
 	}
@@ -119,6 +211,9 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 	if installDir != "" {
 		codexJS := codexCLIPath(installDir)
 		if st, err := os.Stat(codexJS); err == nil && !st.IsDir() {
+			if testing.Testing() && testHostCLI == nil && !isWithinResolvedDir(installDir, codexJS) {
+				return "", nil
+			}
 			if nodePath, nErr := t.node(); nErr == nil {
 				if !t.canUseProgram(installDir, codexJS) {
 					return "", nil
@@ -131,6 +226,9 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 		}
 		if managedBin := resolveManagedBin(installDir, filepath.Join("node_modules", ".bin", "codex")); managedBin != "" {
 			if !t.canUseProgram(installDir, managedBin) {
+				return "", nil
+			}
+			if testing.Testing() && testHostCLI == nil && !isWithinResolvedDir(installDir, managedBin) {
 				return "", nil
 			}
 			return managedBin, nil
@@ -1842,13 +1940,25 @@ func (t harnessTools) logoutClaudeAccount(installDir, accDir string) {
 	_ = cmd.Run()
 }
 
-// mayLogout refuses, in a test, to log out with anything but a managed program or the one that testHostCLI names.
+// mayLogout refuses, in a test, to log out with anything but a managed program inside installDir
+// or the exact program that testHostCLI("claude") names.
 func mayLogout(installDir, path string) bool {
-	if !testing.Testing() || testHostCLI != nil {
+	if !testing.Testing() {
 		return true
 	}
-	rel, err := filepath.Rel(installDir, path)
-	return installDir != "" && err == nil && filepath.IsLocal(rel)
+	if path == "" {
+		return false
+	}
+	if isWithinResolvedDir(installDir, path) {
+		return true
+	}
+	if testHostCLI != nil {
+		allowed, err := testHostCLI("claude")
+		if err == nil && allowed != "" && filepath.Clean(path) == filepath.Clean(allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 func accountArgs(harnessID, accDir string) []string {

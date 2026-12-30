@@ -700,12 +700,17 @@ func TestResolveClaudeAndCodexRefuseHostCLIInTests(t *testing.T) {
 func TestResolveClaudeLogoutRefusesHostCLIInTests(t *testing.T) {
 	installDir := t.TempDir()
 	host := filepath.Join(t.TempDir(), "claude")
-	for _, path := range []string{"", host, filepath.Join(installDir, "..", "claude")} {
+	otherHost := filepath.Join(t.TempDir(), "other-claude")
+	for _, path := range []string{"", host, filepath.Join(installDir, "..", "claude"), filepath.Join(installDir, "missing-claude")} {
 		if mayLogout(installDir, path) {
 			t.Errorf("mayLogout(%q) = true", path)
 		}
 	}
-	if mayLogout("", host) || !mayLogout(installDir, filepath.Join(installDir, "claude")) {
+	managed := filepath.Join(installDir, "claude")
+	if err := os.WriteFile(managed, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if mayLogout("", host) || !mayLogout(installDir, managed) {
 		t.Error("only a managed program may log out")
 	}
 
@@ -713,5 +718,224 @@ func TestResolveClaudeLogoutRefusesHostCLIInTests(t *testing.T) {
 	t.Cleanup(func() { testHostCLI = nil })
 	if got := resolveClaudeCLI(installDir); got != host || !mayLogout(installDir, got) {
 		t.Errorf("a test's own lookup was not used: %q", got)
+	}
+	if mayLogout(installDir, otherHost) {
+		t.Errorf("mayLogout allowed arbitrary outside path %q while testHostCLI returned %q", otherHost, host)
+	}
+}
+
+func testBundledClaudeRelPath(t *testing.T) (pkgDir, binName string) {
+	t.Helper()
+	switch runtime.GOOS {
+	case "darwin":
+		binName = "claude"
+		if runtime.GOARCH == "arm64" {
+			return "claude-agent-sdk-darwin-arm64", binName
+		}
+		return "claude-agent-sdk-darwin-x64", binName
+	case "linux":
+		binName = "claude"
+		if runtime.GOARCH == "arm64" {
+			return "claude-agent-sdk-linux-arm64", binName
+		}
+		return "claude-agent-sdk-linux-x64", binName
+	case "windows":
+		binName = "claude.exe"
+		if runtime.GOARCH == "arm64" {
+			return "claude-agent-sdk-win32-arm64", binName
+		}
+		return "claude-agent-sdk-win32-x64", binName
+	default:
+		t.Skip("unsupported test GOOS")
+		return "", ""
+	}
+}
+
+func TestResolveClaudeAndCodexRejectOutsideSymlinksInTests(t *testing.T) {
+	pkgDir, claudeBinName := testBundledClaudeRelPath(t)
+	codexBinName := "codex"
+	if runtime.GOOS == "windows" {
+		codexBinName = "codex.cmd"
+	}
+
+	t.Run("linked_dir_outside", func(t *testing.T) {
+		installDir := t.TempDir()
+		outside := t.TempDir()
+
+		// Populate outside dummy CLIs and link managed subdirectories to outside.
+		outClaudeDir := filepath.Join(outside, "claude-pkg")
+		if err := os.MkdirAll(outClaudeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outClaudeDir, claudeBinName), []byte("fake"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		managedClaudeDir := filepath.Join(installDir, "node_modules", "@anthropic-ai", pkgDir)
+		if err := os.MkdirAll(filepath.Dir(managedClaudeDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := linkDir(outClaudeDir, managedClaudeDir); err != nil {
+			t.Fatalf("linkDir(claude): %v", err)
+		}
+		linkedClaude := filepath.Join(managedClaudeDir, claudeBinName)
+		if isWithinResolvedDir(installDir, linkedClaude) {
+			t.Fatalf("isWithinResolvedDir accepted dir-linked outside claude %q", linkedClaude)
+		}
+		if got := resolveClaudeCLI(installDir); got != "" {
+			t.Fatalf("resolveClaudeCLI accepted dir-linked outside binary: %q", got)
+		}
+		if mayLogout(installDir, linkedClaude) {
+			t.Fatalf("mayLogout accepted dir-linked outside binary: %q", linkedClaude)
+		}
+
+		// Codex JS behind a linked directory.
+		codexJSInstall := t.TempDir()
+		outCodexBinDir := filepath.Join(outside, "codex-bin")
+		if err := os.MkdirAll(outCodexBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outCodexBinDir, "codex.js"), []byte("console.log('fake');\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		managedCodexBinDir := filepath.Join(codexJSInstall, "node_modules", "@openai", "codex", "bin")
+		if err := os.MkdirAll(filepath.Dir(managedCodexBinDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := linkDir(outCodexBinDir, managedCodexBinDir); err != nil {
+			t.Fatalf("linkDir(codex.js): %v", err)
+		}
+		if got, args := resolveCodexCLI(codexJSInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted dir-linked outside codex.js: %q %v", got, args)
+		}
+
+		// Managed .bin/codex behind a linked directory.
+		codexDotBinInstall := t.TempDir()
+		outDotBin := filepath.Join(outside, "dotbin")
+		if err := os.MkdirAll(outDotBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outDotBin, codexBinName), []byte("fake"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		managedDotBin := filepath.Join(codexDotBinInstall, "node_modules", ".bin")
+		if err := os.MkdirAll(filepath.Dir(managedDotBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := linkDir(outDotBin, managedDotBin); err != nil {
+			t.Fatalf("linkDir(.bin): %v", err)
+		}
+		if got, args := resolveCodexCLI(codexDotBinInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted dir-linked outside .bin/codex: %q %v", got, args)
+		}
+	})
+
+	t.Run("file_symlink_outside", func(t *testing.T) {
+		outside := t.TempDir()
+		outClaude := filepath.Join(outside, claudeBinName)
+		outCodexJS := filepath.Join(outside, "codex.js")
+		outCodexBin := filepath.Join(outside, codexBinName)
+		for _, p := range []string{outClaude, outCodexJS, outCodexBin} {
+			if err := os.WriteFile(p, []byte("fake"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		installDir := t.TempDir()
+		managedClaude := filepath.Join(installDir, "node_modules", "@anthropic-ai", pkgDir, claudeBinName)
+		if err := os.MkdirAll(filepath.Dir(managedClaude), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outClaude, managedClaude); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("os.Symlink unavailable without privilege/Developer Mode on Windows: %v", err)
+			}
+			t.Fatalf("os.Symlink(claude): %v", err)
+		}
+		if isWithinResolvedDir(installDir, managedClaude) {
+			t.Fatalf("isWithinResolvedDir accepted file symlink outside installDir: %q", managedClaude)
+		}
+		if got := resolveClaudeCLI(installDir); got != "" {
+			t.Fatalf("resolveClaudeCLI accepted outside symlink: %q", got)
+		}
+		if mayLogout(installDir, managedClaude) {
+			t.Fatalf("mayLogout accepted outside symlink: %q", managedClaude)
+		}
+
+		codexJSInstall := t.TempDir()
+		managedCodexJS := codexCLIPath(codexJSInstall)
+		if err := os.MkdirAll(filepath.Dir(managedCodexJS), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outCodexJS, managedCodexJS); err != nil {
+			t.Fatalf("os.Symlink(codex.js): %v", err)
+		}
+		if got, args := resolveCodexCLI(codexJSInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted outside codex.js symlink: %q %v", got, args)
+		}
+
+		codexBinInstall := t.TempDir()
+		managedCodexBin := filepath.Join(codexBinInstall, "node_modules", ".bin", codexBinName)
+		if err := os.MkdirAll(filepath.Dir(managedCodexBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outCodexBin, managedCodexBin); err != nil {
+			t.Fatalf("os.Symlink(.bin/codex): %v", err)
+		}
+		if got, args := resolveCodexCLI(codexBinInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted outside .bin/codex symlink: %q %v", got, args)
+		}
+	})
+}
+
+func TestMayLogoutScopesTestHostCLI(t *testing.T) {
+	installDir := t.TempDir()
+	allowedHost := filepath.Join(t.TempDir(), "claude-allowed")
+	otherHost := filepath.Join(t.TempDir(), "claude-other")
+	if err := os.WriteFile(allowedHost, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherHost, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managed := filepath.Join(installDir, "claude")
+	if err := os.WriteFile(managed, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if isWithinResolvedDir("", managed) || isWithinResolvedDir(installDir, "") || isWithinResolvedDir(installDir, installDir) {
+		t.Fatal("isWithinResolvedDir must reject empty paths and dir itself")
+	}
+	if !isWithinResolvedDir(installDir, managed) {
+		t.Fatal("isWithinResolvedDir rejected real managed file inside installDir")
+	}
+
+	testHostCLI = func(name string) (string, error) {
+		if name != "claude" {
+			return "", errors.New("unexpected name")
+		}
+		return allowedHost, nil
+	}
+	t.Cleanup(func() { testHostCLI = nil })
+
+	if !mayLogout(installDir, allowedHost) {
+		t.Fatalf("mayLogout rejected exact testHostCLI path %q", allowedHost)
+	}
+	uncleanAllowed := filepath.Join(filepath.Dir(allowedHost), ".", filepath.Base(allowedHost))
+	if !mayLogout(installDir, uncleanAllowed) {
+		t.Fatalf("mayLogout rejected unclean equivalent of testHostCLI path %q", uncleanAllowed)
+	}
+	if !mayLogout(installDir, managed) {
+		t.Fatalf("mayLogout rejected managed path %q while testHostCLI set", managed)
+	}
+	if mayLogout(installDir, otherHost) {
+		t.Fatalf("mayLogout allowed unrelated outside path %q while testHostCLI returned %q", otherHost, allowedHost)
+	}
+	if mayLogout(installDir, "") {
+		t.Fatal("mayLogout allowed empty path")
+	}
+
+	testHostCLI = func(string) (string, error) { return "", errors.New("no host cli") }
+	if mayLogout(installDir, allowedHost) {
+		t.Fatal("mayLogout allowed outside path when testHostCLI returned error")
 	}
 }

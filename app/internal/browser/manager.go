@@ -594,6 +594,10 @@ func (m *Manager) handleEngineEvent(ev EngineEvent) {
 	case "navigation", "navigated":
 		var urlChanged, titleChanged bool
 		mt.mu.Lock()
+		if mt.info.State == StateCrashed || mt.info.State == StateClosed {
+			mt.mu.Unlock()
+			return
+		}
 		if ev.URL != "" && ev.URL != mt.info.CommittedURL {
 			mt.info.CommittedURL = ev.URL
 			orig := ev.Origin
@@ -962,11 +966,15 @@ func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (retRes Na
 
 	// Automatic crash recovery on reload.
 	mt.mu.RLock()
-	crashed := mt.info.State == StateCrashed
+	state := mt.info.State
+	crashed := state == StateCrashed
 	prevURL := mt.info.CommittedURL
 	w, h := mt.info.Width, mt.info.Height
 	profile := mt.info.Profile
 	mt.mu.RUnlock()
+	if state == StateClosed {
+		return NavigateResult{}, fmt.Errorf("%w: tab closed", ErrTabNotFound)
+	}
 
 	drv, err := m.ensureDriver()
 	if err != nil {
@@ -1010,7 +1018,27 @@ func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (retRes Na
 	// the refs of the next snapshot.
 	m.syncEvents(ctx)
 
+	m.mu.RLock()
+	mgrClosed := m.closed.Load()
+	stillOpen := m.tabs[opts.TabID] == mt
 	mt.mu.Lock()
+	m.mu.RUnlock()
+	if mgrClosed {
+		mt.mu.Unlock()
+		return NavigateResult{}, ErrEngineUnavailable
+	}
+	if !stillOpen {
+		mt.mu.Unlock()
+		return NavigateResult{}, ErrTabNotFound
+	}
+	switch mt.info.State {
+	case StateCrashed:
+		mt.mu.Unlock()
+		return NavigateResult{}, fmt.Errorf("%w: renderer crashed; call browser_navigate(reload)", ErrEngineUnavailable)
+	case StateClosed:
+		mt.mu.Unlock()
+		return NavigateResult{}, fmt.Errorf("%w: tab closed", ErrTabNotFound)
+	}
 	mt.info.CommittedURL = nav.URL
 	mt.info.Origin = orig
 	mt.info.Title = nav.Title
@@ -2086,6 +2114,10 @@ func (m *Manager) markHumanRequired(mt *managedTab, reason string) {
 		reason = "captcha_or_sso_gate"
 	}
 	mt.mu.Lock()
+	if mt.info.State == StateCrashed || mt.info.State == StateClosed {
+		mt.mu.Unlock()
+		return
+	}
 	already := mt.info.State == StateAwaitingHuman && mt.info.HumanReason == reason
 	mt.info.State = StateAwaitingHuman
 	mt.info.HumanReason = reason
