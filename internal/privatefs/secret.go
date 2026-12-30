@@ -12,17 +12,18 @@ import (
 // process releases the lock even if another service shares its state directory.
 // Serialize Remove calls and retry failures with the same object.
 type SecretFile struct {
-	file   *os.File
+	lock   *os.File // delivery lock (the data file itself on POSIX)
+	path   string
 	info   os.FileInfo
 	parent *os.Root // pinned across delivery on POSIX
 }
 
-func (s *SecretFile) Path() string { return s.file.Name() }
+func (s *SecretFile) Path() string { return s.path }
 
 var (
 	// ErrSecretReplaced is terminal. A retry must never target a replacement.
 	ErrSecretReplaced = errors.New("privatefs: secret file identity changed")
-	currentSecret     = regexp.MustCompile(`^secret-v2-[A-Z2-7]{26}\.tmp$`)
+	v2Secret          = regexp.MustCompile(`^secret-v2-[A-Z2-7]{26}\.tmp$`)
 	legacySecret      = regexp.MustCompile(`^secret-[0-9]+\.tmp$`)
 )
 
@@ -34,19 +35,14 @@ func CreateSecret(dir string, data []byte) (*SecretFile, error) {
 	}
 	var secret *SecretFile
 	err := withSecretDir(dir, func(root *secretDir) error {
-		f, parent, err := createSecretAt(root)
+		created, f, err := createSecretAt(root)
 		if err != nil {
 			return errProtect
 		}
-		info, err := f.Stat()
-		if err != nil || !info.Mode().IsRegular() {
-			f.Close()
-			if parent != nil {
-				parent.Close()
-			}
-			return errProtect
+		secret = created
+		if f != secret.lock {
+			defer f.Close()
 		}
-		secret = &SecretFile{file: f, info: info, parent: parent}
 		if _, err := f.Write(data); err != nil || f.Sync() != nil {
 			return errProtect
 		}
@@ -64,9 +60,12 @@ func SweepSecrets(dir string, now time.Time, otherProcess func() bool) error {
 	return safeError(withSecretDir(dir, func(root *secretDir) error {
 		names, err := root.Readdirnames(-1)
 		result := safeError(err)
+		if sweepCompanions(root, names) != nil {
+			result = errProtect
+		}
 		for _, name := range names {
 			legacy := legacySecret.MatchString(name)
-			if !legacy && !currentSecret.MatchString(name) {
+			if !legacy && !v2Secret.MatchString(name) {
 				continue
 			}
 			err := sweepSecretAt(root, name, func(info os.FileInfo) bool {

@@ -41,12 +41,24 @@ func TestSecretTTLAndShutdownRetry(t *testing.T) {
 		s := NewParityService(dir, nil, nil)
 		defer s.Shutdown()
 		path := testSecretPath(t, s, "first")
+		var reader *os.File
+		if runtime.GOOS != "windows" {
+			var err error
+			reader, err = os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+		}
 		time.Sleep(15*time.Minute - time.Second)
 		checkSecretExists(t, path, true)
 		time.Sleep(time.Second)
 		synctest.Wait()
 		checkSecretExists(t, path, false)
-		if runtime.GOOS != "windows" {
+		if reader != nil {
+			if info, err := reader.Stat(); err != nil || info.Size() != 0 {
+				t.Fatal("open reader retained expired secret")
+			}
 			return
 		}
 		path = testSecretPath(t, s, "next")

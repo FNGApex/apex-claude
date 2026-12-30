@@ -91,13 +91,18 @@ func (r *secretDir) lock(f *os.File, name string, expected os.FileInfo) (os.File
 	return info, nil
 }
 
-func createSecretAt(root *secretDir) (*os.File, *os.Root, error) {
+var currentSecret = v2Secret
+
+func sweepCompanions(*secretDir, []string) error { return nil }
+
+func createSecretAt(root *secretDir) (*SecretFile, *os.File, error) {
 	name := tempName("secret-v2-*.tmp")
 	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := root.lock(f, name, nil); err != nil {
+	info, err := root.lock(f, name, nil)
+	if err != nil {
 		f.Close()
 		return nil, nil, err
 	}
@@ -106,7 +111,7 @@ func createSecretAt(root *secretDir) (*os.File, *os.Root, error) {
 		f.Close()
 		return nil, nil, err
 	}
-	return f, parent, nil
+	return &SecretFile{lock: f, path: f.Name(), info: info, parent: parent}, f, nil
 }
 
 func sweepSecretAt(root *secretDir, name string, expired func(os.FileInfo) bool) error {
@@ -126,13 +131,13 @@ func sweepSecretAt(root *secretDir, name string, expired func(os.FileInfo) bool)
 	if !expired(pinned) {
 		return nil
 	}
-	return root.remove(name, pinned)
+	return root.remove(name, pinned, nil)
 }
 
 // POSIX has no unlink-by-handle. Serialize removals on the pinned private
 // directory, checking its permissions again and holding the file lock until
 // unlink completes. As with the file permissions, this trusts the same UID.
-func (r *secretDir) remove(name string, original os.FileInfo) error {
+func (r *secretDir) remove(name string, original os.FileInfo, writer *os.File) error {
 	dir, err := r.Open(".")
 	if err != nil {
 		return err
@@ -145,28 +150,48 @@ func (r *secretDir) remove(name string, original os.FileInfo) error {
 	if err != nil || !owned(parent) || parent.Mode().Perm() != 0700 {
 		return errProtect
 	}
-	info, err := r.Lstat(name)
-	if err != nil {
+	checkName := func() error {
+		info, err := r.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, original) {
+			return ErrSecretReplaced
+		}
+		if !owned(info) {
+			return errProtect
+		}
+		return nil
+	}
+	// Unlink alone leaves existing readers able to read the secret. Only
+	// the owner has a pinned writable descriptor. Never reopen by name.
+	if writer != nil {
+		if err := checkName(); err != nil {
+			return err
+		}
+		pinned, err := writer.Stat()
+		if err != nil || !pinned.Mode().IsRegular() || !owned(pinned) || !os.SameFile(original, pinned) {
+			return errProtect
+		}
+		if err := writer.Truncate(0); err != nil {
+			return errProtect
+		}
+	}
+	if err := checkName(); err != nil {
 		return err
-	}
-	if !os.SameFile(info, original) {
-		return ErrSecretReplaced
-	}
-	if !owned(info) {
-		return errProtect
 	}
 	return r.Remove(name)
 }
 
 func (s *SecretFile) Remove() error {
 	r := &secretDir{s.parent}
-	err := r.remove(filepath.Base(s.Path()), s.info)
+	err := r.remove(filepath.Base(s.Path()), s.info, s.lock)
 	if os.IsNotExist(err) {
 		err = nil
 	}
 	if err == nil || err == ErrSecretReplaced {
 		s.parent.Close()
-		s.file.Close()
+		s.lock.Close()
 		return err
 	}
 	return errProtect
