@@ -2980,6 +2980,7 @@ export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnaps
     throttled: Boolean(rec.throttled),
   };
   if (rec.cpuUnknown === true) out.cpuUnknown = true;
+  if (rec.leasesUnknown === true) out.leasesUnknown = true;
   if (Array.isArray(rec.gpus)) out.gpus = gpuList(rec.gpus);
   if (Array.isArray(rec.topProcesses)) out.topProcesses = records(rec.topProcesses).map(p => ({
     pid: asNumber(p.pid), name: asString(p.name), command: asString(p.command),
