@@ -152,3 +152,19 @@ export async function quickLaunch(
     });
   return { swarmStarted };
 }
+
+/**
+ * The root thread whose board to open when the caller names none (`/swarm board` in an empty
+ * pane): the active screen's owner if its swarm is live, otherwise the newest live swarm whose
+ * root thread is open on some screen. Empty when there is no such swarm.
+ */
+export function pickSwarmBoardRoot(
+  swarms: Iterable<ApexSwarmSnapshot>,
+  activeRootId: string,
+  isOpenOnScreen: (threadId: string) => boolean,
+): string {
+  const live = [...swarms].filter((s) => s.live && s.rootThreadId);
+  if (activeRootId && live.some((s) => s.rootThreadId === activeRootId)) return activeRootId;
+  live.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
+  return live.find((s) => isOpenOnScreen(s.rootThreadId!))?.rootThreadId ?? '';
+}

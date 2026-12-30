@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { BackendClient } from './backend';
 import {
   parseSwarmCommand,
+  pickSwarmBoardRoot,
   resolveLauncherSwarm,
   startPersistentSwarm,
 } from './swarmLaunch';
@@ -91,5 +92,27 @@ describe.each(HARNESSES)('startPersistentSwarm on %s', (harness) => {
 
     expect(calls.createApexSwarm).not.toHaveBeenCalled();
     expect(calls.submitSwarmRequest).toHaveBeenCalledOnce();
+  });
+});
+
+describe('pickSwarmBoardRoot', () => {
+  const swarm = (rootThreadId: string, createdAt: string, live = true) =>
+    ({ swarmId: `sw-${rootThreadId}`, rootThreadId, createdAt, live }) as ApexSwarmSnapshot;
+  const open = (...ids: string[]) => (id: string) => ids.includes(id);
+
+  it('picks the live swarm of another screen when the first screen has none', () => {
+    const swarms = [swarm('t-1', '2026-01-02', false), swarm('t-2', '2026-01-01')];
+    expect(pickSwarmBoardRoot(swarms, '', open('t-1', 't-2'))).toBe('t-2');
+    expect(pickSwarmBoardRoot(swarms, 't-1', open('t-1', 't-2'))).toBe('t-2');
+  });
+
+  it('prefers the active screen, then the newest open swarm', () => {
+    const swarms = [swarm('t-1', '2026-01-01'), swarm('t-2', '2026-01-02'), swarm('t-3', '2026-01-03')];
+    expect(pickSwarmBoardRoot(swarms, 't-1', open('t-1', 't-2'))).toBe('t-1');
+    expect(pickSwarmBoardRoot(swarms, '', open('t-1', 't-2'))).toBe('t-2');
+  });
+
+  it('is empty when no live swarm is open', () => {
+    expect(pickSwarmBoardRoot([swarm('t-9', '2026-01-01')], 't-1', open('t-1'))).toBe('');
   });
 });

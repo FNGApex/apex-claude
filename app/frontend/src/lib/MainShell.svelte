@@ -148,7 +148,7 @@
     resolveSwarmTabWorkingCount,
     worstQuotaStatus,
   } from './swarm';
-  import { quickLaunch } from './swarmLaunch';
+  import { pickSwarmBoardRoot, quickLaunch } from './swarmLaunch';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
@@ -827,8 +827,14 @@
 
   function handleOpenSwarm(paneId?: string, rootThreadId?: string): void {
     const prevActiveScreenId = tabStrip.activeTabId;
+    const activeRootId = activeScreenOwner?.kind === 'thread' ? activeScreenOwner.threadId : '';
+    // An empty pane names no thread, so go to the screen that has a live swarm.
     const preferred =
-      rootThreadId || (activeScreenOwner?.kind === 'thread' ? activeScreenOwner.threadId : '');
+      rootThreadId ||
+      pickSwarmBoardRoot(Object.values(apexSwarmsById), activeRootId, (id) =>
+        Boolean(findTabWithThread(tabStrip, id)),
+      ) ||
+      activeRootId;
     const target = ensureTargetOwnedScreen(preferred || undefined, 'Swarm');
     if (!target) return;
     const targetScreen = tabStrip.tabs.find((t) => t.id === target.screenId);
