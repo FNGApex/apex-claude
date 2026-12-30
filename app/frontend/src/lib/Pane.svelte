@@ -1382,6 +1382,7 @@
         onOpenBrowser={undefined}
         {onOpenThreadInPane}
         {onQuickLaunchInPane}
+        onOpenSwarm={onOpenSwarm ? () => onOpenSwarm(pane.id) : undefined}
         {onArchiveThread}
         {onCloseThread}
       />
