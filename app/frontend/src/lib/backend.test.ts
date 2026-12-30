@@ -433,6 +433,38 @@ describe('SwarmService host and attachment contract', () => {
     await expect(client.startHostHarnessLogin('h1', 'codex', 'acc-1')).rejects.toThrow(/invalid sign-in/i);
   });
 
+  it('starts only a fresh matching host sign-in and exposes only the exact conflict', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const start = () => client.startNewHostHarnessLogin('h1', 'codex', 'acc-1');
+    callByName.mockResolvedValueOnce({ ...signIn, output: 'secret' });
+    expect(await start()).toEqual(signIn);
+    expect(callByName.mock.calls).toEqual([[SWARM_SERVICE_FQN + '.StartNewHostHarnessLogin', 'h1', 'codex', 'acc-1']]);
+    for (const bad of [{ loginId: '' }, { harness: 'other' }, { accountId: 'other' }, { state: 'unknown' }]) {
+      callByName.mockResolvedValueOnce({ ...signIn, ...bad });
+      await expect(start()).rejects.toThrow(/invalid sign-in/i);
+    }
+    const conflict = 'a sign-in is already running for this account';
+    for (const err of [conflict, new Error(conflict), { message: conflict, data: signIn }]) {
+      callByName.mockRejectedValueOnce(err);
+      await expect(start()).rejects.toStrictEqual(new Error(conflict));
+    }
+    callByName.mockRejectedValueOnce(new Error(conflict + ' ' + JSON.stringify(signIn)));
+    await expect(start()).rejects.toStrictEqual(new Error('could not confirm sign-in on this host'));
+  });
+
+  it('leaves a running mock sign-in alone and allows a fresh start after cancellation', async () => {
+    const client = createMemoryClient();
+    const { profile: { id } } = await client.addHost(request);
+    const account = await client.addHostHarnessAccount(id, 'codex', 'Work');
+    const start = () => client.startNewHostHarnessLogin(id, 'codex', account.id);
+    const first = await start();
+    await expect(start()).rejects.toStrictEqual(new Error('a sign-in is already running for this account'));
+    expect(await client.startHostHarnessLogin(id, 'codex', account.id)).toEqual(first);
+    await client.cancelHostHarnessLogin(id, first.loginId);
+    expect((await start()).loginId).not.toBe(first.loginId);
+  });
+
   it('accepts only a boolean skipped-logout flag on successful Claude removal', async () => {
     const { adapter, callByName } = makeMockAdapter();
     const client = createWailsBackend(adapter);
