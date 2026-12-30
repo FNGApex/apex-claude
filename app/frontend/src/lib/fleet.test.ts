@@ -21,6 +21,7 @@ describe('fleet hardware', () => {
       hardware: { os: 'linux', shell: 'bash', cpuCores: 8, cpuScore: 84, ramTotalGb: 32 },
       watchdog: {
         cpuPercent: null, diskFreeGb: 0, diskTotalGb: 100,
+        activeLeases: 0, queuedWaiters: 0, leasesUnknown: true,
         gpus: [{ index: 0, name: 'GPU', vramFreeMb: 2048, vramTotalMb: 4096, utilPct: 0, tempC: null }],
         slots: [{ class: 'cpu_heavy', available: 0, max: 2, pressure: 'busy' }],
         topProcesses: [{ pid: 8, name: 'compile', gpuMemMb: 24 }],
@@ -29,6 +30,7 @@ describe('fleet hardware', () => {
     const { hosts } = await createWailsBackend(adapter).getFleetTelemetry();
     expect(call).toHaveBeenCalledWith(SWARM_METHODS.getFleetTelemetry);
     expect(hosts[0].watchdog?.topProcesses?.[0].gpuMemMb).toBe(24);
+    expect(hosts[0].watchdog?.leasesUnknown).toBe(true);
     const html = card(hosts[0]);
     for (const part of ['Linux · bash', '8 cores', 'CPU —', 'score 84', 'RAM —/32',
       'Disk 0 GB', '2/4 GB VRAM free · 0% · —', 'cpu_heavy', '0/2']) {

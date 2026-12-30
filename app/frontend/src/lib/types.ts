@@ -2609,6 +2609,7 @@ export interface SwarmHardwareSnapshot {
   diskTotalGb: number;
   activeLeases: number;
   queuedWaiters: number;
+  leasesUnknown?: boolean;
   pausedPools?: Record<string, string>;
   activeCheckouts: number;
   throttled: boolean;
