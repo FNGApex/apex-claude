@@ -202,6 +202,48 @@ func TestHarnessPrivacyFirstWrite(t *testing.T) {
 	}
 }
 
+func TestHarnessPrivacyWriteCredential(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "account")
+	path := filepath.Join(dir, "auth.json")
+	next := []byte(`{"tokens":{"access_token":"fake-next"}}`)
+	if err := writeCredential(path, next); err != errCredentialProtection {
+		t.Fatal("accepted missing parent or returned an unexpected error")
+	}
+	installTestACLDir(t, dir, "FR")
+	oldAccountFile(t, dir, "auth.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the old file readable but deny deletion through the retry window.
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = writeCredential(path, next)
+	if closeErr := reader.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != errCredentialProtection {
+		t.Fatal("expected a fixed failure while the old file was busy")
+	}
+	assertPrivacy(t, dir, true, false)
+	assertPrivacy(t, path, true, false)
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+		t.Fatal("busy credential changed")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("temporary credential left behind")
+	}
+	if err := writeCredential(path, next); err != nil {
+		t.Fatal(err)
+	}
+	assertPrivacy(t, path, true, false)
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, next) {
+		t.Fatal("credential replacement failed")
+	}
+}
+
 func TestHarnessPrivacyBusyLogin(t *testing.T) {
 	m, acc := privacyAccount(t, "codex")
 	auth := oldAccountFile(t, acc.ConfigDir, "auth.json")
