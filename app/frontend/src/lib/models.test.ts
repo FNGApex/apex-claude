@@ -3,6 +3,7 @@ import {
   defaultEffortForHarness,
   defaultEffortOptions,
   defaultModelForHarness,
+  effortsForAccountModel,
   effortsForHarness,
   effortsForModel,
   modelsForAccount,
@@ -97,6 +98,35 @@ describe('splitModelAndEffort', () => {
           badge: 'CDX',
           models: [
             { id: 'only-persistent', name: 'P', source: 'acp', enabled: true, efforts: ['persistent'] },
+            { id: 'no-efforts', name: 'No efforts', source: 'acp', enabled: true },
+            { id: 'empty-efforts', name: 'Empty efforts', source: 'acp', enabled: true, efforts: [] },
+            {
+              id: 'explicit-persistent',
+              name: 'Explicit persistent',
+              source: 'acp',
+              enabled: true,
+              efforts: ['high', 'xhigh', 'persistent'],
+            },
+          ],
+        },
+      ],
+      accounts: [
+        {
+          harnessId: 'codex',
+          accountId: 'acc-1',
+          accountLabel: 'Primary',
+          name: 'Codex',
+          badge: 'CDX',
+          models: [
+            { id: 'no-efforts', name: 'No efforts', source: 'acp', enabled: true },
+            { id: 'empty-efforts', name: 'Empty efforts', source: 'acp', enabled: true, efforts: [] },
+            {
+              id: 'explicit-persistent',
+              name: 'Explicit persistent',
+              source: 'acp',
+              enabled: true,
+              efforts: ['high', 'xhigh', 'persistent'],
+            },
           ],
         },
       ],
@@ -105,8 +135,31 @@ describe('splitModelAndEffort', () => {
     expect(defaultEffortOptions('codex', '').map((o) => o.value)).not.toContain('persistent');
     expect(normalizeDefaultEffort('Persistent')).toBe('');
     expect(normalizeDefaultEffort('xhigh')).toBe('xhigh');
-    // It stays available to pick by hand.
-    expect(effortsForModel('codex', 'gpt-6.3-astra').map((o) => o.value)).toContain('persistent');
+    // Fallback never assumes persistent until the backend explicitly reports it for the model.
+    expect(effortsForHarness('codex').map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForModel('codex', 'gpt-6.3-astra').map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForModel('codex', 'no-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForModel('codex', 'empty-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForAccountModel('codex', 'acc-1', 'no-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForAccountModel('codex', 'acc-1', 'empty-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    // Explicitly reported persistent stays available to pick by hand, never as a default.
+    expect(effortsForModel('codex', 'explicit-persistent', repo).map((o) => o.value)).toEqual([
+      'high',
+      'xhigh',
+      'persistent',
+    ]);
+    expect(effortsForAccountModel('codex', 'acc-1', 'explicit-persistent', repo).map((o) => o.value)).toEqual([
+      'high',
+      'xhigh',
+      'persistent',
+    ]);
+    expect(defaultEffortOptions('codex', 'explicit-persistent', repo).map((o) => o.value)).toEqual([
+      'high',
+      'xhigh',
+    ]);
+    expect(
+      defaultEffortForHarness('codex', { codex: { defaultEffort: 'persistent' } }, 'explicit-persistent', repo),
+    ).toBe('high');
   });
 
   it('expands multi-account providers and isolates models per account', () => {
