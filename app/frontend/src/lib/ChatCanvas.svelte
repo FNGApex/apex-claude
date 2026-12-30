@@ -36,6 +36,7 @@
   import HighlightedText from './HighlightedText.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import { parseMessageSegments, type MessageSegment } from './markdown';
+  import { formatReportedModel } from './models';
   import {
     formatMessageTimestamp,
     parseA2AMessageBlock,
@@ -2114,7 +2115,7 @@
         case 'model': {
           if (!cmd.modelId) {
             if (openCmdPicker('model')) return;
-            localNotice = `This ACP session does not expose switchable models (current: ${session.model || 'default'}).`;
+            localNotice = `This ACP session does not expose switchable models (current: ${formatReportedModel(session.model)}).`;
             return;
           }
           configBusy = true;
