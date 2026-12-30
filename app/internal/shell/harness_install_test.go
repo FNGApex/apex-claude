@@ -72,6 +72,78 @@ func mockInstallFile(m *HarnessManager, id string) error {
 	return os.WriteFile(p, []byte("mock"), 0700)
 }
 
+func TestHarnessInstallHostLockScope(t *testing.T) {
+	r, _ := newInstallRig(t)
+	other := NewHarnessManager(r.stateDir, nil)
+	other.runCmd = r.m.runCmd
+	var claimed context.Context
+	r.m.runCmd = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		if claimed != nil {
+			t.Fatal("reused the host lock for another install")
+		}
+		claimed = ctx
+		for _, tc := range []struct {
+			m          *HarnessManager
+			id, source string
+		}{
+			{other, "codex", ""},
+			{r.m, "claude", ""},
+			{r.m, "codex", " "},
+			{r.m, "codex", "untrusted"},
+		} {
+			if _, err := tc.m.InstallHarness(ctx, tc.id, tc.source); err != swarm.HarnessInstallPermissions {
+				t.Fatalf("unexpected host lock reuse for %s with source %q: %v", tc.id, tc.source, err)
+			}
+		}
+		return nil, mockInstallFile(r.m, "codex")
+	}
+	if err := r.m.installOnHost(t.Context(), "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.InstallHarness(claimed, "codex", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reused a released lock: %v", err)
+	}
+}
+
+func TestHarnessInstallRejectsUnsafeVibeInterpreter(t *testing.T) {
+	r, events := newInstallRig(t)
+	dir := r.m.installDir("vibe")
+	python := filepath.Join(dir, vibeInterpreterRel())
+	r.m.runCmd = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "venv" {
+			return nil, mockInstallFile(r.m, "vibe")
+		}
+		// Keep the regular launcher intact. Replace only its interpreter.
+		if err := os.Remove(python); err != nil {
+			return nil, err
+		}
+		if runtime.GOOS == "windows" {
+			return nil, os.Mkdir(python, 0700)
+		}
+		shared := filepath.Join(dir, "shared")
+		if err := os.Mkdir(shared, 0700); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(shared, 0777); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(shared, "python"), []byte("mock"), 0700); err != nil {
+			return nil, err
+		}
+		return nil, os.Symlink("../../shared/python", python)
+	}
+	if err := r.l.InstallHarness("vibe"); err != nil {
+		t.Fatal(err)
+	}
+	installEvent(t, events, "vibe", true)
+	if h := installEvent(t, events, "vibe", false); h.Installed || h.InstallError != swarm.HarnessInstallPermissions.Error() || len(h.Accounts) != 0 {
+		t.Fatalf("unsafe interpreter published: %+v", h)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed install left behind: %v", err)
+	}
+}
+
 func TestHarnessInstallIndependent(t *testing.T) {
 	r, events := newInstallRig(t)
 	if !r.l.List().InstallSupported {

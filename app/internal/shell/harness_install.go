@@ -132,8 +132,7 @@ func (m *HarnessManager) checkInstallRoot(host bool) error {
 // Claim a new directory exclusively, never reuse an old package.json or links, and keep a sibling marker
 // until both files and registry are ready. A crash or failed cleanup must not expose a partial executable.
 func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
-	spec, ok := specByID(id)
-	if !ok || id == "" {
+	if !swarm.ValidInstallHarness(id) {
 		return swarm.HarnessInstallUnknown
 	}
 	lock, err := m.lockInstall(id, true)
@@ -184,8 +183,11 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 			_ = os.Remove(marker)
 		}
 	}()
+	// The permission to reuse this lock ends before it is released.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	ctx = context.WithValue(ctx, hostInstallKey{}, hostInstall{owned, nonce})
-	if _, err := m.installHarnessLocked(ctx, spec, ""); err != nil {
+	if _, err := m.InstallHarness(ctx, id, ""); err != nil {
 		return err
 	}
 	committed = true
@@ -282,6 +284,9 @@ func (m *HarnessManager) validateHostInstall(binPath string, spec harnessSpec) e
 			}
 		}
 	case "vibe":
+		if !validateVibeInterpreter(dir) {
+			return swarm.HarnessInstallPermissions
+		}
 		paths = append(paths, vibeServerPath(dir))
 		bridge := filepath.Join(dir, "vibe-app-server-acp.mjs")
 		if _, err := os.Lstat(bridge); !errors.Is(err, os.ErrNotExist) {

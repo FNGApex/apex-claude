@@ -20,6 +20,7 @@
 
   let { client, host, connected }: Props = $props();
 
+  const accountPermissionsDetail = 'check the permissions of this account directory on the host';
   let view = $state.raw(emptyHostHarnessView());
   let watch: HostHarnessWatch | undefined;
   let busy = $state(false);
@@ -134,7 +135,8 @@
           </form>
         {/if}
         {#each harness.accounts as account (account.id)}
-          <HostHarnessAccountRow {harness} {account} {busy}
+          {@const refused = account.authStatus !== 'ready' && account.authDetail === accountPermissionsDetail}
+          <HostHarnessAccountRow {harness} {account} busy={busy || refused}
             login={hostAccountLogin(view, harness.id, account.id)}
             hostName={host.name}
             unencrypted={isUnencryptedHost(host.url)}
@@ -150,6 +152,11 @@
               await client.removeHostHarnessAccount(host.id, harness.id, account.id);
               await watch?.reload();
             })} />
+          {#if refused}
+            <p class="error" role="alert">
+              For <bdi>{account.label || account.id}</bdi>, {accountPermissionsDetail}.
+            </p>
+          {/if}
         {/each}
       </div>
     {/each}
