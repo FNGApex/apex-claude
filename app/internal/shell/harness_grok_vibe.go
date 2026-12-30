@@ -12,7 +12,7 @@ import (
 	"runtime"
 	"strings"
 
-	"apex/app/internal/acp"
+	"apex/internal/swarm"
 )
 
 //go:embed vibe_app_server_acp.mjs
@@ -21,12 +21,12 @@ var vibeBridgeScript []byte
 // vibeBridgeLaunch returns the command for a managed Mistral Vibe session: ApexCode's ACP bridge over the app server
 // of the installed Vibe. Vibe also has an ACP server of its own (`vibe-acp`), but that one cannot steer a running turn.
 // WSL, SSH and sandbox guests use it, because the bridge is not copied there. Grok Build needs no bridge.
-func vibeBridgeLaunch(installDir string) (command string, args []string, err error) {
-	server := resolveManagedBin(installDir, filepath.Join("venv", venvBinDir(), "vibe-app-server"))
+func (t harnessTools) vibeBridgeLaunch(installDir string) (command string, args []string, err error) {
+	server := vibeServerPath(installDir)
 	if server == "" {
 		return "", nil, fmt.Errorf("%w: Mistral Vibe has no vibe-app-server; update it in Settings → Models", ErrHarnessNotInstalled)
 	}
-	node, err := acp.Resolve("node", acp.FallbackDirs())
+	node, err := t.node()
 	if err != nil {
 		return "", nil, fmt.Errorf("node runtime not found for the Mistral Vibe bridge: %w", err)
 	}
@@ -37,6 +37,10 @@ func vibeBridgeLaunch(installDir string) (command string, args []string, err err
 		}
 	}
 	return node, []string{bridge, server}, nil
+}
+
+func vibeServerPath(installDir string) string {
+	return resolveManagedBin(installDir, filepath.Join("venv", venvBinDir(), "vibe-app-server"))
 }
 
 // grokLogin reports whether $GROK_HOME/auth.json holds an account login, and its email if there is one. The file maps
@@ -137,22 +141,45 @@ func uvVenvDir(installDir string) string { return filepath.Join(installDir, "ven
 
 // installUVPackage installs a harness from PyPI into its own virtual environment. uv itself is never installed.
 func (m *HarnessManager) installUVPackage(ctx context.Context, spec harnessSpec, dir string, upgrade bool) (string, error) {
-	venv := uvVenvDir(dir)
-	install := []string{"pip", "install", "--python", venv}
-	if upgrade {
-		install = append(install, "--upgrade")
-	}
-	for _, args := range [][]string{
-		{"venv", "--allow-existing", "--python", uvPythonVersion, venv},
-		append(install, spec.pyPackage),
-	} {
+	run := func(args ...string) error {
 		out, err := m.runCmd(ctx, "uv", args...)
 		if err != nil {
 			if msg := strings.TrimSpace(string(out)); msg != "" {
-				return "", fmt.Errorf("uv %s for %s failed: %w (%s)", args[0], spec.pyPackage, err, msg)
+				return fmt.Errorf("uv %s for %s failed: %w (%s)", args[0], spec.pyPackage, err, msg)
 			}
-			return "", fmt.Errorf("uv %s for %s failed: %w", args[0], spec.pyPackage, err)
+			return fmt.Errorf("uv %s for %s failed: %w", args[0], spec.pyPackage, err)
 		}
+		return nil
+	}
+	venv := uvVenvDir(dir)
+	host, remote := ctx.Value(hostInstallKey{}).(hostInstall)
+	if err := run("venv", "--allow-existing", "--python", uvPythonVersion, venv); err != nil {
+		// Daemon uv output is discarded. Give setup guidance for this step
+		// only, preserving specific prerequisites from the command builder.
+		var safe swarm.HarnessError
+		if remote && ctx.Err() == nil && !errors.As(err, &safe) {
+			return "", swarm.HarnessInstallNeedsPython
+		}
+		return "", err
+	}
+	python := venv
+	if remote {
+		// pip can execute Python before the final install validation. Pin
+		// the exact interpreter checked here instead of asking uv to find it.
+		if host.check() != nil {
+			return "", swarm.HarnessInstallPermissions
+		}
+		if !validateVibeInterpreter(dir) {
+			return "", swarm.HarnessInstallNeedsPython
+		}
+		python = filepath.Join(dir, vibeInterpreterRel())
+	}
+	install := []string{"pip", "install", "--python", python}
+	if upgrade {
+		install = append(install, "--upgrade")
+	}
+	if err := run(append(install, spec.pyPackage)...); err != nil {
+		return "", err
 	}
 	binPath := resolveManagedBin(dir, spec.binRelPath)
 	if binPath == "" {

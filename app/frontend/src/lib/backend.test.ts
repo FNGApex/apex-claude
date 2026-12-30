@@ -399,9 +399,9 @@ describe('SwarmService host and attachment contract', () => {
     const { adapter, callByName } = makeMockAdapter();
     const client = createWailsBackend(adapter);
     callByName.mockResolvedValueOnce({ hostId: 'h1', supported: true, harnesses: [codex, null, {}], logins: [signIn, null, {}] });
-    expect(await client.listHostHarnesses('h1')).toEqual({ hostId: 'h1', supported: true, harnesses: [codex], logins: [signIn] });
+    expect(await client.listHostHarnesses('h1')).toEqual({ hostId: 'h1', supported: true, installSupported: false, harnesses: [codex], logins: [signIn] });
     callByName.mockResolvedValueOnce({ hostId: 'h1', supported: false, harnesses: null, logins: null });
-    expect(await client.listHostHarnesses('h1')).toEqual({ hostId: 'h1', supported: false, harnesses: [], logins: [] });
+    expect(await client.listHostHarnesses('h1')).toEqual({ hostId: 'h1', supported: false, installSupported: false, harnesses: [], logins: [] });
     callByName.mockResolvedValueOnce(codex.accounts[0]);
     expect(await client.addHostHarnessAccount('h1', 'codex', 'Work')).toEqual(codex.accounts[0]);
     callByName.mockResolvedValueOnce([signIn]);
@@ -428,6 +428,71 @@ describe('SwarmService host and attachment contract', () => {
     ]);
     callByName.mockResolvedValueOnce({});
     await expect(client.startHostHarnessLogin('h1', 'codex', 'acc-1')).rejects.toThrow(/invalid sign-in/i);
+  });
+
+  it('accepts only a boolean skipped-logout flag on successful Claude removal', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const remove = (harness = 'claude') => client.removeHostHarnessAccount('h1', harness, 'acc-1');
+    callByName.mockResolvedValueOnce({ ok: true, providerLogoutSkipped: true, warning: '/private/token' });
+    await expect(remove()).resolves.toEqual({ providerLogoutSkipped: true });
+    for (const result of [{ ok: true }, undefined, { providerLogoutSkipped: 'true' }]) {
+      callByName.mockResolvedValueOnce(result);
+      await expect(remove()).resolves.toEqual({ providerLogoutSkipped: false });
+    }
+    callByName.mockResolvedValueOnce({ ok: true, providerLogoutSkipped: true });
+    await expect(remove('codex')).resolves.toEqual({ providerLogoutSkipped: false });
+    callByName.mockRejectedValueOnce(new Error('account busy'));
+    await expect(remove()).rejects.toThrow('account busy');
+  });
+
+  it('dispatches only exact install IDs and never sends an install source', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    for (const id of ['', 'Codex', 'codex ', ' agy', 'grok\n', '/bin/vibe', '..', 'other', '__proto__']) {
+      await expect(client.installHostHarness('h1', id)).rejects.toThrow('unknown harness');
+    }
+    expect(callByName).not.toHaveBeenCalled();
+    const ids = ['agy', 'claude', 'codex', 'grok', 'vibe'];
+    for (const id of ids) await client.installHostHarness('h1', id);
+    expect(callByName.mock.calls).toEqual(ids.map((id) => [SWARM_SERVICE_FQN + '.InstallHostHarness', 'h1', id]));
+    callByName.mockRejectedValueOnce(new Error('install uv on this host and retry'));
+    await expect(client.installHostHarness('h1', 'vibe')).rejects.toThrow('install uv on this host and retry');
+    callByName.mockRejectedValueOnce(new Error('/private/token=secret'));
+    await expect(client.installHostHarness('h1', 'vibe')).rejects.toThrow(/^could not install harness on this host$/);
+  });
+
+  it('accepts only strict flags and fixed install errors in host lists and events', async () => {
+    const { adapter, callByName, emit } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const node = 'install Node.js and npm on this host and retry';
+    const python = 'check that uv can set up managed Python 3.14 on this host and retry';
+    const vibe = { ...codex, id: 'vibe', installed: false, installError: python };
+    const missing = { ...codex, installed: false, onPath: true, installing: true };
+    const claude = { ...missing, id: 'claude', installing: 'true', installError: node };
+    callByName.mockResolvedValueOnce({ hostId: 'h1', supported: true, installSupported: true, harnesses: [missing, claude] });
+    const list = await client.listHostHarnesses('h1');
+    expect(list.installSupported).toBe(true);
+    expect(list.harnesses[0]).toEqual(missing);
+    expect(list.harnesses[1]).toMatchObject({ installed: false, installError: node });
+    expect(list.harnesses[1].onPath).toBeUndefined();
+    expect(list.harnesses[1].installing).toBeUndefined();
+    callByName.mockResolvedValueOnce({ hostId: 'h1', supported: true, installSupported: 'true' });
+    expect((await client.listHostHarnesses('h1')).installSupported).toBe(false);
+
+    const seen = vi.fn();
+    const off = client.onSwarmHostHarness(seen);
+    emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: missing });
+    emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: vibe });
+    emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: { ...vibe, installError: python + ' /secret' } });
+    emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: { ...codex, installError: node + ' /secret' } });
+    expect(seen.mock.calls).toEqual([
+      [{ hostId: 'h1', harness: missing }],
+      [{ hostId: 'h1', harness: vibe }],
+      [{ hostId: 'h1', harness: { ...vibe, installError: 'could not install harness on this host' } }],
+      [{ hostId: 'h1', harness: { ...codex, installError: 'could not install harness on this host' } }],
+    ]);
+    off();
   });
 
   it('keeps only https sign-in pages and plain user codes from a host', () => {

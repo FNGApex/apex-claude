@@ -11,22 +11,24 @@ import (
 	"apex/internal/swarm"
 )
 
-// HarnessHost manages the harness accounts of this machine and signs them in. Its methods return a swarm.HarnessError
+// HarnessHost installs harnesses and manages their accounts on this machine. Its methods return a swarm.HarnessError
 // for everything an operator may read. Any other error is reported without its text.
 type HarnessHost interface {
 	// Start is called once the daemon owns the state directory. emit does not block.
 	Start(emit func(event string, payload any))
-	// Close ends every sign-in with its processes.
+	// Close ends every install and sign-in with its processes.
 	Close()
 
 	List() swarm.HostHarnessList
+	// InstallHarness starts a managed install, returning nil also if one is already running for this harness.
+	InstallHarness(harness string) error
 	ActiveAccountID(harness string) string
 	// SessionAccount returns accountID, or the default account for "", if it exists now. "" means that the harness has
 	// no accounts here.
 	SessionAccount(harness, accountID string) (string, error)
 	AddAccount(harness, label string) (swarm.HostHarnessAccount, error)
 	SetActiveAccount(harness, accountID string) error
-	RemoveAccount(harness, accountID string) error
+	RemoveAccountWithResult(harness, accountID string) (swarm.HostHarnessAccountRemoval, error)
 
 	Logins() []swarm.HarnessLogin
 	Login(loginID string) (swarm.HarnessLogin, error)
@@ -43,12 +45,39 @@ func harnessRPCError(err error) *daemonRPCError {
 	return &daemonRPCError{Code: swarm.RPCHarnessError, Message: swarm.SafeHarnessMessage(err, "the host could not do this")}
 }
 
+// installHarnessID accepts exactly one "harness" key. Decoding into a struct would also accept
+// case variants and repeated keys, even with DisallowUnknownFields.
+func installHarnessID(raw json.RawMessage) (string, bool) {
+	if !json.Valid(raw) {
+		return "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	open, _ := dec.Token()
+	key, _ := dec.Token()
+	var id string
+	if open != json.Delim('{') || key != "harness" || dec.Decode(&id) != nil || dec.More() {
+		return "", false
+	}
+	return id, swarm.ValidInstallHarness(id)
+}
+
 // harnessRPC serves the harness.* methods of /rpc. They are for the operator: /mcp does not offer them, and dispatchHITL
 // refuses them.
 func (d *Daemon) harnessRPC(method string, raw json.RawMessage) (any, *daemonRPCError) {
 	host := d.cfg.HarnessHost
 	if host == nil {
 		return nil, &daemonRPCError{Code: -32601, Message: "this daemon does not manage harnesses"}
+	}
+	if method == "harness.install" {
+		id, ok := installHarnessID(raw)
+		if !ok {
+			return nil, &daemonRPCError{Code: -32602, Message: "invalid harness install params"}
+		}
+		if err := host.InstallHarness(id); err != nil {
+			msg := swarm.SafeHarnessMessage(err, swarm.HarnessInstallFailed.Error())
+			return nil, &daemonRPCError{Code: swarm.RPCHarnessError, Message: swarm.SafeInstallError(msg)}
+		}
+		return map[string]bool{"ok": true}, nil
 	}
 	var p struct {
 		Harness   string `json:"harness"`
@@ -87,7 +116,7 @@ func (d *Daemon) harnessRPC(method string, raw json.RawMessage) (any, *daemonRPC
 		var release func()
 		if release, err = d.accounts.reserve(p.Harness, p.AccountID); err == nil {
 			if err = d.harnessAccountFree(p.Harness, p.AccountID); err == nil {
-				err = host.RemoveAccount(p.Harness, p.AccountID)
+				res, err = host.RemoveAccountWithResult(p.Harness, p.AccountID)
 			}
 			release()
 		}

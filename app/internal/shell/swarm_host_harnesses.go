@@ -146,6 +146,7 @@ func cleanTime(s string) string {
 }
 
 func cleanHostHarness(h *swarm.HostHarness) {
+	h.InstallError = swarm.SafeInstallError(h.InstallError)
 	for i := range h.Accounts {
 		cleanHostAccount(&h.Accounts[i])
 	}
@@ -182,6 +183,8 @@ func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, err
 	err := s.callHostHarness(hostID, "harness.list", nil, &out.HostHarnessList)
 	if errors.Is(err, errHostHarnessOutdated) {
 		out.Supported, err = false, nil
+	} else if err != nil {
+		return SwarmHostHarnesses{}, errors.New("could not list harnesses on this host; check the connection and retry")
 	}
 	if out.Harnesses == nil {
 		out.Harnesses = []swarm.HostHarness{}
@@ -198,6 +201,20 @@ func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, err
 	return out, err
 }
 
+// InstallHostHarness starts a managed install on a paired host. ListHostHarnesses reports its progress.
+func (s *SwarmService) InstallHostHarness(hostID, harness string) error {
+	if hostID == localSwarmHostID {
+		return errors.New("install harnesses on this computer in Settings, under Harnesses")
+	}
+	client, _, err := s.hostClient(hostID)
+	if err != nil {
+		return swarm.HarnessInstallUnavailable
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostHarnessTimeout)
+	defer cancel()
+	return client.InstallHarness(ctx, harness)
+}
+
 // AddHostHarnessAccount creates an account on a paired host. It still needs a sign-in.
 func (s *SwarmService) AddHostHarnessAccount(hostID, harness, label string) (swarm.HostHarnessAccount, error) {
 	var out swarm.HostHarnessAccount
@@ -207,8 +224,10 @@ func (s *SwarmService) AddHostHarnessAccount(hostID, harness, label string) (swa
 }
 
 // RemoveHostHarnessAccount deletes an account and its login from a paired host.
-func (s *SwarmService) RemoveHostHarnessAccount(hostID, harness, accountID string) error {
-	return s.callHostHarness(hostID, "harness.account.remove", map[string]any{"harness": harness, "accountId": accountID}, nil)
+func (s *SwarmService) RemoveHostHarnessAccount(hostID, harness, accountID string) (swarm.HostHarnessAccountRemoval, error) {
+	var out swarm.HostHarnessAccountRemoval
+	err := s.callHostHarness(hostID, "harness.account.remove", map[string]any{"harness": harness, "accountId": accountID}, &out)
+	return out, err
 }
 
 // SetActiveHostHarnessAccount makes an account the default for new sessions on a paired host.

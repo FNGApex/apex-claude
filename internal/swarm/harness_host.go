@@ -22,6 +22,9 @@ type HostHarness struct {
 	Name            string               `json:"name"`
 	Badge           string               `json:"badge,omitempty"`
 	Installed       bool                 `json:"installed"`
+	OnPath          bool                 `json:"onPath,omitempty"` // a CLI on PATH is separate from a managed install
+	Installing      bool                 `json:"installing,omitempty"`
+	InstallError    string               `json:"installError,omitempty"`
 	BinPath         string               `json:"binPath,omitempty"`
 	Version         string               `json:"version,omitempty"`
 	ActiveAccountID string               `json:"activeAccountId,omitempty"`
@@ -43,10 +46,18 @@ type HostHarnessAccount struct {
 	CreatedAt string `json:"createdAt,omitempty"`
 }
 
+// HostHarnessAccountRemoval is the successful result of harness.account.remove.
+// Older daemons return only ok.
+type HostHarnessAccountRemoval struct {
+	OK                    bool `json:"ok"`
+	ProviderLogoutSkipped bool `json:"providerLogoutSkipped,omitempty"`
+}
+
 // HostHarnessList is the result of harness.list.
 type HostHarnessList struct {
-	Harnesses []HostHarness  `json:"harnesses"`
-	Logins    []HarnessLogin `json:"logins"` // the latest sign-in of each account
+	InstallSupported bool           `json:"installSupported,omitempty"`
+	Harnesses        []HostHarness  `json:"harnesses"`
+	Logins           []HarnessLogin `json:"logins"` // the latest sign-in of each account
 }
 
 // HarnessLoginState is the state of a sign-in.
@@ -104,6 +115,45 @@ type HarnessLogin struct {
 type HarnessError string
 
 func (e HarnessError) Error() string { return string(e) }
+
+// ValidInstallHarness accepts only canonical IDs. An install request cannot select a path or command.
+func ValidInstallHarness(harness string) bool {
+	switch harness {
+	case "agy", "claude", "codex", "grok", "vibe":
+		return true
+	}
+	return false
+}
+
+// Install errors cross the pairing boundary as fixed messages, never as installer output.
+const (
+	HarnessInstallUnknown          HarnessError = "unknown harness"
+	HarnessInstallAlreadyInstalled HarnessError = "harness is already installed"
+	HarnessInstallClosed           HarnessError = "harness service is closed"
+	HarnessInstallFailed           HarnessError = "could not install harness on this host"
+	HarnessInstallTimedOut         HarnessError = "harness installation timed out"
+	HarnessInstallNeedsNode        HarnessError = "install Node.js and npm on this host and retry"
+	HarnessInstallNeedsUV          HarnessError = "install uv on this host and retry"
+	HarnessInstallNeedsPython      HarnessError = "check that uv can set up managed Python 3.14 on this host and retry"
+	HarnessInstallNeedsCurl        HarnessError = "install curl and bash on this host and retry"
+	HarnessInstallNeedsPowerShell  HarnessError = "install PowerShell on this host and retry"
+	HarnessInstallPermissions      HarnessError = "check harness data directory permissions on this host and retry"
+	HarnessInstallCancelled        HarnessError = "harness installation was cancelled"
+	HarnessInstallUnsupported      HarnessError = "update apex-swarmd on this host to install harnesses"
+	HarnessInstallUnavailable      HarnessError = "could not confirm the install request; check the host connection and retry"
+)
+
+// SafeInstallError keeps only known messages from a host. An empty status means no failure.
+func SafeInstallError(message string) string {
+	switch HarnessError(message) {
+	case "", HarnessInstallUnknown, HarnessInstallAlreadyInstalled, HarnessInstallClosed, HarnessInstallFailed,
+		HarnessInstallTimedOut, HarnessInstallNeedsNode, HarnessInstallNeedsUV, HarnessInstallNeedsPython, HarnessInstallNeedsCurl,
+		HarnessInstallNeedsPowerShell, HarnessInstallPermissions, HarnessInstallCancelled,
+		HarnessInstallUnsupported, HarnessInstallUnavailable:
+		return message
+	}
+	return HarnessInstallFailed.Error()
+}
 
 // HarnessLoginActiveError reports the sign-in that already runs for an account.
 type HarnessLoginActiveError struct{ Current HarnessLogin }

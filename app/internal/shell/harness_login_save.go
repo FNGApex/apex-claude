@@ -290,6 +290,9 @@ type promotedFile struct {
 
 // promote moves the login in dir into the account. After an error, undo is needed.
 func (p *loginPromotion) promote(staged ownDir) error {
+	if err := p.m.checkHostAccount(p.t.harness, p.account); err != nil {
+		return err
+	}
 	if _, err := p.m.privateDir("accounts", p.t.harness, p.account); err != nil {
 		return err
 	}
@@ -371,6 +374,9 @@ var errLoginFilesChanged = errors.New("another program changed the login files")
 // undo gives the account its old files back and checks that it has them. A file that no longer is what promote wrote
 // stays: a login that somebody made meanwhile, without the account's lock, is newer. After an error the backup must stay.
 func (p *loginPromotion) undo() error {
+	if err := p.m.checkHostAccount(p.t.harness, p.account); err != nil {
+		return err
+	}
 	if _, err := p.m.privateDir("accounts", p.t.harness, p.account); err != nil {
 		return err
 	}

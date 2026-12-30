@@ -96,6 +96,45 @@ the token out of command arguments. Remote commands skip local daemon discovery 
 Local commands use the store directly when no daemon is listening. Legacy commands can also use the store when
 an older daemon lacks the requested method. A listening daemon retains control of all `sleep`, `wake` and `lock` writes.
 
+### Installing Harnesses on a Paired Host
+
+In **Swarm Hosts**, select the paired host. Under **Harnesses & Accounts**, choose **Install** for the harness.
+Accounts require a managed install even if the CLI is on `PATH`. Claude requires the managed SDK. Once the list
+refreshes, choose **Add Account** if needed, then **Sign In**.
+
+The host continues the install if ApexCode disconnects. After reconnecting, use **Check Again** to see the current
+status. If the install failed, resolve any reported prerequisites on the host and choose **Retry**.
+
+Shutting down `apex-swarmd` cancels active installs. On Linux and macOS, the daemon terminates each installer's
+process group. A helper that detaches with `setsid` leaves that group and can outlive daemon shutdown.
+
+On Linux with systemd, run `systemctl show apex-swarmd -p KillMode` and confirm the output is
+`KillMode=control-group`. With this setting, systemd terminates remaining processes in the service's cgroup,
+including detached helpers still in that cgroup, when the service stops. Cancelling a single install does not
+trigger this cleanup. This safeguard does not apply on macOS or when the daemon runs outside systemd.
+
+**Account environment.** On paired hosts, `apex-swarmd` now applies only the variables that `SetAccountAPIKey`
+saves for that harness in the account's `env.json`. Other entries no longer take effect. The daemon logs ignored
+names without their values and leaves the file unchanged. Desktop handling of `env.json` is unchanged.
+
+| Harness | Accepted variables |
+|---|---|
+| Antigravity (`agy`) | `ANTIGRAVITY_API_KEY`, `GEMINI_API_KEY` (same key) |
+| Claude | `ANTHROPIC_API_KEY` |
+| Codex | `OPENAI_API_KEY` |
+| Grok | `XAI_API_KEY` |
+| Vibe | `MISTRAL_API_KEY`, `VIBE_AUTH_MECHANISM` (set to `api_key` so the key takes precedence over a Mistral sign-in) |
+
+If the daemon refuses the file, the account shows a permissions warning. Use a regular file owned by the
+daemon user (on Unix, prefer mode `0600`). Avoid links and restrict write access to the file and its parent
+directories before retrying.
+
+**Claude account removal.** When the desktop shares the host's harness data, a daemon install
+marker blocks sign-in for the affected harness. While `harnesses/bin/.claude-installing` exists, you can still
+remove a Claude account on the desktop or a paired host. ApexCode warns that it skipped provider logout.
+Sign out with Claude directly. On paired hosts, `harness.account.remove` reports success with
+`providerLogoutSkipped: true` in this case. Older daemons omit the flag.
+
 ### Events
 
 `/events` streams changes as server-sent events. A client that reads too slowly loses messages: after dropping one, the

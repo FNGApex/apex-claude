@@ -441,7 +441,7 @@
   <div class="content">
     {#if section === 'Connected Hosts'}
       <div class="row">
-        <span class="muted grow">Choose a host to browse its swarms.</span>
+        <span class="muted grow">Choose a host to browse swarms. On paired hosts you can also install harnesses and manage accounts.</span>
         <button type="button" disabled={!!pending} onclick={refresh}>Refresh</button>
       </div>
       <label class="row fleet">
@@ -548,7 +548,7 @@
                   creating = true;
                 }}>New Swarm on Host</button>
               {/if}
-              {#if id !== 'local'}<SwarmHostHarnesses {client} host={profile} />{/if}
+              {#if id !== 'local'}<SwarmHostHarnesses {client} host={profile} connected={host.connected} />{/if}
             </div>
           {/if}
         </section>
