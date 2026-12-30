@@ -1573,7 +1573,10 @@
     if (activeFocus && !highlight.nodes.has(node.name)) {
       return 0.22;
     }
-    return node.killed ? 0.42 : 1;
+    if (node.killed) {
+      return activeFocus && highlight.nodes.has(node.name) ? 0.88 : 0.52;
+    }
+    return 1;
   }
 
   function stateDotColor(state: SwarmMemberState): string {
@@ -3292,6 +3295,7 @@
                       </text>
                     {/if}
                     <text
+                      class="graph-node-label"
                       y="41.5"
                       text-anchor="middle"
                       fill="var(--fg)"
@@ -3302,6 +3306,7 @@
                     </text>
                     {#if subLabel}
                       <text
+                        class="graph-node-label"
                         y="53.5"
                         text-anchor="middle"
                         fill="var(--fg-dim)"
@@ -3408,6 +3413,7 @@
                       </text>
                     {/if}
                     <text
+                      class="graph-node-label"
                       y="43"
                       text-anchor="middle"
                       fill="var(--fg)"
@@ -3417,6 +3423,7 @@
                       @{truncateSvgLabel(node.name, 20)}
                     </text>
                     <text
+                      class="graph-node-label"
                       y="55"
                       text-anchor="middle"
                       fill="var(--fg-dim)"
@@ -3454,6 +3461,7 @@
                       {node.postCount}p
                     </text>
                     <text
+                      class="graph-node-label"
                       y="34"
                       text-anchor="middle"
                       fill="var(--fg)"
@@ -3464,6 +3472,7 @@
                     </text>
                     {#if subLabel}
                       <text
+                        class="graph-node-label"
                         y="45.5"
                         text-anchor="middle"
                         fill="var(--fg-dim)"
@@ -5344,6 +5353,13 @@
 
   .graph-node:focus-visible {
     outline: none;
+  }
+
+  .graph-node-label {
+    paint-order: stroke;
+    stroke: var(--bg);
+    stroke-width: 3px;
+    stroke-linejoin: round;
   }
 
   .node-pulse-ring {

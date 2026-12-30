@@ -1362,9 +1362,15 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
 
   if (rootBranches.length === 1) {
     const onlyRoot = rootBranches[0];
-    const anchorAngle = onlyRoot.parentName
-      ? (coreAngleMap.get(onlyRoot.parentName) ?? -Math.PI / 2)
-      : -Math.PI / 2;
+    const parentCore = onlyRoot.parentName
+      ? positionedCore.find((c) => c.name === onlyRoot.parentName)
+      : undefined;
+    // Place a solo center-rooted feature at upper-right (-45°) so its edge avoids HITL at 12 o'clock
+    // and leaves ring guide labels unobstructed.
+    const anchorAngle =
+      parentCore && parentCore.radius > 0
+        ? (coreAngleMap.get(onlyRoot.parentName!) ?? -Math.PI / 4)
+        : -Math.PI / 4;
     // Clamp virtual wedge so even 1 feature with 3-6 workers fans tightly behind its owner.
     const virtualSpan = TWO_PI * 0.65;
     fanChildrenLocally(
@@ -1382,7 +1388,9 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
     });
     const totalSectorWeight = sectorWeights.reduce((sum, w) => sum + w, 0);
 
-    let cursor = -Math.PI / 2 - (TWO_PI * sectorWeights[0]) / (2 * totalSectorWeight);
+    // Start the first sector boundary at 12 o'clock (-π/2) so 12 o'clock stays an open gutter
+    // for the ring guide labels (CORE HUB / FEATURES / WORKERS) and avoids slicing through HITL.
+    let cursor = -Math.PI / 2;
     rootBranches.forEach((root, idx) => {
       const slice = (TWO_PI * sectorWeights[idx]) / totalSectorWeight;
       const rootEnd = cursor + slice;
