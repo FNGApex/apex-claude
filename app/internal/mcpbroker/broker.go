@@ -1028,7 +1028,8 @@ func (b *Broker) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodPost:
-		b.handlePost(w, r, callerID)
+		ctx := b.withSecretSession(r.Context(), r.Header.Get("Authorization"))
+		b.handlePost(w, r.WithContext(ctx), callerID)
 	default:
 		w.Header().Set("Allow", "POST, DELETE")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})

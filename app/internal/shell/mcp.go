@@ -80,7 +80,18 @@ func (m *SessionManager) issueMCPServer(threadID string) (*acp.McpServer, error)
 	if b == nil {
 		return nil, nil
 	}
-	tok, err := b.IssueToken(threadID)
+	var tok string
+	issue := func() error {
+		var err error
+		tok, err = b.IssueToken(threadID)
+		return err
+	}
+	var err error
+	if p, _ := m.parityService(); p != nil {
+		err = p.endSecrets(threadID, false, issue)
+	} else {
+		err = issue()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -98,8 +109,16 @@ func (m *SessionManager) revokeMCPToken(threadID string) {
 	m.regMu.RLock()
 	b := m.broker
 	m.regMu.RUnlock()
-	if b != nil {
-		b.RevokeThread(threadID)
+	revoke := func() error {
+		if b != nil {
+			b.RevokeThread(threadID)
+		}
+		return nil
+	}
+	if p, _ := m.parityService(); p != nil {
+		p.endSecrets(threadID, false, revoke)
+	} else {
+		revoke()
 	}
 }
 
