@@ -88,10 +88,30 @@ func (s *SwarmService) PushBranchToHost(ctx context.Context, hostID, localRepoPa
 	if err != nil {
 		return swarm.GitBundleImport{}, err
 	}
+	ctx, cancel, err := s.bindFleetTransfer(ctx, hostID, client)
+	if err != nil {
+		return swarm.GitBundleImport{}, err
+	}
+	defer cancel()
 	exp, err := s.ExportBranchBundle(ctx, localRepoPath, branch, baseCommit)
 	if err != nil {
 		return swarm.GitBundleImport{}, err
 	}
+	return s.pushFleetBundle(ctx, hostID, client, redact, remoteRepoPath, exp, false)
+}
+
+// Internal callers can supply their own Git bindings, deadlines and cancellation.
+func (s *SwarmService) bindFleetTransfer(ctx context.Context, hostID string, client *swarm.Client) (context.Context, context.CancelFunc, error) {
+	pair, err := s.fleetPairContext(hostID, client)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(pair, cancel)
+	return ctx, func() { stop(); cancel() }, nil
+}
+
+func (s *SwarmService) pushFleetBundle(ctx context.Context, hostID string, client *swarm.Client, redact hostInfoRedactor, remoteRepoPath string, exp swarm.GitBundleExport, tracked bool) (swarm.GitBundleImport, error) {
 	params := map[string]any{
 		"branch":       exp.Branch,
 		"bundleBase64": base64.StdEncoding.EncodeToString(exp.Bundle),
@@ -99,12 +119,23 @@ func (s *SwarmService) PushBranchToHost(ctx context.Context, hostID, localRepoPa
 	if p := strings.TrimSpace(remoteRepoPath); p != "" {
 		params["repoPath"] = p
 	}
+	if tracked {
+		params["hostId"] = hostID
+		params["expectedCommit"] = exp.Commit
+	}
 	var imported swarm.GitBundleImport
+	if _, err := s.fleetPairContext(hostID, client); err != nil {
+		return swarm.GitBundleImport{}, err
+	}
 	if err := client.Call(ctx, "repo.bundle.push", params, &imported); err != nil {
 		return swarm.GitBundleImport{}, redactFleetGitError(hostCallError(err, client), redact)
 	}
-	if imported.Branch != exp.Branch || imported.Commit != exp.Commit ||
-		!strings.HasPrefix(imported.QuarantineRef, swarm.QuarantineRefPrefix) {
+	validRef := strings.HasPrefix(imported.QuarantineRef, swarm.QuarantineRefPrefix)
+	if tracked {
+		ref, err := swarm.FleetQuarantineRef(hostID, exp.Branch)
+		validRef = err == nil && imported.QuarantineRef == ref && imported.Bytes == exp.Bytes
+	}
+	if imported.Branch != exp.Branch || imported.Commit != exp.Commit || !validRef {
 		return swarm.GitBundleImport{}, errors.New("host returned invalid bundle import metadata")
 	}
 	imported.Branch = redact(imported.Branch)
@@ -136,8 +167,20 @@ func (s *SwarmService) FetchBranchFromHost(ctx context.Context, hostID, remoteRe
 	if err != nil {
 		return swarm.GitBundleImport{}, err
 	}
+	ctx, cancel, err := s.bindFleetTransfer(ctx, hostID, client)
+	if err != nil {
+		return swarm.GitBundleImport{}, err
+	}
+	defer cancel()
+	return s.fetchFleetBundle(ctx, hostID, client, redact, remoteRepoPath, resolvedLocal, branch, baseCommit, swarm.GitBundleImportOptions{})
+}
+
+func (s *SwarmService) fetchFleetBundle(ctx context.Context, hostID string, client *swarm.Client, redact hostInfoRedactor, remoteRepoPath, resolvedLocal, branch, baseCommit string, opts swarm.GitBundleImportOptions) (swarm.GitBundleImport, error) {
 	params := map[string]any{
 		"branch": branch,
+	}
+	if opts.HostID != "" {
+		params["preferIncremental"] = true
 	}
 	if p := strings.TrimSpace(remoteRepoPath); p != "" {
 		params["repoPath"] = p
@@ -151,6 +194,9 @@ func (s *SwarmService) FetchBranchFromHost(ctx context.Context, hostID, remoteRe
 		BundleBase64 string `json:"bundleBase64"`
 		Bytes        int64  `json:"bytes"`
 	}
+	if _, err := s.fleetPairContext(hostID, client); err != nil {
+		return swarm.GitBundleImport{}, err
+	}
 	if err := client.Call(ctx, "repo.bundle.fetch", params, &fetched); err != nil {
 		return swarm.GitBundleImport{}, redactFleetGitError(hostCallError(err, client), redact)
 	}
@@ -160,10 +206,21 @@ func (s *SwarmService) FetchBranchFromHost(ctx context.Context, hostID, remoteRe
 	if err := swarm.ValidateGitCommitSHA(fetched.Commit); err != nil {
 		return swarm.GitBundleImport{}, fmt.Errorf("host returned invalid commit sha: %w", err)
 	}
-	imported, err := swarm.ImportBranchBundleBase64(ctx, resolvedLocal, branch, fetched.BundleBase64, swarm.GitBundleImportOptions{
-		MaxBytes:       swarm.DefaultMaxGitBundleBytes,
-		ExpectedCommit: fetched.Commit,
-	})
+	if opts.ExpectedCommit != "" && fetched.Commit != opts.ExpectedCommit {
+		return swarm.GitBundleImport{}, errors.New("paired branch tip changed during fetch")
+	}
+	if opts.HostID != "" {
+		pad := len(fetched.BundleBase64) - len(strings.TrimRight(fetched.BundleBase64, "="))
+		size := base64.StdEncoding.DecodedLen(len(fetched.BundleBase64)) - pad
+		if pad > 2 || int64(size) != fetched.Bytes || size <= 0 || redact(fetched.Commit) != fetched.Commit {
+			return swarm.GitBundleImport{}, errors.New("invalid bundle metadata")
+		}
+	}
+	opts.ExpectedCommit = fetched.Commit
+	if _, err := s.fleetPairContext(hostID, client); err != nil {
+		return swarm.GitBundleImport{}, err
+	}
+	imported, err := swarm.ImportBranchBundleBase64(ctx, resolvedLocal, branch, fetched.BundleBase64, opts)
 	if err != nil {
 		return swarm.GitBundleImport{}, err
 	}

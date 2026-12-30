@@ -8,7 +8,7 @@
   import { isApexAgentSkill } from './apex';
   import { formatError, formatSafeError, harnessBadge, type BackendClient } from './backend';
   import { shouldSubmitPrompt } from './commands';
-  import { resolveLauncherSwarm } from './swarmLaunch';
+  import { buildPlacementRequest, FLEET_WORKLOAD_OPTIONS, resolveLauncherSwarm } from './swarmLaunch';
   import { copyText, openContextMenu } from './contextMenu';
   import { findSpatialNeighbor, listFocusableElements } from './tuiNav';
   import {
@@ -129,14 +129,7 @@
     { value: 'auto', label: 'Auto (Fleet)' },
   ];
 
-  const swarmWorkloadOptions: ApexSelectOption[] = [
-    { value: '', label: 'Auto / Linux Dev' },
-    { value: 'cpu_heavy', label: 'CPU Heavy' },
-    { value: 'ram_heavy', label: 'RAM Heavy' },
-    { value: 'gpu_cuda', label: 'GPU / CUDA' },
-    { value: 'general', label: 'General' },
-    { value: 'windows_only', label: 'Windows Only' },
-  ];
+  const swarmWorkloadOptions: ApexSelectOption[] = [...FLEET_WORKLOAD_OPTIONS];
 
   $effect(() => {
     if (
@@ -156,10 +149,7 @@
     fleetPreviewLoading = true;
     fleetPreviewError = '';
     void client
-      .selectFleetHost({
-        ...(cls ? { workloadClass: cls } : {}),
-        ...(reqHarness ? { requiredHarness: reqHarness } : {}),
-      })
+      .selectFleetHost(buildPlacementRequest(cls, reqHarness))
       .then((res) => {
         if (cancelled) return;
         fleetPreview = res;

@@ -100,6 +100,7 @@ type swarmHostsDocument struct {
 type remoteSwarmHost struct {
 	id     string
 	client *swarm.Client
+	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 
@@ -388,7 +389,7 @@ func (s *SwarmService) loadSwarmHosts() error {
 func (s *SwarmService) startSwarmHost(stored storedSwarmHost, info swarm.DaemonInfo, hostInfo *swarm.HostInfo) *remoteSwarmHost {
 	ctx, cancel := context.WithCancel(s.serviceCtx())
 	h := &remoteSwarmHost{
-		id: stored.ID, client: swarm.NewClient(info), cancel: cancel, done: make(chan struct{}), stored: stored,
+		id: stored.ID, client: swarm.NewClient(info), ctx: ctx, cancel: cancel, done: make(chan struct{}), stored: stored,
 		connected: hostInfo != nil, observed: hostInfo != nil, info: hostInfo,
 	}
 	go s.runSwarmHostLoop(ctx, h)
@@ -1610,6 +1611,7 @@ func (s *SwarmService) RemoveHost(hostID string) error {
 	set.mu.Lock()
 	h.releaseBy = deadline
 	set.mu.Unlock()
+	h.cancel()
 
 	if sessions := s.sessionManager(); sessions != nil {
 		sessions.detachRemoteHost(hostID)
@@ -1625,7 +1627,6 @@ func (s *SwarmService) RemoveHost(hostID string) error {
 	set.mu.Lock()
 	h.retired = true
 	set.mu.Unlock()
-	h.cancel()
 	<-h.done
 	err = s.updateSwarmHosts(func(doc *swarmHostsDocument) bool {
 		delete(doc.Fleet.Hosts, hostID)
@@ -1733,18 +1734,55 @@ func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) 
 	if strings.TrimSpace(req.Title) == "" {
 		return swarm.SwarmSnapshot{}, errors.New("swarm title is required")
 	}
-	client, _, err := s.hostClient(hostID)
+	if req.SyncBranch {
+		if err := swarm.ValidateFleetHostID(hostID); err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+		req.SwarmID = strings.TrimSpace(req.SwarmID)
+		if req.SwarmID == "" {
+			req.SwarmID = newAutoSwarmID()
+		}
+		if !swarm.IsSafeSwarmID(req.SwarmID) {
+			return swarm.SwarmSnapshot{}, errors.New("invalid swarmId")
+		}
+	}
+	client, host, err := s.hostClient(hostID)
 	if err != nil {
+		if req.SyncBranch {
+			return swarm.SwarmSnapshot{}, errors.New("paired fleet host unavailable")
+		}
 		return swarm.SwarmSnapshot{}, err
 	}
+	var placement *swarm.SwarmPlacementInfo
+	ctx := s.serviceCtx()
+	if req.SyncBranch {
+		var remotePath string
+		placement, remotePath, err = s.pushBeforeCreate(client, host, req, swarm.GitRepoInfo{}, swarm.GitRepoInfo{})
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+		req.RepoPaths = []string{remotePath}
+		ctx, err = s.fleetPairContext(hostID, client)
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+	}
 	req.RootThreadID = "" // a thread of this machine
-	ctx, cancel := context.WithTimeout(s.serviceCtx(), swarmHostPowerTimeout)
+	ctx, cancel := context.WithTimeout(ctx, swarmHostPowerTimeout)
 	defer cancel()
 	var snap swarm.SwarmSnapshot
 	if err := client.Call(ctx, "swarm.create", createSwarmParams(req), &snap); err != nil {
+		if req.SyncBranch {
+			return swarm.SwarmSnapshot{}, errFleetSyncCreate
+		}
 		return swarm.SwarmSnapshot{}, hostCallError(err, client)
 	}
-	if reqID := strings.TrimSpace(req.SwarmID); reqID != "" && snap.SwarmID != reqID {
+	if req.SyncBranch {
+		snap, err = s.projectFleetSyncLaunch(snap, req, host, client)
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+	} else if reqID := strings.TrimSpace(req.SwarmID); reqID != "" && snap.SwarmID != reqID {
 		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched swarmId")
 	}
 	if snap.SwarmID != "" {
@@ -1753,7 +1791,11 @@ func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) 
 			s.recordSwarmRepos(snap.SwarmID, snap.RepoPaths)
 		}
 	}
-	s.tagSnapshot(&snap, hostID)
+	if placement != nil {
+		snap.Placement = placement
+	} else {
+		s.tagSnapshot(&snap, hostID)
+	}
 	if snap.SwarmID != "" {
 		s.emit(EventSwarmChanged, snap)
 	}
