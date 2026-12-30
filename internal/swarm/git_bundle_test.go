@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -576,7 +577,7 @@ func TestGitBundleBlocksUntrustedInsteadOfAndSSHCommand(t *testing.T) {
 	t.Setenv("GIT_SSH", "sh")
 	t.Setenv("SSH_ASKPASS", canaryCmd)
 
-	// 1. ImportBranchBundle must succeed safely via git bundle unbundle without executing core.sshCommand.
+	// 1. ImportBranchBundle must succeed safely via git index-pack without executing core.sshCommand.
 	imp, err := ImportBranchBundle(ctx, repoB, "feat/insteadof-test", exp.Bundle, GitBundleImportOptions{
 		ExpectedCommit: exp.Commit,
 	})
@@ -686,5 +687,151 @@ func TestGitBundleRejectsAncestorSymlinkPaths(t *testing.T) {
 	inThroughSym := filepath.Join(symGrandparent, "sub", "valid.bundle")
 	if _, err := ImportBranchBundleFromFile(ctx, repoB, "master", inThroughSym, GitBundleImportOptions{}); !errors.Is(err, ErrGitBundlePathInvalid) {
 		t.Fatalf("ImportBranchBundleFromFile via symlink grandparent = %v, want ErrGitBundlePathInvalid", err)
+	}
+}
+
+func TestGitBundleRejectsFsckFailingObjectAndLeavesNoPackOrRef(t *testing.T) {
+	ctx := context.Background()
+	repoA, baseSHA := initTestRepoWithCommit(t)
+	repoB := cloneLocalTestRepo(t, repoA)
+	repoFull := cloneLocalTestRepo(t, repoA)
+
+	// Craft a malformed commit missing email addresses (triggers git fsck missingEmail error).
+	treeSHA := runTestGit(t, repoA, "rev-parse", baseSHA+"^{tree}")
+	badCommitPayload := fmt.Sprintf(
+		"tree %s\nparent %s\nauthor Bad Author 1700000000 +0000\ncommitter Bad Committer 1700000000 +0000\n\nmalformed commit missing email\n",
+		treeSHA, baseSHA,
+	)
+
+	hashCmd := exec.Command("git", "hash-object", "-t", "commit", "--stdin", "-w", "--literally")
+	hashCmd.Dir = repoA
+	hashCmd.Env = hardenedGitEnv()
+	hashCmd.Stdin = strings.NewReader(badCommitPayload)
+	hashOut, err := hashCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git hash-object --literally failed: %v\n%s", err, string(hashOut))
+	}
+	badCommitSHA := strings.TrimSpace(string(hashOut))
+	if err := ValidateGitCommitSHA(badCommitSHA); err != nil {
+		t.Fatalf("unexpected malformed commit sha %q: %v", badCommitSHA, err)
+	}
+	runTestGit(t, repoA, "update-ref", "refs/heads/feat/bad-fsck", badCommitSHA)
+
+	// Sanity-check that git fsck --strict actually rejects the crafted commit in repoA.
+	fsckSrc := exec.Command("git", "fsck", "--strict")
+	fsckSrc.Dir = repoA
+	fsckSrc.Env = hardenedGitEnv()
+	if out, fsckErr := fsckSrc.CombinedOutput(); fsckErr == nil {
+		t.Fatalf("expected git fsck --strict on source repo to fail for missingEmail commit, got ok:\n%s", string(out))
+	}
+
+	listInstalledPacks := func(t *testing.T, repo string) []string {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(repo, ".git", "objects", "pack"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			t.Fatalf("read pack dir: %v", err)
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasSuffix(name, ".pack") || strings.HasSuffix(name, ".idx") {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		return names
+	}
+
+	assertRejectedCleanly := func(t *testing.T, targetRepo string, bundleBytes []byte) {
+		t.Helper()
+		packsBefore := listInstalledPacks(t, targetRepo)
+		if _, err := ImportBranchBundle(ctx, targetRepo, "feat/bad-fsck", bundleBytes, GitBundleImportOptions{}); !errors.Is(err, ErrGitBundleInvalid) {
+			t.Fatalf("ImportBranchBundle(fsck-failing) = %v, want ErrGitBundleInvalid", err)
+		}
+		if refs := runTestGit(t, targetRepo, "for-each-ref", QuarantineRefPrefix); refs != "" {
+			t.Fatalf("fsck-failing bundle left behind quarantine refs: %q", refs)
+		}
+		if packsAfter := listInstalledPacks(t, targetRepo); !slices.Equal(packsBefore, packsAfter) {
+			t.Fatalf("fsck-failing bundle installed packfiles in .git/objects/pack: before=%v after=%v", packsBefore, packsAfter)
+		}
+		// Ensure the malformed commit was never installed into the target object database.
+		catCmd := exec.Command("git", "cat-file", "-e", badCommitSHA)
+		catCmd.Dir = targetRepo
+		catCmd.Env = hardenedGitEnv()
+		if err := catCmd.Run(); err == nil {
+			t.Fatalf("malformed commit %s unexpectedly present in target object database", badCommitSHA)
+		}
+		// Target repo must still pass git fsck --strict cleanly (zero malformed packfile retained).
+		runTestGit(t, targetRepo, "fsck", "--strict")
+	}
+
+	// 1. Incremental bundle (baseSHA..feat/bad-fsck).
+	incPath := filepath.Join(t.TempDir(), "bad-inc.bundle")
+	runTestGit(t, repoA, "bundle", "create", incPath, "refs/heads/feat/bad-fsck", "^"+baseSHA)
+	incBytes, err := os.ReadFile(incPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedCleanly(t, repoB, incBytes)
+
+	// 2. Full-history bundle (refs/heads/feat/bad-fsck).
+	fullPath := filepath.Join(t.TempDir(), "bad-full.bundle")
+	runTestGit(t, repoA, "bundle", "create", fullPath, "refs/heads/feat/bad-fsck")
+	fullBytes, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRejectedCleanly(t, repoFull, fullBytes)
+}
+
+func TestLocateBundlePackOffsetAndValidateIndexPackOutput(t *testing.T) {
+	sha40 := strings.Repeat("a", 40)
+	sha64 := strings.Repeat("b", 64)
+
+	validV2 := "# v2 git bundle\n" + sha40 + " refs/heads/main\n\nPACK\x00\x00\x00\x02"
+	off, err := locateBundlePackOffset(strings.NewReader(validV2))
+	if err != nil {
+		t.Fatalf("locateBundlePackOffset(v2) unexpected error: %v", err)
+	}
+	if got := validV2[off : off+4]; got != "PACK" {
+		t.Fatalf("v2 offset %d pointed to %q, want PACK", off, got)
+	}
+
+	validV3 := "# v3 git bundle\n@object-format=sha256\n" + sha64 + " refs/heads/main\n\nPACK\x00\x00\x00\x02"
+	off, err = locateBundlePackOffset(strings.NewReader(validV3))
+	if err != nil {
+		t.Fatalf("locateBundlePackOffset(v3) unexpected error: %v", err)
+	}
+	if got := validV3[off : off+4]; got != "PACK" {
+		t.Fatalf("v3 offset %d pointed to %q, want PACK", off, got)
+	}
+
+	invalidHeaders := []string{
+		"",
+		"# v1 git bundle\n" + sha40 + " refs/heads/main\n\nPACK",
+		"# v2 git bundle\n\nPACK",
+		"# v2 git bundle\r\n" + sha40 + " refs/heads/main\r\n\r\nPACK",
+		"# v2 git bundle\n" + sha40 + " refs/heads/main\n\nNOPE",
+		"# v2 git bundle\n" + sha40 + " refs/heads/main\n\nPAC",
+		"# v2 git bundle\n" + strings.Repeat("x", maxGitBundleHeaderBytes) + "\n\nPACK",
+	}
+	for i, tc := range invalidHeaders {
+		if _, err := locateBundlePackOffset(strings.NewReader(tc)); !errors.Is(err, ErrGitBundleInvalid) {
+			t.Errorf("invalidHeaders[%d] = %v, want ErrGitBundleInvalid", i, err)
+		}
+	}
+
+	for _, okOut := range []string{"pack\t" + sha40 + "\n", "keep\t" + sha64 + "\n", "pack\t" + sha40 + "\r\n"} {
+		if err := validateIndexPackOutput(okOut); err != nil {
+			t.Errorf("validateIndexPackOutput(%q) unexpected error: %v", okOut, err)
+		}
+	}
+	for _, badOut := range []string{"", "pack " + sha40 + "\n", "other\t" + sha40 + "\n", "pack\tnot-a-sha\n", "pack\t" + sha40 + "\nextra\n"} {
+		if err := validateIndexPackOutput(badOut); !errors.Is(err, ErrGitBundleInvalid) {
+			t.Errorf("validateIndexPackOutput(%q) = %v, want ErrGitBundleInvalid", badOut, err)
+		}
 	}
 }

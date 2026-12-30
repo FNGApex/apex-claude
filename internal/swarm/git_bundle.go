@@ -30,7 +30,15 @@ const (
 	defaultGitCommandTimeout = 60 * time.Second
 	maxGitMetadataOutput     = 1 << 20 // 1 MiB for rev-list / list-heads / rev-parse
 	maxGitStderrBytes        = 8 << 10 // 8 KiB bounded stderr capture
+	maxGitBundleHeaderBytes  = 64 << 10
 	gitStreamChunkBytes      = 32 << 10
+)
+
+var (
+	gitBundleV2Header  = []byte("# v2 git bundle\n")
+	gitBundleV3Header  = []byte("# v3 git bundle\n")
+	gitBundleHeaderEnd = []byte("\n\n")
+	gitPackMagic       = []byte("PACK")
 )
 
 var (
@@ -554,8 +562,9 @@ func ImportBranchBundleFromFile(ctx context.Context, repoPath, branch, bundlePat
 
 // ImportBranchBundleFromReader streams r into a private 0600 temp file (aborting immediately if
 // it exceeds MaxBytes), verifies the bundle contains ONLY refs/heads/<branch>, runs git bundle
-// verify + unbundle with fsck, verifies the target object is strictly a commit, and atomically
-// creates a unique quarantine ref without modifying HEAD or any existing ref.
+// verify, unpacks the embedded packfile via git index-pack --strict --fix-thin --stdin, verifies
+// the target object is strictly a commit, and atomically creates a unique quarantine ref without
+// modifying HEAD or any existing ref.
 func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, r io.Reader, opts GitBundleImportOptions) (GitBundleImport, error) {
 	ctx, cancel := ensureGitContext(ctx)
 	defer cancel()
@@ -653,21 +662,13 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 		return GitBundleImport{}, fmt.Errorf("%w: bundle verify failed", ErrGitBundleInvalid)
 	}
 
-	// 3. Unbundle objects directly via git bundle unbundle (bypasses URL transport / url.*.insteadOf
-	// rewriting completely while still running index-pack with transfer.fsckObjects=true).
-	unbundleOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "bundle", "unbundle", "--", tmpPath)
-	if err != nil {
-		return GitBundleImport{}, fmt.Errorf("%w: bundle unbundle failed", ErrGitBundleInvalid)
-	}
-	unbundledSHA, err := parseSingleBundleHead(unbundleOut, expectedRef)
-	if err != nil {
+	// 3. Unpack the embedded packfile directly with git index-pack --strict --fix-thin --stdin.
+	// Unlike git bundle unbundle (which invokes index-pack without --strict and silently bypasses
+	// transfer.fsckObjects), this enforces strict fsck on every object before installing any
+	// packfile while still completely bypassing git fetch, URL transport, url.*.insteadOf, and
+	// core.sshCommand.
+	if err := indexBundlePackfile(ctx, gitPath, resolved, hooksDir, tmpPath, maxBytes); err != nil {
 		return GitBundleImport{}, err
-	}
-	if unbundledSHA != advertisedSHA {
-		return GitBundleImport{}, fmt.Errorf("%w: unbundled commit mismatch", ErrGitBundleInvalid)
-	}
-	if opts.ExpectedCommit != "" && unbundledSHA != opts.ExpectedCommit {
-		return GitBundleImport{}, fmt.Errorf("%w: unbundled commit does not match expected commit", ErrGitBundleInvalid)
 	}
 
 	// 4. Verify the unpacked object is strictly a commit BEFORE creating any ref.
@@ -719,6 +720,79 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 		QuarantineRef: quarantineRef,
 		Bytes:         total,
 	}, nil
+}
+
+func indexBundlePackfile(ctx context.Context, gitPath, repoPath, hooksDir, bundlePath string, maxBytes int64) error {
+	f, err := os.Open(bundlePath)
+	if err != nil {
+		return fmt.Errorf("%w: open bundle file", ErrGitBundleInvalid)
+	}
+	defer f.Close()
+
+	packOffset, err := locateBundlePackOffset(f)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Seek(packOffset, io.SeekStart); err != nil {
+		return fmt.Errorf("%w: seek bundle packfile", ErrGitBundleInvalid)
+	}
+
+	indexOut, _, err := runHardenedGitOutputWithStdin(
+		ctx, gitPath, repoPath, hooksDir,
+		io.LimitReader(f, maxBytes),
+		"index-pack", "--strict", "--fix-thin", "--stdin",
+	)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: index-pack strict verification failed", ErrGitBundleInvalid)
+	}
+	return validateIndexPackOutput(indexOut)
+}
+
+func locateBundlePackOffset(r io.Reader) (int64, error) {
+	headerBuf, err := io.ReadAll(io.LimitReader(r, maxGitBundleHeaderBytes+int64(len(gitPackMagic))))
+	if err != nil {
+		return 0, fmt.Errorf("%w: read bundle header", ErrGitBundleInvalid)
+	}
+	var prefixLen int
+	switch {
+	case bytes.HasPrefix(headerBuf, gitBundleV2Header):
+		prefixLen = len(gitBundleV2Header)
+	case bytes.HasPrefix(headerBuf, gitBundleV3Header):
+		prefixLen = len(gitBundleV3Header)
+	default:
+		return 0, fmt.Errorf("%w: unsupported or malformed bundle header", ErrGitBundleInvalid)
+	}
+
+	sepIdx := bytes.Index(headerBuf, gitBundleHeaderEnd)
+	if sepIdx < prefixLen {
+		return 0, fmt.Errorf("%w: missing bundle header terminator", ErrGitBundleInvalid)
+	}
+	packOffset := sepIdx + len(gitBundleHeaderEnd)
+	if packOffset > maxGitBundleHeaderBytes {
+		return 0, fmt.Errorf("%w: bundle header exceeds maximum size", ErrGitBundleInvalid)
+	}
+	if len(headerBuf) < packOffset+len(gitPackMagic) || !bytes.Equal(headerBuf[packOffset:packOffset+len(gitPackMagic)], gitPackMagic) {
+		return 0, fmt.Errorf("%w: missing PACK magic after bundle header", ErrGitBundleInvalid)
+	}
+	return int64(packOffset), nil
+}
+
+func validateIndexPackOutput(out string) error {
+	line := strings.TrimRight(out, "\r\n")
+	if strings.ContainsAny(line, "\r\n") {
+		return fmt.Errorf("%w: unexpected multi-line index-pack output", ErrGitBundleInvalid)
+	}
+	kind, sha, ok := strings.Cut(line, "\t")
+	if !ok || (kind != "pack" && kind != "keep") {
+		return fmt.Errorf("%w: unexpected index-pack output", ErrGitBundleInvalid)
+	}
+	if err := ValidateGitCommitSHA(sha); err != nil {
+		return fmt.Errorf("%w: invalid index-pack checksum", ErrGitBundleInvalid)
+	}
+	return nil
 }
 
 func parseSingleBundleHead(out, expectedRef string) (string, error) {
@@ -899,7 +973,14 @@ func hardenedGitEnv() []string {
 }
 
 func runHardenedGitOutput(ctx context.Context, gitPath, repoPath, hooksDir string, args ...string) (string, int, error) {
+	return runHardenedGitOutputWithStdin(ctx, gitPath, repoPath, hooksDir, nil, args...)
+}
+
+func runHardenedGitOutputWithStdin(ctx context.Context, gitPath, repoPath, hooksDir string, stdin io.Reader, args ...string) (string, int, error) {
 	cmd := newHardenedGitCommand(ctx, gitPath, repoPath, hooksDir, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	stdout := &limitedBuffer{limit: maxGitMetadataOutput}
 	stderr := &limitedBuffer{limit: maxGitStderrBytes}
 	cmd.Stdout = stdout
