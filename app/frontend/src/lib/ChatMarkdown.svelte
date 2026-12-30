@@ -88,6 +88,12 @@
 
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { formatLedgerId } from './apex';
+  import {
+    ensureLedgerIndex,
+    getCachedLedgerIndex,
+    subscribeLedgerIndex,
+  } from './ledgerIndex';
   import {
     filePathBasename,
     formatLineRange,
@@ -99,13 +105,28 @@
     type InlineToken,
     type MediaKind,
   } from './markdown';
+  import {
+    enrichInlineTokens,
+    enrichProseLines,
+    formatThreadChipTitle,
+    hasPotentialLedgerRef,
+    type LedgerIndex,
+    type RichInlineToken,
+    type ThreadLookup,
+    type ThreadLookupEntry,
+  } from './richRefs';
 
   interface Props {
     text: string;
     client: BackendClient;
     cwd?: string;
+    repoPath?: string;
+    threadLookup?: ThreadLookup | null;
+    streaming?: boolean;
     mode?: 'prose' | 'inline';
     onOpenFileLink?: (filePath: string, lineStart?: number, lineEnd?: number) => void;
+    onOpenLedgerItem?: (repoPath: string, agent: string, itemId: number) => void;
+    onSelectThread?: (threadId: string) => void;
   }
 
   type MediaLoadState =
@@ -113,10 +134,64 @@
     | { status: 'ready'; preview: FilePreview }
     | { status: 'error'; error: string };
 
-  let { text, client, cwd = '', mode = 'prose', onOpenFileLink }: Props = $props();
+  let {
+    text,
+    client,
+    cwd = '',
+    repoPath = '',
+    threadLookup = null,
+    streaming = false,
+    mode = 'prose',
+    onOpenFileLink,
+    onOpenLedgerItem,
+    onSelectThread,
+  }: Props = $props();
 
   let proseLines = $derived(mode === 'prose' ? parseProseLines(text) : []);
   let inlineTokens = $derived(mode === 'inline' ? parseInlineTokens(text) : []);
+
+  let effectiveLedgerRepoPath = $derived((repoPath || cwd || '').trim());
+  let needsLedgerIndex = $derived(Boolean(effectiveLedgerRepoPath) && hasPotentialLedgerRef(text));
+  let ledgerIndexState = $state<LedgerIndex | null>(null);
+  let ledgerIndexRepoKey = $state('');
+  let ledgerIndex = $derived(
+    effectiveLedgerRepoPath
+      ? ledgerIndexRepoKey === effectiveLedgerRepoPath
+        ? ledgerIndexState
+        : getCachedLedgerIndex(effectiveLedgerRepoPath)
+      : null,
+  );
+
+  $effect(() => {
+    const targetRepo = effectiveLedgerRepoPath;
+    const shouldFetch = needsLedgerIndex;
+    if (!targetRepo) {
+      ledgerIndexRepoKey = '';
+      ledgerIndexState = null;
+      return;
+    }
+    ledgerIndexRepoKey = targetRepo;
+    ledgerIndexState = getCachedLedgerIndex(targetRepo);
+    const unsub = subscribeLedgerIndex(targetRepo, (idx) => {
+      ledgerIndexRepoKey = targetRepo;
+      ledgerIndexState = idx;
+    });
+    if (shouldFetch) {
+      void ensureLedgerIndex(client, targetRepo);
+    }
+    return unsub;
+  });
+
+  let enrichedProseLines = $derived(
+    mode === 'prose'
+      ? enrichProseLines(proseLines, { ledgerIndex, threadLookup, streaming })
+      : [],
+  );
+  let enrichedInlineTokens = $derived(
+    mode === 'inline'
+      ? enrichInlineTokens(inlineTokens, { ledgerIndex, threadLookup, streaming })
+      : [],
+  );
 
   let localMediaPaths = $derived.by<string[]>(() => {
     const paths = new Set<string>();
@@ -262,9 +337,51 @@
         return 'Caution';
     }
   }
+  function ledgerStatusClass(status: string): 'open' | 'in-progress' | 'closed' | 'unknown' {
+    const norm = (status || '').trim().toLowerCase();
+    if (norm === 'open') return 'open';
+    if (norm === 'in-progress' || norm === 'in_progress' || norm === 'active') return 'in-progress';
+    if (norm === 'closed' || norm === 'done') return 'closed';
+    return 'unknown';
+  }
+
+  function threadStateClass(runState?: string): 'running' | 'waiting' | 'error' | 'idle' {
+    const norm = (runState || '').trim().toLowerCase();
+    if (norm === 'running' || norm === 'starting') return 'running';
+    if (norm === 'waiting-permission') return 'waiting';
+    if (norm === 'error') return 'error';
+    return 'idle';
+  }
+
+  function ledgerChipTooltip(entry: {
+    id: number;
+    title: string;
+    agent: string;
+    kind: string;
+    status: string;
+  }): string {
+    return `#${formatLedgerId(entry.id)} · ${entry.title}\nAgent: ${entry.agent} · Kind: ${entry.kind || 'item'} · Status: ${entry.status || 'unknown'}`;
+  }
+
+  function ledgerChipAriaLabel(entry: {
+    id: number;
+    title: string;
+    kind: string;
+    status: string;
+  }): string {
+    return `Open ledger ${entry.kind || 'item'} #${formatLedgerId(entry.id)}: ${entry.title} (${entry.status || 'unknown'})`;
+  }
+
+  function threadChipTooltip(entry: ThreadLookupEntry, displayTitle: string): string {
+    return `${displayTitle} (${entry.id})${entry.harness ? ' · ' + entry.harness : ''}`;
+  }
+
+  function threadChipAriaLabel(entry: ThreadLookupEntry, displayTitle: string): string {
+    return `Open thread ${displayTitle} (${entry.id})`;
+  }
 </script>
 
-{#snippet renderTokens(tokens: InlineToken[])}
+{#snippet renderTokens(tokens: RichInlineToken[])}
   {#each tokens as tok, tIdx (tIdx)}
     {#if tok.kind === 'text'}
       {tok.text}
@@ -517,17 +634,88 @@
           </button>
         {/if}
       {/if}
+    {:else if tok.kind === 'ledger_ref'}
+      {@const entry = tok.entry}
+      {@const statusClass = ledgerStatusClass(entry.status)}
+      {@const idText = formatLedgerId(entry.id)}
+      <button
+        type="button"
+        class="md-ledger-chip status-{statusClass}"
+        data-slot="ledger-chip"
+        data-ledger-agent={entry.agent}
+        data-ledger-id={entry.id}
+        title={ledgerChipTooltip(entry)}
+        aria-label={ledgerChipAriaLabel(entry)}
+        onclick={(e) => {
+          e.stopPropagation();
+          onOpenLedgerItem?.(entry.repoPath || effectiveLedgerRepoPath, entry.agent, entry.id);
+        }}
+      >
+        <svg
+          class="md-chip-icon"
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.9"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <rect x="4" y="3" width="16" height="18" rx="2" ry="2"></rect>
+          <line x1="8" y1="8" x2="16" y2="8"></line>
+          <line x1="8" y1="12" x2="16" y2="12"></line>
+          <line x1="8" y1="16" x2="12" y2="16"></line>
+        </svg>
+        <span class="md-ledger-id" translate="no">#{idText}</span>
+        <span class="md-ledger-dot" aria-hidden="true"></span>
+        <span class="md-chip-title">{entry.title}</span>
+      </button>
+    {:else if tok.kind === 'thread_ref'}
+      {@const entry = tok.entry}
+      {@const stateClass = threadStateClass(entry.runState)}
+      {@const displayTitle = formatThreadChipTitle(entry)}
+      <button
+        type="button"
+        class="md-thread-chip state-{stateClass}"
+        data-slot="thread-chip"
+        data-thread-id={entry.id}
+        title={threadChipTooltip(entry, displayTitle)}
+        aria-label={threadChipAriaLabel(entry, displayTitle)}
+        onclick={(e) => {
+          e.stopPropagation();
+          onSelectThread?.(entry.id);
+        }}
+      >
+        <svg
+          class="md-chip-icon"
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.9"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+        </svg>
+        <span class="md-thread-dot" aria-hidden="true"></span>
+        <span class="md-chip-title">{displayTitle}</span>
+      </button>
     {/if}
   {/each}
 {/snippet}
 
 {#if mode === 'inline'}
   <div class="inline-markdown" data-slot="chat-markdown-inline">
-    {@render renderTokens(inlineTokens)}
+    {@render renderTokens(enrichedInlineTokens)}
   </div>
-{:else if proseLines.length > 0}
+{:else if enrichedProseLines.length > 0}
   <div class="prose-block" data-slot="chat-markdown">
-    {#each proseLines as line, lIdx (lIdx)}
+    {#each enrichedProseLines as line, lIdx (lIdx)}
       {#if line.kind === 'blank'}
         <div class="prose-gap" aria-hidden="true"></div>
       {:else if line.kind === 'hr'}
@@ -996,6 +1184,123 @@
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     color: var(--accent);
     flex-shrink: 0;
+  }
+
+  /* Clickable ledger task & friendly thread chips */
+  .md-ledger-chip,
+  .md-thread-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+    vertical-align: baseline;
+    padding: 1px 7px 1px 6px;
+    margin: 0 1px;
+    border-radius: var(--radius-sm, 6px);
+    border: 1px solid var(--border-subtle, var(--border));
+    background: var(--bg-elevated);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 0.87em;
+    line-height: 1.45;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+
+  .md-ledger-chip {
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
+  }
+
+  .md-thread-chip {
+    border-color: color-mix(in srgb, var(--border) 90%, transparent);
+    background: color-mix(in srgb, var(--fg) 5%, var(--bg-elevated));
+  }
+
+  .md-ledger-chip:hover {
+    background: color-mix(in srgb, var(--accent) 15%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  }
+
+  .md-thread-chip:hover {
+    background: color-mix(in srgb, var(--fg) 10%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  }
+
+  .md-ledger-chip:focus-visible,
+  .md-thread-chip:focus-visible {
+    outline: none;
+    box-shadow: var(--ring);
+    border-color: var(--accent);
+  }
+
+  .md-chip-icon {
+    flex-shrink: 0;
+    color: var(--fg-muted);
+  }
+
+  .md-ledger-chip .md-chip-icon {
+    color: var(--accent);
+  }
+
+  .md-ledger-id {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .md-ledger-dot,
+  .md-thread-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--fg-dim);
+  }
+
+  .md-ledger-chip.status-open .md-ledger-dot {
+    background: var(--accent);
+  }
+
+  .md-ledger-chip.status-in-progress .md-ledger-dot {
+    background: var(--warn);
+  }
+
+  .md-ledger-chip.status-closed .md-ledger-dot {
+    background: var(--ok);
+  }
+
+  .md-thread-chip.state-running .md-thread-dot {
+    background: var(--ok);
+  }
+
+  .md-thread-chip.state-waiting .md-thread-dot {
+    background: var(--warn);
+  }
+
+  .md-thread-chip.state-error .md-thread-dot {
+    background: var(--err);
+  }
+
+  .md-chip-title {
+    min-width: 0;
+    max-width: min(260px, 50vw);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg);
+  }
+
+  .prose-table .md-chip-title {
+    max-width: 180px;
   }
 
   /* External link */

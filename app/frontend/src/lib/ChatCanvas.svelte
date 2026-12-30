@@ -43,6 +43,7 @@
     parseSwarmSystemBlock,
   } from './messages';
   import type { PathFormatContext, WorkspaceRootEntry } from './paths';
+  import type { ThreadLookup } from './richRefs';
   import PermissionPrompt from './PermissionPrompt.svelte';
   import QuestionCard from './QuestionCard.svelte';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
@@ -156,6 +157,10 @@
     onOpenBrowser?: (url?: string) => void;
     onOpenFileLink?: (filePath: string, lineStart?: number, lineEnd?: number) => void;
     onFocusPane?: () => void;
+    threadLookup?: ThreadLookup;
+    workspaceRepoPath?: string;
+    onOpenLedgerItem?: (repoPath: string, agent: string, itemId: number) => void;
+    onSelectThread?: (threadId: string) => void;
   }
 
   let {
@@ -192,6 +197,10 @@
     onOpenBrowser,
     onOpenFileLink,
     onFocusPane,
+    threadLookup,
+    workspaceRepoPath = '',
+    onOpenLedgerItem,
+    onSelectThread,
   }: Props = $props();
 
   const voiceShortcutLabel = 'Ctrl+Space';
@@ -974,6 +983,7 @@
 
   let session = $derived(thread.session);
   let effectiveCwd = $derived((session.cwd || thread.info.cwd || '').trim());
+  let effectiveLedgerRepoPath = $derived(effectiveCwd || workspaceRepoPath || '');
   let pathCtx = $derived<PathFormatContext>({ cwd: effectiveCwd, workspaceRoots });
   let activePermission = $derived(session.pendingPermissions[0] ?? null);
   let activeQuestion = $derived(session.pendingQuestions[0] ?? null);
@@ -3174,6 +3184,8 @@
                       sender={legacyA2A.from}
                       target={legacyA2A.to}
                       sourceId={legacyA2A.fromThreadId}
+                      fromThreadId={legacyA2A.fromThreadId}
+                      toThreadId={legacyA2A.toThreadId}
                       badge={legacyA2A.subtype}
                       summary={legacyA2A.summary}
                       body={legacyA2A.body}
@@ -3184,7 +3196,11 @@
                       activeMatchIndex={activeMatchIdx}
                       {client}
                       cwd={effectiveCwd}
+                      repoPath={effectiveLedgerRepoPath}
+                      {threadLookup}
                       {onOpenFileLink}
+                      {onOpenLedgerItem}
+                      {onSelectThread}
                     />
                   {:else}
                   {@const userTime = formatMessageTimestamp(block.timestamp)}
@@ -3205,8 +3221,12 @@
                               text={block.text}
                               {client}
                               cwd={effectiveCwd}
+                              repoPath={effectiveLedgerRepoPath}
+                              {threadLookup}
                               mode="inline"
                               {onOpenFileLink}
+                              {onOpenLedgerItem}
+                              {onSelectThread}
                             />
                           </div>
                         {/if}
@@ -3250,6 +3270,8 @@
                     sender={parsed.from}
                     target={parsed.to}
                     sourceId={parsed.fromThreadId}
+                    fromThreadId={parsed.fromThreadId}
+                    toThreadId={parsed.toThreadId}
                     badge={parsed.subtype}
                     summary={parsed.summary}
                     body={parsed.body}
@@ -3263,7 +3285,11 @@
                     activeMatchIndex={activeMatchIdx}
                     {client}
                     cwd={effectiveCwd}
+                    repoPath={effectiveLedgerRepoPath}
+                    {threadLookup}
                     {onOpenFileLink}
+                    {onOpenLedgerItem}
+                    {onSelectThread}
                     onToggle={() => handleToggleBlock(block.id)}
                     onFocus={() => handleFocusBlock(block.id)}
                   />
@@ -3324,8 +3350,13 @@
                           text={seg.text}
                           {client}
                           cwd={effectiveCwd}
+                          repoPath={effectiveLedgerRepoPath}
+                          {threadLookup}
+                          streaming={isTurnActive && blockIndex === displayBlocks.length - 1 && sIdx === segments.length - 1}
                           mode="prose"
                           {onOpenFileLink}
+                          {onOpenLedgerItem}
+                          {onSelectThread}
                         />
                       {/if}
                     {/each}
@@ -3369,7 +3400,11 @@
                       activeMatchIndex={activeMatchIdx}
                       {client}
                       cwd={effectiveCwd}
+                      repoPath={effectiveLedgerRepoPath}
+                      {threadLookup}
                       {onOpenFileLink}
+                      {onOpenLedgerItem}
+                      {onSelectThread}
                     />
                   {:else}
                     <div class="sys-line {block.level}">

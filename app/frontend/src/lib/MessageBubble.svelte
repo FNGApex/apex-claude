@@ -5,6 +5,7 @@
   import HighlightedText from './HighlightedText.svelte';
   import { parseMessageSegments } from './markdown';
   import { extractMessagePreview, formatMessageTimestamp } from './messages';
+  import { resolveA2AThreadDisplay, type ThreadLookup } from './richRefs';
   import { countMatchesInText } from './search';
 
   interface Props {
@@ -13,6 +14,8 @@
     sender: string;
     target?: string;
     sourceId?: string;
+    fromThreadId?: string;
+    toThreadId?: string;
     badge?: string;
     featureId?: string;
     channel?: string;
@@ -32,7 +35,11 @@
     activeMatchIndex?: number;
     client?: BackendClient | null;
     cwd?: string;
+    repoPath?: string;
+    threadLookup?: ThreadLookup | null;
     onOpenFileLink?: (path: string, line?: number) => void;
+    onOpenLedgerItem?: (repoPath: string, agent: string, itemId: number) => void;
+    onSelectThread?: (threadId: string) => void;
     onToggle?: () => void;
     onFocus?: () => void;
     onSelect?: () => void;
@@ -45,6 +52,8 @@
     sender,
     target,
     sourceId,
+    fromThreadId,
+    toThreadId,
     badge,
     featureId,
     channel,
@@ -64,7 +73,11 @@
     activeMatchIndex = -1,
     client = null,
     cwd = '',
+    repoPath = '',
+    threadLookup = null,
     onOpenFileLink,
+    onOpenLedgerItem,
+    onSelectThread,
     onToggle,
     onFocus,
     onSelect,
@@ -93,8 +106,38 @@
   );
   let formattedTime = $derived(formatMessageTimestamp(timestamp));
   let senderLabel = $derived(variant === 'swarm' ? `@${sender}` : sender);
+  let senderDisplay = $derived(
+    variant === 'a2a'
+      ? resolveA2AThreadDisplay(sender, fromThreadId ?? sourceId, threadLookup)
+      : null,
+  );
+  let targetDisplay = $derived(
+    variant === 'a2a' && target
+      ? resolveA2AThreadDisplay(target, toThreadId, threadLookup)
+      : null,
+  );
+  let shownSenderRawId = $derived(
+    Boolean(
+      senderDisplay?.resolved &&
+        senderDisplay.rawId &&
+        senderDisplay.rawId !== senderDisplay.displayName,
+    ),
+  );
+  let shownTargetRawId = $derived(
+    Boolean(
+      targetDisplay?.resolved &&
+        targetDisplay.rawId &&
+        targetDisplay.rawId !== targetDisplay.displayName,
+    ),
+  );
   let cleanSourceChip = $derived(
-    sourceId && sourceId !== sender && sourceId !== target ? sourceId : '',
+    sourceId &&
+      sourceId !== sender &&
+      sourceId !== target &&
+      !(shownSenderRawId && sourceId === senderDisplay?.rawId) &&
+      !(shownTargetRawId && sourceId === targetDisplay?.rawId)
+      ? sourceId
+      : '',
   );
   let showSummaryInHeader = $derived(Boolean(summary && (collapsible || !displayBody)));
 
@@ -126,10 +169,52 @@
 
   {#if variant === 'a2a'}
     <span class="dir-arrow" aria-hidden="true">{isOutgoing ? '→' : '←'}</span>
-    <span class="sender mono">{senderLabel}</span>
+    {#if senderDisplay?.resolved}
+      {#if !collapsible && onSelectThread && senderDisplay.threadId}
+        <button
+          type="button"
+          class="thread-name-btn"
+          data-slot="a2a-thread-link"
+          data-thread-id={senderDisplay.threadId}
+          title={senderDisplay.tooltip}
+          onclick={(e) => {
+            e.stopPropagation();
+            onSelectThread?.(senderDisplay.threadId!);
+          }}
+        >{senderDisplay.displayName}</button>
+      {:else}
+        <span class="sender" title={senderDisplay.tooltip}>{senderDisplay.displayName}</span>
+      {/if}
+      {#if shownSenderRawId}
+        <span class="chip mono" data-slot="a2a-raw-id">{senderDisplay.rawId}</span>
+      {/if}
+    {:else}
+      <span class="sender mono">{senderLabel}</span>
+    {/if}
     {#if target}
       <span class="target-sep" aria-hidden="true">→</span>
-      <span class="target mono">{target}</span>
+      {#if targetDisplay?.resolved}
+        {#if !collapsible && onSelectThread && targetDisplay.threadId}
+          <button
+            type="button"
+            class="thread-name-btn"
+            data-slot="a2a-thread-link"
+            data-thread-id={targetDisplay.threadId}
+            title={targetDisplay.tooltip}
+            onclick={(e) => {
+              e.stopPropagation();
+              onSelectThread?.(targetDisplay.threadId!);
+            }}
+          >{targetDisplay.displayName}</button>
+        {:else}
+          <span class="target" title={targetDisplay.tooltip}>{targetDisplay.displayName}</span>
+        {/if}
+        {#if shownTargetRawId}
+          <span class="chip mono" data-slot="a2a-raw-id">{targetDisplay.rawId}</span>
+        {/if}
+      {:else}
+        <span class="target mono">{target}</span>
+      {/if}
     {/if}
     {#if cleanSourceChip}
       <span class="chip mono">{cleanSourceChip}</span>
@@ -180,8 +265,12 @@
             text={seg.text}
             {client}
             {cwd}
+            repoPath={repoPath || cwd}
+            {threadLookup}
             mode="prose"
             onOpenFileLink={onOpenFileLink ? (p, line) => onOpenFileLink(p, line) : undefined}
+            {onOpenLedgerItem}
+            {onSelectThread}
           />
         {:else}
           <pre class="bubble-plain">{seg.text}</pre>
@@ -583,6 +672,33 @@
     font-size: 11.5px;
     font-weight: 600;
     color: var(--fg);
+  }
+
+  .thread-name-btn {
+    padding: 0 2px;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    text-underline-offset: 2px;
+  }
+
+  .thread-name-btn:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+    background: transparent;
+  }
+
+  .thread-name-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--ring);
   }
 
   .mono {
