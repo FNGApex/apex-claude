@@ -891,6 +891,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			PreferredHarness: d.getPreferredHarness(id.SwarmID),
 			RepoPath:         repoPath,
 			FeatureID:        args.FeatureID,
+			SpawnedBy:        id.MemberName,
 			Branch:           args.Branch,
 			Worktree:         args.Worktree,
 			Lazy:             targetRole == swarm.RoleHardwareWatchdog && strings.TrimSpace(args.Brief) == "",
