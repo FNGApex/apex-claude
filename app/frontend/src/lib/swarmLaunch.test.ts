@@ -12,6 +12,7 @@ import {
   parseSwarmCommand,
   placeLaunchedThread,
   pickSwarmBoardRoot,
+  quickLaunch,
   resolveLauncherSwarm,
   skillsAfterSwarm,
   startPersistentSwarm,
@@ -200,5 +201,184 @@ describe('placeLaunchedThread', () => {
     const host = findTabWithThread(placed, 't-1');
     expect(host).not.toBeNull();
     expect(findLeaf(host!.layout.root, host!.layout.activePaneId)).not.toBeNull();
+  });
+});
+
+describe('fleet placement forwarding', () => {
+  it('forwards hostPolicy and workloadClass through startPersistentSwarm and quickLaunch', async () => {
+    const { client, calls } = fakeClient();
+    await startPersistentSwarm(client, {
+      rootThreadId: 't-1',
+      repoPath: '/repo',
+      harness: 'codex',
+      goal: 'heavy build',
+      hostPolicy: 'auto',
+      workloadClass: 'cpu_heavy',
+    });
+
+    expect(calls.createApexSwarm).toHaveBeenCalledWith({
+      title: 'heavy build',
+      rootThreadId: 't-1',
+      repoPaths: ['/repo'],
+      preferredHarness: 'codex',
+      hostPolicy: 'auto',
+      workloadClass: 'cpu_heavy',
+    });
+
+    const quickCalls = {
+      ...fakeClient().calls,
+      createThread: vi.fn(async () => ({ threadId: 't-2', cwd: '/repo' })),
+    };
+    const hooks = {
+      onThread: vi.fn(),
+      onSwarmStarted: vi.fn(),
+      onSwarmError: vi.fn(),
+    };
+    const launched = await quickLaunch(
+      quickCalls as unknown as BackendClient,
+      {
+        harness: 'claude',
+        workspaceId: 'ws-1',
+        swarm: true,
+        initialPrompt: 'cuda run',
+        hostPolicy: 'auto',
+        workloadClass: 'gpu_cuda',
+      },
+      hooks,
+    );
+    await launched.swarmStarted;
+
+    expect(quickCalls.createApexSwarm).toHaveBeenCalledWith({
+      title: 'cuda run',
+      rootThreadId: 't-2',
+      repoPaths: ['/repo'],
+      preferredHarness: 'claude',
+      hostPolicy: 'auto',
+      workloadClass: 'gpu_cuda',
+    });
+    expect(hooks.onSwarmError).not.toHaveBeenCalled();
+  });
+
+  it('omits hostPolicy and workloadClass when not specified', async () => {
+    const quickCalls = {
+      ...fakeClient().calls,
+      createThread: vi.fn(async () => ({ threadId: 't-3', cwd: '/repo' })),
+    };
+    const hooks = {
+      onThread: vi.fn(),
+      onSwarmStarted: vi.fn(),
+      onSwarmError: vi.fn(),
+    };
+    const launched = await quickLaunch(
+      quickCalls as unknown as BackendClient,
+      {
+        harness: 'agy',
+        workspaceId: 'ws-1',
+        swarm: true,
+        initialPrompt: 'default launch',
+      },
+      hooks,
+    );
+    await launched.swarmStarted;
+
+    const createArg = (quickCalls.createApexSwarm.mock.calls as unknown[][])[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(createArg).toEqual({
+      title: 'default launch',
+      rootThreadId: 't-3',
+      repoPaths: ['/repo'],
+      preferredHarness: 'agy',
+    });
+    expect('hostPolicy' in createArg).toBe(false);
+    expect('workloadClass' in createArg).toBe(false);
+  });
+
+  it('never sends local Windows repoPath to a remotely placed swarm', async () => {
+    const remoteSwarm = {
+      swarmId: 'sw-remote',
+      hostId: 'host-linux',
+      rootThreadId: '',
+      repoPaths: ['/srv/remote-repo'],
+    } as ApexSwarmSnapshot;
+    const calls = {
+      ensureSwarmDaemon: vi.fn(async () => ({})),
+      createApexSwarm: vi.fn(async () => remoteSwarm),
+      submitSwarmRequest: vi.fn(async () => ({ id: 'feat-1' })),
+      getApexSwarm: vi.fn(async () => remoteSwarm),
+    };
+
+    await startPersistentSwarm(calls as unknown as BackendClient, {
+      rootThreadId: 't-1',
+      repoPath: 'C:\\Users\\dev\\local-repo',
+      harness: 'claude',
+      goal: 'run on linux',
+      hostPolicy: 'auto',
+      workloadClass: 'linux_dev',
+    });
+
+    expect(calls.submitSwarmRequest).toHaveBeenCalledWith({
+      swarmId: 'sw-remote',
+      prompt: 'run on linux',
+      title: 'run on linux',
+      repoPath: '/srv/remote-repo',
+      preferredHarness: 'claude',
+    });
+
+    // When remote swarm has no repoPaths, send empty repoPath rather than local Windows cwd.
+    const emptyRepoRemote = { ...remoteSwarm, repoPaths: [] } as ApexSwarmSnapshot;
+    calls.createApexSwarm.mockResolvedValueOnce(emptyRepoRemote);
+    await startPersistentSwarm(calls as unknown as BackendClient, {
+      rootThreadId: 't-1',
+      repoPath: 'C:\\Users\\dev\\local-repo',
+      harness: 'claude',
+      goal: 'run without repo',
+      hostPolicy: 'auto',
+    });
+
+    expect(calls.submitSwarmRequest).toHaveBeenLastCalledWith({
+      swarmId: 'sw-remote',
+      prompt: 'run without repo',
+      title: 'run without repo',
+      repoPath: '',
+      preferredHarness: 'claude',
+    });
+  });
+
+  it('redacts bearer tokens and URL credentials in quickLaunch swarm errors', async () => {
+    const quickCalls = {
+      ...fakeClient().calls,
+      createThread: vi.fn(async () => ({ threadId: 't-err', cwd: '/repo' })),
+      createApexSwarm: vi.fn(async () => {
+        throw new Error(
+          'dial https://user:supersecret@host.invalid:9999/rpc?token=queryleak123 failed: Authorization: Bearer bearerleak456',
+        );
+      }),
+    };
+    const hooks = {
+      onThread: vi.fn(),
+      onSwarmStarted: vi.fn(),
+      onSwarmError: vi.fn(),
+    };
+    const launched = await quickLaunch(
+      quickCalls as unknown as BackendClient,
+      {
+        harness: 'claude',
+        workspaceId: 'ws-1',
+        swarm: true,
+        initialPrompt: 'build release',
+        hostPolicy: 'auto',
+      },
+      hooks,
+    );
+    await launched.swarmStarted;
+
+    expect(hooks.onSwarmError).toHaveBeenCalledOnce();
+    const errMsg = hooks.onSwarmError.mock.calls[0]?.[0] as string;
+    expect(errMsg).toContain('[redacted]');
+    expect(errMsg).not.toContain('supersecret');
+    expect(errMsg).not.toContain('queryleak123');
+    expect(errMsg).not.toContain('bearerleak456');
   });
 });

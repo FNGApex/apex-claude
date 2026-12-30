@@ -275,15 +275,16 @@ type SwarmSnapshot struct {
 	PendingHITLCount int               `json:"pendingHitlCount"`
 	ReflectionCount  int               `json:"reflectionCount"`
 
-	PowerState        string     `json:"powerState,omitempty"`
-	SleepingAt        string     `json:"sleepingAt,omitempty"`
-	SleepReason       string     `json:"sleepReason,omitempty"`
-	LastActivityAt    string     `json:"lastActivityAt,omitempty"`
-	AutoSleepAfterSec int        `json:"autoSleepAfterSec,omitempty"`
-	HostSessionID     string     `json:"hostSessionId,omitempty"`
-	HostID            string     `json:"hostId,omitempty"`
-	HostName          string     `json:"hostName,omitempty"`
-	Lock              *SwarmLock `json:"lock,omitempty"`
+	PowerState        string              `json:"powerState,omitempty"`
+	SleepingAt        string              `json:"sleepingAt,omitempty"`
+	SleepReason       string              `json:"sleepReason,omitempty"`
+	LastActivityAt    string              `json:"lastActivityAt,omitempty"`
+	AutoSleepAfterSec int                 `json:"autoSleepAfterSec,omitempty"`
+	HostSessionID     string              `json:"hostSessionId,omitempty"`
+	HostID            string              `json:"hostId,omitempty"`
+	HostName          string              `json:"hostName,omitempty"`
+	Placement         *SwarmPlacementInfo `json:"placement,omitempty"`
+	Lock              *SwarmLock          `json:"lock,omitempty"`
 	// LockError reports that lock.json of a live swarm cannot be read, so who holds the swarm is unknown: Lock is nil, yet
 	// the swarm must not be treated as unlocked. Forced acquire or release repairs it.
 	LockError string `json:"lockError,omitempty"`
@@ -643,12 +644,29 @@ type SubmitMergeRequestOpts struct {
 type WorkloadClass string
 
 const (
-	WorkloadLinuxDev WorkloadClass = "linux_dev"
-	WorkloadCPUHeavy WorkloadClass = "cpu_heavy"
-	WorkloadRAMHeavy WorkloadClass = "ram_heavy"
-	WorkloadGPUCUDA  WorkloadClass = "gpu_cuda"
-	WorkloadGeneral  WorkloadClass = "general"
+	WorkloadLinuxDev    WorkloadClass = "linux_dev"
+	WorkloadCPUHeavy    WorkloadClass = "cpu_heavy"
+	WorkloadRAMHeavy    WorkloadClass = "ram_heavy"
+	WorkloadGPUCUDA     WorkloadClass = "gpu_cuda"
+	WorkloadGeneral     WorkloadClass = "general"
+	WorkloadWindowsOnly WorkloadClass = "windows_only"
 )
+
+// SwarmPlacementInfo records fleet scheduler placement and repo-sync details for a swarm.
+type SwarmPlacementInfo struct {
+	HostPolicy       string        `json:"hostPolicy,omitempty"`
+	SelectedHostID   string        `json:"selectedHostId,omitempty"`
+	SelectedHostName string        `json:"selectedHostName,omitempty"`
+	WorkloadClass    WorkloadClass `json:"workloadClass,omitempty"`
+	Score            float64       `json:"score,omitempty"`
+	Reason           string        `json:"reason,omitempty"`
+	FallbackUsed     bool          `json:"fallbackUsed,omitempty"`
+	RemoteHeadCommit string        `json:"remoteHeadCommit,omitempty"`
+	RemoteBranch     string        `json:"remoteBranch,omitempty"`
+	LocalHeadCommit  string        `json:"localHeadCommit,omitempty"`
+	CommitsMatch     *bool         `json:"commitsMatch,omitempty"`
+	RepoSyncNote     string        `json:"repoSyncNote,omitempty"`
+}
 
 type GPUInfo struct {
 	Index         int      `json:"index"`

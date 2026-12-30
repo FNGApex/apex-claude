@@ -92,6 +92,7 @@ const (
 	ToolSwarmRead        = "swarm_read"
 	ToolSwarmConclude    = "swarm_conclude"
 	ToolFleetTelemetry   = "fleet_telemetry"
+	ToolFleetSelectHost  = "fleet_select_host"
 	ToolQuotaStatus      = "quota_status"
 	ToolQuotaSelect      = "quota_select"
 	ToolReflectionList   = "reflection_list"
@@ -332,6 +333,20 @@ type SwarmStartArgs struct {
 	Title            string   `json:"title"`
 	RepoPaths        []string `json:"repoPaths,omitempty"`
 	PreferredHarness string   `json:"preferredHarness,omitempty"`
+	HostPolicy       string   `json:"hostPolicy,omitempty"`
+	WorkloadClass    string   `json:"workloadClass,omitempty"`
+}
+
+// FleetSelectHostArgs are the arguments to fleet_select_host.
+type FleetSelectHostArgs struct {
+	WorkloadClass      string   `json:"workloadClass,omitempty"`
+	RequiredHarness    string   `json:"requiredHarness,omitempty"`
+	MinRAMFreeGB       float64  `json:"minRamFreeGb,omitempty"`
+	MinVRAMFreeMB      int      `json:"minVramFreeMb,omitempty"`
+	RequiredTags       []string `json:"requiredTags,omitempty"`
+	PreferredTags      []string `json:"preferredTags,omitempty"`
+	ExcludeHostIDs     []string `json:"excludeHostIds,omitempty"`
+	AllowLocalFallback *bool    `json:"allowLocalFallback,omitempty"`
 }
 
 // SwarmRequestArgs are the arguments to swarm_request.
@@ -390,6 +405,11 @@ type ReflectionFilterArgs struct {
 type FleetBackend interface {
 	FleetTelemetryEnabled(threadID string) bool
 	FleetTelemetry(context.Context, string) (any, error)
+}
+
+// FleetSelectBackend is an optional extension of FleetBackend exposing read-only host placement selection.
+type FleetSelectBackend interface {
+	FleetSelectHost(ctx context.Context, threadID string, args FleetSelectHostArgs) (any, error)
 }
 
 // SwarmQuotaBackend is an optional interface implemented by Backend to expose persistent
@@ -1160,6 +1180,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		}
 		if fleet, ok := b.backend.(FleetBackend); ok && fleet.FleetTelemetryEnabled(callerID) {
 			tools = append(tools, toolDefinition{Name: ToolFleetTelemetry, Description: "Read-only. Inspect local and paired host hardware and shared workload capacity. Does not reserve slots or route work.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}})
+			if _, canSelect := b.backend.(FleetSelectBackend); canSelect {
+				tools = append(tools, fleetSelectHostToolDefinition())
+			}
 		}
 		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
 			tools = append(tools, swarmQuotaToolDefinitions()...)
@@ -1316,6 +1339,18 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_telemetry takes no arguments"}
 		}
 		res, err := fleet.FleetTelemetry(ctx, callerID)
+		return toolOutcome(res, err), nil
+	case ToolFleetSelectHost:
+		fleet, ok := b.backend.(FleetBackend)
+		selector, canSelect := b.backend.(FleetSelectBackend)
+		if !ok || !canSelect || !fleet.FleetTelemetryEnabled(callerID) {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_select_host unavailable"}
+		}
+		var args FleetSelectHostArgs
+		if err := decodeOptionalStrict(rawArgs, &args); err != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_select_host arguments: " + err.Error()}
+		}
+		res, err := selector.FleetSelectHost(ctx, callerID, args)
 		return toolOutcome(res, err), nil
 	case ToolSwarmStart, ToolSwarmRequest, ToolSwarmStatus, ToolSwarmPost, ToolSwarmRead, ToolSwarmConclude,
 		ToolQuotaStatus, ToolQuotaSelect, ToolReflectionList, ToolReflectionDigest:
@@ -2168,6 +2203,23 @@ func backgroundCommandToolDefinitions() []toolDefinition {
 	}
 }
 
+func fleetSelectHostToolDefinition() toolDefinition {
+	return toolDefinition{
+		Name:        ToolFleetSelectHost,
+		Description: "Read-only. Deterministically select the best local or paired host for a workload class and hardware constraints. Does not create a swarm or reserve slots.",
+		InputSchema: objectSchema(map[string]any{
+			"workloadClass":      prop("string", "Optional workload class.", "linux_dev", "cpu_heavy", "ram_heavy", "gpu_cuda", "general", "windows_only"),
+			"requiredHarness":    prop("string", "Optional required ready harness id (claude, agy, codex, grok, vibe)."),
+			"minRamFreeGb":       prop("number", "Optional minimum free RAM in GiB (non-negative)."),
+			"minVramFreeMb":      prop("integer", "Optional minimum free GPU VRAM in MiB (non-negative)."),
+			"requiredTags":       stringArray("Optional tags the host must carry."),
+			"preferredTags":      stringArray("Optional tie-breaking preferred tags."),
+			"excludeHostIds":     stringArray("Optional host IDs to exclude."),
+			"allowLocalFallback": prop("boolean", "Allow falling back to local when no host has open slots and no hard requirements are unmet (default true)."),
+		}),
+	}
+}
+
 func swarmQuotaToolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
@@ -2179,6 +2231,8 @@ func swarmQuotaToolDefinitions() []toolDefinition {
 					"title":            map[string]any{"type": "string", "description": "Short title for the swarm."},
 					"repoPaths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository paths managed by the swarm."},
 					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness (claude, agy, codex, grok, vibe)."},
+					"hostPolicy":       map[string]any{"type": "string", "enum": []string{"local", "auto"}, "description": "Optional host placement policy: \"local\" (default) or \"auto\" (fleet scheduler)."},
+					"workloadClass":    map[string]any{"type": "string", "enum": []string{"linux_dev", "cpu_heavy", "ram_heavy", "gpu_cuda", "general", "windows_only"}, "description": "Optional workload class for \"auto\" host placement."},
 				},
 				"required":             []string{"title"},
 				"additionalProperties": false,

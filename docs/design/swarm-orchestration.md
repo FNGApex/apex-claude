@@ -202,6 +202,24 @@ After a daemon restart, a `working` member is `waiting` again, a `waking` swarm 
 asleep. The host session resumes when it is next needed (a prompt, a wake or a completion report), unless it was
 explicitly put to sleep or stopped.
 
+### Fleet Host Selection and Auto Placement (Phase 2)
+
+- **Deterministic host selection:** `SwarmService.SelectFleetHost` and the read-only `fleet_select_host` MCP tool (same
+  top-level/orchestrator visibility as `fleet_telemetry`) rank local and paired hosts from live telemetry and fleet
+  preferences for `linux_dev`, `cpu_heavy`, `ram_heavy`, `gpu_cuda`, `general`, and `windows_only` workloads without
+  creating swarms or reserving slots.
+- **Auto fleet placement:** Passing `hostPolicy: "auto"` (and optional `workloadClass`) to `CreateSwarm`,
+  `CreateSwarmOnHost("auto", ...)`, or `swarm_start` routes creation across eligible hosts; omitting `hostPolicy` stays
+  strictly local. When a local repository path is supplied, reachable remote hosts are verified in parallel via
+  `repo.info` against their configured `DefaultRepoPath` (never sending local paths remotely) and rejected unless they
+  share a git root commit. Placement metadata reports remote/local HEAD commits and states that local commits are not
+  pushed or bundled automatically.
+- **Timeout safety and remote reachability:** Auto-placed remote creations carry a caller-chosen `swarmId`; ambiguous or
+  timed-out responses probe `swarm.get(swarmId)` to recover an already-created swarm and never create a duplicate swarm
+  locally. Remotely placed swarms remain reachable through `swarm_status`, `swarm_request`, `swarm_post`, `swarm_read`,
+  and `swarm_conclude` without injecting local `cwd` on remote requests. Daemon branch-bundle RPCs (`repo.bundle.push` /
+  `repo.bundle.fetch` into quarantine refs) remain shell/daemon-internal and are not exposed as MCP tools.
+
 ## Per-ACP Usage-Limit Tracking (5h & Weekly)
 
 Shared package `internal/quota` tracks live usage and rate-limit headroom per `(harness, accountId, modelFamily)` across both `apex-swarmd` and the ApexCode TUI while keeping every ACP provider strictly isolated (no cross-provider pooling or automatic cross-provider failover):

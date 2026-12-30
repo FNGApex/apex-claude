@@ -2458,7 +2458,7 @@ func TestSwarmHostRPCSurface(t *testing.T) {
 		"AcquireSwarmLock": 3, "ReleaseSwarmLock": 2, "AttachHostSession": 1, "DetachHostSession": 1,
 		"ListHostHarnesses": 1, "AddHostHarnessAccount": 3, "RemoveHostHarnessAccount": 3, "SetActiveHostHarnessAccount": 3,
 		"StartHostHarnessLogin": 3, "HostHarnessLogins": 1, "SubmitHostHarnessLogin": 3, "CancelHostHarnessLogin": 2,
-		"OpenHostHarnessLogin": 2,
+		"OpenHostHarnessLogin": 2, "SelectFleetHost": 1,
 	}
 	service := reflect.TypeOf(&SwarmService{})
 	for name, params := range want {

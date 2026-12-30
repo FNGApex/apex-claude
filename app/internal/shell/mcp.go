@@ -18,6 +18,7 @@ import (
 	"apex/internal/layout"
 	"apex/internal/quota"
 	"apex/internal/repo"
+	"apex/internal/swarm"
 	"apex/internal/worker"
 )
 
@@ -1329,6 +1330,28 @@ func (m *SessionManager) FleetTelemetry(ctx context.Context, id string) (any, er
 	return fleetForMCP(svc.fleetTelemetry(ctx)), nil
 }
 
+// FleetSelectHost implements mcpbroker.FleetSelectBackend.
+func (m *SessionManager) FleetSelectHost(ctx context.Context, id string, args mcpbroker.FleetSelectHostArgs) (any, error) {
+	svc := m.swarmService()
+	if svc == nil || !m.FleetTelemetryEnabled(id) {
+		return nil, errors.New("fleet host selection unavailable")
+	}
+	decision, err := svc.selectFleetHost(ctx, swarm.PlacementRequest{
+		WorkloadClass:      swarm.WorkloadClass(strings.TrimSpace(args.WorkloadClass)),
+		RequiredHarness:    strings.TrimSpace(args.RequiredHarness),
+		MinRAMFreeGB:       args.MinRAMFreeGB,
+		MinVRAMFreeMB:      args.MinVRAMFreeMB,
+		RequiredTags:       args.RequiredTags,
+		PreferredTags:      args.PreferredTags,
+		ExcludeHostIDs:     args.ExcludeHostIDs,
+		AllowLocalFallback: args.AllowLocalFallback,
+	})
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
+	}
+	return fleetSelectionForMCP(decision), nil
+}
+
 // SwarmStart implements mcpbroker.SwarmQuotaBackend.
 func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, args mcpbroker.SwarmStartArgs) (any, error) {
 	caller, err := m.get(callerThreadID)
@@ -1346,20 +1369,38 @@ func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, ar
 	if svc == nil {
 		return nil, errors.New("swarm service unavailable")
 	}
+	if strings.EqualFold(strings.TrimSpace(args.HostPolicy), "auto") && !m.FleetTelemetryEnabled(callerThreadID) {
+		return nil, errors.New("auto fleet placement unavailable for this thread")
+	}
 	repos := args.RepoPaths
 	if len(repos) == 0 && cwd != "" {
 		repos = []string{cwd}
 	}
-	return svc.CreateSwarm(CreateSwarmRequest{
+	localPaths := make([]string, 0, len(repos)+2)
+	if cwd != "" {
+		localPaths = append(localPaths, cwd)
+	}
+	if svc.stateDir != "" {
+		localPaths = append(localPaths, svc.stateDir)
+	}
+	localPaths = append(localPaths, repos...)
+
+	snap, err := svc.CreateSwarm(CreateSwarmRequest{
 		Title:            args.Title,
 		RootThreadID:     callerThreadID,
 		RepoPaths:        repos,
 		PreferredHarness: args.PreferredHarness,
+		HostPolicy:       args.HostPolicy,
+		WorkloadClass:    args.WorkloadClass,
 	})
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), localPaths...)
+	}
+	return sanitizeSwarmSnapshotForMCP(snap, svc.currentRedactor()), nil
 }
 
 // SwarmRequest implements mcpbroker.SwarmQuotaBackend.
-func (m *SessionManager) SwarmRequest(_ context.Context, callerThreadID string, args mcpbroker.SwarmRequestArgs) (any, error) {
+func (m *SessionManager) SwarmRequest(ctx context.Context, callerThreadID string, args mcpbroker.SwarmRequestArgs) (any, error) {
 	caller, err := m.get(callerThreadID)
 	if err != nil {
 		return nil, err
@@ -1377,9 +1418,17 @@ func (m *SessionManager) SwarmRequest(_ context.Context, callerThreadID string, 
 	}
 	repoPath := strings.TrimSpace(args.RepoPath)
 	if repoPath == "" {
-		repoPath = cwd
+		hostID := svc.SwarmHostID(args.SwarmID)
+		if hostID == "" {
+			if hid, _, ok, _ := svc.remoteHostForSwarm(ctx, args.SwarmID); ok {
+				hostID = hid
+			}
+		}
+		if hostID == "" || hostID == localSwarmHostID {
+			repoPath = cwd
+		}
 	}
-	return svc.SubmitRequest(SwarmFeatureRequest{
+	ft, err := svc.SubmitRequest(SwarmFeatureRequest{
 		SwarmID:          args.SwarmID,
 		Prompt:           args.Prompt,
 		Title:            args.Title,
@@ -1387,6 +1436,10 @@ func (m *SessionManager) SwarmRequest(_ context.Context, callerThreadID string, 
 		Tier:             args.Tier,
 		PreferredHarness: args.PreferredHarness,
 	})
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), cwd, svc.stateDir)
+	}
+	return sanitizeFeatureTaskForMCP(ft, svc.currentRedactor()), nil
 }
 
 // SwarmStatus implements mcpbroker.SwarmQuotaBackend.
@@ -1398,10 +1451,22 @@ func (m *SessionManager) SwarmStatus(_ context.Context, callerThreadID string, a
 	if svc == nil {
 		return nil, errors.New("swarm service unavailable")
 	}
+	redact := svc.currentRedactor()
 	if id := strings.TrimSpace(args.SwarmID); id != "" {
-		return svc.GetSwarm(id)
+		snap, err := svc.GetSwarm(id)
+		if err != nil {
+			return nil, sanitizeSwarmErrorForMCP(err, redact, svc.stateDir)
+		}
+		return sanitizeSwarmSnapshotForMCP(snap, redact), nil
 	}
-	return svc.ListSwarms()
+	snaps, err := svc.ListAllSwarms()
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, redact, svc.stateDir)
+	}
+	for i := range snaps {
+		snaps[i] = sanitizeSwarmSnapshotForMCP(snaps[i], redact)
+	}
+	return snaps, nil
 }
 
 // SwarmPost implements mcpbroker.SwarmQuotaBackend.
@@ -1418,7 +1483,11 @@ func (m *SessionManager) SwarmPost(_ context.Context, callerThreadID string, arg
 	if agent == "" {
 		agent = callerThreadID
 	}
-	return svc.PostBoard(args.SwarmID, agent, args.Text, args.Channel)
+	res, err := svc.PostBoard(args.SwarmID, agent, args.Text, args.Channel)
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
+	}
+	return sanitizePostResultForMCP(res, svc.currentRedactor()), nil
 }
 
 // SwarmRead implements mcpbroker.SwarmQuotaBackend.
@@ -1430,7 +1499,11 @@ func (m *SessionManager) SwarmRead(_ context.Context, callerThreadID string, arg
 	if svc == nil {
 		return nil, errors.New("swarm service unavailable")
 	}
-	return svc.ReadBoard(args.SwarmID, args.Since, args.Limit, args.Seqs)
+	posts, err := svc.ReadBoard(args.SwarmID, args.Since, args.Limit, args.Seqs)
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
+	}
+	return sanitizeBoardPostsForMCP(posts, svc.currentRedactor()), nil
 }
 
 // SwarmConclude implements mcpbroker.SwarmQuotaBackend.
@@ -1449,7 +1522,11 @@ func (m *SessionManager) SwarmConclude(_ context.Context, callerThreadID string,
 	if svc == nil {
 		return nil, errors.New("swarm service unavailable")
 	}
-	return svc.ConcludeSwarm(args.SwarmID, args.ReflectionID)
+	meta, err := svc.ConcludeSwarm(args.SwarmID, args.ReflectionID)
+	if err != nil {
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
+	}
+	return sanitizeSwarmMetaForMCP(meta, svc.currentRedactor()), nil
 }
 
 // QuotaStatus implements mcpbroker.SwarmQuotaBackend.

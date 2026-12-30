@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { formatSafeError, type BackendClient } from './backend';
+  import SwarmFleetPlacementPanel from './SwarmFleetPlacementPanel.svelte';
   import SwarmHostHardwareCard from './SwarmHostHardwareCard.svelte';
   import SwarmHostHarnesses from './SwarmHostHarnesses.svelte';
   import FleetWatcherBar from './FleetWatcherBar.svelte';
@@ -394,6 +395,18 @@
     });
   }
 
+  async function attachCreatedAutoSwarm(hostId: string, sw: ApexSwarmSnapshot) {
+    await runAttachment('Attaching…', 'Swarm created. Attachment failed. Refresh and choose Attach to retry.', async () => {
+      if (expanded === hostId) swarms = [sw, ...swarms];
+      try {
+        await attach(hostId, sw.swarmId);
+      } catch (err) {
+        await recoverAttach(hostId, sw.swarmId,
+          'Swarm created. Attachment failed. Refresh and choose Attach to retry.', err);
+      }
+    });
+  }
+
   function copyToken() {
     const token = pairing?.token;
     if (!token) return;
@@ -459,6 +472,12 @@
       {#if prefError}<p class="error" role="alert">{prefError}</p>{/if}
       {#if stale}<p class="error" role="status">Fleet refresh failed. Displayed readings may be stale.</p>{/if}
       <FleetWatcherBar {client} {telemetry} onFocusThread={onFocusThread ? (id) => { onFocusThread(id); onClose(); } : undefined} />
+      <SwarmFleetPlacementPanel
+        {client}
+        {revision}
+        disabled={!!pending}
+        onCreated={attachCreatedAutoSwarm}
+      />
       {#each allHosts as host (host.profile.id)}
         {@const profile = host.profile}
         {@const id = profile.id}

@@ -6,7 +6,7 @@
   import ApexLogo from './ApexLogo.svelte';
   import ApexSelect, { type ApexSelectOption } from './ApexSelect.svelte';
   import { isApexAgentSkill } from './apex';
-  import { formatError, harnessBadge, type BackendClient } from './backend';
+  import { formatError, formatSafeError, harnessBadge, type BackendClient } from './backend';
   import { shouldSubmitPrompt } from './commands';
   import { resolveLauncherSwarm } from './swarmLaunch';
   import { copyText, openContextMenu } from './contextMenu';
@@ -40,10 +40,13 @@
     AddWorkspaceRequest,
     AgentInfo,
     ModelRepositorySnapshot,
+    PlacementDecision,
     ProjectDefaultsConfig,
     QuickLaunchOptions,
     SkillSummary,
+    SwarmHostPolicy,
     VoiceStatus,
+    WorkloadClass,
     Workspace,
   } from './types';
 
@@ -114,7 +117,64 @@
   let selectedModel = $state('');
   let selectedEffort = $state<EffortLevel>('');
   let swarmEnabled = $state(false);
+  let swarmHostPolicy = $state<SwarmHostPolicy>('local');
+  let swarmWorkloadClass = $state<WorkloadClass | ''>('');
+  let fleetPreview = $state<PlacementDecision | null>(null);
+  let fleetPreviewLoading = $state(false);
+  let fleetPreviewError = $state('');
   let launching = $state(false);
+
+  const swarmPlacementOptions: ApexSelectOption[] = [
+    { value: 'local', label: 'Local' },
+    { value: 'auto', label: 'Auto (Fleet)' },
+  ];
+
+  const swarmWorkloadOptions: ApexSelectOption[] = [
+    { value: '', label: 'Auto / Linux Dev' },
+    { value: 'cpu_heavy', label: 'CPU Heavy' },
+    { value: 'ram_heavy', label: 'RAM Heavy' },
+    { value: 'gpu_cuda', label: 'GPU / CUDA' },
+    { value: 'general', label: 'General' },
+    { value: 'windows_only', label: 'Windows Only' },
+  ];
+
+  $effect(() => {
+    if (
+      !swarmEnabled ||
+      swarmHostPolicy !== 'auto' ||
+      !client ||
+      typeof client.selectFleetHost !== 'function'
+    ) {
+      fleetPreview = null;
+      fleetPreviewLoading = false;
+      fleetPreviewError = '';
+      return;
+    }
+    const cls = swarmWorkloadClass;
+    const reqHarness = selectedHarness;
+    let cancelled = false;
+    fleetPreviewLoading = true;
+    fleetPreviewError = '';
+    void client
+      .selectFleetHost({
+        ...(cls ? { workloadClass: cls } : {}),
+        ...(reqHarness ? { requiredHarness: reqHarness } : {}),
+      })
+      .then((res) => {
+        if (cancelled) return;
+        fleetPreview = res;
+        fleetPreviewLoading = false;
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        fleetPreview = null;
+        fleetPreviewLoading = false;
+        fleetPreviewError = formatSafeError(err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
   let launchError = $state<string | null>(null);
 
   // Push-to-talk local Voice Mode state (100% local whisper.cpp, persisted at module scope)
@@ -1260,6 +1320,12 @@
         effort: effort || undefined,
         initialPrompt: rawCombined || undefined,
         swarm: swarmEnabled || undefined,
+        ...(swarmEnabled && swarmHostPolicy === 'auto'
+          ? {
+              hostPolicy: 'auto' as const,
+              workloadClass: swarmWorkloadClass || undefined,
+            }
+          : {}),
       });
       promptText = '';
       selectedSkills = [];
@@ -1932,6 +1998,25 @@
           >
             Swarm
           </button>
+
+          {#if swarmEnabled}
+            <ApexSelect
+              bind:value={swarmHostPolicy}
+              ariaLabel="Swarm placement"
+              compact={true}
+              disabled={launching}
+              options={swarmPlacementOptions}
+            />
+            {#if swarmHostPolicy === 'auto'}
+              <ApexSelect
+                bind:value={swarmWorkloadClass}
+                ariaLabel="Swarm workload class"
+                compact={true}
+                disabled={launching}
+                options={swarmWorkloadOptions}
+              />
+            {/if}
+          {/if}
         </div>
 
         <div class="controls-right">
@@ -1986,6 +2071,37 @@
           </button>
         </div>
       </div>
+
+      {#if swarmEnabled && swarmHostPolicy === 'auto'}
+        <div
+          class="fleet-preview-line"
+          role="status"
+          title="Preview only; re-checked at creation"
+        >
+          {#if fleetPreviewLoading && !fleetPreview}
+            <span class="fleet-preview-muted">Checking fleet placement…</span>
+          {:else if fleetPreviewError}
+            <span class="fleet-preview-err">Fleet preview unavailable: {fleetPreviewError}</span>
+          {:else if fleetPreview}
+            {#if fleetPreview.selectedHostId}
+              <span class="fleet-preview-host">
+                Fleet: {fleetPreview.selectedHostName || fleetPreview.selectedHostId}
+              </span>
+              <span class="fleet-preview-muted">
+                (score {Math.round(fleetPreview.score * 10) / 10}{fleetPreview.fallbackUsed ? ', fallback' : ''})
+              </span>
+            {:else}
+              <span class="fleet-preview-err">Fleet: No eligible host</span>
+            {/if}
+            {#if fleetPreview.reason}
+              <span class="fleet-preview-muted truncate">— {fleetPreview.reason}</span>
+            {/if}
+          {:else}
+            <span class="fleet-preview-muted">Auto (Fleet) placement enabled</span>
+          {/if}
+          <span class="fleet-preview-note">Preview only; re-checked at creation</span>
+        </div>
+      {/if}
 
       {#if launchError}
         <div class="err" role="alert">{launchError}</div>
@@ -3331,6 +3447,37 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .fleet-preview-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fleet-preview-host {
+    color: var(--fg);
+    font-weight: 500;
+  }
+
+  .fleet-preview-muted {
+    color: var(--fg-muted);
+    min-width: 0;
+  }
+
+  .fleet-preview-err {
+    color: var(--err);
+  }
+
+  .fleet-preview-note {
+    margin-left: auto;
+    color: var(--fg-dim);
+    font-size: 11px;
   }
 
   @media (prefers-reduced-motion: reduce) {

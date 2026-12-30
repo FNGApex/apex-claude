@@ -60,6 +60,7 @@ import {
   normalizeMergeWorkerResult,
   normalizeOffloadApexStateResult,
   normalizeOnboardProjectResult,
+  normalizePlacementDecision,
   normalizeProjectConfig,
   normalizeProjectConfigSnapshot,
   normalizeProjectInspection,
@@ -79,6 +80,7 @@ import {
   normalizeHostHarnessLogin,
   normalizeSwarmHostStatus,
   normalizeSwarmLock,
+  normalizeSwarmPlacementInfo,
   normalizeSwarmReflectionList,
   normalizeSwarmReflectionStats,
   normalizeThreadInfo,
@@ -3987,6 +3989,216 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(withoutSwarm?.swarmFeatureId).toBeUndefined();
     expect(withoutSwarm?.swarmSummary).toBeUndefined();
     expect(withoutSwarm?.swarmBody).toBeUndefined();
+  });
+
+  it('wires SelectFleetHost RPC, normalizers, snapshot placement metadata, and mock defaults', async () => {
+    expect(SWARM_METHODS.selectFleetHost).toBe(`${SWARM_SERVICE_FQN}.SelectFleetHost`);
+
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+
+    const rawDecision = {
+      selectedHostId: 'host-linux',
+      selectedHostName: 'Linux Worker',
+      workloadClass: 'gpu_cuda',
+      score: 92.5,
+      reason: 'highest GPU headroom with CUDA available',
+      fallbackUsed: true,
+      candidates: [
+        {
+          hostId: 'host-linux',
+          name: 'Linux Worker',
+          eligible: true,
+          score: 92.5,
+          availableSlots: 3,
+        },
+        {
+          hostId: 'local',
+          name: 'Local',
+          eligible: false,
+          score: 0,
+          availableSlots: 0,
+          rejectReason: 'no CUDA GPU detected',
+        },
+        null,
+        { name: 'missing-id' },
+      ],
+    };
+
+    const rawPlacement = {
+      hostPolicy: 'auto',
+      selectedHostId: 'host-linux',
+      selectedHostName: 'Linux Worker',
+      workloadClass: 'gpu_cuda',
+      score: 92.5,
+      reason: 'highest GPU headroom with CUDA available',
+      fallbackUsed: false,
+      remoteHeadCommit: 'abc1234',
+      remoteBranch: 'main',
+      localHeadCommit: 'def5678',
+      commitsMatch: false,
+      repoSyncNote: 'Remote branch is 2 commits behind local HEAD',
+    };
+
+    callByName
+      .mockResolvedValueOnce([rawDecision])
+      .mockResolvedValueOnce({
+        swarmId: 'sw-auto-1',
+        title: 'GPU Run',
+        hostId: 'host-linux',
+        hostName: 'Linux Worker',
+        placement: rawPlacement,
+        members: [],
+        posts: [],
+      })
+      .mockResolvedValueOnce({
+        swarmId: 'sw-auto-2',
+        title: 'Win Run',
+        hostId: 'local',
+        placement: { hostPolicy: 'auto', workloadClass: 'windows_only', selectedHostId: 'local' },
+        members: [],
+        posts: [],
+      });
+
+    const decision = await client.selectFleetHost({
+      workloadClass: 'gpu_cuda',
+      requiredHarness: 'codex',
+      minVramFreeMb: 8192,
+      allowLocalFallback: true,
+    });
+    expect(decision).toEqual({
+      selectedHostId: 'host-linux',
+      selectedHostName: 'Linux Worker',
+      workloadClass: 'gpu_cuda',
+      score: 92.5,
+      reason: 'highest GPU headroom with CUDA available',
+      fallbackUsed: true,
+      candidates: [
+        {
+          hostId: 'host-linux',
+          name: 'Linux Worker',
+          eligible: true,
+          score: 92.5,
+          availableSlots: 3,
+        },
+        {
+          hostId: 'local',
+          name: 'Local',
+          eligible: false,
+          score: 0,
+          availableSlots: 0,
+          rejectReason: 'no CUDA GPU detected',
+        },
+      ],
+    });
+
+    const createdOnHost = await client.createSwarmOnHost('auto', {
+      title: 'GPU Run',
+      repoPaths: ['/repo'],
+      preferredHarness: 'codex',
+      hostPolicy: 'auto',
+      workloadClass: 'gpu_cuda',
+    });
+    expect(createdOnHost.hostId).toBe('host-linux');
+    expect(createdOnHost.placement).toEqual(rawPlacement);
+
+    const createdApex = await client.createApexSwarm({
+      title: 'Win Run',
+      hostPolicy: 'auto',
+      workloadClass: 'windows_only',
+    });
+    expect(createdApex.placement).toEqual({
+      hostPolicy: 'auto',
+      workloadClass: 'windows_only',
+      selectedHostId: 'local',
+    });
+
+    expect(callByName.mock.calls).toEqual([
+      [
+        SWARM_METHODS.selectFleetHost,
+        {
+          workloadClass: 'gpu_cuda',
+          requiredHarness: 'codex',
+          minVramFreeMb: 8192,
+          allowLocalFallback: true,
+        },
+      ],
+      [
+        SWARM_METHODS.createSwarmOnHost,
+        'auto',
+        {
+          title: 'GPU Run',
+          repoPaths: ['/repo'],
+          preferredHarness: 'codex',
+          hostPolicy: 'auto',
+          workloadClass: 'gpu_cuda',
+        },
+      ],
+      [
+        SWARM_METHODS.createSwarm,
+        {
+          title: 'Win Run',
+          hostPolicy: 'auto',
+          workloadClass: 'windows_only',
+        },
+      ],
+    ]);
+
+    // Edge cases for placement normalizers
+    expect(normalizePlacementDecision(null)).toEqual({
+      selectedHostId: '',
+      selectedHostName: '',
+      workloadClass: 'general',
+      score: 0,
+      reason: '',
+      fallbackUsed: false,
+      candidates: [],
+    });
+    expect(
+      normalizePlacementDecision({
+        selectedHostId: 'local',
+        workloadClass: 'windows_only',
+        score: NaN,
+        fallbackUsed: 'true',
+      }),
+    ).toMatchObject({
+      selectedHostId: 'local',
+      workloadClass: 'windows_only',
+      score: 0,
+      fallbackUsed: false,
+    });
+    expect(normalizeSwarmPlacementInfo(null)).toBeUndefined();
+    expect(normalizeSwarmPlacementInfo({})).toBeUndefined();
+
+    // Watchdog slots accept windows_only class
+    const hw = normalizeSwarmHardwareSnapshot({
+      slots: [{ class: 'windows_only', available: 2, max: 4, score: 80, pressure: 'idle' }],
+    });
+    expect(hw.slots).toEqual([
+      { class: 'windows_only', available: 2, max: 4, score: 80, pressure: 'idle', reason: '' },
+    ]);
+
+    // Mock backend deterministic local placement & auto creation
+    const mem = createMemoryClient();
+    const mockDecision = await mem.selectFleetHost({ workloadClass: 'cpu_heavy' });
+    expect(mockDecision).toMatchObject({
+      selectedHostId: 'local',
+      workloadClass: 'cpu_heavy',
+      fallbackUsed: false,
+    });
+    expect(mockDecision.candidates[0]).toMatchObject({ hostId: 'local', eligible: true });
+
+    const mockSwarm = await mem.createSwarmOnHost('auto', {
+      title: 'Mock Auto',
+      hostPolicy: 'auto',
+      workloadClass: 'ram_heavy',
+    });
+    expect(mockSwarm.hostId).toBe('local');
+    expect(mockSwarm.placement).toMatchObject({
+      hostPolicy: 'auto',
+      selectedHostId: 'local',
+      workloadClass: 'ram_heavy',
+    });
   });
 
   it('preserves non-empty spawnedBy on normalizeApexSwarmMember and snapshot members', () => {

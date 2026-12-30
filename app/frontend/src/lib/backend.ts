@@ -167,6 +167,11 @@ import type {
   FleetWatcherSkillStatus,
   HostHardwarePrefs,
   HostHardwareProfile,
+  PlacementCandidate,
+  PlacementDecision,
+  PlacementRequest,
+  SwarmPlacementInfo,
+  WorkloadClass,
   WorkloadSlotOffer,
   SwarmHardwareSnapshot,
   SwarmHardwareToolRequest,
@@ -257,6 +262,7 @@ export const SWARM_METHODS = {
   getFleetPreferences: `${SWARM_SERVICE_FQN}.GetFleetPreferences`,
   setFleetPreferences: `${SWARM_SERVICE_FQN}.SetFleetPreferences`,
   updateSwarmHostHardwarePrefs: `${SWARM_SERVICE_FQN}.UpdateSwarmHostHardwarePrefs`,
+  selectFleetHost: `${SWARM_SERVICE_FQN}.SelectFleetHost`,
   listHosts: `${SWARM_SERVICE_FQN}.ListHosts`,
   addHost: `${SWARM_SERVICE_FQN}.AddHost`,
   removeHost: `${SWARM_SERVICE_FQN}.RemoveHost`,
@@ -939,6 +945,7 @@ export interface BackendClient {
   getFleetPreferences(): Promise<FleetPreferences>;
   setFleetPreferences(prefs: FleetPreferences): Promise<FleetPreferences>;
   updateSwarmHostHardwarePrefs(hostId: string, prefs: HostHardwarePrefs): Promise<FleetPreferences>;
+  selectFleetHost(req?: PlacementRequest): Promise<PlacementDecision>;
   listHosts(): Promise<SwarmHostStatus[]>;
   addHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus>;
   removeHost(hostId: string): Promise<void>;
@@ -3006,6 +3013,84 @@ function fleetTelemetry(raw: unknown): FleetTelemetrySnapshot {
   return advisories ? { hosts, advisories } : { hosts };
 }
 
+const WORKLOAD_CLASSES: ReadonlySet<string> = new Set<WorkloadClass>([
+  'linux_dev',
+  'cpu_heavy',
+  'ram_heavy',
+  'gpu_cuda',
+  'general',
+  'windows_only',
+]);
+
+function isWorkloadClass(v: unknown): v is WorkloadClass {
+  return typeof v === 'string' && WORKLOAD_CLASSES.has(v);
+}
+
+function normalizePlacementCandidate(raw: unknown): PlacementCandidate | null {
+  if (!isRecord(raw)) return null;
+  const hostId = asString(raw.hostId);
+  if (!hostId) return null;
+  const out: PlacementCandidate = {
+    hostId,
+    name: asString(raw.name) || hostId,
+    eligible: raw.eligible === true,
+    score: asNumber(raw.score, 0),
+    availableSlots: asNonNegInt(raw.availableSlots),
+  };
+  if (typeof raw.rejectReason === 'string' && raw.rejectReason) {
+    out.rejectReason = raw.rejectReason;
+  }
+  return out;
+}
+
+export function normalizePlacementDecision(raw: unknown): PlacementDecision {
+  const src = unwrapEventData(raw);
+  const rec = isRecord(src) ? src : {};
+  const candidates = Array.isArray(rec.candidates)
+    ? rec.candidates
+        .map(normalizePlacementCandidate)
+        .filter((c): c is PlacementCandidate => c !== null)
+    : [];
+  return {
+    selectedHostId: asString(rec.selectedHostId),
+    selectedHostName: asString(rec.selectedHostName),
+    workloadClass: isWorkloadClass(rec.workloadClass) ? rec.workloadClass : 'general',
+    score: asNumber(rec.score, 0),
+    reason: asString(rec.reason),
+    fallbackUsed: rec.fallbackUsed === true,
+    candidates,
+  };
+}
+
+export function normalizeSwarmPlacementInfo(raw: unknown): SwarmPlacementInfo | undefined {
+  const src = unwrapEventData(raw);
+  if (!isRecord(src)) return undefined;
+  const out: SwarmPlacementInfo = {};
+  for (const key of [
+    'hostPolicy',
+    'selectedHostId',
+    'selectedHostName',
+    'workloadClass',
+    'reason',
+    'remoteHeadCommit',
+    'remoteBranch',
+    'localHeadCommit',
+    'repoSyncNote',
+  ] as const) {
+    if (typeof src[key] === 'string' && src[key]) out[key] = src[key];
+  }
+  if (typeof src.score === 'number' && Number.isFinite(src.score)) {
+    out.score = src.score;
+  }
+  if (typeof src.fallbackUsed === 'boolean') {
+    out.fallbackUsed = src.fallbackUsed;
+  }
+  if (typeof src.commitsMatch === 'boolean') {
+    out.commitsMatch = src.commitsMatch;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnapshot {
   const src = unwrapEventData(raw);
   const rec = isRecord(src) ? src : {};
@@ -3036,8 +3121,7 @@ export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnaps
   }));
   if (Array.isArray(rec.slots)) out.slots = records(rec.slots).flatMap(s => {
     const kind = s.class;
-    if (kind !== 'general' && kind !== 'linux_dev' && kind !== 'cpu_heavy' &&
-        kind !== 'ram_heavy' && kind !== 'gpu_cuda') return [];
+    if (!isWorkloadClass(kind)) return [];
     const pressure = s.pressure;
     return [{
       class: kind, available: reading(s.available), max: reading(s.max), score: reading(s.score),
@@ -3339,6 +3423,8 @@ export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
   if (isRecord(rec.watchdog)) {
     snap.watchdog = normalizeSwarmHardwareSnapshot(rec.watchdog);
   }
+  const placement = normalizeSwarmPlacementInfo(rec.placement);
+  if (placement) snap.placement = placement;
   return snap;
 }
 
@@ -6689,6 +6775,11 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return fleetPreferences(await adapter.callByName(SWARM_METHODS.updateSwarmHostHardwarePrefs, hostId, prefs));
     },
 
+    async selectFleetHost(req?: PlacementRequest): Promise<PlacementDecision> {
+      const result = await adapter.callByName(SWARM_METHODS.selectFleetHost, req ?? {});
+      return normalizePlacementDecision(result);
+    },
+
     async listHosts(): Promise<SwarmHostStatus[]> {
       const result = await adapter.callByName(SWARM_METHODS.listHosts);
       return normalizeSwarmHostStatusList(result);
@@ -7431,6 +7522,31 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         case SWARM_METHODS.updateSwarmHostHardwarePrefs:
           fleet.hosts[getHost(String(args[0])).id] = args[1] as HostHardwarePrefs;
           return fleet;
+        case SWARM_METHODS.selectFleetHost: {
+          const req = isRecord(args[0]) ? (args[0] as PlacementRequest) : {};
+          const workloadClass: WorkloadClass = isWorkloadClass(req.workloadClass)
+            ? req.workloadClass
+            : fleet.preferLinux
+              ? 'linux_dev'
+              : 'general';
+          return {
+            selectedHostId: local.id,
+            selectedHostName: local.name,
+            workloadClass,
+            score: 100,
+            reason: 'Selected local host in mock mode',
+            fallbackUsed: false,
+            candidates: [
+              {
+                hostId: local.id,
+                name: local.name,
+                eligible: true,
+                score: 100,
+                availableSlots: 4,
+              },
+            ],
+          } satisfies PlacementDecision;
+        }
         case SWARM_METHODS.listHosts:
           return listHosts();
         case SWARM_METHODS.testHost:
@@ -7541,12 +7657,30 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         case SWARM_METHODS.createSwarm:
         case SWARM_METHODS.createSwarmOnHost: {
           const onHost = methodName === SWARM_METHODS.createSwarmOnHost;
-          const host = onHost ? getHost(String(args[0])) : local;
-          const req = args[onHost ? 1 : 0] as CreateSwarmRequest;
+          const rawHostId = onHost ? String(args[0]) : '';
+          const req = (args[onHost ? 1 : 0] ?? {}) as CreateSwarmRequest;
+          const isAuto = rawHostId === 'auto' || req.hostPolicy === 'auto';
+          const host = onHost && !isAuto ? getHost(rawHostId) : local;
+          const placement: SwarmPlacementInfo | undefined = isAuto
+            ? {
+                hostPolicy: 'auto',
+                selectedHostId: host.id,
+                selectedHostName: host.name,
+                workloadClass: isWorkloadClass(req.workloadClass)
+                  ? req.workloadClass
+                  : fleet.preferLinux
+                    ? 'linux_dev'
+                    : 'general',
+                score: 100,
+                reason: 'Selected local host in mock mode',
+                fallbackUsed: false,
+              }
+            : undefined;
           const snap = normalizeApexSwarmSnapshot({
             swarmId: `sw-${++nextId}`, title: req.title || 'Swarm', rootThreadId: req.rootThreadId,
             repoPaths: req.repoPaths, createdAt: new Date().toISOString(), live: true, elastic: true,
             hostId: host.id, hostName: host.name, powerState: 'awake', lock: null,
+            placement,
             members: [], posts: [],
           });
           swarms.set(snap.swarmId, snap);
