@@ -222,7 +222,7 @@ func TestCrashRecoveryPreservesScrollbackCancelsPermissionsAndDrainsQueuedA2A(t 
 	var errSnap SessionSnapshot
 	waitUntil(t, "recovering backoff state", func() bool {
 		errSnap, _ = m.Snapshot(target.ThreadID)
-		return errSnap.State == StateError && errSnap.Recovering && errSnap.CrashCount == 1
+		return errSnap.State == StateError && errSnap.Recovering && errSnap.CrashCount == 1 && clk.pendingCount() == 1
 	})
 	if len(errSnap.PendingPermissions) != 0 {
 		t.Fatalf("pending permissions not cleared on crash: %+v", errSnap.PendingPermissions)

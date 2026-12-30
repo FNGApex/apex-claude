@@ -289,22 +289,23 @@ func TestGrokAndVibeSignInUsesTheAccountDirectory(t *testing.T) {
 	m, _ := newFakeInstallManager(t)
 	var launched string
 	m.openGUI = func(cmd string) error { launched = cmd; return nil }
-	for id, want := range map[string][]string{
-		"grok": {"GROK_HOME=", "grok-native", " login"},
-		"vibe": {"VIBE_HOME=", "VIBE_TEST_DISABLE_KEYRING=", "vibe-acp", " --setup"},
-	} {
-		st, err := m.InstallHarness(context.Background(), id, "")
-		if err != nil {
-			t.Fatal(err)
+	st, err := m.InstallHarness(context.Background(), "grok", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.LaunchAccountSignIn("grok", st.Accounts[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"GROK_HOME=", "grok-native", " login", st.Accounts[0].ConfigDir} {
+		if !strings.Contains(launched, part) {
+			t.Errorf("Grok sign-in %q lacks %q", launched, part)
 		}
-		if _, err := m.LaunchAccountSignIn(id, st.Accounts[0].ID); err != nil {
-			t.Fatal(err)
-		}
-		for _, part := range append(want, st.Accounts[0].ConfigDir) {
-			if !strings.Contains(launched, part) {
-				t.Errorf("%s sign-in %q lacks %q", id, launched, part)
-			}
-		}
+	}
+
+	r, id := newDesktopVibeRig(t, "ok")
+	result, err := r.m.LaunchAccountSignIn("vibe", id)
+	if err != nil || !result.Launched || result.Command != "" {
+		t.Fatal("Vibe did not launch native sign-in")
 	}
 }
 

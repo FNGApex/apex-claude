@@ -31,11 +31,13 @@ const (
 )
 
 const (
-	mockCodexURL  = "https://auth.openai.com/codex/device"
-	mockClaudeURL = "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=xyz"
-	mockGrokURL   = "https://accounts.x.ai/oauth2/device?user_code=VGB5-A5AR"
-	mockVibeURL   = "https://auth.mistral.ai/oauth2/device/verify?user_code=WXYZ-1234"
-	mockAgyURL    = "https://accounts.google.com/o/oauth2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=xyz"
+	mockCodexURL   = "https://auth.openai.com/codex/device"
+	mockClaudeURL  = "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=xyz"
+	mockGrokURL    = "https://accounts.x.ai/oauth2/device?user_code=VGB5-A5AR"
+	mockBrowserURL = "https://auth.mistral.ai/oauth2/auth?client_id=test&scope=openid&nonce=xyz&audience=vibe&response_type=code&code_challenge_method=S256&code_challenge=challenge&state=secret-state&redirect_uri=http%3A%2F%2F127.0.0.1%3A8766%2Fcallback"
+	mockAttempt    = "attempt-secret"
+	mockVibeURL    = "https://auth.mistral.ai/oauth2/device/verify?user_code=WXYZ-1234"
+	mockAgyURL     = "https://accounts.google.com/o/oauth2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=xyz"
 )
 
 func mockHoldOpen() {
@@ -143,7 +145,7 @@ func runMockHarness() {
 	fmt.Fprintln(os.Stderr, mockLeak, mockLoginEnv+"="+scenario)
 	fmt.Println(mockLeak, mockToken)
 	switch scenario {
-	case "silent":
+	case "silent", "desktop:silent":
 		time.Sleep(time.Minute)
 	case "crash":
 		fmt.Fprintln(os.Stderr, "Error: error sending request for url (https://auth.example.com/"+mockLeak+")")
@@ -229,6 +231,20 @@ func mockVibeServer(scenario string) {
 	if scenario == "no-read" {
 		time.Sleep(time.Minute)
 	}
+	desktop := strings.HasPrefix(scenario, "desktop:")
+	scenario = strings.TrimPrefix(scenario, "desktop:")
+	if os.Getenv("VIBE_TEST_DISABLE_KEYRING") != "1" || os.Getenv("VIBE_TOKEN_STORE") != "file" ||
+		os.Getenv("BROWSER") != "false" || os.Getenv("NO_COLOR") != "1" || os.Getenv("VIBE_AUTH_MECHANISM") != "" ||
+		os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("MISTRAL_API_KEY") != "" {
+		os.Exit(89)
+	}
+	dir := os.Getenv(mockLoginDir)
+	if desktop && os.Getenv("VIBE_HOME") != os.Getenv("APEX_TEST_VIBE_HOME") {
+		os.Exit(88)
+	}
+	flow := ""
+	initialized := false
+	polls := 0
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
 		var req struct {
@@ -242,14 +258,60 @@ func mockVibeServer(scenario string) {
 		var res any
 		switch req.Method {
 		case "initialize":
+			info, _ := req.Params["clientInfo"].(map[string]any)
+			if info["entrypoint"] != "acp" || info["name"] != "apexcode" || info["version"] != "1" {
+				os.Exit(87)
+			}
 			res = map[string]any{"protocolVersion": 1}
+			switch scenario {
+			case "wrong-version":
+				res = map[string]any{"protocolVersion": 2}
+			case "missing-version":
+				res = map[string]any{}
+			}
 		case "initialized":
+			initialized = true
 			continue
 		case "setup/oidc-start":
-			res = map[string]any{"attemptId": "attempt-1"}
+			want := "device"
+			if desktop && flow == "" {
+				want = "browser"
+			}
+			if !initialized || req.Params["flow"] != want || flow == "device" {
+				os.Exit(86)
+			}
+			flow = want
+			if flow == "browser" && scenario == "start-error" {
+				fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"message\":%q}}\n", req.ID, mockToken)
+				continue
+			}
+			if scenario == "internal" {
+				flow = "device"
+			}
+			res = map[string]any{"attemptId": mockAttempt + flow, "flow": flow}
 		case "setup/oidc-poll":
 			poll := map[string]any{"status": "waiting", "verificationUriComplete": mockVibeURL, "userCode": "WXYZ-1234", "expiresIn": 599}
-			if scenario == "evil" {
+			if req.Params["attemptId"] != mockAttempt+flow {
+				os.Exit(85)
+			}
+			polls++
+			if desktop && polls == 2 {
+				_ = os.WriteFile(filepath.Join(dir, "repeated"), nil, 0600)
+			}
+			if flow == "browser" {
+				page := mockBrowserURL
+				if bad := os.Getenv("APEX_TEST_VIBE_BAD_URL"); bad != "" {
+					page = bad
+				}
+				poll = map[string]any{"status": "waiting", "authorizationUrl": page}
+			}
+			if flow == "browser" && (scenario == "bind" || scenario == "evil" || scenario == "bad-code") {
+				poll = map[string]any{"status": "failed", "errorReason": "callback_bind_error"}
+			} else if strings.HasPrefix(scenario, "fail-") && polls > 1 {
+				poll = map[string]any{"status": "failed", "errorReason": strings.TrimPrefix(scenario, "fail-"), "detail": mockToken}
+			} else if scenario == "bad-code" {
+				poll["userCode"] = "unsafe code"
+			} else if scenario == "evil" {
 				poll["verificationUriComplete"] = "https://mistral.ai.evil.example/"
 			} else if _, err := os.Stat(filepath.Join(os.Getenv(mockLoginDir), "approved")); err == nil {
 				poll["status"] = "completed"
@@ -320,6 +382,13 @@ func installMockHarnesses(t *testing.T, stateDir string) {
 		t.Fatal(err)
 	}
 	// Never fall back to a real CLI of this machine.
+	server := vibeServerPath(m.installDir("vibe"))
+	if !strings.HasPrefix(server, stateDir+string(filepath.Separator)) {
+		t.Fatal("Vibe resolved outside the temporary installation")
+	}
+	if data, err := os.ReadFile(server); err != nil || !strings.Contains(string(data), self) {
+		t.Fatal("Vibe test server must be the temporary test executable shim")
+	}
 	if got := resolveClaudeCLI(m.installDir("claude")); !strings.HasPrefix(got, stateDir) {
 		t.Fatalf("claude resolves to %s", got)
 	}

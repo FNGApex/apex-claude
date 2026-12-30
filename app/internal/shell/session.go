@@ -318,6 +318,7 @@ func (m *SessionManager) AttachStore(s *StateStore) {
 			t.accountID = strings.TrimSpace(lt.Meta.AccountID)
 			t.requestedModel = strings.TrimSpace(lt.Meta.RequestedModel)
 			t.effort = NormalizeEffort(lt.Meta.Effort)
+			t.requestedEffort = NormalizeEffort(lt.Meta.RequestedEffort)
 			if mStr := strings.TrimSpace(lt.Meta.Model); mStr != "" {
 				t.model = mStr
 			} else if t.requestedModel != "" {
@@ -939,6 +940,7 @@ func (m *SessionManager) resolveAgentForWorkspace(workspaceID, harnessID, accoun
 	}
 	if spec.id == "vibe" {
 		guestCfg.Command = "vibe-acp"
+		guestCfg.OwnProcessTree = true
 	}
 	m.regMu.RLock()
 	h := m.harnesses

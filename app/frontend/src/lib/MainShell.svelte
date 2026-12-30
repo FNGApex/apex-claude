@@ -25,7 +25,7 @@
     isActiveSandboxMode,
     resolveSnapshotRuntimeMetadata,
   } from './env';
-  import { defaultEffortForHarness, defaultModelForHarness } from './models';
+  import { defaultEffortForHarness, defaultModelForHarness, formatStatuslineModel } from './models';
   import { invalidateLedgerIndexForEvent } from './ledgerIndex';
   import { createThreadLookupSelector, type ThreadLookup } from './richRefs';
   import ContextMenu from './ContextMenu.svelte';
@@ -3147,8 +3147,13 @@
           ? 'recovering'
           : activeThread.session.runState}
         <span class="status-dot state-dot-{threadStateKey}" aria-hidden="true"></span>
+        {@const statusModelLabel = formatStatuslineModel(
+          activeThread.session.model,
+          activeThread.session.effort,
+          activeThread.session.runState,
+        )}
         <span class="status-harness">
-          <span class="status-mono">{harnessBadge(activeThread.session.harness || activeThread.info.harness, agents)}</span>{#if activeThread.session.model}<span class="status-sep" aria-hidden="true">·</span><span class="status-model">{activeThread.session.model}{#if activeThread.session.effort}{' '}({activeThread.session.effort}){/if}</span>{/if}
+          <span class="status-mono">{harnessBadge(activeThread.session.harness || activeThread.info.harness, agents)}</span>{#if statusModelLabel}<span class="status-sep" aria-hidden="true">·</span><span class="status-model" title={activeThread.session.model.trim() ? undefined : 'ACP session did not report a model'}>{statusModelLabel}</span>{/if}
         </span>
         {#if activeThread.session.branch}
           <span class="status-sep" aria-hidden="true">·</span>

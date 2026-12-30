@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -154,7 +155,10 @@ type thread struct {
 	lastActiveAt   time.Time
 	accountID      string
 	requestedModel string
-	effort         string
+	// requestedEffort is an effort that was asked for and that no session has confirmed, replaced or refused. It is
+	// persisted apart from effort, which holds only what a session runs on.
+	requestedEffort string
+	effort          string
 	agentStarted   bool // launched by another agent, which holds Codex to quota.AutoModel and quota.AutoEffort
 	parentThreadID string
 	workerID       string
@@ -669,7 +673,7 @@ func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
 	model, effort := splitRequested(rawModel, rawEffort)
 	t.mu.Lock()
 	t.requestedModel = model
-	t.effort = effort
+	t.requestedEffort, t.effort = effort, ""
 	if model != "" && t.model == "" {
 		t.model = model
 	}
@@ -679,11 +683,12 @@ func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
 func (t *thread) getModelAndEffort() (string, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	effort := cmp.Or(t.requestedEffort, t.effort)
 	if t.agentStarted && quota.NormalizeHarness(t.harness) == quota.HarnessCodex {
 		// The agent may have reported other values since. A restart returns to the rule.
-		return quota.CodexModel, quota.AutoEffort(t.harness, t.effort)
+		return quota.CodexModel, quota.AutoEffort(t.harness, effort)
 	}
-	return t.requestedModel, t.effort
+	return t.requestedModel, effort
 }
 
 // setTitle renames the thread explicitly (blocks future agent auto-renames).
@@ -817,6 +822,7 @@ func (t *thread) begin(req StartSessionRequest) (*startPlan, error) {
 		t.state, t.harness, t.cwd, t.branchName = StateStarting, harness, cwd, branch
 		t.sandboxMode, t.sandboxBackend = "", ""
 		t.sessionID, t.lastSessionID, t.model, t.mode, t.errMsg = "", "", "", "", ""
+		t.availableModes, t.configOptions = nil, nil
 		t.startCancel = cancel
 		var evs []SessionEvent
 		if hadHistory {
@@ -897,6 +903,7 @@ func (t *thread) beginResume() (*startPlan, error) {
 		t.commsInjected = false
 		t.state, t.harness, t.cwd, t.branchName = StateStarting, harness, cwd, branch
 		t.sessionID, t.model, t.mode, t.errMsg = "", "", "", ""
+		t.availableModes, t.configOptions = nil, nil
 		t.startCancel = cancel
 		return []SessionEvent{t.stateEventLocked()}
 	})
@@ -968,6 +975,7 @@ func (t *thread) beginAutoResume(expectedGen uint64, attempt int) (*startPlan, e
 		t.commsInjected = false
 		t.state, t.harness, t.cwd, t.branchName = StateStarting, harness, cwd, branch
 		t.sessionID, t.model, t.mode, t.errMsg = "", "", "", ""
+		t.availableModes, t.configOptions = nil, nil
 		t.startCancel = cancel
 		return []SessionEvent{
 			{Kind: EvSystem, Message: fmt.Sprintf("recovering session (attempt %d/%d)", attempt, t.maxRetriesLocked())},
@@ -1239,10 +1247,15 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 			}
 			if targetVal != "" {
 				if next, cfgErr := client.SetConfigOption(ctx, sessID, opt.ID, targetVal); cfgErr == nil {
-					appliedMode = targetVal
+					// As with model and effort, Codex runs in the mode only if it reports it.
+					codex := quota.NormalizeHarness(harness) == quota.HarnessCodex
 					if len(next) > 0 {
-						sessConfig = next
-					} else {
+						sessConfig = keepModelOption(sessConfig, next)
+						if !codex || confirmedOptionValue(next, targetVal, "mode") != "" {
+							appliedMode = targetVal
+						}
+					} else if !codex {
+						appliedMode = targetVal
 						opt.CurrentValue = targetVal
 					}
 				}
@@ -1250,8 +1263,21 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		}
 	}
 
+	var refusal effortRefusal
+	refused := errors.As(configErr, &refusal)
+	reportedModel, reportedEffort, hasModel, hasEffort := readReportedModelAndEffort(convertConfigOptions(sessConfig))
 	configErr = checkCodexSession(harness, sessConfig, reqModel, reqEffort, configErr)
 	if configErr != nil && agentStarted {
+		if refused || hasEffort && !strings.EqualFold(reportedEffort, reqEffort) {
+			t.mu.Lock()
+			if t.gen == gen {
+				t.requestedEffort = ""
+				if strings.EqualFold(t.effort, reqEffort) {
+					t.effort = ""
+				}
+			}
+			t.mu.Unlock()
+		}
 		return SessionSnapshot{}, t.failStart(p, client, fmt.Errorf("codex settings not applied: %w", configErr))
 	}
 
@@ -1286,16 +1312,30 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		if len(sessConfig) > 0 {
 			t.configOptions = convertConfigOptions(sessConfig)
 		}
-		if appliedModel != "" {
-			t.model = appliedModel
-		} else if sessModels != nil && sessModels.CurrentModelID != "" {
+		// Only what the session reports counts, here and in syncFromConfigOptionsLocked below. The model asked for stays
+		// in requestedModel; unconfirmed, the model is unknown.
+		t.model = appliedModel
+		if t.model == "" && sessModels != nil {
 			t.model = sessModels.CurrentModelID
-		} else if t.requestedModel != "" {
-			t.model = t.requestedModel
 		}
-		if appliedEffort != "" {
-			t.effort = appliedEffort
-		}
+		unconfirmed := unconfirmedEffort(harness, sessConfig, reqEffort, appliedEffort)
+		otherModel := appliedModel == "" && hasModel && !strings.EqualFold(reportedModel, reqModel)
+		switch {
+		case appliedEffort != "":
+			t.effort, t.requestedEffort = appliedEffort, ""
+		case !unconfirmed:
+			if reqEffort != "" {
+				t.effort = reqEffort // taken from the environment, or replaced below by the reported one
+			}
+			t.requestedEffort = ""
+		case refused || NormalizeEffort(reqEffort) == quota.EffortPersistent:
+			t.effort, t.requestedEffort = "", ""
+		case !p.resume:
+			t.effort = ""
+		case otherModel:
+			// The last effort is not this model's, but the next resume still asks for it.
+			t.requestedEffort, t.effort = cmp.Or(t.requestedEffort, t.effort), ""
+		} // else a resumed thread keeps the effort that last worked
 		if appliedMode != "" {
 			t.mode = appliedMode
 		} else if sessModes != nil && t.mode == "" {
@@ -1307,6 +1347,15 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		}
 		if configErr != nil {
 			evs = append(evs, SessionEvent{Kind: EvSystem, Message: "Codex settings not applied: " + configErr.Error()})
+		} else if refused {
+			evs = append(evs, SessionEvent{Kind: EvSystem, Message: "effort not applied: " + refusal.Error()})
+		} else if t.requestedEffort != "" {
+			evs = append(evs, SessionEvent{Kind: EvSystem,
+				Message: "requested effort not confirmed: effort " + t.requestedEffort + " is kept for the next resume"})
+		} else if quota.NormalizeHarness(harness) != quota.HarnessCodex && reqEffort != "" &&
+			hasEffort && !strings.EqualFold(reportedEffort, reqEffort) {
+			evs = append(evs, SessionEvent{Kind: EvSystem,
+				Message: fmt.Sprintf("Requested effort %s was not applied; session runs at %s", reqEffort, t.effort)})
 		}
 		if sandboxMode != "" {
 			sandboxMsg := fmt.Sprintf("sandbox active: %s", sandboxMode)
@@ -1404,6 +1453,14 @@ func (t *thread) failStart(p *startPlan, client *acp.Client, cause error) error 
 
 		t.recovering, t.crashCount = false, 0
 		evs := []SessionEvent{{Kind: EvError, Message: "start failed: " + cause.Error()}}
+		if t.requestedEffort != "" {
+			prefix := "requested effort not applied: "
+			if quota.NormalizeHarness(t.harness) == quota.HarnessCodex {
+				prefix = "Codex settings not applied: "
+			}
+			evs = append(evs, SessionEvent{Kind: EvSystem,
+				Message: prefix + "effort " + t.requestedEffort + " is kept for the next resume"})
+		}
 		evs = append(evs, t.dropInboxLocked("session start failed")...)
 		return append(evs, t.stateEventLocked())
 	})
@@ -2945,7 +3002,7 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			return []SessionEvent{t.stateEventLocked()}
 		case acp.UpdateConfigOption:
 			t.configOptions = convertConfigOptions(u.ConfigOptions)
-			t.syncFromConfigOptionsLocked()
+			t.syncLiveConfigLocked()
 			return []SessionEvent{t.stateEventLocked()}
 		case acp.UpdateUsage:
 			if u.Usage == nil {
@@ -3265,34 +3322,35 @@ func (t *thread) persistedMeta() persistedThread {
 		lastActive = t.lastActiveAt.UTC().Format(time.RFC3339)
 	}
 	return persistedThread{
-		ThreadID:       t.id,
-		Title:          t.title,
-		TitleSource:    t.titleSource,
-		WorkspaceID:    t.workspaceID,
-		Scratch:        t.scratch,
-		Harness:        t.harness,
-		AccountID:      t.accountID,
-		Cwd:            t.cwd,
-		EnvTarget:      t.envTarget,
-		EnvSummary:     t.envSummary,
-		GuestCwd:       t.guestCwd,
-		SandboxMode:    t.sandboxMode,
-		SandboxBackend: t.sandboxBackend,
-		SessionID:      sid,
-		Model:          t.model,
-		RequestedModel: t.requestedModel,
-		Effort:         t.effort,
-		Archived:       t.archived,
-		ArchivedAt:     t.archivedAt,
-		AgentStarted:   t.agentStarted,
-		ParentThreadID: t.parentThreadID,
-		WorkerID:       t.workerID,
-		WorkerRepoPath: t.workerRepoPath,
-		WorkerSlug:     t.workerSlug,
-		Role:           t.role,
-		CreatedAt:      t.createdAt,
-		LastActiveAt:   lastActive,
-		LastSeq:        t.seq,
+		ThreadID:        t.id,
+		Title:           t.title,
+		TitleSource:     t.titleSource,
+		WorkspaceID:     t.workspaceID,
+		Scratch:         t.scratch,
+		Harness:         t.harness,
+		AccountID:       t.accountID,
+		Cwd:             t.cwd,
+		EnvTarget:       t.envTarget,
+		EnvSummary:      t.envSummary,
+		GuestCwd:        t.guestCwd,
+		SandboxMode:     t.sandboxMode,
+		SandboxBackend:  t.sandboxBackend,
+		SessionID:       sid,
+		Model:           t.model,
+		RequestedModel:  t.requestedModel,
+		Effort:          t.effort,
+		RequestedEffort: t.requestedEffort,
+		Archived:        t.archived,
+		ArchivedAt:      t.archivedAt,
+		AgentStarted:    t.agentStarted,
+		ParentThreadID:  t.parentThreadID,
+		WorkerID:        t.workerID,
+		WorkerRepoPath:  t.workerRepoPath,
+		WorkerSlug:      t.workerSlug,
+		Role:            t.role,
+		CreatedAt:       t.createdAt,
+		LastActiveAt:    lastActive,
+		LastSeq:         t.seq,
 	}
 }
 

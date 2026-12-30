@@ -1,9 +1,11 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"apex/app/internal/acp"
@@ -26,25 +28,72 @@ func (t *thread) applyUsageLocked(u *acp.UsageUpdate) {
 	}
 }
 
-func (t *thread) syncFromConfigOptionsLocked() {
-	for _, opt := range t.configOptions {
-		cat := strings.ToLower(strings.TrimSpace(opt.Category))
-		id := strings.ToLower(strings.TrimSpace(opt.ID))
-		val := strings.TrimSpace(opt.CurrentValue)
-		if val == "" {
-			continue
-		}
+// isModelConfigOption and isEffortConfigOption are the only tests for which configOption reports what.
+func isModelConfigOption(category, id string) bool { return optionNamed(category, id, "model") }
+
+func isEffortConfigOption(category, id string) bool {
+	return optionNamed(category, id, "thought_level", "effort", "reasoning_effort")
+}
+
+func optionNamed(category, id string, names ...string) bool {
+	return slices.ContainsFunc(names, func(n string) bool {
+		return strings.EqualFold(strings.TrimSpace(category), n) || strings.EqualFold(strings.TrimSpace(id), n)
+	})
+}
+
+// readReportedModelAndEffort is what opts report as current. An option without a value reports nothing.
+func readReportedModelAndEffort(opts []ConfigOption) (model, effort string, hasModel, hasEffort bool) {
+	for _, o := range opts {
+		val := strings.TrimSpace(o.CurrentValue)
 		switch {
-		case cat == "model" || id == "model":
-			t.model = val
-		case cat == "thought_level" || id == "thought_level" || id == "effort":
-			if norm := NormalizeEffort(val); norm != "" {
-				t.effort = norm
-			} else {
-				t.effort = val
-			}
-		case cat == "mode" || id == "mode":
+		case val == "":
+		case isModelConfigOption(o.Category, o.ID):
+			model, hasModel = val, true
+		case isEffortConfigOption(o.Category, o.ID):
+			effort, hasEffort = cmp.Or(NormalizeEffort(val), val), true
+		}
+	}
+	return model, effort, hasModel, hasEffort
+}
+
+func (t *thread) syncFromConfigOptionsLocked() {
+	model, effort, hasModel, hasEffort := readReportedModelAndEffort(t.configOptions)
+	if hasModel {
+		t.model = model
+	}
+	if hasEffort {
+		t.effort = effort
+	}
+	for _, opt := range t.configOptions {
+		val := strings.TrimSpace(opt.CurrentValue)
+		if val != "" && optionNamed(opt.Category, opt.ID, "mode") {
 			t.mode = val
+		}
+	}
+}
+
+// syncLiveConfigLocked is syncFromConfigOptionsLocked for a change within a running session: an effort belongs to the
+// model it was reported for, so another model without a reported effort leaves the effort unknown. Either one
+// supersedes a request that is still open.
+func (t *thread) syncLiveConfigLocked() {
+	model := t.model
+	t.syncFromConfigOptionsLocked()
+	_, _, _, reported := readReportedModelAndEffort(t.configOptions)
+	changed := model != "" && !strings.EqualFold(model, t.model)
+	if changed && !reported {
+		t.effort = ""
+	}
+	if t.state != StateStarting && (changed || reported) {
+		t.requestedEffort = ""
+	}
+}
+
+// forgetEffortLocked drops the effort of a model that the session has left without reporting the new one's.
+func (t *thread) forgetEffortLocked() {
+	t.effort, t.requestedEffort = "", ""
+	for i, o := range t.configOptions {
+		if isEffortConfigOption(o.Category, o.ID) {
+			t.configOptions[i].CurrentValue = ""
 		}
 	}
 }
@@ -141,10 +190,18 @@ func cloneAvailableCommands(in []AvailableCommand) []AvailableCommand {
 
 func findConfigOption(opts []acp.ConfigOption, categoriesOrIDs ...string) *acp.ConfigOption {
 	for i := range opts {
-		cat := strings.ToLower(strings.TrimSpace(opts[i].Category))
-		id := strings.ToLower(strings.TrimSpace(opts[i].ID))
+		cat, id := opts[i].Category, opts[i].ID
 		for _, want := range categoriesOrIDs {
-			if cat == want || id == want {
+			var match bool
+			switch want {
+			case "model":
+				match = isModelConfigOption(cat, id)
+			case "thought_level", "effort":
+				match = isEffortConfigOption(cat, id)
+			default:
+				match = optionNamed(cat, id, want)
+			}
+			if match {
 				return &opts[i]
 			}
 		}
@@ -212,9 +269,21 @@ func matchLegacyModelID(models *acp.SessionModelState, requestedModel, requested
 	return req
 }
 
+// effortRefusal marks the error of an agent that answered a request for an effort with a refusal.
+type effortRefusal struct{ error }
+
+func (e effortRefusal) Unwrap() error { return e.error }
+
+// isRefusal reports whether the agent answered with an error, unlike a crash or a timeout.
+func isRefusal(err error) bool {
+	var rpcErr *acp.Error
+	return errors.As(err, &rpcErr)
+}
+
 // applyInitialSessionConfig applies requestedModel and requestedEffort via ACP RPCs right after session/new or
 // session/load so adapters that ignore spawn env vars (e.g. agy) still honor Launcher selections. If an adapter rejects
-// a value, the session keeps its own and err says why; the caller decides whether it may run.
+// a value, the session keeps its own and err says why; the caller decides whether it may run. A configOption counts as
+// applied only when the agent reports it as current, so an empty or partial reply confirms nothing.
 func applyInitialSessionConfig(
 	ctx context.Context,
 	client *acp.Client,
@@ -238,9 +307,9 @@ func applyInitialSessionConfig(
 			if !strings.EqualFold(opt.CurrentValue, target) {
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
-						updatedConfig = next
+						updatedConfig = keepModelOption(updatedConfig, next)
 					}
-					appliedModel = target
+					appliedModel = confirmedOptionValue(next, target, "model")
 				} else {
 					err = errors.Join(err, setErr)
 				}
@@ -269,10 +338,13 @@ func applyInitialSessionConfig(
 			if !strings.EqualFold(opt.CurrentValue, target) {
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
-						updatedConfig = next
+						updatedConfig = keepModelOption(updatedConfig, next)
 					}
-					appliedEffort = target
+					appliedEffort = confirmedOptionValue(next, target, "thought_level", "effort")
 				} else {
+					if isRefusal(setErr) {
+						setErr = effortRefusal{setErr}
+					}
 					err = errors.Join(err, setErr)
 				}
 			} else {
@@ -281,6 +353,38 @@ func applyInitialSessionConfig(
 		}
 	}
 	return appliedModel, appliedEffort, updatedConfig, err
+}
+
+// keepModelOption returns next, with the model option of prev if next reports none: a reply that only lists other
+// options does not take back the model the agent last reported.
+func keepModelOption(prev, next []acp.ConfigOption) []acp.ConfigOption {
+	old := findConfigOption(prev, "model")
+	if old == nil || findConfigOption(next, "model") != nil {
+		return next
+	}
+	return append([]acp.ConfigOption{*old}, next...)
+}
+
+// confirmedOptionValue is want if opts report it as the current value of the named option, and "" otherwise.
+func confirmedOptionValue(opts []acp.ConfigOption, want string, categoriesOrIDs ...string) string {
+	if opt := findConfigOption(opts, categoriesOrIDs...); opt != nil && strings.EqualFold(strings.TrimSpace(opt.CurrentValue), want) {
+		return want
+	}
+	return ""
+}
+
+// unconfirmedEffort reports whether nothing shows that a session runs on the requested effort and it reports no other:
+// applied is what applyInitialSessionConfig returned and opts the session's configOptions. Without an effort option an
+// adapter may have taken the effort from its environment, except Codex, and never persistent.
+func unconfirmedEffort(harness string, opts []acp.ConfigOption, requested, applied string) bool {
+	if requested == "" || applied != "" {
+		return false
+	}
+	if findConfigOption(opts, "thought_level") != nil {
+		_, _, _, reported := readReportedModelAndEffort(convertConfigOptions(opts))
+		return !reported
+	}
+	return quota.NormalizeHarness(harness) == quota.HarnessCodex || NormalizeEffort(requested) == quota.EffortPersistent
 }
 
 // checkCodexSession returns an error naming the model and effort in use unless a Codex session confirms the requested
@@ -315,6 +419,18 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 	}
 	next, err := client.SetConfigOption(ctx, sid, configID, value)
 	if err != nil {
+		if isRefusal(err) {
+			t.update(func() []SessionEvent {
+				effort := slices.ContainsFunc(t.configOptions, func(o ConfigOption) bool {
+					return o.ID == configID && isEffortConfigOption(o.Category, o.ID)
+				})
+				if t.gen != gen || !effort || t.requestedEffort == "" || t.requestedEffort != NormalizeEffort(value) {
+					return nil
+				}
+				t.requestedEffort = ""
+				return []SessionEvent{t.stateEventLocked()}
+			})
+		}
 		return err
 	}
 	t.update(func() []SessionEvent {
@@ -322,15 +438,32 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 			return nil
 		}
 		if len(next) > 0 {
-			t.configOptions = convertConfigOptions(next)
-		} else {
-			for i := range t.configOptions {
-				if t.configOptions[i].ID == configID {
-					t.configOptions[i].CurrentValue = value
+			converted := convertConfigOptions(next)
+			if findConfigOption(next, "model") == nil {
+				// keepModelOption, for the converted options that the thread holds.
+				for _, o := range t.configOptions {
+					if isModelConfigOption(o.Category, o.ID) {
+						converted = append([]ConfigOption{o}, converted...)
+						break
+					}
 				}
 			}
+			t.configOptions = converted
+		} else if quota.NormalizeHarness(t.harness) == quota.HarnessCodex || NormalizeEffort(value) == quota.EffortPersistent {
+			// An empty reply confirms nothing, so the last confirmed values stay.
+			return []SessionEvent{t.stateEventLocked()}
+		} else {
+			for i, o := range t.configOptions {
+				if o.ID != configID {
+					continue
+				}
+				if isModelConfigOption(o.Category, o.ID) && !strings.EqualFold(o.CurrentValue, value) {
+					t.forgetEffortLocked()
+				}
+				t.configOptions[i].CurrentValue = value
+			}
 		}
-		t.syncFromConfigOptionsLocked()
+		t.syncLiveConfigLocked()
 		cat := strings.ToLower(configID)
 		for _, o := range t.configOptions {
 			if o.ID == configID && o.Category != "" {
@@ -338,7 +471,7 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 				break
 			}
 		}
-		if cat == "model" {
+		if cat == "model" && t.model != "" {
 			t.requestedModel = t.model
 		}
 		return []SessionEvent{t.stateEventLocked()}
@@ -398,7 +531,7 @@ func (t *thread) SetModel(ctx context.Context, modelID string) error {
 	state := t.state
 	var modelConfigID string
 	for _, o := range t.configOptions {
-		if strings.EqualFold(o.Category, "model") || strings.EqualFold(o.ID, "model") {
+		if isModelConfigOption(o.Category, o.ID) {
 			modelConfigID = o.ID
 			break
 		}
@@ -416,6 +549,10 @@ func (t *thread) SetModel(ctx context.Context, modelID string) error {
 	t.update(func() []SessionEvent {
 		if t.gen != gen {
 			return nil
+		}
+		if !strings.EqualFold(t.model, modelID) {
+			// session/set_model reports no effort for the new model.
+			t.forgetEffortLocked()
 		}
 		t.model = modelID
 		t.requestedModel = modelID

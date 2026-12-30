@@ -1514,9 +1514,13 @@
     signInNotice = null;
     try {
       const res = await client.launchAccountSignIn(harnessId, accountId);
-      signInNotice = res.launched
-        ? `${res.detail}. Click Refresh once signed in.`
-        : `Run in terminal: ${res.command}`;
+      if (res.launched) {
+        signInNotice = res.command ? `${res.detail}. Click Refresh once signed in.` : res.detail;
+      } else if (res.command) {
+        signInNotice = `Run in terminal: ${res.command}`;
+      } else {
+        error = res.detail || 'Could not start sign-in.';
+      }
     } catch (err) {
       error = formatError(err);
     }

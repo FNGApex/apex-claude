@@ -1,11 +1,13 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -227,7 +229,7 @@ func (r *loginRig) assertNoSecrets(more ...string) {
 		r.t.Fatal("no events were recorded")
 	}
 	all := strings.Join(append(more, string(saved), string(list), string(events)), "\n")
-	for _, secret := range []string{mockLeak, mockToken, mockGoodCode, "bad-code", mockLoginEnv, "invalid_grant"} {
+	for _, secret := range []string{mockLeak, mockToken, mockAttempt, "secret-state", mockGoodCode, "bad-code", mockLoginEnv, "invalid_grant"} {
 		if strings.Contains(all, secret) {
 			r.t.Errorf("%q leaked: %s", secret, all)
 		}
@@ -236,6 +238,276 @@ func (r *loginRig) assertNoSecrets(more ...string) {
 
 func loginHarnesses() []string {
 	return []string{"claude", "codex", "grok", "vibe", "agy"} // the rig says that it is a Linux host
+}
+
+func newDesktopVibeRig(t *testing.T, scenario string) (*loginRig, string) {
+	t.Helper()
+	r := newLoginRig(t, "desktop:"+scenario)
+	id := r.account("vibe")
+	r.m = NewHarnessManager(r.stateDir, nil)
+	t.Setenv("APEX_TEST_VIBE_HOME", r.m.accountDir("vibe", id))
+	for _, key := range []string{"DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "VIBE_AUTH_MECHANISM", "MISTRAL_API_KEY"} {
+		t.Setenv(key, "must-not-inherit")
+	}
+	r.m.openGUI = func(string) error {
+		t.Error("Vibe opened a terminal")
+		return errors.New("unexpected terminal")
+	}
+	r.m.openURL = func(page string) error {
+		if page != mockBrowserURL && page != mockVibeURL {
+			t.Error("unexpected browser destination")
+		}
+		return nil
+	}
+	r.m.probeModels = func(context.Context, acp.AgentConfig) (*acp.SessionModelState, error) {
+		t.Error("unexpected model discovery")
+		return nil, nil
+	}
+	r.m.vibeLogins.pollInterval = 20 * time.Millisecond
+	r.m.vibeLogins.promptTimeout = 5 * time.Second
+	t.Cleanup(r.m.vibeLogins.shutdown)
+	return r, id
+}
+
+func (r *loginRig) waitVibeDone(id string) {
+	r.t.Helper()
+	v := &r.m.vibeLogins
+	waitUntil(r.t, "Vibe login cleanup", func() bool {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		return v.active[id] == nil
+	})
+	r.waitProcesses(0)
+}
+
+func checkVibeSecrets(t *testing.T, value string) {
+	t.Helper()
+	for _, secret := range []string{mockToken, mockLeak, mockAttempt, "secret-state", "WXYZ-1234", "https://auth.mistral.ai/"} {
+		if strings.Contains(value, secret) {
+			t.Fatal("Vibe login secret escaped")
+		}
+	}
+}
+
+func TestDesktopVibeBrowser(t *testing.T) {
+	r, id := newDesktopVibeRig(t, "ok")
+	events := newCaptureEmitter()
+	r.m.emitter = events
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prev)
+	var opened, probed atomic.Int32
+	r.m.openURL = func(page string) error {
+		opened.Add(1)
+		if page != mockBrowserURL {
+			t.Error("incorrect authorization page")
+		}
+		return nil
+	}
+	r.m.probeModels = func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error) {
+		if _, bounded := ctx.Deadline(); !bounded || !slices.Contains(cfg.Env, "VIBE_HOME="+r.m.accountDir("vibe", id)) {
+			t.Error("unbounded or wrong-account discovery")
+		}
+		probed.Add(1)
+		return &acp.SessionModelState{}, nil
+	}
+	result, err := r.m.LaunchAccountSignIn("vibe", id)
+	if err != nil || !result.Launched || result.Command != "" {
+		t.Fatal("native sign-in failed")
+	}
+	checkVibeSecrets(t, result.Detail)
+	waitUntil(t, "repeated poll", func() bool {
+		_, err := os.Stat(filepath.Join(r.approve, "repeated"))
+		return err == nil
+	})
+	r.confirm()
+	r.waitVibeDone(id)
+	if opened.Load() != 1 || probed.Load() != 1 {
+		t.Fatalf("opened %d times, probed %d times", opened.Load(), probed.Load())
+	}
+	ev := events.waitFor(t, EventHarnessesChanged, time.Second)
+	if !slices.ContainsFunc(ev.data.([]ManagedHarnessStatus), func(h ManagedHarnessStatus) bool {
+		return h.ID == "vibe" && slices.ContainsFunc(h.Accounts, func(a HarnessAccount) bool { return a.ID == id && a.AuthStatus == "ready" })
+	}) {
+		t.Fatal("missing ready status")
+	}
+	checkVibeSecrets(t, logs.String())
+	for _, e := range events.events {
+		raw, err := json.Marshal(e.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkVibeSecrets(t, string(raw))
+	}
+}
+
+func TestVibeBrowserAllowlist(t *testing.T) {
+	if vibeBrowserURL(mockBrowserURL) == "" || signInURL(mockBrowserURL, loginSpecs["vibe"]) != "" {
+		t.Fatal("browser authorization must be Desktop-only")
+	}
+	for _, change := range [][2]string{
+		{"https:", "http:"}, {"auth.mistral.ai", "evil.example"}, {"/oauth2/auth", "/oauth2/other"},
+		{"auth.mistral.ai", "user@auth.mistral.ai"}, {"auth.mistral.ai", "auth.mistral.ai:443"},
+		{"127.0.0.1", "evil.example"}, {"8766", "8765"}, {"response_type=code", "response_type=token"},
+		{"response_type=code", ""}, {"redirect_uri=", "other="}, {"S256", "plain"},
+		{"=challenge", "="}, {"=secret-state", "="}, {"state=", "state=x&state="}, {"callback", "callback#"},
+	} {
+		if vibeBrowserURL(strings.Replace(mockBrowserURL, change[0], change[1], 1)) != "" {
+			t.Errorf("accepted invalid %s", change[0])
+		}
+	}
+}
+
+func TestDesktopVibeFallback(t *testing.T) {
+	for _, scenario := range []string{"bind", "start-error", "internal", "invalid-page"} {
+		t.Run(scenario, func(t *testing.T) {
+			r, id := newDesktopVibeRig(t, scenario)
+			if scenario == "invalid-page" {
+				t.Setenv("APEX_TEST_VIBE_BAD_URL", strings.Replace(mockBrowserURL, "127.0.0.1", "evil.example", 1))
+			}
+			var opened atomic.Int32
+			r.m.openURL = func(page string) error {
+				opened.Add(1)
+				if page != mockVibeURL {
+					t.Error("opened an unexpected page")
+				}
+				return nil
+			}
+			result, err := r.m.LaunchAccountSignIn("vibe", id)
+			if err != nil || !result.Launched || result.Command != "" || !strings.Contains(result.Detail, "WXYZ-1234") || opened.Load() != 1 {
+				t.Fatal("expected a single device prompt")
+			}
+			checkVibeSecrets(t, strings.ReplaceAll(result.Detail, "WXYZ-1234", ""))
+		})
+	}
+}
+
+func TestDesktopVibeRejectsUnsafePrompt(t *testing.T) {
+	for _, scenario := range []string{"wrong-version", "missing-version", "evil", "bad-code", "opener-error", "silent"} {
+		t.Run(scenario, func(t *testing.T) {
+			r, id := newDesktopVibeRig(t, scenario)
+			if scenario == "silent" {
+				r.m.vibeLogins.promptTimeout = 500 * time.Millisecond
+			}
+			r.m.openURL = func(page string) error {
+				if scenario != "opener-error" {
+					t.Error("unexpected browser launch")
+				}
+				return errors.New(page + mockToken)
+			}
+			result, err := r.m.LaunchAccountSignIn("vibe", id)
+			if err != nil || result.Launched || result.Command != "" || result.Detail == "" {
+				t.Fatal("expected a safe failure")
+			}
+			checkVibeSecrets(t, result.Detail)
+			r.waitVibeDone(id)
+		})
+	}
+}
+
+func TestDesktopVibeStopsAfterPrompt(t *testing.T) {
+	for _, reason := range []string{"access_denied", "timeout", "network_error", "storage_error"} {
+		t.Run(reason, func(t *testing.T) {
+			r, id := newDesktopVibeRig(t, "fail-"+reason)
+			var opened atomic.Int32
+			r.m.openURL = func(string) error { opened.Add(1); return nil }
+			result, err := r.m.LaunchAccountSignIn("vibe", id)
+			if err != nil || !result.Launched {
+				t.Fatal("missing prompt")
+			}
+			r.waitVibeDone(id)
+			if opened.Load() != 1 {
+				t.Fatal("second flow after failure")
+			}
+		})
+	}
+}
+
+func TestDesktopVibeShutdownDuringDiscovery(t *testing.T) {
+	r, id := newDesktopVibeRig(t, "ok")
+	started := make(chan struct{})
+	r.m.probeModels = func(ctx context.Context, _ acp.AgentConfig) (*acp.SessionModelState, error) {
+		close(started)
+		<-ctx.Done()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("model discovery outlived shutdown")
+		}
+		return nil, ctx.Err()
+	}
+	result, err := r.m.LaunchAccountSignIn("vibe", id)
+	if err != nil || !result.Launched {
+		t.Fatal("missing prompt")
+	}
+	r.confirm()
+	waitUntil(t, "model discovery", func() bool { return isClosed(started) })
+	if err := NewHarnessService(r.m).ServiceShutdown(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitVibeDone(id)
+}
+
+func TestDesktopVibeRequiresSavedLogin(t *testing.T) {
+	r, id := newDesktopVibeRig(t, "empty-login")
+	events := newCaptureEmitter()
+	r.m.emitter = events
+	result, err := r.m.LaunchAccountSignIn("vibe", id)
+	if err != nil || !result.Launched {
+		t.Fatal("missing prompt")
+	}
+	r.confirm()
+	r.waitVibeDone(id)
+	if len(events.events) != 0 {
+		t.Fatal("announced success without a saved login")
+	}
+}
+
+func TestDesktopVibeCancellation(t *testing.T) {
+	for _, action := range []string{"cancel", "shutdown", "remove", "save", "timeout"} {
+		t.Run(action, func(t *testing.T) {
+			r, id := newDesktopVibeRig(t, "ok")
+			m := r.m
+			if action == "timeout" {
+				m.vibeLogins.timeout = 2 * time.Second
+			}
+			result, err := m.LaunchAccountSignIn("vibe", id)
+			if err != nil || !result.Launched {
+				t.Fatal("missing prompt")
+			}
+			r.waitProcesses(2) // server and its child
+			if _, err := m.LaunchAccountSignIn("vibe", id); !errors.Is(err, ErrAccountBusy) {
+				t.Fatal("duplicate login")
+			}
+			if lock, err := m.lockAccount("vibe", id, 0); !errors.Is(err, ErrAccountBusy) {
+				lock.Release()
+				t.Fatal("account unlocked during login")
+			}
+			switch action {
+			case "cancel":
+				m.vibeLogins.cancelAccount(id)
+			case "shutdown":
+				err = NewHarnessService(m).ServiceShutdown()
+			case "remove":
+				err = m.RemoveAccount("vibe", id)
+			case "save":
+				err = m.SetAccountAPIKey("vibe", id, "saved-key")
+				if readAccountEnvFile(m.accountDir("vibe", id))["MISTRAL_API_KEY"] != "saved-key" {
+					t.Error("API key missing")
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.waitVibeDone(id)
+			if action != "remove" {
+				lock, err := m.lockAccount("vibe", id, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lock.Release()
+			}
+		})
+	}
 }
 
 func TestHarnessLoginSucceeds(t *testing.T) {
@@ -356,6 +628,8 @@ func TestHarnessLoginFailures(t *testing.T) {
 	}{
 		{"silent", "claude", swarm.HarnessLoginFailed, loginNoPrompt},
 		{"silent", "vibe", swarm.HarnessLoginFailed, loginNoPrompt},
+		{"wrong-version", "vibe", swarm.HarnessLoginFailed, loginNoPrompt},
+		{"missing-version", "vibe", swarm.HarnessLoginFailed, loginNoPrompt},
 		{"evil", "codex", swarm.HarnessLoginFailed, loginNoPrompt},
 		{"evil", "vibe", swarm.HarnessLoginFailed, loginNoPrompt},
 		{"no-prompt", "claude", swarm.HarnessLoginFailed, loginNoPrompt},

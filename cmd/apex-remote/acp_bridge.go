@@ -132,6 +132,12 @@ func (b *acpBridge) start(root string, basePolicy sandbox.Policy, p remoteproto.
 			return remoteproto.ACPStartResult{}, remoteproto.NewRPCError(remoteproto.CodeInvalidParams, "arg contains NUL byte")
 		}
 	}
+	tierHarness := resolveServiceTierHarness(p.Harness, binary)
+	if tierHarness != "" {
+		if err := validateServiceTierArgs(tierHarness, launchArgs); err != nil {
+			return remoteproto.ACPStartResult{}, err
+		}
+	}
 	extraEnv, err := filterRequestEnv(p.Env)
 	if err != nil {
 		return remoteproto.ACPStartResult{}, err
@@ -144,7 +150,16 @@ func (b *acpBridge) start(root string, basePolicy sandbox.Policy, p remoteproto.
 	if err != nil {
 		return remoteproto.ACPStartResult{}, err
 	}
-	policy.ExtraEnv = extraEnv
+	baseEnv := scrubTokenEnv(os.Environ())
+	if tierHarness != "" {
+		var visibleBase []string
+		if !policy.ScrubEnv || envListContainsKey(policy.EnvAllowlist, envCodexConfig) {
+			visibleBase = baseEnv
+		}
+		policy.ExtraEnv = lockServiceTierExtraEnv(tierHarness, visibleBase, extraEnv)
+	} else {
+		policy.ExtraEnv = extraEnv
+	}
 	if policy.Mode == config.SandboxWorkspace || policy.Mode == config.SandboxStrict {
 		policy.SystemReadOnlyPaths = append(policy.SystemReadOnlyPaths, userLocalBinPaths()...)
 	}
@@ -174,7 +189,7 @@ func (b *acpBridge) start(root string, basePolicy sandbox.Policy, p remoteproto.
 		b.mu.Unlock()
 	}
 
-	prep, err := sandbox.PrepareFor(runtime.GOOS, exec.LookPath, scrubTokenEnv(os.Environ()), policy, binary, launchArgs)
+	prep, err := sandbox.PrepareFor(runtime.GOOS, exec.LookPath, baseEnv, policy, binary, launchArgs)
 	if err != nil {
 		releaseReservation()
 		return remoteproto.ACPStartResult{}, remoteproto.NewRPCError(remoteproto.CodeSandboxFailed, err.Error())
@@ -186,6 +201,9 @@ func (b *acpBridge) start(root string, basePolicy sandbox.Policy, p remoteproto.
 		cmd.Env = mergeEnv(scrubTokenEnv(prep.Env), extraEnv)
 	} else {
 		cmd.Env = prep.Env
+	}
+	if tierHarness != "" {
+		cmd.Env = lockServiceTierEnv(tierHarness, cmd.Env)
 	}
 	setProcessGroup(cmd)
 

@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -97,10 +101,11 @@ func startVibeBridge(t *testing.T, env ...string) *vibeBridge {
 	b := &vibeBridge{cwd: t.TempDir(), log: filepath.Join(dir, "requests.log")}
 	b.h = &vibeBridgeHandler{changed: make(chan struct{}, 1)}
 	b.Client, err = acp.Start(acp.AgentConfig{
-		ID:      "vibe",
-		Command: node,
-		Args:    []string{bridge, fake},
-		Env:     append([]string{"FAKE_VIBE_LOG=" + b.log, "MISTRAL_API_KEY=k"}, env...),
+		ID:             "vibe",
+		Command:        node,
+		Args:           []string{bridge, fake},
+		Env:            append([]string{"FAKE_VIBE_LOG=" + b.log, "MISTRAL_API_KEY=k"}, env...),
+		OwnProcessTree: true,
 	}, b.cwd, b.h)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +203,15 @@ func TestVibeBridgeSessionSettings(t *testing.T) {
 	}
 	if opt := findConfigOption(next, "mode"); opt == nil || opt.CurrentValue != "auto-approve" {
 		t.Errorf("mode option = %+v, want auto-approve", opt)
+	}
+
+	initReqs := b.requests(t, "initialize")
+	if len(initReqs) != 1 {
+		t.Fatalf("initialize = %v", initReqs)
+	}
+	clientInfo, _ := initReqs[0]["clientInfo"].(map[string]any)
+	if clientInfo["entrypoint"] != "acp" {
+		t.Errorf("initialize clientInfo = %v, want entrypoint=acp", clientInfo)
 	}
 
 	start := b.requests(t, "session/start")
@@ -481,6 +495,47 @@ func TestVibeBridgeAccountLimits(t *testing.T) {
 	if w := accounts[0].Windows; w[0].Name != "month" || w[1].Name != "7d" || w[1].Utilization != 0.75 {
 		t.Errorf("windows = %+v", w)
 	}
+
+	t.Run("percent scaling", func(t *testing.T) {
+		for _, tc := range []struct {
+			usedPct     float64
+			wantUtil    float64
+			wantLeftPct float64
+		}{
+			{0.000285, 0.00000285, 100},
+			{1, 0.01, 99},
+			{1.5, 0.015, 99},
+			{100, 1.0, 0},
+		} {
+			t.Run(fmt.Sprintf("%v", tc.usedPct), func(t *testing.T) {
+				raw := fmt.Sprintf(`FAKE_VIBE_ACCOUNT={"status":"ready","budget":{"usagePercentage":%g,"resetAt":"2099-01-01T00:00:00Z","paygEnabled":false,"windows":[]}}`, tc.usedPct)
+				got := limits(t, raw)
+				want := []acp.AccountLimit{{Name: "month", UsedPercent: tc.usedPct, ResetsAt: "2099-01-01T00:00:00Z"}}
+				if !slices.Equal(got, want) {
+					t.Fatalf("limits = %+v, want %+v", got, want)
+				}
+				svc := NewUsageService(t.TempDir(), nil, nil)
+				svc.RecordAccountLimits("vibe", "work", got)
+				accounts := svc.GetUsageSnapshot().Accounts
+				if len(accounts) != 1 || len(accounts[0].Windows) != 1 {
+					t.Fatalf("accounts = %+v, want one month window", accounts)
+				}
+				w := accounts[0].Windows[0]
+				if w.Name != "month" {
+					t.Errorf("window name = %q, want month", w.Name)
+				}
+				if math.Abs(w.Utilization-tc.wantUtil) > 1e-12 {
+					t.Errorf("utilization = %.12g, want %.12g", w.Utilization, tc.wantUtil)
+				}
+				if wantHeadroom := 1 - w.Utilization; math.Abs(accounts[0].Headroom-wantHeadroom) > 1e-12 {
+					t.Errorf("headroom = %.12g, want %.12g", accounts[0].Headroom, wantHeadroom)
+				}
+				if leftPct := math.Round(accounts[0].Headroom * 100); leftPct != tc.wantLeftPct {
+					t.Errorf("remaining pct = %v, want %v", leftPct, tc.wantLeftPct)
+				}
+			})
+		}
+	})
 }
 
 func TestVibeBridgeStartErrors(t *testing.T) {
@@ -495,5 +550,345 @@ func TestVibeBridgeStartErrors(t *testing.T) {
 	}
 	if _, err := b.NewSession(b.ctx, b.cwd); !isAuthRequiredError(err) {
 		t.Errorf("session without a key = %v, want an authentication error", err)
+	}
+}
+
+type vibeEventRecorder struct {
+	mu     sync.Mutex
+	events []struct {
+		name string
+		data any
+	}
+}
+
+func (r *vibeEventRecorder) Emit(event string, data any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, struct {
+		name string
+		data any
+	}{name: event, data: data})
+}
+
+func (r *vibeEventRecorder) marshaled(name string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var b strings.Builder
+	for _, ev := range r.events {
+		if ev.name != name {
+			continue
+		}
+		raw, _ := json.Marshal(ev.data)
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
+	node, err := acp.Resolve("node", acp.FallbackDirs())
+	if err != nil {
+		t.Skip("node not found")
+	}
+	fake, err := filepath.Abs(filepath.Join("testdata", "fake_vibe_app_server.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sentinel = "SENTINEL_SECRET_SK_98765_INTERNAL_URL"
+	cases := []struct {
+		name         string
+		sentinel     string
+		env          []string
+		wantAuth     bool
+		wantContains string
+	}{
+		{
+			name: "initialize rpc error",
+			env: []string{
+				fmt.Sprintf(`FAKE_VIBE_INIT_ERROR={"code":"internal","message":"bad %s","data":{"message":"detail %s","reason":"reason %s"}}`, sentinel, sentinel, sentinel),
+			},
+			wantContains: "vibe-app-server request failed",
+		},
+		{
+			name: "session start rpc error",
+			env: []string{
+				fmt.Sprintf(`FAKE_VIBE_START_ERROR={"code":"internal","message":"bad %s","data":{"message":"detail %s","reason":"reason %s"}}`, sentinel, sentinel, sentinel),
+			},
+			wantContains: "vibe-app-server request failed",
+		},
+		{
+			name: "initialize stderr crash",
+			env: []string{
+				"FAKE_VIBE_FAIL_IN=initialize",
+				"FAKE_VIBE_STDERR_AND_EXIT=traceback token=" + sentinel + " https://secret.example/" + sentinel,
+			},
+		},
+		{
+			name: "session start stderr crash",
+			env: []string{
+				"FAKE_VIBE_FAIL_IN=session/start",
+				"FAKE_VIBE_STDERR_AND_EXIT=traceback token=" + sentinel + " https://secret.example/" + sentinel,
+			},
+		},
+		{
+			name: "auth error with sentinel",
+			env: []string{
+				fmt.Sprintf(`FAKE_VIBE_START_ERROR={"code":"unauthorized","message":"invalid key %s","data":{"reason":"%s"}}`, sentinel, sentinel),
+			},
+			wantAuth:     true,
+			wantContains: "Mistral Vibe authentication required",
+		},
+		{
+			name: "protocol mismatch sanitizes version and protocol",
+			env: []string{
+				"FAKE_VIBE_VERSION=3.2.9 " + sentinel,
+				"FAKE_VIBE_PROTOCOL=" + sentinel,
+			},
+			wantContains: "Vibe unknown uses app-server protocol unknown",
+		},
+		{
+			name:     "protocol mismatch sanitizes short token sentinel",
+			sentinel: "secret-state",
+			env: []string{
+				"FAKE_VIBE_VERSION=secret-state",
+				"FAKE_VIBE_PROTOCOL=secret-state",
+			},
+			wantContains: "Vibe unknown uses app-server protocol unknown",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tcSentinel := firstNonEmpty(tc.sentinel, sentinel)
+			// Use a single token with no spaces so acp.withOverride's strings.Fields keeps it intact (e.g. Program Files).
+			t.Setenv(acp.OverrideEnv("vibe"), filepath.Base(node))
+			stateDir := t.TempDir()
+			bridge := filepath.Join(stateDir, "vibe-app-server-acp.mjs")
+			if err := os.WriteFile(bridge, vibeBridgeScript, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			emitter := &vibeEventRecorder{}
+			mgr := NewHarnessManager(stateDir, emitter)
+			mgr.accounts = []persistedAccount{{ID: "acc-1", Harness: "vibe", Label: "Work"}}
+			if _, rErr := mgr.ResolveLaunch("vibe", "acc-1"); rErr != nil {
+				t.Fatalf("ResolveLaunch failed: %v", rErr)
+			}
+			// DiscoverModels runs defaultProbeProviderModels against the real bridge + fake server.
+			cfg := acp.AgentConfig{
+				ID:      "vibe",
+				Command: node,
+				Args:    []string{bridge, fake},
+				Env:     append([]string{"MISTRAL_API_KEY=k"}, tc.env...),
+			}
+			var probeErr error
+			mgr.probeModels = func(ctx context.Context, _ acp.AgentConfig) (*acp.SessionModelState, error) {
+				var st *acp.SessionModelState
+				st, probeErr = defaultProbeProviderModels(ctx, cfg)
+				return st, probeErr
+			}
+
+			snap, err := mgr.DiscoverModels(context.Background(), "vibe", "acc-1")
+			if err != nil {
+				t.Fatalf("DiscoverModels returned unexpected error: %v", err)
+			}
+			if probeErr == nil {
+				t.Fatal("expected probe error, got nil")
+			}
+			if tc.wantAuth && !isAuthRequiredError(probeErr) {
+				t.Errorf("probe error = %v, want auth required error", probeErr)
+			}
+			if tc.wantContains != "" && !strings.Contains(probeErr.Error(), tc.wantContains) {
+				t.Errorf("probe error = %q, want substring %q", probeErr.Error(), tc.wantContains)
+			}
+			if strings.Contains(probeErr.Error(), tcSentinel) {
+				t.Errorf("returned probe error leaked sentinel: %q", probeErr.Error())
+			}
+
+			diskBytes, err := os.ReadFile(filepath.Join(stateDir, "models.json"))
+			if err != nil {
+				t.Fatalf("read models.json: %v", err)
+			}
+			if strings.Contains(string(diskBytes), tcSentinel) {
+				t.Errorf("persisted models.json leaked sentinel: %s", diskBytes)
+			}
+			var repo persistedModelRepo
+			if err := json.Unmarshal(diskBytes, &repo); err != nil {
+				t.Fatalf("parse models.json: %v", err)
+			}
+			cat := repo.Accounts[accountCatalogKey("vibe", "acc-1")]
+			if cat.ProbeError == "" {
+				t.Errorf("expected persisted ProbeError to be non-empty, got %+v", cat)
+			}
+			if strings.Contains(cat.ProbeError, tcSentinel) {
+				t.Errorf("persisted ProbeError leaked sentinel: %q", cat.ProbeError)
+			}
+
+			evJSON := emitter.marshaled(EventModelsChanged)
+			if evJSON == "" {
+				t.Fatalf("expected %s event to be emitted", EventModelsChanged)
+			}
+			if strings.Contains(evJSON, tcSentinel) {
+				t.Errorf("emitted %s event leaked sentinel: %s", EventModelsChanged, evJSON)
+			}
+			snapJSON, _ := json.Marshal(snap)
+			if strings.Contains(string(snapJSON), tcSentinel) {
+				t.Errorf("returned snapshot leaked sentinel: %s", snapJSON)
+			}
+		})
+	}
+}
+
+func readPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for PID file %s", path)
+	return 0
+}
+
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").Output()
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid))
+	}
+	return exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil
+}
+
+func TestVibeBridgeShutdownKillsStalledTree(t *testing.T) {
+	for _, stage := range []string{"initialize", "session/start"} {
+		t.Run("stalled in "+stage, func(t *testing.T) {
+			dir := t.TempDir()
+			serverPIDFile := filepath.Join(dir, "server.pid")
+			childPIDFile := filepath.Join(dir, "child.pid")
+			b := startVibeBridge(t,
+				"FAKE_VIBE_STALL_IN="+stage,
+				"FAKE_VIBE_IGNORE_EOF=1",
+				"FAKE_VIBE_PID_FILE="+serverPIDFile,
+				"FAKE_VIBE_CHILD_PID_FILE="+childPIDFile,
+			)
+
+			var serverPID, childPID int
+
+			callCtx, cancelCall := context.WithCancel(context.Background())
+			defer cancelCall()
+			done := make(chan error, 1)
+			go func() {
+				if stage == "initialize" {
+					_, err := b.Initialize(callCtx, ClientInfo)
+					done <- err
+					return
+				}
+				if _, err := b.Initialize(callCtx, ClientInfo); err != nil {
+					done <- err
+					return
+				}
+				_, err := b.NewSession(callCtx, b.cwd)
+				done <- err
+			}()
+
+			serverPID = readPIDFile(t, serverPIDFile, 10*time.Second)
+			childPID = readPIDFile(t, childPIDFile, 10*time.Second)
+			if !isPIDAlive(serverPID) {
+				t.Fatalf("expected server PID %d to be alive while stalled", serverPID)
+			}
+			if !isPIDAlive(childPID) {
+				t.Fatalf("expected child PID %d to be alive while stalled", childPID)
+			}
+
+			cancelCall()
+			b.Client.Close()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("stalled RPC goroutine did not return after Close")
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !isPIDAlive(serverPID) && !isPIDAlive(childPID) {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			t.Fatalf("orphaned process after Close: serverPID=%d alive=%v, childPID=%d alive=%v",
+				serverPID, isPIDAlive(serverPID), childPID, isPIDAlive(childPID))
+		})
+	}
+}
+
+func TestVibeBridgeShutdownKillsOrphanedChild(t *testing.T) {
+	for _, mode := range []string{"eof", "crash"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			serverPIDFile := filepath.Join(dir, "server.pid")
+			childPIDFile := filepath.Join(dir, "child.pid")
+			b := startVibeBridge(t,
+				"FAKE_VIBE_ORPHAN_ON=session/start",
+				"FAKE_VIBE_PID_FILE="+serverPIDFile,
+				"FAKE_VIBE_CHILD_PID_FILE="+childPIDFile,
+			)
+			sess := b.open(t)
+
+			serverPID := readPIDFile(t, serverPIDFile, 10*time.Second)
+			childPID := readPIDFile(t, childPIDFile, 10*time.Second)
+			if !isPIDAlive(serverPID) {
+				t.Fatalf("expected server PID %d to be alive", serverPID)
+			}
+			if !isPIDAlive(childPID) {
+				t.Fatalf("expected child PID %d to be alive", childPID)
+			}
+
+			if mode == "crash" {
+				if _, err := b.prompt(sess.SessionID, "crash"); err == nil {
+					t.Fatal("expected prompt to fail when app server crashes")
+				}
+				select {
+				case <-b.Done():
+				case <-time.After(10 * time.Second):
+					t.Fatal("bridge did not exit after app server crash")
+				}
+			} else {
+				b.Client.Close()
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !isPIDAlive(serverPID) && !isPIDAlive(childPID) {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			t.Fatalf("orphaned process after %s: serverPID=%d alive=%v, childPID=%d alive=%v",
+				mode, serverPID, isPIDAlive(serverPID), childPID, isPIDAlive(childPID))
+		})
+	}
+}
+
+func TestVibeBridgeShutdownSendsSessionStop(t *testing.T) {
+	b := startVibeBridge(t)
+	sess := b.open(t)
+	b.Client.Close()
+
+	stops := b.requests(t, "session/stop")
+	if len(stops) != 1 {
+		t.Fatalf("session/stop count = %d, want 1 (%v)", len(stops), stops)
+	}
+	if stops[0]["sessionId"] != sess.SessionID {
+		t.Errorf("session/stop sessionId = %v, want %q", stops[0]["sessionId"], sess.SessionID)
 	}
 }

@@ -4,6 +4,7 @@ import type {
   ModelRepositorySnapshot,
   ProviderModelCatalog,
   RegisteredModel,
+  RunState,
 } from './types';
 
 export type EffortLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
@@ -38,6 +39,7 @@ export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[
     { value: 'xhigh', label: 'XHigh' },
     { value: 'max', label: 'Max' },
   ],
+  // Only until a model reports its own levels. Persistent is never assumed in the fallback.
   codex: [
     { value: 'low', label: 'Low' },
     { value: 'medium', label: 'Medium' },
@@ -45,7 +47,6 @@ export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[
     { value: 'xhigh', label: 'XHigh' },
     { value: 'max', label: 'Max' },
     { value: 'ultra', label: 'Ultra' },
-    { value: 'persistent', label: 'Persistent' },
   ],
   // Only until a model reports its own levels.
   grok: [
@@ -360,4 +361,35 @@ export function splitModelAndEffort(
   }
 
   return { model, effort };
+}
+
+export const UNREPORTED_MODEL_LABEL = 'not reported';
+
+/**
+ * Formats a session's reported model (and optional effort) for UI display.
+ * Returns "not reported" when the ACP session did not report a model.
+ */
+export function formatReportedModel(model: string | null | undefined, effort = ''): string {
+  const cleanModel = (model ?? '').trim();
+  const base = cleanModel || UNREPORTED_MODEL_LABEL;
+  const cleanEffort = (effort ?? '').trim();
+  return cleanEffort ? `${base} (${cleanEffort})` : base;
+}
+
+/**
+ * Formats the model segment for a thread statusline.
+ * Shows "not reported" for active/started sessions whose ACP reported no model;
+ * omits the segment only while stopped/starting with neither model nor effort.
+ */
+export function formatStatuslineModel(
+  model: string | null | undefined,
+  effort: string | null | undefined,
+  runState: RunState,
+): string {
+  const cleanModel = (model ?? '').trim();
+  const cleanEffort = (effort ?? '').trim();
+  if (!cleanModel && !cleanEffort && (runState === 'stopped' || runState === 'starting')) {
+    return '';
+  }
+  return formatReportedModel(cleanModel, cleanEffort);
 }
