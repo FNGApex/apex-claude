@@ -117,6 +117,7 @@ type BrowserManager struct {
 	stateDir string
 	browser  *browser.Manager
 	server   *browsermcp.Server
+	loadErr  error // fixed user-facing error, immutable after construction
 
 	opMu    sync.Mutex // serializes config mutations, token rotation, and shutdown
 	writeMu sync.Mutex // serializes atomic JSON persistence
@@ -154,7 +155,7 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 		emitter:  emitter,
 		cfg:      DefaultBrowserMCPConfig(),
 	}
-	m.loadConfigLocked(vaultMgr)
+	configErr := m.loadConfigLocked(vaultMgr)
 
 	var vp browser.VaultProvider
 	if vaultMgr != nil {
@@ -174,6 +175,15 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 		OnEvent:              m.handleBrowserEvent,
 	})
 
+	if configErr != nil {
+		// Keep the browser usable, but leave server nil so no listener,
+		// configuration update or token rotation can replace unread state.
+		m.cfg = BrowserMCPConfig{}
+		m.loadErr = errors.New("Browser MCP is disabled because ApexCode can't read its saved settings file")
+		m.extErr = m.loadErr.Error()
+		log.Print("apexcode: browser MCP disabled because its configuration could not be read")
+		return m, nil
+	}
 	srv, err := browsermcp.Start(m.browser, browsermcp.Options{
 		InternalEnabled: m.cfg.InternalEnabled,
 	})
@@ -188,11 +198,11 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 			tok, genErr := browsermcp.GenerateToken()
 			if genErr != nil {
 				m.extErr = genErr.Error()
+			} else if err := m.persistConfig(m.cfg, tok); err != nil {
+				m.extErr = "Browser MCP could not save its external token"
+				log.Print(m.extErr)
 			} else {
 				m.extTok = tok
-				if persistErr := m.persistConfig(m.cfg, m.extTok); persistErr != nil {
-					log.Printf("apexcode: failed to persist browser_mcp.json: %v", persistErr)
-				}
 			}
 		}
 		if browsermcp.IsValidToken(m.extTok) {
@@ -222,7 +232,7 @@ func (m *BrowserManager) configPath() string {
 	return filepath.Join(m.stateDir, browserMCPConfigFileName)
 }
 
-func (m *BrowserManager) loadConfigLocked(vaultMgr *VaultManager) {
+func (m *BrowserManager) loadConfigLocked(vaultMgr *VaultManager) error {
 	seedFromVault := func() {
 		if vaultMgr == nil {
 			return
@@ -235,29 +245,25 @@ func (m *BrowserManager) loadConfigLocked(vaultMgr *VaultManager) {
 	path := m.configPath()
 	if path == "" {
 		seedFromVault()
-		return
+		return nil
 	}
-	f, err := readVersionedJSON[browserMCPFile](path, maxBrowserMCPFileSize, func(v browserMCPFile) int { return v.Version })
+	f, err := readPrivateJSON(path, maxBrowserMCPFileSize, func(v browserMCPFile) int { return v.Version })
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		seedFromVault()
-		return
+		return nil
 	case err != nil:
-		// Never log file contents or tokens.
-		log.Printf("apexcode: ignoring corrupt browser MCP config %s: %v", path, err)
-		seedFromVault()
-		return
+		return err
 	}
-	cfg, normErr := normalizeBrowserMCPConfig(f.Config)
-	if normErr != nil {
-		log.Printf("apexcode: invalid browser MCP config %s, using defaults: %v", path, normErr)
-		cfg = DefaultBrowserMCPConfig()
-		cfg.InternalEnabled = f.Config.InternalEnabled
+	cfg, err := normalizeBrowserMCPConfig(f.Config)
+	if err != nil {
+		return err
 	}
 	m.cfg = cfg
 	if tok := strings.TrimSpace(f.ExternalToken); browsermcp.IsValidToken(tok) {
 		m.extTok = tok
 	}
+	return nil
 }
 
 func (m *BrowserManager) persistConfig(cfg BrowserMCPConfig, extTok string) error {
@@ -267,7 +273,7 @@ func (m *BrowserManager) persistConfig(cfg BrowserMCPConfig, extTok string) erro
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	return writeAtomicJSON(path, browserMCPFile{
+	return writePrivateJSON(path, browserMCPFile{
 		Version:       browserMCPFileVersion,
 		Config:        cfg,
 		ExternalToken: extTok,
@@ -376,11 +382,21 @@ func (m *BrowserManager) GetBrowserMCPStatus() BrowserMCPStatus {
 	return m.buildStatus(true)
 }
 
+func (m *BrowserManager) checkMCPAvailable() error {
+	if m != nil && m.loadErr != nil {
+		return m.loadErr
+	}
+	if m == nil || m.server == nil || m.browser == nil {
+		return errors.New("browser is unavailable")
+	}
+	return nil
+}
+
 // UpdateBrowserMCPConfig validates and persists cfg, immediately updating engine selection and
 // starting/stopping internal and external browser MCP listeners.
 func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMCPStatus, error) {
-	if m == nil || m.server == nil || m.browser == nil {
-		return BrowserMCPStatus{}, errors.New("browser is unavailable")
+	if err := m.checkMCPAvailable(); err != nil {
+		return BrowserMCPStatus{}, err
 	}
 	clean, err := normalizeBrowserMCPConfig(cfg)
 	if err != nil {
@@ -404,6 +420,11 @@ func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMC
 			return BrowserMCPStatus{}, genErr
 		}
 		extTok = tok
+	}
+
+	// Leave the engine and both listeners untouched while replacement retries.
+	if err := m.persistConfig(clean, extTok); err != nil {
+		return BrowserMCPStatus{}, err
 	}
 
 	var opErrs []error
@@ -432,10 +453,6 @@ func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMC
 	m.extErr = extErrStr
 	m.mu.Unlock()
 
-	if persistErr := m.persistConfig(clean, extTok); persistErr != nil {
-		opErrs = append(opErrs, persistErr)
-	}
-
 	fullStatus := m.buildStatus(true)
 	broadcastStatus := m.buildStatus(false)
 	m.emit(EventBrowserConfigChanged, broadcastStatus)
@@ -445,8 +462,8 @@ func (m *BrowserManager) UpdateBrowserMCPConfig(cfg BrowserMCPConfig) (BrowserMC
 // RotateBrowserExternalToken generates a new 256-bit bearer token for external browser MCP,
 // persists browser_mcp.json (0600), and atomically swaps the token on the running external listener.
 func (m *BrowserManager) RotateBrowserExternalToken() (BrowserMCPStatus, error) {
-	if m == nil || m.server == nil {
-		return BrowserMCPStatus{}, errors.New("browser is unavailable")
+	if err := m.checkMCPAvailable(); err != nil {
+		return BrowserMCPStatus{}, err
 	}
 	newTok, err := browsermcp.GenerateToken()
 	if err != nil {
@@ -464,23 +481,21 @@ func (m *BrowserManager) RotateBrowserExternalToken() (BrowserMCPStatus, error) 
 		return BrowserMCPStatus{}, browsermcp.ErrServerClosed
 	}
 
-	if m.server.ExternalRunning() {
-		if setErr := m.server.SetExternalToken(newTok); setErr != nil {
-			return BrowserMCPStatus{}, setErr
-		}
-	}
 	if persistErr := m.persistConfig(cfg, newTok); persistErr != nil {
 		return BrowserMCPStatus{}, persistErr
 	}
 
 	m.mu.Lock()
+	if m.server.ExternalRunning() {
+		err = m.server.SetExternalToken(newTok)
+	}
 	m.extTok = newTok
 	m.mu.Unlock()
 
 	fullStatus := m.buildStatus(true)
 	broadcastStatus := m.buildStatus(false)
 	m.emit(EventBrowserConfigChanged, broadcastStatus)
-	return fullStatus, nil
+	return fullStatus, err
 }
 
 // MCPServerForThread issues a per-thread Streamable HTTP MCP descriptor for apexcode-browser when internal MCP is enabled.

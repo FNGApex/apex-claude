@@ -277,7 +277,8 @@ const (
 	loginNoPrompt      = "The sign-in of the harness version on this host is not recognized. Update the harness and apex-swarmd there."
 	loginTooLong       = "Nobody finished the sign-in in time. Start again to get a new code."
 	loginNotSeen       = "The sign-in command finished, but the host does not see a new login. The account has not changed."
-	loginNotSaved      = "The host could not save the new login. The account has not changed."
+	oldLoginNotSaved   = "The host could not save the new login. The account has not changed." // older hosts and saved results
+	loginNotSaved      = oldLoginNotSaved + " Try again."
 	loginNoDirectory   = "The host could not prepare a directory for the sign-in."
 	loginNotStarted    = "The host could not start the sign-in command."
 	loginRestartNote   = "Sessions that were already running may need a restart to use the new login."
@@ -291,7 +292,7 @@ const (
 )
 
 var loginMessages = []string{
-	loginStoppedByHost, loginNoPrompt, loginTooLong, loginNotSeen, loginNotSaved, loginNoDirectory, loginNotStarted,
+	loginStoppedByHost, loginNoPrompt, loginTooLong, loginNotSeen, loginNotSaved, oldLoginNotSaved, loginNoDirectory, loginNotStarted,
 	loginRestartNote, loginNotRestored, loginFilesChanged, loginRemoved, loginFailedMessage,
 }
 

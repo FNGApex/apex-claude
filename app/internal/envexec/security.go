@@ -1,14 +1,11 @@
 package envexec
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -741,30 +738,6 @@ func (mc *materializedCred) AskPassEnv() []string {
 	}
 }
 
-func createTempEnvDir(stateDir string) (string, error) {
-	var randBytes [16]byte
-	if _, err := rand.Read(randBytes[:]); err != nil {
-		return "", fmt.Errorf("envexec: entropy failure: %w", err)
-	}
-	name := hex.EncodeToString(randBytes[:])
-	var parent string
-	if stateDir != "" {
-		parent = filepath.Join(stateDir, tmpEnvDirName)
-		if err := os.MkdirAll(parent, 0o700); err != nil {
-			return "", fmt.Errorf("envexec: create tmp-env dir: %w", err)
-		}
-	} else {
-		parent = os.TempDir()
-		name = "apex-env-" + name
-	}
-	dir := filepath.Join(parent, name)
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return "", fmt.Errorf("envexec: create ephemeral dir: %w", err)
-	}
-	_ = os.Chmod(dir, 0o700)
-	return dir, nil
-}
-
 // MaterializeCredential writes vault SSH/password material into a 0700 ephemeral directory with 0600 files
 // and a 0700 askpass helper script when needed. Callers must always invoke Cleanup() deterministically.
 func MaterializeCredential(stateDir string, cred vault.EnvCredentialMaterial) (*materializedCred, error) {
@@ -787,23 +760,20 @@ func MaterializeCredential(stateDir string, cred vault.EnvCredentialMaterial) (*
 	}()
 
 	writeAskPass := func(secret string) error {
-		passPath := filepath.Join(dir, "pass")
-		if err := os.WriteFile(passPath, []byte(secret), 0o600); err != nil {
-			return fmt.Errorf("envexec: write askpass secret: %w", err)
+		passPath, err := writeCredential(dir, "pass-*", secret, false)
+		if err != nil {
+			return err
 		}
-		var askPassPath string
-		var script string
+		pattern := "askpass-*"
+		script := "#!/bin/sh\nexec cat " + PosixQuote(passPath) + "\n"
 		if runtime.GOOS == "windows" {
-			askPassPath = filepath.Join(dir, "askpass.cmd")
-			script = "@echo off\r\ntype \"" + passPath + "\"\r\n"
-		} else {
-			askPassPath = filepath.Join(dir, "askpass")
-			script = "#!/bin/sh\nexec cat " + PosixQuote(passPath) + "\n"
+			pattern += ".cmd"
+			script = "@echo off\r\ntype \"%~dp0" + filepath.Base(passPath) + "\"\r\n"
 		}
-		if err := os.WriteFile(askPassPath, []byte(script), 0o700); err != nil {
-			return fmt.Errorf("envexec: write askpass script: %w", err)
+		mc.askPassPath, err = writeCredential(dir, pattern, script, true)
+		if err != nil {
+			return err
 		}
-		mc.askPassPath = askPassPath
 		mc.secrets = append(mc.secrets, secret)
 		return nil
 	}
@@ -817,11 +787,10 @@ func MaterializeCredential(stateDir string, cred vault.EnvCredentialMaterial) (*
 		if !strings.HasSuffix(keyContent, "\n") {
 			keyContent += "\n"
 		}
-		keyPath := filepath.Join(dir, "id_key")
-		if err := os.WriteFile(keyPath, []byte(keyContent), 0o600); err != nil {
-			return nil, fmt.Errorf("envexec: write ephemeral key: %w", err)
+		mc.keyPath, err = writeCredential(dir, "id_key-*", keyContent, false)
+		if err != nil {
+			return nil, err
 		}
-		mc.keyPath = keyPath
 		mc.secrets = append(mc.secrets, cred.PrivateKey)
 		if cred.Passphrase != "" {
 			if err := writeAskPass(cred.Passphrase); err != nil {
@@ -839,62 +808,6 @@ func MaterializeCredential(stateDir string, cred vault.EnvCredentialMaterial) (*
 
 	cleanupOnErr = false
 	return mc, nil
-}
-
-// ZeroAndRemoveAll overwrites every regular file under dir with zero bytes (synced to disk) before removing dir.
-func ZeroAndRemoveAll(dir string) {
-	if dir == "" {
-		return
-	}
-	zeros := make([]byte, zeroChunkSizeBytes)
-	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		size := info.Size()
-		if size <= 0 {
-			return nil
-		}
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
-		if err != nil {
-			return nil
-		}
-		rem := size
-		for rem > 0 {
-			chunk := zeros
-			if rem < int64(len(chunk)) {
-				chunk = zeros[:rem]
-			}
-			n, werr := f.Write(chunk)
-			if werr != nil || n == 0 {
-				break
-			}
-			rem -= int64(n)
-		}
-		_ = f.Sync()
-		_ = f.Close()
-		return nil
-	})
-	_ = os.RemoveAll(dir)
-}
-
-// SweepStaleTempDir zero-wipes and removes any leftover ephemeral credential directories under <stateDir>/tmp-env.
-func SweepStaleTempDir(stateDir string) {
-	if stateDir == "" {
-		return
-	}
-	root := filepath.Join(stateDir, tmpEnvDirName)
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		ZeroAndRemoveAll(filepath.Join(root, e.Name()))
-	}
 }
 
 // ScrubText redacts all known secret variants from s using vault.ScrubSecrets.

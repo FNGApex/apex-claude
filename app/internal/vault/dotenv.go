@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"apex/internal/privatefs"
 )
 
 const (
@@ -18,9 +21,9 @@ const (
 	// MaxDotEnvEntries caps parsed entries per .env import.
 	MaxDotEnvEntries = 1000
 
-	maxDotEnvScanDepth    = 2
-	maxDotEnvDiscovered   = 40
-	maxDotEnvImportWarn   = 50
+	maxDotEnvScanDepth  = 2
+	maxDotEnvDiscovered = 40
+	maxDotEnvImportWarn = 50
 )
 
 var dotEnvKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -661,6 +664,9 @@ func ImportDotEnv(store *Store, req DotEnvImportRequest) (DotEnvImportResult, er
 		Warnings: parsed.finalizeWarnings(),
 	}
 
+	// Keep per-row results without restarting the sharing wait for each key.
+	ctx := context.Background()
+	budget := privatefs.NewRetryBudget(ctx)
 	for _, e := range parsed.entries {
 		if e.empty {
 			res.Skipped++
@@ -696,7 +702,7 @@ func ImportDotEnv(store *Store, req DotEnvImportRequest) (DotEnvImportResult, er
 			if in.EnvTag == "" {
 				in.EnvTag = cur.EnvTag
 			}
-			if _, err := store.Upsert(in); err != nil {
+			if _, err := store.upsert(ctx, budget, in); err != nil {
 				res.Skipped++
 				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: update failed (%v)", e.key, err))
 				continue
@@ -714,7 +720,7 @@ func ImportDotEnv(store *Store, req DotEnvImportRequest) (DotEnvImportResult, er
 		if filename != "" {
 			notes = fmt.Sprintf("Imported from %s", filename)
 		}
-		saved, err := store.Upsert(CredentialInput{
+		saved, err := store.upsert(ctx, budget, CredentialInput{
 			Name:            uniqueName,
 			Kind:            KindSecret,
 			Scope:           scope,

@@ -11,9 +11,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,7 @@ import (
 	"apex/app/internal/acp"
 	"apex/app/internal/shell"
 	"apex/app/internal/swarmd"
+	"apex/internal/privatefs"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -43,7 +47,8 @@ func main() {
 		}
 	}
 
-	opts, err := parseOptions(os.Args[1:], defaultState)
+	repairs := privatefs.NewRepairBudget(context.Background())
+	opts, err := parseOptionsWithRepairBudget(os.Args[1:], defaultState, repairs)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -56,7 +61,7 @@ func main() {
 		return
 	}
 
-	harnesses := shell.NewHarnessManager(opts.cfg.StateDir, nil)
+	harnesses := shell.NewHarnessManagerWithRepairBudget(opts.cfg.StateDir, nil, repairs)
 	opts.cfg.SessionFactory = swarmd.ACPSessionFactory{ResolveLaunch: harnesses.ResolveAccountLaunch}
 	opts.cfg.HarnessHost = shell.NewHarnessLogins(harnesses)
 	opts.cfg.HarnessesProvider = func() []map[string]any {
@@ -120,6 +125,10 @@ type options struct {
 }
 
 func parseOptions(args []string, defaultState string) (options, error) {
+	return parseOptionsWithRepairBudget(args, defaultState, privatefs.NewRepairBudget(context.Background()))
+}
+
+func parseOptionsWithRepairBudget(args []string, defaultState string, repairs *privatefs.RetryBudget) (options, error) {
 	var opts options
 	cfg := &opts.cfg
 	cfg.Version = version
@@ -169,75 +178,99 @@ func parseOptions(args []string, defaultState string) (options, error) {
 		}
 		cfg.AdvertiseURL = base
 	}
-	switch {
-	case set["token"] && set["token-file"]:
+	if set["token"] && set["token-file"] {
 		return opts, errors.New("choose only one of --token and --token-file")
-	case set["token-file"]:
-		data, err := os.ReadFile(*tokenFile)
-		if err != nil {
+	}
+	if set["token-file"] && strings.TrimSpace(*tokenFile) == "" {
+		return opts, errors.New("expected a nonempty --token-file")
+	}
+	if set["token"] {
+		cfg.Token = strings.TrimSpace(*token)
+		if !validToken(cfg.Token) {
+			return opts, errors.New("expected a nonempty bearer token without whitespace or control characters")
+		}
+	}
+	_, listenPort, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return opts, errors.New("expected a host and port for --listen")
+	}
+	if listenPort != "" && strings.Trim(listenPort, "0123456789") == "" {
+		if _, err := strconv.ParseUint(listenPort, 10, 16); err != nil {
+			return opts, errors.New("invalid --listen port")
+		}
+	}
+
+	// Repair only after flag validation, before reading any stored credentials.
+	shell.ProtectStateFilesWithRepairBudget(cfg.StateDir, repairs)
+	if runtime.GOOS == "windows" {
+		// A direct launch must not replace unreadable discovery metadata either.
+		if _, err := swarm.ReadDaemonInfo(cfg.StateDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return opts, err
 		}
+	}
+	switch {
+	case set["token-file"]:
+		data, err := privatefs.ReadFile(*tokenFile)
+		if err != nil {
+			return opts, errors.New("cannot read --token-file")
+		}
 		cfg.Token = strings.TrimSpace(string(data))
-	case set["token"]:
-		cfg.Token = strings.TrimSpace(*token)
-	case *lan:
-		var err error
+		if !validToken(cfg.Token) {
+			return opts, errors.New("invalid bearer token in --token-file")
+		}
+	case *lan && !set["token"]:
 		cfg.Token, err = lanToken(cfg.StateDir)
 		if err != nil {
 			return opts, err
 		}
-	default:
-		return opts, nil // The daemon creates an ephemeral token.
-	}
-	if cfg.Token == "" || strings.ContainsFunc(cfg.Token, unicode.IsSpace) || strings.ContainsFunc(cfg.Token, unicode.IsControl) {
-		return opts, errors.New("expected a nonempty bearer token without whitespace or control characters")
 	}
 	return opts, nil
+}
+
+func validToken(token string) bool {
+	return token != "" && !strings.ContainsFunc(token, unicode.IsSpace) && !strings.ContainsFunc(token, unicode.IsControl)
 }
 
 // lanToken returns the pairing token kept in <dir>/swarmd.token, creating it on first use. Concurrent starts get the same
 // token.
 func lanToken(dir string) (string, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
 	// Without this, two starts could each find no token and write their own.
 	lock, err := store.Lock(store.LockPath(dir, "swarmd-token"), 10*time.Second)
 	if err != nil {
-		return "", err
+		return "", errors.New("cannot lock swarmd.token")
 	}
 	defer lock.Release()
 
 	path := filepath.Join(dir, "swarmd.token")
-	switch info, err := os.Lstat(path); {
-	case err == nil:
-		if !info.Mode().IsRegular() {
-			return "", errors.New("swarmd.token must be a regular file")
+	if runtime.GOOS != "windows" {
+		if info, err := os.Lstat(path); err == nil {
+			if !info.Mode().IsRegular() {
+				return "", errors.New("swarmd.token must be a regular file")
+			}
+			if os.Chmod(path, 0o600) != nil {
+				return "", errors.New("cannot protect swarmd.token")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("cannot inspect swarmd.token")
 		}
-		if err := os.Chmod(path, 0o600); err != nil {
-			return "", err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return "", err
-		}
-		// An empty file is what an older daemon left if it crashed while creating the token.
-		if len(data) == 0 {
-			break
-		}
+	}
+	data, err := privatefs.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("swarmd.token must be a readable regular file")
+	}
+	// A zero-byte regular file is the crash marker left by older daemons.
+	if len(data) != 0 {
 		token := strings.TrimSpace(string(data))
 		if b, err := hex.DecodeString(token); err != nil || len(b) != 32 {
 			return "", errors.New("invalid swarmd.token: expected a 256-bit hex token")
 		}
 		return token, nil
-	case !errors.Is(err, os.ErrNotExist):
-		return "", err
 	}
 	var entropy [32]byte
 	rand.Read(entropy[:])
 	token := hex.EncodeToString(entropy[:])
-	// A synced 0600 temporary file is renamed into place, so a crash cannot leave a partial token.
-	if err := swarm.WriteFileAtomic(path, []byte(token+"\n")); err != nil {
+	// A synced private temporary file prevents a crash from leaving a partial token.
+	if err := privatefs.WriteFileAtomic(path, []byte(token+"\n")); err != nil {
 		return "", err
 	}
 	return token, nil

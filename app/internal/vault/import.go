@@ -1,13 +1,17 @@
 package vault
 
 import (
+	"context"
 	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"strings"
 	"time"
+
+	"apex/internal/privatefs"
 )
 
 const (
@@ -697,13 +701,11 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 		Skipped:        parsed.skippedCount,
 	}
 
-	store.mu.Lock()
+	store.writer <- struct{}{}
 
-	// Snapshot records map so persistence failure rolls back atomically.
-	prevRecords := make(map[string]CredentialRecord, len(store.records))
-	existingSummaries := make([]CredentialSummary, 0, len(store.records))
-	for id, rec := range store.records {
-		prevRecords[id] = rec
+	next := maps.Clone(store.records)
+	existingSummaries := make([]CredentialSummary, 0, len(next))
+	for _, rec := range next {
 		existingSummaries = append(existingSummaries, toSummary(rec))
 	}
 
@@ -718,7 +720,7 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 		}
 
 		if isDup && mode == "update" {
-			existing, ok := store.records[dupID]
+			existing, ok := next[dupID]
 			if !ok {
 				// Defensive fallback: treat as new entry if map entry vanished.
 				isDup = false
@@ -736,7 +738,7 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 
 				if row.totp != nil {
 					if existing.LinkedAuthCodeID != "" {
-						if authRec, authOK := store.records[existing.LinkedAuthCodeID]; authOK && authRec.Kind == KindAuthCode {
+						if authRec, authOK := next[existing.LinkedAuthCodeID]; authOK && authRec.Kind == KindAuthCode {
 							authRec.Seed = row.totp.Seed
 							authRec.Digits = row.totp.Digits
 							authRec.Period = row.totp.Period
@@ -749,21 +751,21 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 							}
 							authRec.Domains = mergeDomains(authRec.Domains, row.domains)
 							authRec.UpdatedAt = now
-							store.records[authRec.ID] = authRec
+							next[authRec.ID] = authRec
 							res.AuthCodesImported++
 						} else {
-							authID := createLinkedAuthCodeLocked(store, existing.Name, scope, row, usedNames, now)
+							authID := createLinkedAuthCode(next, existing.Name, scope, row, usedNames, now)
 							existing.LinkedAuthCodeID = authID
 							res.AuthCodesImported++
 						}
 					} else {
-						authID := createLinkedAuthCodeLocked(store, existing.Name, scope, row, usedNames, now)
+						authID := createLinkedAuthCode(next, existing.Name, scope, row, usedNames, now)
 						existing.LinkedAuthCodeID = authID
 						res.AuthCodesImported++
 					}
 				}
 
-				store.records[existing.ID] = existing
+				next[existing.ID] = existing
 				for _, d := range existing.Domains {
 					dupIndex[duplicateKey(d, existing.Username)] = existing.ID
 				}
@@ -776,7 +778,7 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 		pwName := allocateUniqueName(row.name, row.username, usedNames)
 		linkedAuthID := ""
 		if row.totp != nil {
-			linkedAuthID = createLinkedAuthCodeLocked(store, pwName, scope, row, usedNames, now)
+			linkedAuthID = createLinkedAuthCode(next, pwName, scope, row, usedNames, now)
 			res.AuthCodesImported++
 		}
 
@@ -795,7 +797,7 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 			LinkedAuthCodeID: linkedAuthID,
 			AllowAgentRead:   req.AllowAgentRead,
 		}
-		store.records[pwID] = rec
+		next[pwID] = rec
 		for _, d := range rec.Domains {
 			dupIndex[duplicateKey(d, rec.Username)] = pwID
 		}
@@ -803,13 +805,12 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 	}
 
 	if res.Imported > 0 || res.Updated > 0 || res.AuthCodesImported > 0 {
-		if err := store.saveEncryptedLocked(); err != nil {
-			store.records = prevRecords
-			store.mu.Unlock()
-			return BrowserImportResult{}, err
-		}
+		err = store.commitRecords(privatefs.NewRetryBudget(context.Background()), next)
 	}
-	store.mu.Unlock()
+	<-store.writer
+	if err != nil {
+		return BrowserImportResult{}, err
+	}
 
 	res.Warnings = parsed.finalizeWarnings()
 	store.recordAudit(AuditEntry{
@@ -823,8 +824,8 @@ func ImportBrowserPasswordCSV(store *Store, req BrowserImportRequest) (BrowserIm
 	return res, nil
 }
 
-func createLinkedAuthCodeLocked(
-	store *Store,
+func createLinkedAuthCode(
+	records map[string]CredentialRecord,
 	pwName string,
 	scope string,
 	row parsedBrowserRow,
@@ -841,7 +842,7 @@ func createLinkedAuthCodeLocked(
 		account = row.username
 	}
 	authID := generateID("cred")
-	store.records[authID] = CredentialRecord{
+	records[authID] = CredentialRecord{
 		ID:        authID,
 		Name:      authName,
 		Kind:      KindAuthCode,

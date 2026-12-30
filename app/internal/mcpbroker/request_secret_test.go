@@ -22,19 +22,29 @@ func TestRequestSecretSchema(t *testing.T) {
 		if tool.Name != ToolRequestSecret {
 			continue
 		}
-		raw, err := json.Marshal(tool)
+		raw, err := json.Marshal(tool.InputSchema)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{`"enum":["file"]`, `"default":"file"`, `"required":["label"]`,
-			"path to a temporary file", "private mode 0600 on Unix", "inherited permissions on Windows",
-			"never the secret value", "Pass the path", "Do not read or print"} {
+		for _, want := range []string{`"enum":["file"]`, `"default":"file"`, `"required":["label"]`, `"additionalProperties":false`} {
 			if !strings.Contains(string(raw), want) {
 				t.Errorf("missing %q in %s", want, raw)
 			}
 		}
-		if strings.Contains(string(raw), "env") {
-			t.Errorf("obsolete delivery advertised in %s", raw)
+		if strings.Contains(string(raw), "env") || strings.Contains(string(raw), "saveToVault") {
+			t.Errorf("obsolete option advertised in %s", raw)
+		}
+		for _, want := range []string{
+			"path to a temporary file", "never the secret value", "POSIX mode 0600", "protected permissions on Windows",
+			"expires 15 minutes from creation, or earlier on session end or app shutdown",
+			"Pass the path", "Never read, print or copy", "bypass restrictions", "expose the secret in model context",
+			"Codex Windows sandbox commands running as separate sandbox accounts cannot read the file",
+			"Commands running as the operator may still have access",
+			"ask the operator to perform the step", "separately configured named vault credential", "permitted vault tools",
+		} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("request_secret description missing %q", want)
+			}
 		}
 		return
 	}
@@ -66,6 +76,7 @@ func TestRequestSecretValidatesDeliveryBeforeDispatch(t *testing.T) {
 		`"delivery":"FAKE_PRIVATE"`, `"delivery":"FILE"`, `"delivery":" file"`, `"delivery":"file "`, `"delivery":" "`,
 		`"delivery":null`, `"delivery":false`, `"delivery":1`, `"delivery":["file"]`, `"delivery":{"FAKE_PRIVATE":true}`,
 		`"delivery":"env","delivery":"file"`, `"FAKE_PRIVATE":true`,
+		`"saveToVault":true`, `"delivery":"file","saveToVault":false`,
 	} {
 		args := json.RawMessage(`{"label":"Token",` + fields + `}`)
 		out, err := b.callTool(t.Context(), "top", ToolRequestSecret, args)

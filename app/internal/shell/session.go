@@ -924,7 +924,7 @@ func (m *SessionManager) resolveAgentForWorkspace(workspaceID, harnessID, accoun
 		cfg.Env = stripHostAccountEnvDirs(cfg.Env)
 		return cfg, nil
 	}
-	if errors.Is(err, acp.ErrUnknownAgent) || errors.Is(err, ErrUnknownHarness) {
+	if errors.Is(err, errCredentialProtection) || errors.Is(err, acp.ErrUnknownAgent) || errors.Is(err, ErrUnknownHarness) {
 		return acp.AgentConfig{}, err
 	}
 	spec, ok := specByID(strings.TrimSpace(harnessID))
@@ -1364,6 +1364,7 @@ func (m *SessionManager) StopThread(id string) error {
 	}
 	if t.remote != nil {
 		m.stopRemote(t)
+		m.revokeMCPToken(id)
 		return nil
 	}
 	defer m.bg.endThreads(false, id)()
@@ -2038,6 +2039,9 @@ func (m *SessionManager) Shutdown() {
 	threads := slices.Clone(m.order)
 	m.regMu.Unlock()
 
+	if p, _ := m.parityService(); p != nil {
+		p.stopSecrets()
+	}
 	m.bg.shutdown()
 	if reaperCancel != nil {
 		reaperCancel()
@@ -2242,12 +2246,13 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 			st.MarkThreadsDirty()
 		}
 	}
-	t.mcpServer = m.issueMCPServer
+	t.brokerMCP = func(gen uint64, issue bool) (*acp.McpServer, error) {
+		return m.changeMCPToken(t.id, t, gen, issue)
+	}
 	t.vaultMCP = m.issueVaultMCPServer
 	t.browserMCP = m.issueBrowserMCPServer
 	t.apexMCP = m.issueApexMCPServer
 	t.globalMCP = m.globalMCPServers
-	t.revokeMCP = m.revokeMCPToken
 	t.revokeVaultMCP = m.revokeVaultMCPToken
 	t.revokeBrowserMCP = m.revokeBrowserMCPToken
 	t.onTurnDone = m.onThreadTurnDone
@@ -2281,6 +2286,7 @@ func (m *SessionManager) notifyThreadCreated(id string) {
 }
 
 func (m *SessionManager) notifyThreadClosed(id string) {
+	m.revokeMCPToken(id)
 	m.regMu.RLock()
 	st := m.store
 	m.regMu.RUnlock()

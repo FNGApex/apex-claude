@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"apex/internal/privatefs"
 )
 
 const keychainServicePrefix = "dev.apex.apexcode.vault"
@@ -208,12 +210,32 @@ func (p *osKeyProvider) darwinReadKey() ([]byte, bool, error) {
 	return key, true, nil
 }
 
+// readDPAPIKey returns found=false with no error only for a new vault.
+// A missing key beside existing ciphertext cannot be recovered by generating
+// another key. Probe for absence without reading the entire vault again.
+func readDPAPIKey(dir string) (data []byte, found bool, err error) {
+	data, err = privatefs.ReadFile(filepath.Join(dir, "vault.key.dpapi"))
+	if err == nil {
+		return data, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("%w: failed to read DPAPI key file", ErrKeyUnavailable)
+	}
+	if _, err := privatefs.ReadFileLimit(filepath.Join(dir, vaultFilename), 0); !errors.Is(err, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("%w: cannot initialize a key for an existing vault", ErrKeyUnavailable)
+	}
+	return nil, false, nil
+}
+
 func (p *osKeyProvider) windowsGetOrCreate() ([]byte, error) {
 	if strings.TrimSpace(p.stateDir) == "" {
 		return nil, fmt.Errorf("%w: state directory required for DPAPI key storage", ErrKeyUnavailable)
 	}
-	dpapiPath := filepath.Join(p.stateDir, "vault.key.dpapi")
-	if data, err := os.ReadFile(dpapiPath); err == nil {
+	data, found, err := readDPAPIKey(p.stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if found {
 		b64 := strings.TrimSpace(string(data))
 		ps := `Add-Type -AssemblyName System.Security; ` +
 			`$enc = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); ` +
@@ -232,8 +254,6 @@ func (p *osKeyProvider) windowsGetOrCreate() ([]byte, error) {
 			return nil, fmt.Errorf("%w: Windows DPAPI key has invalid length", ErrKeyUnavailable)
 		}
 		return key, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: failed to read DPAPI key file", ErrKeyUnavailable)
 	}
 
 	key, err := randomBytes(vaultKeySize)
@@ -252,10 +272,17 @@ func (p *osKeyProvider) windowsGetOrCreate() ([]byte, error) {
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("%w: Windows DPAPI protect failed", ErrKeyUnavailable)
 	}
-	if err := writeFileAtomic(dpapiPath, []byte(strings.TrimSpace(stdout.String())), 0o600); err != nil {
-		return nil, fmt.Errorf("%w: failed to persist DPAPI key file", ErrKeyUnavailable)
+	if err := persistDPAPIKey(filepath.Join(p.stateDir, "vault.key.dpapi"), stdout.String()); err != nil {
+		return nil, err
 	}
 	return key, nil
+}
+
+func persistDPAPIKey(path, encoded string) error {
+	if err := privatefs.WriteFileAtomic(path, []byte(strings.TrimSpace(encoded))); err != nil {
+		return fmt.Errorf("%w: failed to persist DPAPI key file", ErrKeyUnavailable)
+	}
+	return nil
 }
 
 func (p *osKeyProvider) linuxGetOrCreate() ([]byte, string, error) {

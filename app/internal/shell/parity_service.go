@@ -17,6 +17,7 @@ import (
 	"apex/app/internal/mcpbroker"
 	"apex/app/internal/prwatch"
 	"apex/app/internal/scheduler"
+	"apex/internal/privatefs"
 )
 
 // Event names emitted by ParityService.
@@ -42,7 +43,6 @@ const (
 	defaultScheduleTickInterval = time.Second
 	defaultSecretRequestTimeout = 5 * time.Minute
 	maxPendingSecretRequests    = 64
-	secretWipeChunkSize         = 4096
 )
 
 var (
@@ -74,17 +74,12 @@ type SecretDeliveryResult struct {
 
 type pendingSecretReq struct {
 	req       SecretRequest
-	ch        chan SecretDeliveryResult
-	cancelCh  chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 	resolving bool
-	closed    bool
-}
-
-func (p *pendingSecretReq) cancelLocked() {
-	if p != nil && !p.closed {
-		p.closed = true
-		close(p.cancelCh)
-	}
+	done      chan struct{}
+	result    SecretDeliveryResult
+	err       error
 }
 
 type dynamicPRFetcher struct {
@@ -140,13 +135,27 @@ type ParityService struct {
 
 	secretMu       sync.Mutex
 	pendingSecrets map[string]*pendingSecretReq
-	ephemeralFiles map[string]struct{}
+	ephemeralFiles map[string]*secretDelivery
+	secretTTL      time.Duration
+	secretsStopped bool
 }
 
 // NewParityService constructs a ParityService rooted at stateDir.
 // It initializes prwatch (defaulting to GHFetcher), scheduler, and htmlpreview managers.
 func NewParityService(stateDir string, emitter Emitter, workspaces *WorkspaceRegistry) *ParityService {
+	return NewParityServiceWithRepairBudget(stateDir, emitter, workspaces, privatefs.NewRepairBudget(context.Background()))
+}
+
+// NewParityServiceWithRepairBudget uses repairs only for the startup secret sweep.
+func NewParityServiceWithRepairBudget(stateDir string, emitter Emitter, workspaces *WorkspaceRegistry, repairs *privatefs.RetryBudget) *ParityService {
 	dir := strings.TrimSpace(stateDir)
+	if dir != "" && !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return &ParityService{initErr: errors.New("parity: cannot resolve state directory")}
+		}
+		dir = abs
+	}
 	s := &ParityService{
 		stateDir:       dir,
 		emitter:        emitter,
@@ -156,13 +165,15 @@ func NewParityService(stateDir string, emitter Emitter, workspaces *WorkspaceReg
 		tickInterval:   defaultScheduleTickInterval,
 		secretTimeout:  defaultSecretRequestTimeout,
 		pendingSecrets: make(map[string]*pendingSecretReq),
-		ephemeralFiles: make(map[string]struct{}),
+		ephemeralFiles: make(map[string]*secretDelivery),
+		secretTTL:      15 * time.Minute,
 	}
 
 	var initErrs []error
 	if dir == "" {
 		initErrs = append(initErrs, errors.New("parity: stateDir is required"))
 	} else {
+		s.sweepSecrets(repairs)
 		store, err := prwatch.NewStore(dir)
 		if err != nil {
 			initErrs = append(initErrs, err)
@@ -308,6 +319,7 @@ func (s *ParityService) Start(ctx context.Context) error {
 		}
 	}
 
+	context.AfterFunc(runCtx, s.stopSecrets)
 	if watcher != nil {
 		watcher.Start(pollInterval)
 		go func() {
@@ -319,7 +331,7 @@ func (s *ParityService) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown stops background loops, cancels pending secret requests, and zero-wipes all tracked
+// Shutdown stops background loops, cancels pending secret requests, and removes all tracked
 // ephemeral secret files. It is safe to call multiple times.
 func (s *ParityService) Shutdown() {
 	if s == nil {
@@ -339,6 +351,7 @@ func (s *ParityService) Shutdown() {
 	sched := s.scheduler
 	s.mu.Unlock()
 
+	s.stopSecrets()
 	if cancel != nil {
 		cancel()
 	}
@@ -350,27 +363,6 @@ func (s *ParityService) Shutdown() {
 	}
 	if sched != nil {
 		sched.Stop()
-	}
-
-	s.secretMu.Lock()
-	hadPending := len(s.pendingSecrets) > 0
-	for _, p := range s.pendingSecrets {
-		p.cancelLocked()
-	}
-	clear(s.pendingSecrets)
-
-	files := make([]string, 0, len(s.ephemeralFiles))
-	for path := range s.ephemeralFiles {
-		files = append(files, path)
-	}
-	clear(s.ephemeralFiles)
-	s.secretMu.Unlock()
-
-	if hadPending {
-		s.emit(EventSecretRequestChanged, []SecretRequest{})
-	}
-	for _, path := range files {
-		_ = zeroWipeAndRemove(path)
 	}
 }
 
@@ -753,30 +745,20 @@ func (s *ParityService) RequestSecret(ctx context.Context, req SecretRequest) (S
 	}
 	req.Status = SecretStatusPending
 
-	pending := &pendingSecretReq{
-		req:      req,
-		ch:       make(chan SecretDeliveryResult, 1),
-		cancelCh: make(chan struct{}),
-	}
-
 	s.mu.RLock()
-	closed := s.closed
 	timeout := s.secretTimeout
 	s.mu.RUnlock()
-	if closed {
-		return SecretDeliveryResult{}, errParityClosed
-	}
 	if timeout <= 0 {
 		timeout = defaultSecretRequestTimeout
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pending := &pendingSecretReq{req: req, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 
 	s.secretMu.Lock()
-	s.mu.RLock()
-	closed = s.closed
-	s.mu.RUnlock()
-	if closed {
+	if err := s.secretRequestError(pending); err != nil {
 		s.secretMu.Unlock()
-		return SecretDeliveryResult{}, errParityClosed
+		return SecretDeliveryResult{}, err
 	}
 	if len(s.pendingSecrets) >= maxPendingSecretRequests {
 		s.secretMu.Unlock()
@@ -784,250 +766,108 @@ func (s *ParityService) RequestSecret(ctx context.Context, req SecretRequest) (S
 	}
 	if _, exists := s.pendingSecrets[req.ID]; exists {
 		s.secretMu.Unlock()
-		return SecretDeliveryResult{}, fmt.Errorf("parity: duplicate secret request id %q", req.ID)
+		return SecretDeliveryResult{}, errors.New("parity: duplicate secret request id")
 	}
 	s.pendingSecrets[req.ID] = pending
 	snapshot := s.listPendingSecretsLocked()
 	s.secretMu.Unlock()
-
 	s.emit(EventSecretRequestChanged, snapshot)
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	removeIfPending := func() {
-		s.secretMu.Lock()
-		cur, exists := s.pendingSecrets[req.ID]
-		var next []SecretRequest
-		if exists && cur == pending {
-			delete(s.pendingSecrets, req.ID)
-			next = s.listPendingSecretsLocked()
-		}
-		s.secretMu.Unlock()
-		if next != nil {
-			s.emit(EventSecretRequestChanged, next)
-		}
-	}
-
 	select {
-	case res := <-pending.ch:
-		return res, nil
-	case <-pending.cancelCh:
-		return SecretDeliveryResult{Approved: false, Reason: "service shutting down"}, errParityClosed
+	case <-pending.done:
 	case <-ctx.Done():
-		removeIfPending()
-		return SecretDeliveryResult{}, ctx.Err()
-	case <-timer.C:
-		removeIfPending()
-		return SecretDeliveryResult{}, context.DeadlineExceeded
 	}
+	// Cancellation can win after approval was queued but before the waiter
+	// consumed it. Resolve both outcomes under the same lock as teardown.
+	s.secretMu.Lock()
+	if s.pendingSecrets[req.ID] == pending {
+		delete(s.pendingSecrets, req.ID)
+		snapshot = s.listPendingSecretsLocked()
+		s.secretMu.Unlock()
+		s.emit(EventSecretRequestChanged, snapshot)
+		return SecretDeliveryResult{}, ctx.Err()
+	}
+	defer s.secretMu.Unlock()
+	if pending.err != nil {
+		return SecretDeliveryResult{}, pending.err
+	}
+	if err := s.secretRequestError(pending); err != nil {
+		if pending.result.Approved {
+			s.removeSecretLocked(pending.result.FilePath)
+		}
+		return SecretDeliveryResult{}, err
+	}
+	if pending.result.Approved {
+		file := s.ephemeralFiles[pending.result.FilePath]
+		if file == nil || file.expired {
+			return SecretDeliveryResult{}, context.Canceled
+		}
+	}
+	return pending.result, nil
 }
 
-// SubmitSecret writes the secret to a 0600 ephemeral file under <stateDir>/ephemeral-secrets/
-// and delivers only the file path to the waiting caller.
-func (s *ParityService) SubmitSecret(id, value string) error {
-	if s == nil {
+func (s *ParityService) secretRequestError(p *pendingSecretReq) error {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed || s.secretsStopped {
 		return errParityClosed
 	}
-	reqID := strings.TrimSpace(id)
-	if reqID == "" {
-		return errors.New("parity: secret request id is required")
+	if !mcpbroker.SecretSessionValid(p.ctx, p.req.ThreadID) {
+		return context.Canceled
 	}
+	return p.ctx.Err()
+}
+
+// SubmitSecret delivers only the path of a private, expiring file.
+func (s *ParityService) SubmitSecret(id, value string) error {
 	if value == "" {
 		return errors.New("parity: secret value must not be empty")
 	}
-
-	s.secretMu.Lock()
-	pending, ok := s.pendingSecrets[reqID]
-	if !ok {
-		s.secretMu.Unlock()
-		return errSecretNotFound
-	}
-	if pending.resolving {
-		s.secretMu.Unlock()
-		return errors.New("parity: secret request is already being resolved")
-	}
-	pending.resolving = true
-	s.secretMu.Unlock()
-
-	filePath, err := s.writeEphemeralSecret(value)
-	if err != nil {
-		s.secretMu.Lock()
-		if cur, exists := s.pendingSecrets[reqID]; exists && cur == pending {
-			pending.resolving = false
-		}
-		s.secretMu.Unlock()
-		return err
-	}
-	result := SecretDeliveryResult{
-		Approved: true,
-		Delivery: SecretDeliveryFile,
-		FilePath: filePath,
-	}
-
-	s.secretMu.Lock()
-	cur, exists := s.pendingSecrets[reqID]
-	var snapshot []SecretRequest
-	if !exists || cur != pending {
-		s.secretMu.Unlock()
-		_ = s.CleanupSecretFile(filePath)
-		return errSecretNotFound
-	}
-	delete(s.pendingSecrets, reqID)
-	snapshot = s.listPendingSecretsLocked()
-	s.secretMu.Unlock()
-
-	select {
-	case pending.ch <- result:
-	default:
-	}
-
-	s.emit(EventSecretRequestChanged, snapshot)
-	return nil
+	return s.resolveSecret(id, value, "")
 }
 
 // DenySecret rejects a pending secret request and wakes the waiting caller.
 func (s *ParityService) DenySecret(id, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "user denied secret request"
+	}
+	return s.resolveSecret(id, "", reason)
+}
+
+func (s *ParityService) resolveSecret(id, value, reason string) error {
 	if s == nil {
 		return errParityClosed
 	}
-	reqID := strings.TrimSpace(id)
-	if reqID == "" {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return errors.New("parity: secret request id is required")
 	}
-	cleanReason := strings.TrimSpace(reason)
-	if cleanReason == "" {
-		cleanReason = "user denied secret request"
-	}
-
 	s.secretMu.Lock()
-	pending, ok := s.pendingSecrets[reqID]
-	if !ok {
+	pending := s.pendingSecrets[id]
+	if pending == nil || pending.resolving {
 		s.secretMu.Unlock()
 		return errSecretNotFound
 	}
-	if pending.resolving {
+	pending.err = s.secretRequestError(pending)
+	if pending.err == nil && value != "" {
+		// Keep the prompt reserved and cancellable during sharing retries.
+		pending.resolving = true
 		s.secretMu.Unlock()
-		return errors.New("parity: secret request is already being resolved")
+		file, err := s.createSecret(pending.ctx, value)
+		s.secretMu.Lock()
+		if !s.finishSecretLocked(pending, file, err) {
+			s.secretMu.Unlock()
+			return errSecretNotFound
+		}
+	} else if pending.err == nil {
+		pending.result.Reason = reason
 	}
-	delete(s.pendingSecrets, reqID)
+	delete(s.pendingSecrets, id)
+	close(pending.done)
 	snapshot := s.listPendingSecretsLocked()
 	s.secretMu.Unlock()
-
-	select {
-	case pending.ch <- SecretDeliveryResult{Approved: false, Reason: cleanReason}:
-	default:
-	}
 	s.emit(EventSecretRequestChanged, snapshot)
-	return nil
-}
-
-func (s *ParityService) writeEphemeralSecret(value string) (string, error) {
-	dir := filepath.Join(s.stateDir, ephemeralSecretsDirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("parity: create ephemeral secrets dir: %w", err)
-	}
-	f, err := os.CreateTemp(dir, "secret-*.tmp")
-	if err != nil {
-		return "", fmt.Errorf("parity: create ephemeral secret file: %w", err)
-	}
-	path := filepath.Clean(f.Name())
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = zeroWipeAndRemove(path)
-		}
-	}()
-
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return "", fmt.Errorf("parity: chmod ephemeral secret file: %w", err)
-	}
-
-	buf := []byte(value)
-	defer clear(buf)
-	if _, err := f.Write(buf); err != nil {
-		_ = f.Close()
-		return "", fmt.Errorf("parity: write ephemeral secret file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return "", fmt.Errorf("parity: sync ephemeral secret file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("parity: close ephemeral secret file: %w", err)
-	}
-
-	s.secretMu.Lock()
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
-		s.secretMu.Unlock()
-		return "", errParityClosed
-	}
-	s.ephemeralFiles[path] = struct{}{}
-	s.secretMu.Unlock()
-
-	cleanup = false
-	return path, nil
-}
-
-// CleanupSecretFile zero-wipes and deletes a tracked ephemeral secret file created by RequestSecret.
-// It refuses to touch any path not tracked by this ParityService instance.
-func (s *ParityService) CleanupSecretFile(path string) error {
-	if s == nil {
-		return errParityClosed
-	}
-	clean := filepath.Clean(strings.TrimSpace(path))
-	if clean == "" {
-		return errSecretOutsideBounds
-	}
-	s.secretMu.Lock()
-	_, tracked := s.ephemeralFiles[clean]
-	if tracked {
-		delete(s.ephemeralFiles, clean)
-	}
-	s.secretMu.Unlock()
-	if !tracked {
-		return errSecretOutsideBounds
-	}
-	return zeroWipeAndRemove(clean)
-}
-
-func zeroWipeAndRemove(path string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-
-	var wipeErr error
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
-		zeros := make([]byte, secretWipeChunkSize)
-		remaining := info.Size()
-		for remaining > 0 {
-			n := int64(len(zeros))
-			if remaining < n {
-				n = remaining
-			}
-			written, werr := f.Write(zeros[:n])
-			remaining -= int64(written)
-			if werr != nil {
-				wipeErr = werr
-				break
-			}
-		}
-		if wipeErr == nil {
-			wipeErr = f.Sync()
-		}
-	}
-	closeErr := f.Close()
-	removeErr := os.Remove(path)
-	if errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = nil
-	}
-	return errors.Join(wipeErr, closeErr, removeErr)
+	return pending.err
 }

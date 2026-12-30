@@ -22,6 +22,7 @@ import (
 	"apex/app/internal/shell"
 	"apex/app/internal/vault"
 	"apex/app/internal/voice"
+	"apex/internal/privatefs"
 )
 
 // The frontend build output. frontend/dist/.gitkeep is tracked so this compiles before the first npm build.
@@ -62,12 +63,11 @@ func main() {
 	if stateDir == "" {
 		stateDir = shell.DefaultStateDir()
 	}
-	cefCacheDir := filepath.Join(stateDir, "cef-cache")
-	if err := os.MkdirAll(cefCacheDir, 0700); err != nil {
-		log.Printf("apexcode: creating cef cache dir: %v", err)
-	} else if resolved, rErr := filepath.EvalSymlinks(cefCacheDir); rErr == nil && resolved != "" {
-		cefCacheDir = resolved
-	}
+	// Share retry waits across synchronous startup repairs only.
+	repairs := privatefs.NewRepairBudget(context.Background())
+	shell.ProtectStateFilesWithRepairBudget(stateDir, repairs)
+	cefCacheDir, cleanupCEFCache := prepareCEFCache(stateDir, repairs)
+	defer cleanupCEFCache()
 
 	stateStore := shell.NewStateStore(stateDir)
 	defer stateStore.Close()
@@ -96,7 +96,7 @@ func main() {
 	}
 
 	apex := shell.NewApexService(host, workspaces)
-	harnesses := shell.NewHarnessManager(stateDir, host)
+	harnesses := shell.NewHarnessManagerWithRepairBudget(stateDir, host, repairs)
 	if discInterval := initialModelDiscoveryInterval(); discInterval > 0 {
 		harnesses.StartModelDiscovery(discInterval)
 	}
@@ -154,7 +154,7 @@ func main() {
 	if vaultManager != nil {
 		envCreds = vaultManager
 	}
-	envMgr := envexec.NewManager(stateDir, envCreds, host)
+	envMgr := envexec.NewManagerWithRepairBudget(stateDir, envCreds, host, repairs)
 	usageService := shell.NewUsageService(stateDir, harnesses, host)
 	usageService.StartAutoRefresh(5 * time.Minute)
 	swarmService := shell.NewSwarmService(stateDir, host)
@@ -166,7 +166,7 @@ func main() {
 	sessions.SetHarnessManager(harnesses)
 	sessions.SetMCPStore(mcpStore)
 	sessions.SetApexMCP(true, "")
-	parityService := shell.NewParityService(stateDir, host, workspaces)
+	parityService := shell.NewParityServiceWithRepairBudget(stateDir, host, workspaces, repairs)
 	if err := parityService.Start(context.Background()); err != nil {
 		log.Printf("apexcode: parity service start: %v", err)
 	}

@@ -111,25 +111,19 @@ type ResolveVaultRequestResult struct {
 type pendingVaultReq struct {
 	req       vaultmcp.VaultEntryRequest
 	ch        chan vaultmcp.VaultEntryRequestResult
-	cancelCh  chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 	resolving bool
-	closed    bool
-}
-
-func (p *pendingVaultReq) cancelLocked() {
-	if p != nil && !p.closed {
-		p.closed = true
-		close(p.cancelCh)
-	}
 }
 
 // VaultManager owns ApexCode's encrypted vault.Store, the dual-mode vaultmcp.Server, and persisted vault_mcp.json.
 type VaultManager struct {
-	stateDir string
-	store    *vault.Store
-	server   *vaultmcp.Server
+	stateDir         string
+	store            *vault.Store
+	server           *vaultmcp.Server
+	configUnreadable bool
 
-	writeMu sync.Mutex
+	writeMu sync.Mutex // serializes config writes, token rotation and shutdown
 	mu      sync.RWMutex
 	emitter Emitter
 	cfg     VaultMCPConfig
@@ -170,7 +164,15 @@ func NewVaultManagerWithStore(stateDir string, store *vault.Store, emitter Emitt
 		pendingReqs:    make(map[string]*pendingVaultReq),
 		requestTimeout: defaultVaultRequestTimeout,
 	}
-	m.loadConfigLocked()
+	if err := m.loadConfigLocked(); err != nil {
+		// Leave server nil so updates and token rotation are also disabled.
+		// The store remains available for local UI operations.
+		m.cfg = VaultMCPConfig{}
+		m.configUnreadable = true
+		m.extErr = "apexcode: vault MCP disabled because its configuration could not be read"
+		log.Print(m.extErr)
+		return m, nil
+	}
 
 	srv, err := vaultmcp.Start(store, vaultmcp.Options{
 		InternalEnabled:    m.cfg.InternalEnabled,
@@ -188,11 +190,11 @@ func NewVaultManagerWithStore(stateDir string, store *vault.Store, emitter Emitt
 			tok, genErr := vaultmcp.GenerateToken()
 			if genErr != nil {
 				m.extErr = genErr.Error()
+			} else if err := m.persistConfig(m.cfg, tok); err != nil {
+				m.extErr = "Vault MCP could not save its external token"
+				log.Print(m.extErr)
 			} else {
 				m.extTok = tok
-				if persistErr := m.persistConfigLocked(); persistErr != nil {
-					log.Printf("apexcode: failed to persist vault_mcp.json: %v", persistErr)
-				}
 			}
 		}
 		if vaultmcp.IsValidToken(m.extTok) {
@@ -281,45 +283,38 @@ func (m *VaultManager) configPath() string {
 	return filepath.Join(m.stateDir, vaultMCPConfigFileName)
 }
 
-func (m *VaultManager) loadConfigLocked() {
+func (m *VaultManager) loadConfigLocked() error {
 	path := m.configPath()
 	if path == "" {
-		return
+		return nil
 	}
-	f, err := readVersionedJSON[vaultMCPFile](path, maxVaultMCPFileSize, func(v vaultMCPFile) int { return v.Version })
+	f, err := readPrivateJSON(path, maxVaultMCPFileSize, func(v vaultMCPFile) int { return v.Version })
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return
+		return nil
 	case err != nil:
-		// Never log file contents or tokens.
-		log.Printf("apexcode: ignoring corrupt vault MCP config %s: %v", path, err)
-		return
+		return err
 	}
-	cfg, normErr := normalizeVaultMCPConfig(f.Config)
-	if normErr != nil {
-		log.Printf("apexcode: invalid port in vault MCP config %s, using defaults: %v", path, normErr)
-		cfg = DefaultVaultMCPConfig()
-		cfg.InternalEnabled = f.Config.InternalEnabled
-		cfg.BrowserInternalEnabled = f.Config.BrowserInternalEnabled
-		cfg.BrowserExternalEnabled = f.Config.BrowserExternalEnabled
+	cfg, err := normalizeVaultMCPConfig(f.Config)
+	if err != nil {
+		return err
 	}
 	m.cfg = cfg
 	if tok := strings.TrimSpace(f.ExternalToken); vaultmcp.IsValidToken(tok) {
 		m.extTok = tok
 	}
+	return nil
 }
 
-func (m *VaultManager) persistConfigLocked() error {
+func (m *VaultManager) persistConfig(cfg VaultMCPConfig, tok string) error {
 	path := m.configPath()
 	if path == "" {
 		return nil
 	}
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	return writeAtomicJSON(path, vaultMCPFile{
+	return writePrivateJSON(path, vaultMCPFile{
 		Version:       vaultMCPFileVersion,
-		Config:        m.cfg,
-		ExternalToken: m.extTok,
+		Config:        cfg,
+		ExternalToken: tok,
 	})
 }
 
@@ -591,12 +586,6 @@ func (m *VaultManager) RequestVaultEntry(ctx context.Context, req vaultmcp.Vault
 		req.CreatedAt = time.Now().UTC()
 	}
 
-	pending := &pendingVaultReq{
-		req:      req,
-		ch:       make(chan vaultmcp.VaultEntryRequestResult, 1),
-		cancelCh: make(chan struct{}),
-	}
-
 	m.pendingMu.Lock()
 	m.mu.RLock()
 	isClosed = m.closed
@@ -609,18 +598,23 @@ func (m *VaultManager) RequestVaultEntry(ctx context.Context, req vaultmcp.Vault
 		m.pendingMu.Unlock()
 		return vaultmcp.VaultEntryRequestResult{}, errors.New("too many pending vault entry requests")
 	}
-	m.pendingReqs[req.ID] = pending
 	timeout := m.requestTimeout
 	if timeout <= 0 {
 		timeout = defaultVaultRequestTimeout
 	}
+	saveCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pending := &pendingVaultReq{
+		req:    req,
+		ch:     make(chan vaultmcp.VaultEntryRequestResult, 1),
+		ctx:    saveCtx,
+		cancel: cancel,
+	}
+	m.pendingReqs[req.ID] = pending
 	snapshot := m.listPendingRequestsLocked()
 	m.pendingMu.Unlock()
 
 	m.emit(EventVaultRequestsChanged, snapshot)
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 
 	removeIfPending := func() {
 		m.pendingMu.Lock()
@@ -639,14 +633,12 @@ func (m *VaultManager) RequestVaultEntry(ctx context.Context, req vaultmcp.Vault
 	select {
 	case res := <-pending.ch:
 		return res, nil
-	case <-pending.cancelCh:
-		return vaultmcp.VaultEntryRequestResult{}, vaultmcp.ErrServerClosed
-	case <-ctx.Done():
+	case <-saveCtx.Done():
 		removeIfPending()
-		return vaultmcp.VaultEntryRequestResult{}, ctx.Err()
-	case <-timer.C:
-		removeIfPending()
-		return vaultmcp.VaultEntryRequestResult{}, context.DeadlineExceeded
+		if ctx.Err() == nil && saveCtx.Err() == context.Canceled {
+			return vaultmcp.VaultEntryRequestResult{}, vaultmcp.ErrServerClosed
+		}
+		return vaultmcp.VaultEntryRequestResult{}, saveCtx.Err()
 	}
 }
 
@@ -759,7 +751,7 @@ func (m *VaultManager) ResolvePendingRequest(in ResolveVaultRequestInput) (Resol
 		}
 	}
 
-	summary, err := m.store.Upsert(credIn)
+	summary, err := m.store.UpsertContext(pending.ctx, credIn)
 	if err != nil {
 		resetResolving()
 		return ResolveVaultRequestResult{}, err
@@ -837,36 +829,74 @@ func (m *VaultManager) GetVaultMCPStatus() VaultMCPStatus {
 
 // UpdateVaultMCPConfig validates and persists cfg, immediately starting/stopping internal and external MCP listeners.
 func (m *VaultManager) UpdateVaultMCPConfig(cfg VaultMCPConfig) (VaultMCPStatus, error) {
+	return m.changeVaultMCP(&cfg)
+}
+
+// RotateExternalToken persists a new bearer token before swapping it on the running listener.
+func (m *VaultManager) RotateExternalToken() (VaultMCPStatus, error) {
+	return m.changeVaultMCP(nil)
+}
+
+// A nil config rotates only the token. Keep the last committed configuration
+// and listeners available to other sessions while the replacement retries.
+func (m *VaultManager) changeVaultMCP(cfg *VaultMCPConfig) (VaultMCPStatus, error) {
+	if m != nil && m.configUnreadable {
+		return VaultMCPStatus{}, errors.New("Vault MCP is disabled because its saved settings file can't be read")
+	}
 	if m == nil || m.server == nil {
 		return VaultMCPStatus{}, errors.New("vault is unavailable")
 	}
-	clean, err := normalizeVaultMCPConfig(cfg)
-	if err != nil {
+
+	m.writeMu.Lock()
+	if m.closed {
+		m.writeMu.Unlock()
+		return VaultMCPStatus{}, vaultmcp.ErrServerClosed
+	}
+	clean, tok := m.cfg, m.extTok
+	var err error
+	if cfg != nil {
+		clean, err = normalizeVaultMCPConfig(*cfg)
+		if err != nil {
+			m.writeMu.Unlock()
+			return VaultMCPStatus{}, err
+		}
+	}
+	if cfg == nil || (clean.ExternalEnabled && !vaultmcp.IsValidToken(tok)) {
+		tok, err = vaultmcp.GenerateToken()
+		if err != nil {
+			m.writeMu.Unlock()
+			return VaultMCPStatus{}, err
+		}
+	}
+	if err := m.persistConfig(clean, tok); err != nil {
+		m.writeMu.Unlock()
 		return VaultMCPStatus{}, err
 	}
 
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return VaultMCPStatus{}, vaultmcp.ErrServerClosed
+	if cfg != nil {
+		err = m.applyConfigLocked(clean, tok)
+	} else if m.server.ExternalRunning() {
+		err = m.server.SetExternalToken(tok)
 	}
+	m.cfg, m.extTok = clean, tok
+	fullStatus := m.statusLocked(true)
+	broadcastStatus := m.statusLocked(false)
+	m.mu.Unlock()
+	m.writeMu.Unlock()
 
-	if clean.ExternalEnabled && !vaultmcp.IsValidToken(m.extTok) {
-		tok, genErr := vaultmcp.GenerateToken()
-		if genErr != nil {
-			m.mu.Unlock()
-			return VaultMCPStatus{}, genErr
-		}
-		m.extTok = tok
-	}
+	m.emit(EventVaultConfigChanged, broadcastStatus)
+	return fullStatus, err
+}
 
+func (m *VaultManager) applyConfigLocked(clean VaultMCPConfig, tok string) error {
 	var opErrs []error
 	if inErr := m.server.SetInternalEnabled(clean.InternalEnabled); inErr != nil {
 		opErrs = append(opErrs, inErr)
 	}
 
 	if clean.ExternalEnabled {
-		if _, extErr := m.server.StartExternal(clean.ExternalPort, m.extTok); extErr != nil {
+		if _, extErr := m.server.StartExternal(clean.ExternalPort, tok); extErr != nil {
 			m.extErr = extErr.Error()
 			opErrs = append(opErrs, extErr)
 		} else {
@@ -879,51 +909,7 @@ func (m *VaultManager) UpdateVaultMCPConfig(cfg VaultMCPConfig) (VaultMCPStatus,
 		}
 	}
 
-	m.cfg = clean
-	if persistErr := m.persistConfigLocked(); persistErr != nil {
-		opErrs = append(opErrs, persistErr)
-	}
-	fullStatus := m.statusLocked(true)
-	broadcastStatus := m.statusLocked(false)
-	m.mu.Unlock()
-
-	m.emit(EventVaultConfigChanged, broadcastStatus)
-	return fullStatus, errors.Join(opErrs...)
-}
-
-// RotateExternalToken generates a new 256-bit bearer token for external MCP, persists vault_mcp.json (0600),
-// and atomically swaps the token on the running external listener (immediately invalidating the old token).
-func (m *VaultManager) RotateExternalToken() (VaultMCPStatus, error) {
-	if m == nil || m.server == nil {
-		return VaultMCPStatus{}, errors.New("vault is unavailable")
-	}
-	newTok, err := vaultmcp.GenerateToken()
-	if err != nil {
-		return VaultMCPStatus{}, err
-	}
-
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return VaultMCPStatus{}, vaultmcp.ErrServerClosed
-	}
-	m.extTok = newTok
-	if m.server.ExternalRunning() {
-		if setErr := m.server.SetExternalToken(newTok); setErr != nil {
-			m.mu.Unlock()
-			return VaultMCPStatus{}, setErr
-		}
-	}
-	if err := m.persistConfigLocked(); err != nil {
-		m.mu.Unlock()
-		return VaultMCPStatus{}, err
-	}
-	fullStatus := m.statusLocked(true)
-	broadcastStatus := m.statusLocked(false)
-	m.mu.Unlock()
-
-	m.emit(EventVaultConfigChanged, broadcastStatus)
-	return fullStatus, nil
+	return errors.Join(opErrs...)
 }
 
 // MCPServerForThread issues a per-thread Streamable HTTP MCP descriptor for apexcode-vault when internal MCP is enabled.
@@ -969,7 +955,7 @@ func (m *VaultManager) RevokeThread(threadID string) {
 	removed := false
 	for id, p := range m.pendingReqs {
 		if p.req.ThreadID == tid {
-			p.cancelLocked()
+			p.cancel()
 			delete(m.pendingReqs, id)
 			removed = true
 		}
@@ -1008,19 +994,22 @@ func (m *VaultManager) Shutdown() {
 	if m == nil {
 		return
 	}
+	m.writeMu.Lock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		m.writeMu.Unlock()
 		return
 	}
 	m.closed = true
 	srv := m.server
 	m.mu.Unlock()
+	m.writeMu.Unlock()
 
 	m.pendingMu.Lock()
 	hadPending := len(m.pendingReqs) > 0
 	for _, p := range m.pendingReqs {
-		p.cancelLocked()
+		p.cancel()
 	}
 	clear(m.pendingReqs)
 	m.pendingMu.Unlock()

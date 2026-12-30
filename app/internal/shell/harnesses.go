@@ -22,6 +22,7 @@ import (
 	"unicode/utf16"
 
 	"apex/app/internal/acp"
+	"apex/internal/privatefs"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -506,6 +507,11 @@ type HarnessManager struct {
 
 // NewHarnessManager creates a HarnessManager rooted at <stateDir>/harnesses (or memory-only if stateDir is empty).
 func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
+	return NewHarnessManagerWithRepairBudget(stateDir, emitter, privatefs.NewRepairBudget(context.Background()))
+}
+
+// NewHarnessManagerWithRepairBudget uses repairs only during construction.
+func NewHarnessManagerWithRepairBudget(stateDir string, emitter Emitter, repairs *privatefs.RetryBudget) *HarnessManager {
 	cleanStateDir := strings.TrimSpace(stateDir)
 	root := ""
 	if cleanStateDir != "" {
@@ -525,6 +531,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 	}
 	m.probeAuth = m.defaultProbeAccountAuth
 	m.hostOS = runtime.GOOS
+	m.repairHarnessPrivacy(repairs)
 	m.load()
 	return m
 }
@@ -1339,7 +1346,7 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string, created *ownD
 				return rec, err
 			}
 		}
-		if _, err := m.privateDir("accounts", harnessID); err != nil {
+		if _, err := m.credentialDir("accounts", harnessID); err != nil {
 			return rec, fmt.Errorf("create account dir: %w", err)
 		}
 		err := os.Mkdir(dir, 0o700)
@@ -1353,6 +1360,9 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string, created *ownD
 				if err := m.checkHostAccount(harnessID, rec.ID); err != nil {
 					return rec, err
 				}
+			}
+			if err := protectCredentialDir(dir); err != nil {
+				return rec, err
 			}
 			break
 		}
@@ -1542,7 +1552,8 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		return err
 	}
 	defer fl.Release()
-	if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
+	b := privatefs.NewRetryBudget(context.Background())
+	if _, err := m.credentialDirWith(b.MkdirAll, "accounts", spec.id, accountID); err != nil {
 		return fmt.Errorf("account directory: %w", err)
 	}
 	envPath := filepath.Join(accDir, "env.json")
@@ -1554,7 +1565,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		if err != nil {
 			return err
 		}
-		if err := store.WriteMode(accDir, filepath.Base(envPath), payload, 0o600, os.Rename); err != nil {
+		if err := writeCredentialWith(b, envPath, payload, nil); err != nil {
 			return err
 		}
 	}
@@ -1602,7 +1613,7 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	}
 	defer fl.Release()
 	if accDir != "" {
-		if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
+		if err := m.prepareAccountSignIn(spec.id, accountID); err != nil {
 			return SignInResult{}, fmt.Errorf("account directory: %w", err)
 		}
 	}
@@ -1765,20 +1776,27 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		accDir = m.accountDir(spec.id, accountID)
 	}
 	m.mu.Unlock()
-	if needAccount && err == nil && accDir != "" {
-		_, err = m.privateDir("accounts", spec.id, accountID)
-	} else if !needAccount && m.daemon && accDir != "" {
+	if !needAccount && m.daemon && accDir != "" {
 		err = m.checkHostAccount(spec.id, accountID)
 	}
+	// Windows repair can remove a delegated write grant from env.json.
+	// Check host trust first and launch with that same checked snapshot.
+	var accEnv map[string]string
+	beforeRepair := runtime.GOOS == "windows" && (needAccount || m.daemon)
+	if err == nil && beforeRepair {
+		accEnv, err = accountEnv(spec, accDir, true)
+	}
+	syncSkills := accDir != ""
+	if err == nil && accDir != "" {
+		syncSkills, err = m.prepareAccountSession(spec.id, accountID, needAccount)
+	}
+	if err == nil && !beforeRepair {
+		accEnv, err = accountEnv(spec, accDir, needAccount || m.daemon)
+	}
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
 	}
-
-	accEnv, err := accountEnv(spec, accDir, needAccount || m.daemon)
-	if err != nil {
-		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
-	}
-	if accDir != "" {
+	if syncSkills {
 		SyncAccountGlobalSkills(spec.id, accDir)
 	}
 	env := sessionAccountEnv(spec.id, accDir, accEnv)
@@ -2161,7 +2179,8 @@ func readAccountEnvFile(accDir string) map[string]string {
 	if accDir == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(accDir, "env.json"))
+	// Guest fallback can reach this read before host account preparation.
+	data, err := privatefs.ReadFile(filepath.Join(accDir, "env.json"))
 	if err != nil {
 		return nil
 	}

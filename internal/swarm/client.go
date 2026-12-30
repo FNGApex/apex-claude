@@ -13,10 +13,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
+
+	"apex/internal/privatefs"
 )
 
 const (
@@ -34,18 +38,49 @@ func DaemonInfoPath(stateDir string) string {
 	return filepath.Join(filepath.Clean(stateDir), daemonInfoFile)
 }
 
+// ErrDaemonInfoPermission omits the private state path from discovery failures.
+var ErrDaemonInfoPermission = fmt.Errorf("cannot read swarmd.json: %w", os.ErrPermission)
+
 // ReadDaemonInfo reads daemon discovery metadata from <stateDir>/swarmd.json.
 func ReadDaemonInfo(stateDir string) (DaemonInfo, error) {
-	data, err := os.ReadFile(DaemonInfoPath(stateDir))
+	return readDaemonInfo(stateDir, readDiscoveryFile)
+}
+
+// A Windows writer can briefly hold the new file exclusively during rename.
+// Keep retries on the same no-follow path, including during shutdown.
+func readDiscoveryFile(path string) ([]byte, error) {
+	data, err := privatefs.ReadFile(path)
+	for attempt := 1; runtime.GOOS == "windows" && attempt < lockFileAttempts; attempt++ {
+		if err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			break
+		}
+		time.Sleep(lockFileRetryDelay)
+		next, retryErr := privatefs.ReadFile(path)
+		if errors.Is(retryErr, os.ErrNotExist) {
+			break // Disappearing after a failed open is not evidence of an offline daemon.
+		}
+		data, err = next, retryErr
+	}
+	return data, err
+}
+
+func readDaemonInfo(stateDir string, readFile func(string) ([]byte, error)) (DaemonInfo, error) {
+	data, err := readFile(DaemonInfoPath(stateDir))
+	if errors.Is(err, os.ErrPermission) {
+		return DaemonInfo{}, ErrDaemonInfoPermission
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return DaemonInfo{}, os.ErrNotExist
+	}
 	if err != nil {
-		return DaemonInfo{}, err
+		return DaemonInfo{}, errors.New("cannot read swarmd.json")
 	}
 	var info DaemonInfo
-	if err := json.Unmarshal(data, &info); err != nil {
-		return DaemonInfo{}, fmt.Errorf("parse %s: %w", daemonInfoFile, err)
+	if !utf8.Valid(data) || json.Unmarshal(data, &info) != nil {
+		return DaemonInfo{}, errors.New("cannot parse swarmd.json")
 	}
-	if strings.TrimSpace(info.URL) == "" {
-		return DaemonInfo{}, errors.New("swarmd.json missing url")
+	if endpoint, err := ResolveRemoteInfo(info.URL, info.Token); err != nil || endpoint.Token != info.Token {
+		return DaemonInfo{}, errors.New("invalid endpoint or token in swarmd.json")
 	}
 	return info, nil
 }
@@ -53,14 +88,18 @@ func ReadDaemonInfo(stateDir string) (DaemonInfo, error) {
 // WriteDaemonInfo writes <stateDir>/swarmd.json atomically with 0600 permissions.
 func WriteDaemonInfo(stateDir string, info DaemonInfo) error {
 	dir := filepath.Clean(stateDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+	// Preserve the POSIX state directory mode. On Windows only privatefs
+	// should create parents, so a junction cannot redirect directory creation.
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(DaemonInfoPath(dir), append(data, '\n'))
+	return privatefs.WriteFileAtomic(DaemonInfoPath(dir), append(data, '\n'))
 }
 
 // RemoveDaemonInfo deletes <stateDir>/swarmd.json if present.
@@ -76,16 +115,12 @@ func RemoveDaemonInfo(stateDir string) error {
 // daemon shutting down does not remove its successor's file. A missing file is success; one that cannot be read or
 // parsed is left in place and reported.
 func RemoveDaemonInfoIf(stateDir string, pid int, token string) error {
-	data, err := readFileRetry(DaemonInfoPath(stateDir))
+	info, err := ReadDaemonInfo(stateDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	var info DaemonInfo
-	if err := json.Unmarshal(data, &info); err != nil {
-		return fmt.Errorf("parse %s: %w", daemonInfoFile, err)
 	}
 	if info.PID != pid || info.Token != token {
 		return nil
@@ -542,10 +577,17 @@ func (c *Client) StreamEventsSince(ctx context.Context, lastEventID string, onEv
 }
 
 // EnsureDaemon reuses a live apex-swarmd referenced by <stateDir>/swarmd.json if
-// Ping succeeds; otherwise it spawns binaryPath detached in a new session so it
+// Ping succeeds. Unreadable discovery aborts because a daemon may already own the
+// store. Otherwise it spawns binaryPath detached in a new session so it
 // survives caller exit and waits until Ping succeeds or ctx expires.
 func EnsureDaemon(ctx context.Context, stateDir, binaryPath string) (*Client, DaemonInfo, error) {
-	if info, err := ReadDaemonInfo(stateDir); err == nil {
+	return ensureDaemon(ctx, stateDir, binaryPath, readDiscoveryFile, (*exec.Cmd).Start)
+}
+
+func ensureDaemon(ctx context.Context, stateDir, binaryPath string, readFile func(string) ([]byte, error), start func(*exec.Cmd) error) (*Client, DaemonInfo, error) {
+	if info, err := readDaemonInfo(stateDir, readFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, DaemonInfo{}, err
+	} else if err == nil {
 		client := NewClient(info)
 		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		pErr := client.Ping(pingCtx)
@@ -568,7 +610,7 @@ func EnsureDaemon(ctx context.Context, stateDir, binaryPath string) (*Client, Da
 		cmd.Stderr = devNull
 		defer devNull.Close()
 	}
-	if err := cmd.Start(); err != nil {
+	if err := start(cmd); err != nil {
 		return nil, DaemonInfo{}, fmt.Errorf("launch apex-swarmd (%s): %w", binaryPath, err)
 	}
 	if cmd.Process != nil {
@@ -585,7 +627,9 @@ func EnsureDaemon(ctx context.Context, stateDir, binaryPath string) (*Client, Da
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if info, err := ReadDaemonInfo(stateDir); err == nil {
+		if info, err := readDaemonInfo(stateDir, readFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, DaemonInfo{}, err
+		} else if err == nil {
 			client := NewClient(info)
 			pingCtx, cancel := context.WithTimeout(waitCtx, 1*time.Second)
 			pErr := client.Ping(pingCtx)

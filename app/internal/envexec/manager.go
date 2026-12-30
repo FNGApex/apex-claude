@@ -11,6 +11,7 @@ import (
 
 	"apex/app/internal/acp"
 	"apex/internal/config"
+	"apex/internal/privatefs"
 	"apex/internal/sandbox"
 )
 
@@ -33,18 +34,27 @@ type Manager struct {
 
 // NewManager creates a Manager using the real OS command runner and sweeps stale tmp-env artifacts.
 func NewManager(stateDir string, creds CredentialResolver, emitter Emitter) *Manager {
-	return NewManagerWithRunner(stateDir, creds, emitter, osCommandRunner{}, runtime.GOOS)
+	return NewManagerWithRepairBudget(stateDir, creds, emitter, privatefs.NewRepairBudget(context.Background()))
+}
+
+// NewManagerWithRepairBudget uses repairs only for the startup tmp-env sweep.
+func NewManagerWithRepairBudget(stateDir string, creds CredentialResolver, emitter Emitter, repairs *privatefs.RetryBudget) *Manager {
+	return newManager(stateDir, creds, emitter, osCommandRunner{}, runtime.GOOS, repairs)
 }
 
 // NewManagerWithRunner creates a Manager with an injectable CommandRunner and hostOS override for testing.
 func NewManagerWithRunner(stateDir string, creds CredentialResolver, emitter Emitter, runner CommandRunner, hostOS string) *Manager {
+	return newManager(stateDir, creds, emitter, runner, hostOS, privatefs.NewRepairBudget(context.Background()))
+}
+
+func newManager(stateDir string, creds CredentialResolver, emitter Emitter, runner CommandRunner, hostOS string, repairs *privatefs.RetryBudget) *Manager {
 	if runner == nil {
 		runner = osCommandRunner{}
 	}
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
-	SweepStaleTempDir(stateDir)
+	sweepStaleTempDir(stateDir, repairs.ProtectTree)
 	return &Manager{
 		stateDir: stateDir,
 		creds:    creds,
@@ -650,7 +660,8 @@ func (m *Manager) probeViaHelperDaemon(ctx context.Context, spec WorkspaceSpec, 
 	return res, nil
 }
 
-// Shutdown stops all tracked background VM processes and zero-wipes any remaining ephemeral credential files.
+// Shutdown stops tracked VM processes and sweeps stale credentials. Active
+// credentials are released by their individual cleanup callbacks.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	procs := make([]ProcessHandle, 0, len(m.bgProcs))

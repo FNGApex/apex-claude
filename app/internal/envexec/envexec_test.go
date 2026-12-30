@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"apex/app/internal/acp"
@@ -228,6 +229,10 @@ func TestMaterializeCredentialZeroWipeAndSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(stale, "id_key"), []byte("stale-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
 		t.Fatal(err)
 	}
 	_ = NewManagerWithRunner(stateDir, nil, nil, newFakeRunner(), "darwin")

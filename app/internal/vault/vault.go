@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"apex/internal/privatefs"
 )
 
 const (
@@ -34,6 +37,9 @@ type vaultPayload struct {
 // Store manages encrypted vault credentials and bounded audit logging.
 // It is safe for concurrent use by multiple goroutines.
 type Store struct {
+	// Writers serialize validation through publication. Published maps and
+	// their record slices stay immutable, so only publication needs mu.
+	writer         chan struct{}
 	mu             sync.RWMutex
 	stateDir       string
 	keyProvider    KeyProvider
@@ -53,6 +59,7 @@ type Store struct {
 func NewStore(stateDir string, keyProvider KeyProvider) (*Store, error) {
 	cleanDir := strings.TrimSpace(stateDir)
 	s := &Store{
+		writer:   make(chan struct{}, 1),
 		stateDir: cleanDir,
 		records:  make(map[string]CredentialRecord),
 		audit:    make([]AuditEntry, 0, 64),
@@ -77,8 +84,16 @@ func NewStore(stateDir string, keyProvider KeyProvider) (*Store, error) {
 		return s, nil
 	}
 
-	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
-		return nil, fmt.Errorf("vault: failed to create state dir: %w", err)
+	// Check the encrypted file before asking a provider to create a key.
+	// Only a confirmed absence permits initialization of an empty store.
+	data, readErr := privatefs.ReadFile(filepath.Join(cleanDir, vaultFilename))
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return nil, errors.New("vault: cannot read encrypted vault")
+	}
+	if readErr != nil {
+		if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+			return nil, errors.New("vault: failed to create state directory")
+		}
 	}
 	if keyProvider == nil {
 		keyProvider = DefaultKeyProvider(cleanDir)
@@ -94,23 +109,17 @@ func NewStore(stateDir string, keyProvider KeyProvider) (*Store, error) {
 	s.key = key
 	s.storageBackend = providerBackendName(keyProvider)
 
-	if err := s.loadEncryptedLocked(); err != nil {
-		return nil, err
+	if readErr == nil {
+		if err := s.loadEncryptedLocked(data); err != nil {
+			return nil, err
+		}
 	}
 	s.loadAuditLocked()
 	s.initialized = true
 	return s, nil
 }
 
-func (s *Store) loadEncryptedLocked() error {
-	path := filepath.Join(s.stateDir, vaultFilename)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("vault: failed to read %s: %w", vaultFilename, err)
-	}
+func (s *Store) loadEncryptedLocked(data []byte) error {
 	plain, err := decryptEnvelope(s.key, data)
 	if err != nil {
 		return err
@@ -127,12 +136,24 @@ func (s *Store) loadEncryptedLocked() error {
 	return nil
 }
 
-func (s *Store) saveEncryptedLocked() error {
+// commitRecords is called with the writer slot held. Readers keep the last
+// committed snapshot through encryption, sharing retries and any failure.
+func (s *Store) commitRecords(budget *privatefs.RetryBudget, records map[string]CredentialRecord) error {
+	if err := s.saveEncrypted(budget, records); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.records = records
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) saveEncrypted(budget *privatefs.RetryBudget, records map[string]CredentialRecord) error {
 	if s.stateDir == "" {
 		return nil
 	}
-	list := make([]CredentialRecord, 0, len(s.records))
-	for _, rec := range s.records {
+	list := make([]CredentialRecord, 0, len(records))
+	for _, rec := range records {
 		list = append(list, rec)
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -149,7 +170,7 @@ func (s *Store) saveEncryptedLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(s.stateDir, vaultFilename), sealed, 0o600)
+	return budget.WriteFileAtomic(filepath.Join(s.stateDir, vaultFilename), sealed)
 }
 
 func (s *Store) loadAuditLocked() {
@@ -427,6 +448,15 @@ func (s *Store) RevealForUI(id string) (CredentialDetail, error) {
 // existing passphrase is preserved; when SSHPrivateKey is provided, SSHPassphrase is set
 // to in.SSHPassphrase (allowing replacement or clearing).
 func (s *Store) Upsert(in CredentialInput) (CredentialSummary, error) {
+	return s.UpsertContext(context.Background(), in)
+}
+
+// UpsertContext allows cancellation while queued or retrying a busy file.
+func (s *Store) UpsertContext(ctx context.Context, in CredentialInput) (CredentialSummary, error) {
+	return s.upsert(ctx, privatefs.NewRetryBudget(ctx), in)
+}
+
+func (s *Store) upsert(ctx context.Context, budget *privatefs.RetryBudget, in CredentialInput) (CredentialSummary, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return CredentialSummary{}, fmt.Errorf("%w: name is required", ErrInvalidInput)
@@ -442,8 +472,12 @@ func (s *Store) Upsert(in CredentialInput) (CredentialSummary, error) {
 		return CredentialSummary{}, fmt.Errorf("%w: invalid envTag %q", ErrInvalidInput, in.EnvTag)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.writer <- struct{}{}:
+		defer func() { <-s.writer }()
+	case <-ctx.Done():
+		return CredentialSummary{}, ctx.Err()
+	}
 
 	var (
 		existing CredentialRecord
@@ -616,14 +650,12 @@ func (s *Store) Upsert(in CredentialInput) (CredentialSummary, error) {
 		return CredentialSummary{}, fmt.Errorf("%w: unknown credential kind %q", ErrInvalidInput, kind)
 	}
 
-	prev, hadPrev := s.records[rec.ID]
-	s.records[rec.ID] = rec
-	if err := s.saveEncryptedLocked(); err != nil {
-		if hadPrev {
-			s.records[rec.ID] = prev
-		} else {
-			delete(s.records, rec.ID)
-		}
+	if err := ctx.Err(); err != nil {
+		return CredentialSummary{}, err
+	}
+	next := maps.Clone(s.records)
+	next[rec.ID] = rec
+	if err := s.commitRecords(budget, next); err != nil {
 		return CredentialSummary{}, err
 	}
 	return toSummary(rec), nil
@@ -632,19 +664,15 @@ func (s *Store) Upsert(in CredentialInput) (CredentialSummary, error) {
 // Delete removes a credential by ID and persists the updated encrypted vault.
 func (s *Store) Delete(id string) error {
 	cleanID := strings.TrimSpace(id)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writer <- struct{}{}
+	defer func() { <-s.writer }()
 
-	prev, ok := s.records[cleanID]
-	if !ok {
+	if _, ok := s.records[cleanID]; !ok {
 		return ErrNotFound
 	}
-	delete(s.records, cleanID)
-	if err := s.saveEncryptedLocked(); err != nil {
-		s.records[cleanID] = prev
-		return err
-	}
-	return nil
+	next := maps.Clone(s.records)
+	delete(next, cleanID)
+	return s.commitRecords(privatefs.NewRetryBudget(context.Background()), next)
 }
 
 // GetAuthCode resolves an auth_code credential (by ID, name, or matching domain/URL),

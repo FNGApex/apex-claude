@@ -140,7 +140,8 @@ func StartCanaryHooks(cfg CanaryHooksConfig) (*CanaryHooks, error) {
 	if dir := strings.TrimSpace(cfg.StateDir); dir != "" {
 		h.manifestPath = filepath.Join(dir, CanaryHooksManifestFile)
 		if err := h.writeManifest(); err != nil {
-			log.Printf("apexcode: writing %s: %v", h.manifestPath, err)
+			h.manifestPath = "" // Close must not remove an entry we failed to replace.
+			log.Print("apexcode: could not write private canary manifest")
 		}
 	}
 
@@ -184,14 +185,7 @@ func (h *CanaryHooks) writeManifest() error {
 	if h.manifestPath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(h.manifestPath), 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(h.Manifest(), "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(h.manifestPath, append(data, '\n'), 0o600)
+	return writePrivateJSON(h.manifestPath, h.Manifest())
 }
 
 // Close shuts down the Canary hooks HTTP server and removes canary-hooks.json.

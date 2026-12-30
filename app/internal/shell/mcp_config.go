@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,8 +48,9 @@ type mcpServersFile struct {
 // MCPStore persists global MCP server definitions atomically under <stateDir>/mcp_servers.json.
 type MCPStore struct {
 	dir     string
-	writeMu sync.Mutex
-	mu      sync.Mutex
+	loadErr error      // immutable after construction, prevents replacing unavailable state
+	writeMu sync.Mutex // serializes edits through persistence and publication
+	mu      sync.Mutex // protects the committed snapshot
 	nextID  int
 	servers []GlobalMCPServer
 }
@@ -71,12 +73,13 @@ func (s *MCPStore) filePath() string {
 
 func (s *MCPStore) load() {
 	path := s.filePath()
-	f, err := readVersionedJSON[mcpServersFile](path, maxMCPServersFileSize, func(v mcpServersFile) int { return v.Version })
+	f, err := readPrivateJSON(path, maxMCPServersFileSize, func(v mcpServersFile) int { return v.Version })
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return
 	case err != nil:
-		log.Printf("apexcode: ignoring corrupt MCP servers file %s: %v", path, err)
+		s.loadErr = errors.New("Global MCP servers are disabled because ApexCode can't read their saved settings file")
+		log.Print("apexcode: global MCP servers disabled because their configuration could not be read")
 		return
 	}
 	s.nextID = f.NextID
@@ -104,6 +107,7 @@ func (s *MCPStore) load() {
 		seenName[nameKey] = true
 		s.servers = append(s.servers, clean)
 	}
+	sortGlobalMCPServers(s.servers)
 }
 
 func normalizeGlobalMCPServer(in GlobalMCPServer) (GlobalMCPServer, error) {
@@ -207,14 +211,18 @@ func (s *MCPStore) List() []GlobalMCPServer {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.listLocked()
+	return s.cloneServersLocked()
 }
 
-func (s *MCPStore) listLocked() []GlobalMCPServer {
+func (s *MCPStore) cloneServersLocked() []GlobalMCPServer {
 	out := make([]GlobalMCPServer, len(s.servers))
 	for i, srv := range s.servers {
 		out[i] = cloneGlobalMCPServer(srv)
 	}
+	return out
+}
+
+func sortGlobalMCPServers(out []GlobalMCPServer) {
 	sort.Slice(out, func(i, j int) bool {
 		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
 		if li != lj {
@@ -222,110 +230,95 @@ func (s *MCPStore) listLocked() []GlobalMCPServer {
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out
 }
 
-// Save creates or updates a global MCP server and persists the updated list to disk.
-func (s *MCPStore) Save(in GlobalMCPServer) ([]GlobalMCPServer, error) {
+// Keep List and ForSession on the committed snapshot during protected write retries.
+func (s *MCPStore) update(edit func(*mcpServersFile) error) ([]GlobalMCPServer, error) {
 	if s == nil {
 		return []GlobalMCPServer{}, nil
 	}
-	clean, err := normalizeGlobalMCPServer(in)
-	if err != nil {
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.Lock()
+	next := mcpServersFile{NextID: s.nextID, Servers: s.cloneServersLocked()}
+	s.mu.Unlock()
+	if err := edit(&next); err != nil {
+		return nil, err
+	}
+	sortGlobalMCPServers(next.Servers)
+	if err := s.persist(next.NextID, next.Servers); err != nil {
 		return nil, err
 	}
 
 	s.mu.Lock()
-	idx := -1
-	for i, existing := range s.servers {
-		if clean.ID != "" && existing.ID == clean.ID {
-			idx = i
-			continue
+	s.nextID, s.servers = next.NextID, next.Servers
+	s.mu.Unlock()
+	return s.List(), nil
+}
+
+// Save creates or updates a global MCP server and persists the updated list to disk.
+func (s *MCPStore) Save(in GlobalMCPServer) ([]GlobalMCPServer, error) {
+	return s.update(func(next *mcpServersFile) error {
+		clean, err := normalizeGlobalMCPServer(in)
+		if err != nil {
+			return err
 		}
-		if strings.EqualFold(existing.Name, clean.Name) {
-			s.mu.Unlock()
-			return nil, fmt.Errorf("MCP server named %q already exists", clean.Name)
+		idx := -1
+		for i, existing := range next.Servers {
+			if clean.ID != "" && existing.ID == clean.ID {
+				idx = i
+				continue
+			}
+			if strings.EqualFold(existing.Name, clean.Name) {
+				return fmt.Errorf("MCP server named %q already exists", clean.Name)
+			}
 		}
-	}
-	if idx >= 0 {
-		s.servers[idx] = clean
-	} else {
-		if len(s.servers) >= maxGlobalMCPServers {
-			s.mu.Unlock()
-			return nil, fmt.Errorf("too many global MCP servers (limit %d)", maxGlobalMCPServers)
+		if idx >= 0 {
+			next.Servers[idx] = clean
+			return nil
+		}
+		if len(next.Servers) >= maxGlobalMCPServers {
+			return fmt.Errorf("too many global MCP servers (limit %d)", maxGlobalMCPServers)
 		}
 		if clean.ID == "" {
-			s.nextID++
-			clean.ID = "mcp-" + strconv.Itoa(s.nextID)
+			next.NextID++
+			clean.ID = "mcp-" + strconv.Itoa(next.NextID)
 		}
-		s.servers = append(s.servers, clean)
-	}
-	snap := s.listLocked()
-	nextID := s.nextID
-	s.mu.Unlock()
-
-	if err := s.persist(nextID, snap); err != nil {
-		return snap, err
-	}
-	return snap, nil
+		next.Servers = append(next.Servers, clean)
+		return nil
+	})
 }
 
 // SetEnabled toggles a global MCP server's enabled state.
 func (s *MCPStore) SetEnabled(id string, enabled bool) ([]GlobalMCPServer, error) {
-	if s == nil {
-		return []GlobalMCPServer{}, nil
-	}
 	id = strings.TrimSpace(id)
-	s.mu.Lock()
-	found := false
-	for i := range s.servers {
-		if s.servers[i].ID == id {
-			s.servers[i].Enabled = enabled
-			found = true
-			break
+	return s.update(func(next *mcpServersFile) error {
+		for i := range next.Servers {
+			if next.Servers[i].ID == id {
+				next.Servers[i].Enabled = enabled
+				return nil
+			}
 		}
-	}
-	if !found {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("unknown MCP server %q", id)
-	}
-	snap := s.listLocked()
-	nextID := s.nextID
-	s.mu.Unlock()
-
-	if err := s.persist(nextID, snap); err != nil {
-		return snap, err
-	}
-	return snap, nil
+		return fmt.Errorf("unknown MCP server %q", id)
+	})
 }
 
 // Delete removes a global MCP server by id.
 func (s *MCPStore) Delete(id string) ([]GlobalMCPServer, error) {
-	if s == nil {
-		return []GlobalMCPServer{}, nil
-	}
 	id = strings.TrimSpace(id)
-	s.mu.Lock()
-	idx := -1
-	for i := range s.servers {
-		if s.servers[i].ID == id {
-			idx = i
-			break
+	return s.update(func(next *mcpServersFile) error {
+		for i := range next.Servers {
+			if next.Servers[i].ID == id {
+				next.Servers = slices.Delete(next.Servers, i, i+1)
+				return nil
+			}
 		}
-	}
-	if idx < 0 {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("unknown MCP server %q", id)
-	}
-	s.servers = append(s.servers[:idx], s.servers[idx+1:]...)
-	snap := s.listLocked()
-	nextID := s.nextID
-	s.mu.Unlock()
-
-	if err := s.persist(nextID, snap); err != nil {
-		return snap, err
-	}
-	return snap, nil
+		return fmt.Errorf("unknown MCP server %q", id)
+	})
 }
 
 // ForSession converts all enabled global MCP servers compatible with the agent's advertised capabilities
@@ -406,9 +399,7 @@ func (s *MCPStore) persist(nextID int, servers []GlobalMCPServer) error {
 	if path == "" {
 		return nil
 	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return writeAtomicJSON(path, mcpServersFile{
+	return writePrivateJSON(path, mcpServersFile{
 		Version: mcpServersFileVersion,
 		NextID:  nextID,
 		Servers: servers,
