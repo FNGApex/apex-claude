@@ -49,6 +49,7 @@ type CreateSwarmRequest struct {
 	RootThreadID     string   `json:"rootThreadId,omitempty"`
 	RepoPaths        []string `json:"repoPaths,omitempty"`
 	PreferredHarness string   `json:"preferredHarness,omitempty"`
+	SyncBranch       bool     `json:"syncBranch,omitempty"`
 	HostPolicy       string   `json:"hostPolicy,omitempty"`    // "" | "local" | "auto"
 	WorkloadClass    string   `json:"workloadClass,omitempty"` // "" | linux_dev | cpu_heavy | ram_heavy | gpu_cuda | general | windows_only
 }
