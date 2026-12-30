@@ -17,6 +17,7 @@ import (
 	"apex/app/internal/mcpbroker"
 	"apex/app/internal/prwatch"
 	"apex/app/internal/scheduler"
+	"apex/internal/privatefs"
 )
 
 // Event names emitted by ParityService.
@@ -142,6 +143,11 @@ type ParityService struct {
 // NewParityService constructs a ParityService rooted at stateDir.
 // It initializes prwatch (defaulting to GHFetcher), scheduler, and htmlpreview managers.
 func NewParityService(stateDir string, emitter Emitter, workspaces *WorkspaceRegistry) *ParityService {
+	return NewParityServiceWithRepairBudget(stateDir, emitter, workspaces, privatefs.NewRepairBudget(context.Background()))
+}
+
+// NewParityServiceWithRepairBudget uses repairs only for the startup secret sweep.
+func NewParityServiceWithRepairBudget(stateDir string, emitter Emitter, workspaces *WorkspaceRegistry, repairs *privatefs.RetryBudget) *ParityService {
 	dir := strings.TrimSpace(stateDir)
 	if dir != "" && !filepath.IsAbs(dir) {
 		abs, err := filepath.Abs(dir)
@@ -167,7 +173,7 @@ func NewParityService(stateDir string, emitter Emitter, workspaces *WorkspaceReg
 	if dir == "" {
 		initErrs = append(initErrs, errors.New("parity: stateDir is required"))
 	} else {
-		s.sweepSecrets()
+		s.sweepSecrets(repairs)
 		store, err := prwatch.NewStore(dir)
 		if err != nil {
 			initErrs = append(initErrs, err)

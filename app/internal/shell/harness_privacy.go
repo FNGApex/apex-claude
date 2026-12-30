@@ -18,7 +18,7 @@ const harnessPrivacyWarning = "apexcode: could not secure all managed harness ac
 
 // Repair even unregistered accounts and interrupted sign-ins. A single bad
 // entry must not prevent startup or the repair of another tree.
-func (m *HarnessManager) repairHarnessPrivacy() {
+func (m *HarnessManager) repairHarnessPrivacy(repairs *privatefs.RetryBudget) {
 	if m.root == "" || runtime.GOOS != "windows" {
 		return
 	}
@@ -27,7 +27,7 @@ func (m *HarnessManager) repairHarnessPrivacy() {
 		if name == "accounts" {
 			policy = skillPrivacyPolicy(filepath.Join(m.root, name), true)
 		}
-		err := privatefs.ProtectTree(filepath.Join(m.root, name), policy)
+		err := repairs.ProtectTree(filepath.Join(m.root, name), policy)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Print(harnessPrivacyWarning)
 		}

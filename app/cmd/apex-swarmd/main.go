@@ -47,7 +47,8 @@ func main() {
 		}
 	}
 
-	opts, err := parseOptions(os.Args[1:], defaultState)
+	repairs := privatefs.NewRepairBudget(context.Background())
+	opts, err := parseOptionsWithRepairBudget(os.Args[1:], defaultState, repairs)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -60,7 +61,7 @@ func main() {
 		return
 	}
 
-	harnesses := shell.NewHarnessManager(opts.cfg.StateDir, nil)
+	harnesses := shell.NewHarnessManagerWithRepairBudget(opts.cfg.StateDir, nil, repairs)
 	opts.cfg.SessionFactory = swarmd.ACPSessionFactory{ResolveLaunch: harnesses.ResolveAccountLaunch}
 	opts.cfg.HarnessHost = shell.NewHarnessLogins(harnesses)
 	opts.cfg.HarnessesProvider = func() []map[string]any {
@@ -124,6 +125,10 @@ type options struct {
 }
 
 func parseOptions(args []string, defaultState string) (options, error) {
+	return parseOptionsWithRepairBudget(args, defaultState, privatefs.NewRepairBudget(context.Background()))
+}
+
+func parseOptionsWithRepairBudget(args []string, defaultState string, repairs *privatefs.RetryBudget) (options, error) {
 	var opts options
 	cfg := &opts.cfg
 	cfg.Version = version
@@ -196,7 +201,7 @@ func parseOptions(args []string, defaultState string) (options, error) {
 	}
 
 	// Repair only after flag validation, before reading any stored credentials.
-	shell.ProtectStateFiles(cfg.StateDir)
+	shell.ProtectStateFilesWithRepairBudget(cfg.StateDir, repairs)
 	if runtime.GOOS == "windows" {
 		// A direct launch must not replace unreadable discovery metadata either.
 		if _, err := swarm.ReadDaemonInfo(cfg.StateDir); err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -22,6 +22,7 @@ import (
 	"unicode/utf16"
 
 	"apex/app/internal/acp"
+	"apex/internal/privatefs"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -505,6 +506,11 @@ type HarnessManager struct {
 
 // NewHarnessManager creates a HarnessManager rooted at <stateDir>/harnesses (or memory-only if stateDir is empty).
 func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
+	return NewHarnessManagerWithRepairBudget(stateDir, emitter, privatefs.NewRepairBudget(context.Background()))
+}
+
+// NewHarnessManagerWithRepairBudget uses repairs only during construction.
+func NewHarnessManagerWithRepairBudget(stateDir string, emitter Emitter, repairs *privatefs.RetryBudget) *HarnessManager {
 	cleanStateDir := strings.TrimSpace(stateDir)
 	root := ""
 	if cleanStateDir != "" {
@@ -523,7 +529,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 	}
 	m.probeAuth = m.defaultProbeAccountAuth
 	m.hostOS = runtime.GOOS
-	m.repairHarnessPrivacy()
+	m.repairHarnessPrivacy(repairs)
 	m.load()
 	return m
 }

@@ -28,8 +28,8 @@ func (s *ParityService) secretDir() string {
 	return filepath.Join(s.stateDir, ephemeralSecretsDirName)
 }
 
-func (s *ParityService) sweepSecrets() {
-	if err := privatefs.SweepSecrets(s.secretDir(), time.Now(), sync.OnceValue(otherApexProcess)); err != nil {
+func (s *ParityService) sweepSecrets(repairs *privatefs.RetryBudget) {
+	if err := repairs.SweepSecrets(s.secretDir(), time.Now(), sync.OnceValue(otherApexProcess)); err != nil {
 		log.Print("parity: some secret files could not be secured or removed, or are still in use")
 	}
 }

@@ -60,11 +60,15 @@ func writeCredential(dir, pattern, data string, executable bool) (string, error)
 // Repair even active and unrecognised entries. Only sweep flat credential
 // directories, never arbitrary subtrees or loose files in the state folder.
 func SweepStaleTempDir(stateDir string) {
+	sweepStaleTempDir(stateDir, privatefs.ProtectTree)
+}
+
+func sweepStaleTempDir(stateDir string, protectTree func(string, func(string) privatefs.Mode) error) {
 	if stateDir == "" {
 		return
 	}
 	root := filepath.Join(stateDir, tmpEnvDirName)
-	if err := privatefs.ProtectTree(root, nil); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := protectTree(root, nil); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Print("envexec: could not secure all temporary credential files")
 	}
 	withEnvDir(root, false, func(dir *os.File) {
