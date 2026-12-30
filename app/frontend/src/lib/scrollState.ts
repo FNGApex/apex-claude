@@ -67,6 +67,7 @@ export interface ReaderLayout {
   blocks: readonly DisplayBlock[];
   metrics: VirtualLayoutMetrics;
   origin: number;
+  anchor?: { index: number; offset: number; target: number };
 }
 
 // A browser clamp may have already applied some or all of the shrink above
@@ -77,11 +78,32 @@ export function readerTarget(
   view: Viewport,
   lastTop: number,
   remainder = 0,
-): number {
+): { top: number; anchor?: ReaderLayout['anchor'] } {
   const bottom = bottomOffset(view);
   const clamped = lastTop > bottom && bottom - view.scrollTop <= 1;
   const top = (clamped ? lastTop : view.scrollTop) + remainder;
-  return Math.max(0, Math.min(bottom, top + readerDelta(previous, next, top)));
+  const clamp = (value: number) => Math.max(0, Math.min(bottom, value));
+
+  // At the history banner the first message starts below the viewport edge.
+  // After a prepend that edge lies inside a new row. Keep the old message and
+  // its negative offset through remeasurement until the reader moves.
+  const anchor = previous.anchor?.target === top ? previous.anchor : undefined;
+  if (previous.metrics === next.metrics && previous.origin === next.origin) {
+    return { top: clamp(top), anchor };
+  }
+  const index = anchor?.index ?? findIndexAtOffset(
+    previous.metrics.offsets, previous.metrics.count, top - previous.origin,
+  );
+  const block = previous.blocks[index];
+  if (!block) return { top: clamp(top) };
+  const nextIndex = matchingIndex(next.blocks, block, index);
+  if (nextIndex < 0) return { top: clamp(top) };
+  const offset = anchor?.offset ?? top - previous.origin - previous.metrics.offsets[index];
+  const target = clamp(next.origin + next.metrics.offsets[nextIndex] + offset);
+  return {
+    top: target,
+    anchor: offset < 0 ? { index: nextIndex, offset, target } : undefined,
+  };
 }
 
 // A tick renders the requested slice. A frame verifies late layout growth,
@@ -121,22 +143,11 @@ export function createViewportSync(
   return { schedule, cancel, get generation() { return generation; } };
 }
 
-// Compare successive committed layouts at the live reading position. Only the
-// prefix before the first visible row affects its position. This covers a
-// prepend, banner removal and a whole batch of measurements in one adjustment.
-function readerDelta(previous: ReaderLayout, next: ReaderLayout, top: number): number {
-  if (previous.metrics === next.metrics && previous.origin === next.origin) return 0;
-  const index = findIndexAtOffset(previous.metrics.offsets, previous.metrics.count, top - previous.origin);
-  const block = previous.blocks[index];
-  if (!block) return 0;
-  let nextIndex = index;
-  if (next.blocks[index]?.id !== block.id) {
-    // A prepended tool run may have absorbed the old leading tool/group.
-    const id = block.kind === 'tool_group' ? block.blocks[0]?.id : block.id;
-    nextIndex = next.blocks.findIndex((b) =>
-      b.id === block.id || (b.kind === 'tool_group' && b.blocks.some((child) => child.id === id)),
-    );
-    if (nextIndex < 0) return 0;
-  }
-  return next.origin - previous.origin + next.metrics.offsets[nextIndex] - previous.metrics.offsets[index];
+function matchingIndex(blocks: readonly DisplayBlock[], block: DisplayBlock, index: number): number {
+  if (blocks[index]?.id === block.id) return index;
+  // A prepended tool run may have absorbed the old leading tool/group.
+  const id = block.kind === 'tool_group' ? block.blocks[0]?.id : block.id;
+  return blocks.findIndex((b) =>
+    b.id === block.id || (b.kind === 'tool_group' && b.blocks.some((child) => child.id === id)),
+  );
 }

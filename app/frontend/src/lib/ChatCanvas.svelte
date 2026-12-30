@@ -1552,12 +1552,13 @@
     listOrigin = list.getBoundingClientRect().top - el.getBoundingClientRect().top
       - el.clientTop + el.scrollTop;
     measureRows(list);
-    const next = { blocks: displayBlocks, metrics: layoutMetrics, origin: listOrigin };
+    const next: ReaderLayout = { blocks: displayBlocks, metrics: layoutMetrics, origin: listOrigin };
     if (pinnedToBottom) {
       remainder = 0;
       el.scrollTop = el.scrollHeight;
     } else if (readerLayout) {
-      const target = readerTarget(readerLayout, next, el, lastTop, remainder);
+      const { top: target, anchor } = readerTarget(readerLayout, next, el, lastTop, remainder);
+      next.anchor = anchor;
       if (target !== scrollTop + remainder) {
         el.scrollTop = target;
         remainder = target - el.scrollTop;
@@ -4741,6 +4742,12 @@
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
+  }
+
+  /* Even the global reduced-motion duration keeps old geometry for a frame. */
+  .virtual-row,
+  .virtual-spacer {
+    transition-property: none;
   }
 
   .virtual-spacer {
