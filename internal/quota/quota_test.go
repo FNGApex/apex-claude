@@ -849,6 +849,52 @@ func TestCodexRateLimitAllowedAndLimitReached(t *testing.T) {
 			t.Fatalf("expected no blocking account entry created, got %+v", snap.Accounts)
 		}
 	})
+
+	t.Run("allowed_false_skips_expired_and_picks_active_window", func(t *testing.T) {
+		now := baseNow
+		store := NewStore("").WithClock(func() time.Time { return now })
+		primaryReset := now.Add(2 * time.Hour).Unix()
+		secondaryReset := now.Add(-1 * time.Hour).Unix()
+		body := fmt.Sprintf(
+			`{"rate_limit":{"allowed":false,"primary_window":{"used_percent":1,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":90,"limit_window_seconds":604800,"reset_at":%d}}}`,
+			primaryReset, secondaryReset,
+		)
+		wins := runProbe(t, store, func() time.Time { return now }, body)
+		if len(wins) != 2 {
+			t.Fatalf("expected 2 windows, got %+v", wins)
+		}
+		if wins[0].Utilization != 1.0 || math.Abs(wins[1].Utilization-0.90) > 1e-9 {
+			t.Fatalf("expected active primary marked 1.0 and expired secondary unchanged at 0.90, got %+v", wins)
+		}
+		acc := store.Snapshot().Accounts[0]
+		if acc.Headroom != 0.0 || acc.Status != StatusThrottled {
+			t.Fatalf("expected headroom=0.0 throttled, got headroom=%.4f status=%q", acc.Headroom, acc.Status)
+		}
+	})
+
+	t.Run("allowed_false_skips_zero_reset_window", func(t *testing.T) {
+		now := baseNow
+		store := NewStore("").WithClock(func() time.Time { return now })
+		futureReset := now.Add(2 * time.Hour).Unix()
+		body := fmt.Sprintf(
+			`{"rate_limit":{"allowed":false,"primary_window":{"used_percent":80,"limit_window_seconds":18000},"secondary_window":{"used_percent":1,"limit_window_seconds":604800,"reset_at":%d}}}`,
+			futureReset,
+		)
+		wins := runProbe(t, store, func() time.Time { return now }, body)
+		if len(wins) != 2 {
+			t.Fatalf("expected 2 windows, got %+v", wins)
+		}
+		if math.Abs(wins[0].Utilization-0.80) > 1e-9 || wins[1].Utilization != 1.0 {
+			t.Fatalf("expected zero-reset primary unchanged at 0.80 and bounded secondary marked 1.0, got %+v", wins)
+		}
+
+		// When the only window omits reset_at, do not clamp it to an unexpirable 1.0.
+		storeOnlyZero := NewStore("").WithClock(func() time.Time { return now })
+		winsZero := runProbe(t, storeOnlyZero, func() time.Time { return now }, `{"rate_limit":{"limit_reached":true,"primary_window":{"used_percent":1,"limit_window_seconds":18000}}}`)
+		if len(winsZero) != 1 || math.Abs(winsZero[0].Utilization-0.01) > 1e-9 {
+			t.Fatalf("expected single zero-reset window left at 0.01, got %+v", winsZero)
+		}
+	})
 }
 
 func TestOAuthProbeRecoveryFromStaleThrottledState(t *testing.T) {

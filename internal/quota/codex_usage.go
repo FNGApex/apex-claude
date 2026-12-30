@@ -212,7 +212,8 @@ func parseCodexUsageWindows(r codexUsageResponse, now time.Time) []UsageWindow {
 	if exhausted {
 		bestIdx := -1
 		for i, w := range out {
-			if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
+			// Require a future ResetsAt so exhaustion flags never create an unexpirable block.
+			if w.ResetsAt.IsZero() || !w.ResetsAt.After(now) {
 				continue
 			}
 			if bestIdx < 0 || w.Utilization > out[bestIdx].Utilization {
