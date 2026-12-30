@@ -348,6 +348,9 @@ func ExportBranchBundle(ctx context.Context, repoPath, branch string, opts GitBu
 	defer os.RemoveAll(hooksDir)
 
 	fullRef := "refs/heads/" + branch
+	if plainGitPath(repo.common, fullRef, false) != nil {
+		return GitBundleExport{}, ErrGitBranchInvalid
+	}
 	if _, code, _ := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "--no-recurse", "-q", fullRef); code != 1 {
 		return GitBundleExport{}, fmt.Errorf("%w: expected direct branch", ErrGitBranchInvalid)
 	}
@@ -693,6 +696,9 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	// transfer.fsckObjects), this enforces strict fsck on every object before installing any
 	// packfile while still completely bypassing git fetch, URL transport, url.*.insteadOf, and
 	// core.sshCommand.
+	if plainGitPath(repo.common, "objects/pack", true) != nil {
+		return GitBundleImport{}, ErrGitRepoInvalid
+	}
 	if err := indexBundlePackfile(ctx, gitPath, resolved, hooksDir, tmpPath, maxBytes); err != nil {
 		return GitBundleImport{}, err
 	}
@@ -718,7 +724,7 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	git := func(args ...string) (string, int, error) {
 		return runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, args...)
 	}
-	if err := storeQuarantineTip(git, quarantineRef, advertisedSHA, opts.HostID != ""); err != nil {
+	if err := storeQuarantineTip(git, repo.fleetGitDirs, quarantineRef, advertisedSHA, opts.HostID != ""); err != nil {
 		return GitBundleImport{}, err
 	}
 
@@ -837,7 +843,10 @@ func newQuarantineRef(branch string) (string, error) {
 	return QuarantineRefPrefix + branch + "/" + ts + "-" + hex.EncodeToString(buf), nil
 }
 
-func storeQuarantineTip(git func(...string) (string, int, error), ref, tip string, hostScoped bool) error {
+func storeQuarantineTip(git func(...string) (string, int, error), dirs fleetGitDirs, ref, tip string, hostScoped bool) error {
+	if err := dirs.checkPublication(ref); err != nil {
+		return err
+	}
 	// Reject even dangling symrefs. Conversely, HEAD or master could themselves
 	// point through a chain of aliases to this otherwise direct quarantine ref.
 	if _, code, _ := git("symbolic-ref", "--no-recurse", "-q", ref); code != 1 {
@@ -873,6 +882,9 @@ func storeQuarantineTip(git func(...string) (string, int, error), ref, tip strin
 
 	// Empty old requires absence. Otherwise Git must still see the exact tip
 	// checked above. End at the atomic update so no cleanup can delete a winner.
+	if err := dirs.checkPublication(ref); err != nil {
+		return err
+	}
 	if _, _, err := git("update-ref", "--no-deref", "--", ref, tip, old); err != nil {
 		return fmt.Errorf("%w: cannot update quarantine ref", ErrGitQuarantineCollision)
 	}
