@@ -1317,7 +1317,8 @@ func (m *SessionManager) FleetTelemetryEnabled(id string) bool {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return !t.closed && t.parentThreadID == "" && t.workerID == "" && (t.role == "" || t.role == RoleOrchestrator)
+	return !t.closed && t.parentThreadID == "" && t.workerID == "" &&
+		(t.role == "" || t.role == RoleOrchestrator || t.role == RoleFleetHardwareAgent)
 }
 
 func (m *SessionManager) FleetTelemetry(ctx context.Context, id string) (any, error) {

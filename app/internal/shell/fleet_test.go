@@ -139,3 +139,90 @@ func TestFleetPreferences(t *testing.T) {
 		t.Fatalf("round trip %+v %v", p, err)
 	}
 }
+
+func TestFleetTelemetryAdvisoriesProjectionRedactionAndAutoRouteDisabled(t *testing.T) {
+	freshTS := time.Now().UTC().Format(time.RFC3339)
+	const secretToken = "SECRET-FLEET-TOKEN"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/linux"):
+			fmt.Fprintf(w, `{"result":{"hardware":{"os":"linux","shell":"bash","cpuCores":16,"cpuScore":140,"ramTotalGb":64,"diskTotalGb":500,"diskFreeGb":300},
+				"watchdog":{"timestamp":%q,"cpuPercent":12,"ramTotalGb":64,"ramFreeGb":48,"diskTotalGb":500,"diskFreeGb":300}}}`, freshTS)
+		default:
+			fmt.Fprintf(w, `{"result":{"hardware":{"os":"windows","shell":"pwsh","cpuCores":8,"cpuScore":90,"ramTotalGb":32,"diskTotalGb":500,"diskFreeGb":250},
+				"watchdog":{"timestamp":%q,"cpuPercent":88,"ramTotalGb":32,"ramFreeGb":16,"diskTotalGb":500,"diskFreeGb":250}}}`, freshTS)
+		}
+	}))
+	defer srv.Close()
+
+	s := &SwarmService{stateDir: t.TempDir(), sseCtx: t.Context(), client: swarm.NewClient(swarm.DaemonInfo{URL: srv.URL, Token: secretToken})}
+	if err := s.updateSwarmHosts(func(d *swarmHostsDocument) bool {
+		d.Hosts = []storedSwarmHost{{ID: "host-linux", Name: "Linux " + secretToken, URL: srv.URL + "/linux", Token: secretToken}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := s.GetFleetTelemetry()
+	if len(snap.Advisories) == 0 {
+		t.Fatalf("expected advisories for busy Windows + idle Linux, got none (hosts=%+v)", snap.Hosts)
+	}
+	var foundWinLinux bool
+	for _, a := range snap.Advisories {
+		if a.Condition == "windows_busy_linux_idle" && a.TargetHostID == "host-linux" {
+			foundWinLinux = true
+		}
+	}
+	if !foundWinLinux {
+		t.Fatalf("missing windows_busy_linux_idle targeting host-linux: %+v", snap.Advisories)
+	}
+
+	projected := fleetForMCP(snap)
+	advList, ok := projected["advisories"].([]map[string]any)
+	if !ok || len(advList) != len(snap.Advisories) {
+		t.Fatalf("unexpected projected advisories: %#v", projected["advisories"])
+	}
+	allowed := map[string]bool{
+		"key": true, "condition": true, "severity": true,
+		"hostId": true, "hostName": true,
+		"targetHostId": true, "targetHostName": true,
+		"summary": true, "recommendation": true, "evidence": true,
+	}
+	for _, adv := range advList {
+		for k := range adv {
+			if !allowed[k] {
+				t.Fatalf("unexpected projected advisory key %q in %#v", k, adv)
+			}
+		}
+	}
+	raw, err := json.Marshal(projected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{secretToken, srv.URL} {
+		if strings.Contains(string(raw), bad) {
+			t.Fatalf("leaked secret %q in projected MCP output: %s", bad, raw)
+		}
+	}
+
+	// Disabling auto-routing on host-linux must suppress host-linux as an offload target.
+	if _, err := s.UpdateSwarmHostHardwarePrefs("host-linux", HostHardwarePrefs{AutoRouteDisabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	disabledSnap := s.GetFleetTelemetry()
+	for _, a := range disabledSnap.Advisories {
+		if a.TargetHostID == "host-linux" {
+			t.Fatalf("autoRouteDisabled host suggested as target: %+v", a)
+		}
+	}
+
+	// Empty advisories still project cleanly as a non-nil empty JSON array.
+	emptyProjected := fleetForMCP(FleetTelemetrySnapshot{})
+	emptyRaw, err := json.Marshal(emptyProjected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(emptyRaw), `"advisories":[]`) {
+		t.Fatalf("expected empty advisories array, got %s", emptyRaw)
+	}
+}

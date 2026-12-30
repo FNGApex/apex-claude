@@ -125,9 +125,10 @@ const (
 
 // Thread roles and A2A message directions.
 const (
-	RoleOrchestrator = "orchestrator"
-	RoleWorker       = "worker"
-	RoleSubagent     = "subagent"
+	RoleOrchestrator       = "orchestrator"
+	RoleFleetHardwareAgent = "fleet-hardware-agent"
+	RoleWorker             = "worker"
+	RoleSubagent           = "subagent"
 
 	A2AIncoming = "incoming"
 	A2AOutgoing = "outgoing"
@@ -371,6 +372,7 @@ type CreateThreadRequest struct {
 	Effort      string `json:"effort,omitempty"`
 	Title       string `json:"title,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
+	Role        string `json:"role,omitempty"`
 }
 
 // ThreadInfo is one thread's roster entry.
