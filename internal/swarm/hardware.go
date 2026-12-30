@@ -10,13 +10,14 @@ import (
 )
 
 type hardwareCache struct {
-	mu         sync.Mutex
-	profile    func() HostHardwareProfile
-	live       func() ([]GPUInfo, []ProcessTelemetry)
-	customLoad bool
-	expires    time.Time
-	p          HostHardwareProfile
-	s          HardwareSnapshot
+	mu       sync.Mutex
+	profile  func() HostHardwareProfile
+	live     func() ([]GPUInfo, []ProcessTelemetry)
+	injected bool
+	repoPath string
+	expires  time.Time
+	p        HostHardwareProfile
+	s        HardwareSnapshot
 }
 
 // WithHardwareProbes replaces both expensive probes. Use WithProbes for baseline readings.
@@ -25,35 +26,46 @@ func WithHardwareProbes(profile func() HostHardwareProfile, live func() ([]GPUIn
 }
 
 // HostTelemetry deliberately serializes refreshes independently of admission and persistence.
-func (w *Watchdog) HostTelemetry() (HostHardwareProfile, HardwareSnapshot) {
+func (w *Watchdog) HostTelemetry(repoPath string) (HostHardwareProfile, HardwareSnapshot) {
 	h := &w.hardware
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !w.now().Before(h.expires) {
+	refresh := !w.now().Before(h.expires)
+	if refresh || h.repoPath != repoPath {
 		if h.expires.IsZero() {
 			if h.profile != nil {
 				h.p = h.profile()
-			} else {
+			} else if !h.injected {
 				h.p = localProfile()
 			}
 		}
-		s := w.Snapshot("")
-		if !h.customLoad {
-			updateHostLoad(&s)
-		}
-		if h.live != nil {
-			s.GPUs, s.TopProcesses = h.live()
+		s := w.Snapshot(repoPath)
+		if refresh {
+			if !h.injected {
+				updateHostLoad(&s)
+			}
+			if h.live != nil {
+				s.GPUs, s.TopProcesses = h.live()
+			} else if !h.injected {
+				s.GPUs, s.TopProcesses = liveHardware()
+			}
+			s.TopProcesses = topProcesses(slices.Clone(s.TopProcesses))
+			h.expires = w.now().Add(3 * time.Second)
 		} else {
-			s.GPUs, s.TopProcesses = liveHardware()
+			// A repository switch changes disk and lease data, not the GPU sample.
+			s.GPUs, s.TopProcesses = h.s.GPUs, h.s.TopProcesses
+			if !h.injected && runtime.GOOS == "windows" {
+				s.CPUPercent, s.CPUUnknown = h.s.CPUPercent, h.s.CPUUnknown
+			}
 		}
-		s.TopProcesses = topProcesses(slices.Clone(s.TopProcesses))
+		h.repoPath = repoPath
 		h.p.CPUCores = s.CPUCount
 		h.p.RAMTotalGB = s.RAMTotalGB
 		h.p.DiskPath, h.p.DiskFreeGB, h.p.DiskTotalGB = s.DiskPath, s.DiskFreeGB, s.DiskTotalGB
 		h.p.GPUs = s.GPUs
 		s.Slots = ComputeWorkloadSlots(h.p, s, WorkloadOverrides{PreferLinux: true})
 		h.s = s
-		h.expires = w.now().Add(3 * time.Second)
+
 	}
 	p, s := h.p, h.s
 	p.ReadyHarnesses = slices.Clone(p.ReadyHarnesses)

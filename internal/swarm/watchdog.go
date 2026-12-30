@@ -55,7 +55,8 @@ func WithStatePath(path string) WatchdogOption {
 	}
 }
 
-// WithProbes overrides host telemetry probes (useful for deterministic unit tests).
+// WithProbes overrides baseline readings and suppresses real fleet probes.
+// Supply WithHardwareProbes in either order for additional simulated data.
 func WithProbes(
 	loadFn func() (float64, float64, float64),
 	ramFn func() (freeGB, totalGB float64),
@@ -63,9 +64,10 @@ func WithProbes(
 	leaseFn func(repoPath string) (active, waiters int, paused map[string]string),
 ) WatchdogOption {
 	return func(w *Watchdog) {
+		w.hardware.injected = true
 		if loadFn != nil {
 			w.probeLoad = loadFn
-			w.hardware.customLoad = true
+
 		}
 		if ramFn != nil {
 			w.probeRAM = ramFn
