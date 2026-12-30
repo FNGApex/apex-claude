@@ -99,11 +99,76 @@ type FleetHostTelemetry struct {
 	Watchdog   *swarm.HardwareSnapshot    `json:"watchdog,omitempty"`
 }
 
-// Even permitted fields may echo credentials from a remote RPC response.
-func (h *FleetHostTelemetry) redact(clean func(string) string) {
-	h.Name = clean(h.Name)
-	h.HostID = clean(h.HostID)
-	h.LastSeenAt = clean(h.LastSeenAt)
+type hostInfoRedactor func(string) string
+
+// Include live clients as well as discovery files: a pairing may be new,
+// rotated, or absent from the current registry.
+func (s *SwarmService) hostInfoRedactor(doc swarmHostsDocument, client *swarm.Client, discovery swarm.DaemonInfo) hostInfoRedactor {
+	var secrets []string
+	add := func(info swarm.DaemonInfo) {
+		for _, v := range []string{
+			strings.TrimSpace(info.Token),
+			strings.TrimRight(strings.TrimSpace(info.URL), "/"),
+			strings.TrimRight(strings.TrimSpace(info.AdvertiseURL), "/"),
+		} {
+			if v != "" {
+				secrets = append(secrets, v)
+			}
+		}
+	}
+	add(discovery)
+	if client != nil {
+		add(client.Info())
+	}
+	if local := s.liveHostClient(localSwarmHostID); local != nil && local != client {
+		add(local.Info())
+	}
+	s.hosts.mu.Lock()
+	for _, h := range s.hosts.list {
+		add(h.client.Info())
+	}
+	s.hosts.mu.Unlock()
+	for _, h := range doc.Hosts {
+		add(swarm.DaemonInfo{URL: h.URL, Token: h.Token})
+		if base, err := swarm.ValidateHostURL(h.URL); err == nil && base != h.URL {
+			add(swarm.DaemonInfo{URL: base})
+		}
+	}
+	// Drop the entire field so overlapping credentials cannot leak fragments.
+	return func(value string) string {
+		for _, secret := range secrets {
+			if strings.Contains(value, secret) {
+				return "[redacted]"
+			}
+		}
+		return value
+	}
+}
+
+// All shell host.info calls, including legacy ping fallback, pass through
+// this boundary before any result is cached, published or returned.
+func (clean hostInfoRedactor) pingInfo(ctx context.Context, client *swarm.Client) (swarm.HostInfo, error) {
+	h, err := client.PingInfo(ctx)
+	if err != nil {
+		err = swarmHostError(err)
+		if msg := clean(err.Error()); msg != err.Error() {
+			err = &redactedSwarmError{message: msg, cause: err}
+		}
+		return swarm.HostInfo{}, err
+	}
+	h.Version = clean(h.Version)
+	h.HostName = clean(h.HostName)
+	h.OS = clean(h.OS)
+	h.Arch = clean(h.Arch)
+	h.URL = clean(h.URL)
+	h.AdvertiseURL = clean(h.AdvertiseURL)
+	h.ListenAddr = clean(h.ListenAddr)
+	h.NetworkMode = clean(h.NetworkMode)
+	h.StartedAt = clean(h.StartedAt)
+	h.DefaultRepoPath = clean(h.DefaultRepoPath)
+	for i, v := range h.Capabilities {
+		h.Capabilities[i] = clean(v)
+	}
 	cleanGPUs := func(gpus []swarm.GPUInfo) {
 		for i := range gpus {
 			g := &gpus[i]
@@ -129,18 +194,32 @@ func (h *FleetHostTelemetry) redact(clean func(string) string) {
 	if w := h.Watchdog; w != nil {
 		w.Timestamp = clean(w.Timestamp)
 		w.DiskPath = clean(w.DiskPath)
-		w.PausedPools = nil
-		w.Reasons = nil
+		if len(w.PausedPools) > 0 {
+			pools := make(map[string]string, len(w.PausedPools))
+			for k, v := range w.PausedPools {
+				pools[clean(k)] = clean(v)
+			}
+			w.PausedPools = pools
+		}
+		for i, v := range w.Reasons {
+			w.Reasons[i] = clean(v)
+		}
 		cleanGPUs(w.GPUs)
+		w.TopProcesses = swarm.ProjectProcesses(w.TopProcesses)
 		for i := range w.TopProcesses {
 			p := &w.TopProcesses[i]
-			p.Name = clean(p.Name)
-			p.Command = clean(p.Command)
+			if clean(p.Name) != p.Name {
+				p.Name = "process"
+			}
 		}
 		for i := range w.Slots {
-			w.Slots[i].Reason = clean(w.Slots[i].Reason)
+			slot := &w.Slots[i]
+			slot.Class = swarm.WorkloadClass(clean(string(slot.Class)))
+			slot.Pressure = clean(slot.Pressure)
+			slot.Reason = clean(slot.Reason)
 		}
 	}
+	return h, nil
 }
 
 func (s *SwarmService) GetFleetTelemetry() FleetTelemetrySnapshot {
@@ -157,17 +236,11 @@ func (s *SwarmService) fleetTelemetry(ctx context.Context) FleetTelemetrySnapsho
 	hosts := make([]FleetHostTelemetry, 1+len(doc.Hosts))
 	hosts[0] = FleetHostTelemetry{HostID: localSwarmHostID, Name: localSwarmHostName}
 	local := s.liveHostClient(localSwarmHostID)
-	if info, err := swarm.ReadDaemonInfo(s.stateDir); err == nil {
-		local = swarm.NewClient(info)
+	discovery, err := swarm.ReadDaemonInfo(s.stateDir)
+	redact := s.hostInfoRedactor(doc, local, discovery)
+	if err == nil {
+		local = swarm.NewClient(discovery)
 	}
-	var secrets []string
-	if local != nil && local.Info().Token != "" {
-		secrets = append(secrets, local.Info().Token, "[redacted]")
-	}
-	for _, host := range doc.Hosts {
-		secrets = append(secrets, strings.TrimSpace(host.Token), "[redacted]")
-	}
-	redact := strings.NewReplacer(secrets...).Replace
 	var wg sync.WaitGroup
 	for i := range hosts {
 		client := local
@@ -190,7 +263,7 @@ func (s *SwarmService) fleetTelemetry(ctx context.Context) FleetTelemetrySnapsho
 		wg.Go(func() {
 			probe, cancel := context.WithTimeout(ctx, swarmHostProbeTimeout)
 			defer cancel()
-			info, err := client.PingInfo(probe)
+			info, err := redact.pingInfo(probe, client)
 			if err != nil {
 				return
 			}
@@ -203,12 +276,15 @@ func (s *SwarmService) fleetTelemetry(ctx context.Context) FleetTelemetrySnapsho
 			p := doc.Fleet.Hosts[row.HostID]
 			row.Hardware = info.Hardware
 			for _, tag := range p.Tags {
+				tag = redact(tag)
 				if !slices.Contains(row.Hardware.Tags, tag) {
 					row.Hardware.Tags = append(row.Hardware.Tags, tag)
 				}
 			}
 			if info.Watchdog != nil {
 				row.Watchdog = info.Watchdog
+				row.Watchdog.PausedPools = nil
+				row.Watchdog.Reasons = nil
 				row.Watchdog.Slots = swarm.ComputeWorkloadSlots(*row.Hardware, *row.Watchdog, swarm.WorkloadOverrides{
 					PreferLinux: doc.Fleet.PreferLinux, Tags: p.Tags, CPUWeight: p.CPUWeight, MaxCPUHeavySlots: p.MaxCPUHeavySlots, MaxAgentSlots: p.MaxAgentSlots, AutoRouteDisabled: p.AutoRouteDisabled,
 				})
@@ -217,7 +293,10 @@ func (s *SwarmService) fleetTelemetry(ctx context.Context) FleetTelemetrySnapsho
 	}
 	wg.Wait()
 	for i := range hosts {
-		hosts[i].redact(redact)
+		h := &hosts[i]
+		h.Name = redact(h.Name)
+		h.HostID = redact(h.HostID)
+		h.LastSeenAt = redact(h.LastSeenAt)
 	}
 	return FleetTelemetrySnapshot{Hosts: hosts}
 }

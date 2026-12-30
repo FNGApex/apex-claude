@@ -128,12 +128,32 @@ func mergeGPUApps(ps []ProcessTelemetry, data string) []ProcessTelemetry {
 // Reject ambiguous names in full before bounding output.
 var executableName = regexp.MustCompile("^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,79}$")
 
+const maxTopProcesses = 5
+
+func safeProcessName(name string) string {
+	if !executableName.MatchString(name) {
+		return "process"
+	}
+	return name
+}
+
+// ProjectProcesses keeps only displayable measurements from a host's ranked
+// list. Never forward command lines, even from hosts claiming to scrub them.
+func ProjectProcesses(ps []ProcessTelemetry) []ProcessTelemetry {
+	var out []ProcessTelemetry
+	for _, p := range ps[:min(maxTopProcesses, len(ps))] {
+		out = append(out, ProcessTelemetry{
+			PID: p.PID, Name: safeProcessName(p.Name), CPUPct: p.CPUPct,
+			MemMB: p.MemMB, GPUMemMB: p.GPUMemMB,
+		})
+	}
+	return out
+}
+
 func topProcesses(ps []ProcessTelemetry) []ProcessTelemetry {
 	for i := range ps {
 		p := &ps[i]
-		if !executableName.MatchString(p.Name) {
-			p.Name = "process"
-		}
+		p.Name = safeProcessName(p.Name)
 		p.Command = p.Name
 	}
 	weight := func(p ProcessTelemetry) float64 {
@@ -146,5 +166,5 @@ func topProcesses(ps []ProcessTelemetry) []ProcessTelemetry {
 	slices.SortFunc(ps, func(a, b ProcessTelemetry) int {
 		return cmp.Or(cmp.Compare(weight(b), weight(a)), cmp.Compare(b.MemMB, a.MemMB), cmp.Compare(a.PID, b.PID))
 	})
-	return slices.Clone(ps[:min(5, len(ps))])
+	return slices.Clone(ps[:min(maxTopProcesses, len(ps))])
 }
