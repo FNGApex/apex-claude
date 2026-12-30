@@ -3,6 +3,7 @@ package shell
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +51,12 @@ type HarnessLogins struct {
 	removing map[loginKey]bool
 	open     bool
 
+	installCtx     context.Context
+	cancelInstalls context.CancelFunc
+	installs       map[string]hostInstallState
+	installSeq     uint64
+	installTimeout time.Duration
+
 	undeleted map[string]ownDir // directories that could not be deleted yet
 	sweeping  bool              // a goroutine works on them
 
@@ -79,7 +86,8 @@ func NewHarnessLogins(m *HarnessManager) *HarnessLogins {
 	l := &HarnessLogins{
 		m: m, latest: map[loginKey]*harnessLogin{}, removing: map[loginKey]bool{},
 		timeout: loginTimeout, promptTimeout: loginPromptTimeout, unknownPage: loginUnknownPage, pollInterval: 2 * time.Second,
-		sweepInterval: time.Minute,
+		sweepInterval:  time.Minute,
+		installTimeout: 15 * time.Minute,
 	}
 	if m.root != "" {
 		l.file = filepath.Join(m.root, loginsFile)
@@ -93,6 +101,8 @@ func (l *HarnessLogins) Start(emit func(event string, payload any)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.emit, l.open, l.quit = emit, true, make(chan struct{})
+	l.installCtx, l.cancelInstalls = context.WithCancel(context.Background())
+	l.installs = make(map[string]hostInstallState)
 	if l.file == "" {
 		return
 	}
@@ -142,11 +152,12 @@ func (l *HarnessLogins) stagingDir() string { return filepath.Join(l.m.root, sta
 
 const stagingName = "sign-ins"
 
-// Close ends every running sign-in with its processes and refuses new ones.
+// Close stops sign-ins and installations, including their process trees, and refuses new ones.
 func (l *HarnessLogins) Close() {
 	l.mu.Lock()
 	if l.open {
 		close(l.quit)
+		l.cancelInstalls()
 	}
 	l.open = false
 	for _, lg := range l.latest {
@@ -160,29 +171,47 @@ func (l *HarnessLogins) Close() {
 
 // List returns every harness with its accounts, and the latest sign-in of each account.
 func (l *HarnessLogins) List() swarm.HostHarnessList {
-	out := swarm.HostHarnessList{Harnesses: []swarm.HostHarness{}}
-	for _, h := range l.check("") {
-		out.Harnesses = append(out.Harnesses, l.hostHarness(h))
-	}
-	out.Logins = l.Logins()
-	return out
+	return swarm.HostHarnessList{InstallSupported: true, Harnesses: l.check(""), Logins: l.Logins()}
 }
 
 // check reads the state of one harness, or of all for "". Close waits for it, but at most for the login check that runs
 // then: the others are skipped.
-func (l *HarnessLogins) check(harnessID string) []ManagedHarnessStatus {
+func (l *HarnessLogins) check(harnessID string) []swarm.HostHarness {
 	l.mu.Lock()
 	quit := l.quit
 	if l.open {
 		l.running.Add(1)
 		defer l.running.Done()
 	}
-	l.mu.Unlock()
-	return l.m.listHarnesses(harnessID, quit)
+	// Probes can outlast an install. Never combine an earlier registry snapshot with a later install state.
+	for {
+		seq := l.installSeq
+		l.mu.Unlock()
+		list := l.m.listHarnesses(harnessID, quit)
+		out := make([]swarm.HostHarness, 0, len(list))
+		for _, h := range list {
+			out = append(out, l.hostHarness(h))
+		}
+		l.mu.Lock()
+		if seq == l.installSeq {
+			l.mu.Unlock()
+			return out
+		}
+	}
 }
 
 func (l *HarnessLogins) hostHarness(h ManagedHarnessStatus) swarm.HostHarness {
+	l.mu.Lock()
+	state := l.installs[h.ID]
+	l.mu.Unlock()
+	if state.active {
+		h.Installed, h.BinPath, h.Version = false, "", ""
+	}
+	if h.Installed {
+		state.message = ""
+	}
 	out := swarm.HostHarness{
+		OnPath: hostCLIOnPath(h.ID), Installing: state.active, InstallError: state.message,
 		ID: h.ID, Name: h.Name, Badge: h.Badge, Installed: h.Installed, BinPath: h.BinPath, Version: h.Version,
 		ActiveAccountID: h.ActiveAccountID, Accounts: []swarm.HostHarnessAccount{},
 	}
@@ -225,8 +254,7 @@ func sharedLogin(a HarnessAccount) bool {
 func (l *HarnessLogins) publishHarness(harnessID string) {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
-	for _, h := range l.check(harnessID) {
-		state := l.hostHarness(h)
+	for _, state := range l.check(harnessID) {
 		l.mu.Lock()
 		if l.emit != nil && l.open {
 			l.emit(swarm.EventHarnessChanged, state)

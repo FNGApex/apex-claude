@@ -379,6 +379,9 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 }
 
 func defaultRunCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if dir, ok := ctx.Value(hostInstallKey{}).(ownDir); ok {
+		return nil, runHostInstaller(ctx, dir.path(), name, args...)
+	}
 	path, err := acp.Resolve(name, acp.FallbackDirs())
 	if err != nil {
 		if name == "npm" || name == "node" {
@@ -465,8 +468,10 @@ func (m *HarnessManager) downloadManagedBinary(ctx context.Context, spec harness
 		// Remove any existing agy.exe in the managed folder so the official installer performs a fresh install.
 		_ = os.Remove(filepath.Join(dir, "agy.exe"))
 		shellExe := "powershell.exe"
-		if p, err := exec.LookPath("pwsh"); err == nil {
-			shellExe = p
+		if ctx.Value(hostInstallKey{}) == nil {
+			if p, err := exec.LookPath("pwsh"); err == nil {
+				shellExe = p
+			}
 		}
 		psScript := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 $tmp = Join-Path $env:TEMP ('agy-install-' + [guid]::NewGuid().ToString('N') + '.ps1')
@@ -768,7 +773,7 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 		binPath, installed := m.installedBin(spec, rec.BinPath)
 
 		detectedSrc := ""
-		if spec.installKind == "binary" {
+		if spec.installKind == "binary" && stop == nil {
 			for _, name := range spec.sourceBinNames {
 				if p, err := acp.Resolve(name, acp.FallbackDirs()); err == nil {
 					detectedSrc = p
@@ -818,7 +823,7 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 						authDetail = "xAI login (used instead of the saved API key)"
 					}
 				}
-			} else if probeAuth != nil && !isClosed(stop) {
+			} else if probeAuth != nil && !isClosed(stop) && (installed || stop == nil && !m.installIncomplete(spec.id)) {
 				if ok, detail := probeAuth(spec.id, accDir); ok {
 					status = "ready"
 					authDetail = detail
@@ -879,6 +884,9 @@ func (m *HarnessManager) harnessInstall(harnessID string) (harnessMeta, bool) {
 
 // installedBin finds the program of a harness, preferring the recorded path.
 func (m *HarnessManager) installedBin(spec harnessSpec, recorded string) (binPath string, installed bool) {
+	if m.installIncomplete(spec.id) {
+		return "", false
+	}
 	dir := m.installDir(spec.id)
 	binPath = recorded
 	if binPath != "" {
@@ -931,6 +939,10 @@ func (m *HarnessManager) AgentInfos() []AgentInfo {
 
 // InstallHarness installs (or updates) one managed harness after explicit user permission.
 func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath string) (ManagedHarnessStatus, error) {
+	hostDir, remote := ctx.Value(hostInstallKey{}).(ownDir)
+	if err := ctx.Err(); err != nil {
+		return ManagedHarnessStatus{}, err
+	}
 	spec, ok := specByID(id)
 	if !ok {
 		return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, id)
@@ -960,11 +972,12 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		if st, err := os.Stat(claudeSDKEntryPath(dir)); err != nil || st.IsDir() {
 			return ManagedHarnessStatus{}, fmt.Errorf("installed package missing SDK entry %s", claudeSDKEntryPath(dir))
 		}
-		bridgePath, err := ensureClaudeSDKBridge(dir)
-		if err != nil {
-			return ManagedHarnessStatus{}, fmt.Errorf("install claude-sdk bridge: %w", err)
+		binPath = filepath.Join(dir, spec.binRelPath)
+		if !remote {
+			if _, err := ensureClaudeSDKBridge(dir); err != nil {
+				return ManagedHarnessStatus{}, fmt.Errorf("install claude-sdk bridge: %w", err)
+			}
 		}
-		binPath = bridgePath
 	case "npm":
 		if err := ensureNPMDirPackageJSON(dir, "apexcode-"+spec.id); err != nil {
 			return ManagedHarnessStatus{}, fmt.Errorf("prepare %s package.json: %w", spec.id, err)
@@ -988,7 +1001,10 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		}
 	case "binary":
 		src := strings.TrimSpace(sourcePath)
-		if src == "" {
+		if remote {
+			// Never adopt a caller-provided or PATH-resolved binary on a daemon.
+			src = ""
+		} else if src == "" {
 			for _, name := range spec.sourceBinNames {
 				if p, err := acp.Resolve(name, acp.FallbackDirs()); err == nil {
 					src = p
@@ -1020,12 +1036,23 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		return ManagedHarnessStatus{}, fmt.Errorf("unsupported install kind %q", spec.installKind)
 	}
 
-	ver := readPyPackageVersion(dir, spec.pyPackage)
-	if ver == "" {
-		ver = probeBinaryVersion(ctx, binPath)
+	var ver string
+	if remote {
+		// Don't run newly installed binaries or return their --version output to a remote operator.
+		if err := hostDir.validateInstall(binPath, spec); err != nil {
+			return ManagedHarnessStatus{}, err
+		}
+	} else {
+		ver = readPyPackageVersion(dir, spec.pyPackage)
+		if ver == "" {
+			ver = probeBinaryVersion(ctx, binPath)
+		}
 	}
 
 	err := m.change(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		m.installs[spec.id] = persistedHarnessInstall{
 			Installed:   true,
 			BinPath:     binPath,
@@ -1046,6 +1073,10 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		return ManagedHarnessStatus{}, err
 	}
 
+	if remote {
+		// The host publishes a fresh snapshot once the in-progress marker is gone.
+		return ManagedHarnessStatus{ID: spec.id, Installed: true, BinPath: binPath}, nil
+	}
 	list := m.ListHarnesses()
 	m.emitChangedWith(list)
 	for _, s := range list {
@@ -1403,6 +1434,9 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		(spec.id == acp.DefaultAgent && strings.TrimSpace(os.Getenv(acp.EnvCommandOverride)) != "")
 	if override && !needAccount {
 		return acp.Lookup(spec.id)
+	}
+	if m.installIncomplete(spec.id) {
+		return acp.AgentConfig{}, ErrHarnessNotInstalled
 	}
 
 	m.mu.Lock()
