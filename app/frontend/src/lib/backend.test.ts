@@ -450,6 +450,8 @@ describe('SwarmService host and attachment contract', () => {
     const { adapter, callByName, emit } = makeMockAdapter();
     const client = createWailsBackend(adapter);
     const node = 'install Node.js and npm on this host and retry';
+    const python = 'check that uv can set up managed Python 3.14 on this host and retry';
+    const vibe = { ...codex, id: 'vibe', installed: false, installError: python };
     const missing = { ...codex, installed: false, onPath: true, installing: true };
     const claude = { ...missing, id: 'claude', installing: 'true', installError: node };
     callByName.mockResolvedValueOnce({ hostId: 'h1', supported: true, installSupported: true, harnesses: [missing, claude] });
@@ -465,9 +467,13 @@ describe('SwarmService host and attachment contract', () => {
     const seen = vi.fn();
     const off = client.onSwarmHostHarness(seen);
     emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: missing });
+    emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: vibe });
+    emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: { ...vibe, installError: python + ' /secret' } });
     emit(EVENTS.swarmHostHarness, { hostId: 'h1', harness: { ...codex, installError: node + ' /secret' } });
     expect(seen.mock.calls).toEqual([
       [{ hostId: 'h1', harness: missing }],
+      [{ hostId: 'h1', harness: vibe }],
+      [{ hostId: 'h1', harness: { ...vibe, installError: 'could not install harness on this host' } }],
       [{ hostId: 'h1', harness: { ...codex, installError: 'could not install harness on this host' } }],
     ]);
     off();

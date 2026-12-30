@@ -33,7 +33,7 @@ func TestHarnessInstallProtocol(t *testing.T) {
 
 func TestSafeInstallError(t *testing.T) {
 	for _, msg := range []HarnessError{"", HarnessInstallUnknown, HarnessInstallAlreadyInstalled, HarnessInstallClosed,
-		HarnessInstallFailed, HarnessInstallTimedOut, HarnessInstallNeedsNode, HarnessInstallNeedsUV, HarnessInstallNeedsCurl,
+		HarnessInstallFailed, HarnessInstallTimedOut, HarnessInstallNeedsNode, HarnessInstallNeedsUV, HarnessInstallNeedsPython, HarnessInstallNeedsCurl,
 		HarnessInstallNeedsPowerShell, HarnessInstallPermissions, HarnessInstallCancelled, HarnessInstallUnsupported, HarnessInstallUnavailable} {
 		if got := SafeInstallError(string(msg)); got != string(msg) {
 			t.Errorf("lost known message %q: %q", msg, got)

@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -53,6 +54,43 @@ func TestHarnessInstallVibeManagedDiscovery(t *testing.T) {
 	}
 }
 
+func TestHarnessInstallVibePythonPrerequisite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want swarm.HarnessError
+	}{
+		{"missing uv", swarm.HarnessInstallNeedsUV, swarm.HarnessInstallNeedsUV},
+		{"missing node", swarm.HarnessInstallNeedsNode, swarm.HarnessInstallNeedsNode},
+		{"venv failed", errors.New("exit status 1"), swarm.HarnessInstallNeedsPython},
+		{"missing interpreter", nil, swarm.HarnessInstallNeedsPython},
+		{"pip failed", nil, swarm.HarnessInstallFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, events := newInstallRig(t)
+			r.m.runCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if args[0] == "venv" {
+					if tc.want == swarm.HarnessInstallFailed {
+						return nil, mockInstallFile(r.m, "vibe")
+					}
+					return []byte("/private/secret"), tc.err
+				}
+				if tc.want != swarm.HarnessInstallFailed || args[0] != "pip" {
+					t.Errorf("unexpected call: %s %q", name, args)
+				}
+				return nil, errors.New("/private/secret")
+			}
+			if err := r.l.InstallHarness("vibe"); err != nil {
+				t.Fatal(err)
+			}
+			installEvent(t, events, "vibe", true)
+			if h := installEvent(t, events, "vibe", false); h.Installed || h.InstallError != tc.want.Error() {
+				t.Fatalf("install result: %+v, want %q", h, tc.want)
+			}
+		})
+	}
+}
+
 func TestHarnessInstallVibeUnsafeInterpreterStopsBeforePip(t *testing.T) {
 	r, _ := newInstallRig(t)
 	dir := r.m.installDir("vibe")
@@ -72,7 +110,7 @@ func TestHarnessInstallVibeUnsafeInterpreterStopsBeforePip(t *testing.T) {
 		return nil, os.Chmod(python, 0777)
 	}
 	err := r.m.installOnHost(t.Context(), "vibe")
-	if err != swarm.HarnessInstallPermissions || !slices.Equal(calls, []string{"uv venv"}) {
+	if err != swarm.HarnessInstallNeedsPython || !slices.Equal(calls, []string{"uv venv"}) {
 		t.Fatalf("unsafe venv: calls %q, error %v", calls, err)
 	}
 }

@@ -152,15 +152,25 @@ func (m *HarnessManager) installUVPackage(ctx context.Context, spec harnessSpec,
 		return nil
 	}
 	venv := uvVenvDir(dir)
+	host, remote := ctx.Value(hostInstallKey{}).(hostInstall)
 	if err := run("venv", "--allow-existing", "--python", uvPythonVersion, venv); err != nil {
+		// Daemon uv output is discarded. Give setup guidance for this step
+		// only, preserving specific prerequisites from the command builder.
+		var safe swarm.HarnessError
+		if remote && ctx.Err() == nil && !errors.As(err, &safe) {
+			return "", swarm.HarnessInstallNeedsPython
+		}
 		return "", err
 	}
 	python := venv
-	if host, ok := ctx.Value(hostInstallKey{}).(hostInstall); ok {
+	if remote {
 		// pip can execute Python before the final install validation. Pin
 		// the exact interpreter checked here instead of asking uv to find it.
-		if host.check() != nil || !validateVibeInterpreter(dir) {
+		if host.check() != nil {
 			return "", swarm.HarnessInstallPermissions
+		}
+		if !validateVibeInterpreter(dir) {
+			return "", swarm.HarnessInstallNeedsPython
 		}
 		python = filepath.Join(dir, vibeInterpreterRel())
 	}
