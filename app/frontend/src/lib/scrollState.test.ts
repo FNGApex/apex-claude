@@ -46,11 +46,28 @@ describe('scroll intent', () => {
     expect(followsScroll(true, 1000, view(799.5, 1000))).toBe(true);
   });
 
-  it('detects even a short native drag during growth and only follows again on return', () => {
-    expect(followsScroll(true, 1000, view(997, 1400))).toBe(false);
-    expect(followsScroll(true, 1000, view(989))).toBe(false);
+  it('keeps a pin when layout clamps to zero and regrows before the scroll event', () => {
+    const regrown = view(0, 27335);
+    expect(followsScroll(true, 27135, regrown, false)).toBe(true);
+    expect(followsScroll(true, 27135, regrown, true)).toBe(false);
+    expect(followsScroll(true, 1000, view(997, 1400), false)).toBe(true);
+  });
+
+  it('detects even a short active drag during growth and only follows again on return', () => {
+    expect(followsScroll(true, 1000, view(997, 1400), true)).toBe(false);
+    expect(followsScroll(true, 1000, view(989), true)).toBe(false);
     expect(followsScroll(false, 989, view(993))).toBe(false);
     expect(followsScroll(false, 993, view(999))).toBe(true);
+  });
+
+  it('releases on Ctrl+Home and Cmd+ArrowUp while leaving modified shortcuts alone', () => {
+    for (const key of ['Home', 'ArrowUp']) {
+      expect(followsInput(true, scrollKeyDirection(key, false, true), view(1000))).toBe(false);
+    }
+    expect(scrollKeyDirection('End', false, true)).toBe(1);
+    expect(scrollKeyDirection('ArrowDown', false, true)).toBe(1);
+    expect(scrollKeyDirection(' ', false, true)).toBe(0);
+    expect(scrollKeyDirection('PageUp', false, true)).toBe(0);
   });
 
   it('keeps explicit search/focus jumps unpinned even when clamped to the tail', () => {

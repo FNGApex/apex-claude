@@ -11,13 +11,18 @@ export function bottomOffset(view: Viewport): number {
   return Math.max(0, view.scrollHeight - view.clientHeight);
 }
 
-// Keep the last actual DOM readback after every write. A delayed scroll event at
-// that offset says nothing about intent, even if new content has since arrived.
-// Chromium may consume a scrollbar press without dispatching pointerdown to JS.
-export function followsScroll(pinned: boolean, lastTop: number | undefined, view: Viewport): boolean {
+// A transient clamp can lower the offset and then disappear before the scroll
+// event. Only infer an upward drag while the native scrollbar is active.
+// Wheel, keyboard and touch release the pin through followsInput before scroll.
+export function followsScroll(
+  pinned: boolean,
+  lastTop: number | undefined,
+  view: Viewport,
+  active = false,
+): boolean {
   if (lastTop === undefined) return pinned;
   const bottom = bottomOffset(view);
-  if (view.scrollTop < lastTop && bottom - view.scrollTop > 1) return false;
+  if (active && view.scrollTop < lastTop && bottom - view.scrollTop > 1) return false;
   if (view.scrollTop > lastTop && bottom - view.scrollTop <= 2) return true;
   return pinned;
 }
@@ -36,7 +41,9 @@ export function consumesScroll(view: Viewport, direction: number, contained: boo
   return bottom > 0 && (contained || (direction < 0 ? view.scrollTop > 0 : view.scrollTop < bottom));
 }
 
-export function scrollKeyDirection(key: string, shift: boolean): number {
+export function scrollKeyDirection(key: string, shift: boolean, modified = false): number {
+  // Preserve Ctrl/Cmd+Home/End and document navigation with Cmd+Arrow.
+  if (modified && (key === ' ' || key === 'PageUp' || key === 'PageDown')) return 0;
   switch (key) {
     case 'ArrowUp':
     case 'PageUp':
