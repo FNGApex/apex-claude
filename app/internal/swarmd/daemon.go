@@ -1025,6 +1025,12 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 	}
 
 	switch method {
+	case "repo.info", "repo.bundle.push", "repo.bundle.fetch":
+		if trustedHITL {
+			return nil, &daemonRPCError{Code: -32601, Message: "method not available to HITL"}
+		}
+		return d.repoRPC(ctx, method, rawParams)
+
 	case "host.info":
 		swarms, err := d.store.ListSwarms()
 		if err != nil {
