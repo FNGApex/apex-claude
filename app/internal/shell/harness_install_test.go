@@ -65,6 +65,9 @@ func mockInstallFile(m *HarnessManager, id string) error {
 		if err := os.WriteFile(filepath.Join(filepath.Dir(p), "vibe-app-server"), []byte("mock"), 0700); err != nil {
 			return err
 		}
+		if err := os.WriteFile(filepath.Join(m.installDir(id), vibeInterpreterRel()), []byte("mock"), 0700); err != nil {
+			return err
+		}
 	}
 	return os.WriteFile(p, []byte("mock"), 0700)
 }

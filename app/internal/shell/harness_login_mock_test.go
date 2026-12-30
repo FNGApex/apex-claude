@@ -306,6 +306,7 @@ func installMockHarnesses(t *testing.T, stateDir string) {
 	shim(filepath.Join(m.installDir("grok"), "node_modules", "@xai-official", "grok", "bin", "grok-native"))
 	shim(filepath.Join(m.installDir("vibe"), "venv", venvBinDir(), "vibe-acp"))
 	shim(filepath.Join(m.installDir("vibe"), "venv", venvBinDir(), "vibe-app-server"))
+	write(filepath.Join(m.installDir("vibe"), vibeInterpreterRel()), "mock")
 
 	write(claudeSDKEntryPath(m.installDir("claude")), "")
 	write(filepath.Join(m.installDir("claude"), "claude-sdk-acp.mjs"), "")
