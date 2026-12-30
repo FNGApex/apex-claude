@@ -223,7 +223,8 @@
       return swarmRelay.listed(hostId, await backend.listHostSwarms(hostId), mark);
     },
     async createSwarmOnHost(hostId, req) {
-      return swarmRelay.received(await backend.createSwarmOnHost(hostId, req), hostId);
+      const snap = await backend.createSwarmOnHost(hostId, req);
+      return swarmRelay.received(snap, snap.hostId || hostId);
     },
     async sleepSwarm(hostId, swarmId) {
       return swarmRelay.received(await backend.sleepSwarm(hostId, swarmId), hostId);

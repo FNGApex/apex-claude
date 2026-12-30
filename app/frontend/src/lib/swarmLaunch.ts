@@ -1,5 +1,5 @@
 import type { BackendClient } from './backend';
-import { formatError } from './backend';
+import { formatError, formatSafeError } from './backend';
 import { parseSlashCommand, type SlashCommand } from './commands';
 import { findLeaf, openThreadInPane } from './layout';
 import { cleanSwarmGoal, isSwarmBoardCommand } from './swarm';
@@ -11,10 +11,14 @@ import {
 } from './tabs';
 import type {
   ApexSwarmSnapshot,
+  PlacementDecision,
+  PlacementRequest,
   QuickLaunchOptions,
   SwarmDaemonStatus,
   SwarmFeatureTask,
+  SwarmHostPolicy,
   ThreadInfo,
+  WorkloadClass,
 } from './types';
 
 export type SwarmCommand =
@@ -44,6 +48,8 @@ export interface StartSwarmOptions {
   goal?: string;
   /** A live swarm already attached to the thread, reused instead of creating one. */
   existing?: ApexSwarmSnapshot | null;
+  hostPolicy?: SwarmHostPolicy;
+  workloadClass?: WorkloadClass | '';
 }
 
 export interface StartSwarmHooks {
@@ -72,6 +78,8 @@ export async function startPersistentSwarm(
       rootThreadId: options.rootThreadId,
       repoPaths: options.repoPath ? [options.repoPath] : [],
       preferredHarness: options.harness,
+      ...(options.hostPolicy ? { hostPolicy: options.hostPolicy } : {}),
+      ...(options.workloadClass ? { workloadClass: options.workloadClass } : {}),
     });
     hooks.onSnapshot?.(swarm);
   }
@@ -149,6 +157,8 @@ export async function quickLaunch(
       repoPath: info.cwd,
       harness: opts.harness,
       goal: opts.initialPrompt,
+      ...(opts.hostPolicy ? { hostPolicy: opts.hostPolicy } : {}),
+      ...(opts.workloadClass ? { workloadClass: opts.workloadClass } : {}),
     },
     hooks,
   )
@@ -222,4 +232,115 @@ export function placeLaunchedThread(
         : t,
     ),
   };
+}
+
+export const FLEET_WORKLOAD_OPTIONS: ReadonlyArray<{ value: WorkloadClass | ''; label: string }> = [
+  { value: '', label: 'Auto / Linux Dev' },
+  { value: 'cpu_heavy', label: 'CPU Heavy' },
+  { value: 'ram_heavy', label: 'RAM Heavy' },
+  { value: 'gpu_cuda', label: 'GPU / CUDA' },
+  { value: 'general', label: 'General' },
+  { value: 'windows_only', label: 'Windows Only' },
+];
+
+export const FLEET_HARNESS_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'Host default' },
+  { value: 'codex', label: 'Codex' },
+  { value: 'claude', label: 'Claude' },
+  { value: 'agy', label: 'Antigravity' },
+  { value: 'grok', label: 'Grok Build' },
+  { value: 'vibe', label: 'Mistral Vibe' },
+];
+
+export const FLEET_PREVIEW_DISCLAIMER =
+  'Preview only — final host selection runs again when the swarm is created.';
+
+export function workloadClassLabel(value: string | undefined): string {
+  if (!value) return 'Auto / Linux Dev';
+  const labels: Record<string, string> = {
+    linux_dev: 'Linux Dev',
+    cpu_heavy: 'CPU Heavy',
+    ram_heavy: 'RAM Heavy',
+    gpu_cuda: 'GPU / CUDA',
+    general: 'General',
+    windows_only: 'Windows Only',
+  };
+  return labels[value] ?? value;
+}
+
+export function buildPlacementRequest(
+  workloadClass: WorkloadClass | '',
+  harness: string,
+): PlacementRequest {
+  const req: PlacementRequest = {};
+  if (workloadClass) req.workloadClass = workloadClass;
+  if (harness) req.requiredHarness = harness;
+  return req;
+}
+
+export interface PlacementPreviewState {
+  loading: boolean;
+  decision: PlacementDecision | null;
+  error: string;
+}
+
+export function createPlacementPreviewLoader(
+  client: Pick<BackendClient, 'selectFleetHost'>,
+  onUpdate: (state: PlacementPreviewState) => void,
+) {
+  let seq = 0;
+  let stopped = false;
+  let latestDecision: PlacementDecision | null = null;
+
+  async function query(workloadClass: WorkloadClass | '', harness: string): Promise<void> {
+    if (stopped) return;
+    const mySeq = ++seq;
+    onUpdate({ loading: true, decision: latestDecision, error: '' });
+    try {
+      const decision = await client.selectFleetHost(buildPlacementRequest(workloadClass, harness));
+      if (stopped || mySeq !== seq) return;
+      latestDecision = decision;
+      onUpdate({ loading: false, decision, error: '' });
+    } catch (err) {
+      if (stopped || mySeq !== seq) return;
+      latestDecision = null;
+      onUpdate({
+        loading: false,
+        decision: null,
+        error: `Could not preview placement. ${formatSafeError(err)}`,
+      });
+    }
+  }
+
+  function stop(): void {
+    stopped = true;
+    seq++;
+  }
+
+  return { query, stop };
+}
+
+export interface AutoFleetCreateInput {
+  title: string;
+  repoPath: string;
+  workloadClass: WorkloadClass | '';
+  harness: string;
+}
+
+export async function createAutoFleetSwarm(
+  client: Pick<BackendClient, 'createSwarmOnHost'>,
+  input: AutoFleetCreateInput,
+  onCreated: (hostId: string, swarm: ApexSwarmSnapshot) => Promise<void> | void,
+): Promise<ApexSwarmSnapshot> {
+  const trimmedTitle = input.title.trim();
+  const trimmedRepo = input.repoPath.trim();
+  const sw = await client.createSwarmOnHost('auto', {
+    title: trimmedTitle,
+    repoPaths: trimmedRepo ? [trimmedRepo] : undefined,
+    preferredHarness: input.harness || undefined,
+    hostPolicy: 'auto',
+    workloadClass: input.workloadClass || undefined,
+  });
+  await onCreated(sw.hostId || 'local', sw);
+  return sw;
 }

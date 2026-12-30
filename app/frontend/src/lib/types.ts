@@ -501,6 +501,8 @@ export interface QuickLaunchOptions {
   effort?: string;
   initialPrompt?: string;
   swarm?: boolean;
+  hostPolicy?: SwarmHostPolicy;
+  workloadClass?: WorkloadClass | '';
 }
 
 export type ThreadRole = 'orchestrator' | 'worker' | string;
@@ -2538,8 +2540,63 @@ export interface ProcessTelemetry {
   command?: string;
 }
 
+export type WorkloadClass =
+  | 'linux_dev'
+  | 'cpu_heavy'
+  | 'ram_heavy'
+  | 'gpu_cuda'
+  | 'general'
+  | 'windows_only';
+
+export type SwarmHostPolicy = 'local' | 'auto';
+
+export interface PlacementRequest {
+  workloadClass?: WorkloadClass | '';
+  requiredHarness?: string;
+  minRamFreeGb?: number;
+  minVramFreeMb?: number;
+  requiredTags?: string[];
+  preferredTags?: string[];
+  excludeHostIds?: string[];
+  allowLocalFallback?: boolean;
+}
+
+export interface PlacementCandidate {
+  hostId: string;
+  name: string;
+  eligible: boolean;
+  score: number;
+  availableSlots: number;
+  rejectReason?: string;
+}
+
+export interface PlacementDecision {
+  selectedHostId: string;
+  selectedHostName: string;
+  workloadClass: WorkloadClass;
+  score: number;
+  reason: string;
+  fallbackUsed: boolean;
+  candidates: PlacementCandidate[];
+}
+
+export interface SwarmPlacementInfo {
+  hostPolicy?: SwarmHostPolicy | string;
+  selectedHostId?: string;
+  selectedHostName?: string;
+  workloadClass?: WorkloadClass | string;
+  score?: number;
+  reason?: string;
+  fallbackUsed?: boolean;
+  remoteHeadCommit?: string;
+  remoteBranch?: string;
+  localHeadCommit?: string;
+  commitsMatch?: boolean;
+  repoSyncNote?: string;
+}
+
 export interface WorkloadSlotOffer {
-  class: 'linux_dev' | 'cpu_heavy' | 'ram_heavy' | 'gpu_cuda' | 'general';
+  class: WorkloadClass;
   available?: number;
   max?: number;
   score?: number;
@@ -2651,6 +2708,7 @@ export interface ApexSwarmSnapshot {
   features: SwarmFeatureTask[];
   mergeQueue: SwarmMergeRequest[];
   watchdog?: SwarmHardwareSnapshot;
+  placement?: SwarmPlacementInfo;
   pendingHitlCount: number;
   reflectionCount: number;
   /** Set when the payload had no member or post arrays. */
@@ -2662,6 +2720,8 @@ export interface CreateSwarmRequest {
   rootThreadId?: string;
   repoPaths?: string[];
   preferredHarness?: string;
+  hostPolicy?: SwarmHostPolicy;
+  workloadClass?: WorkloadClass | '';
 }
 
 export interface SubmitSwarmFeatureRequest {
