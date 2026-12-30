@@ -95,14 +95,13 @@ export interface HTMLPreviewView {
 
 // --- Blind Secret Requests ---
 
-export type SecretDeliveryMode = 'env' | 'file';
+export type SecretDeliveryMode = 'file';
 
 export interface SecretRequestView {
   id: string;
   label: string;
   prompt: string;
   delivery: SecretDeliveryMode;
-  envVar?: string;
   threadId?: string;
   caller?: string;
   createdAt?: string;

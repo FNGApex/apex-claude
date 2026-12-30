@@ -197,6 +197,5 @@ func (m *SessionManager) RequestSecret(ctx context.Context, callerThreadID strin
 		Label:    args.Label,
 		Prompt:   args.Prompt,
 		Delivery: args.Delivery,
-		EnvVar:   args.EnvVar,
 	})
 }
