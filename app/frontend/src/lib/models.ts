@@ -38,6 +38,7 @@ export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[
     { value: 'xhigh', label: 'XHigh' },
     { value: 'max', label: 'Max' },
   ],
+  // Only until a model reports its own levels. Persistent is never assumed in the fallback.
   codex: [
     { value: 'low', label: 'Low' },
     { value: 'medium', label: 'Medium' },
@@ -45,7 +46,6 @@ export const HARNESS_EFFORTS: Record<string, readonly SelectOption<EffortLevel>[
     { value: 'xhigh', label: 'XHigh' },
     { value: 'max', label: 'Max' },
     { value: 'ultra', label: 'Ultra' },
-    { value: 'persistent', label: 'Persistent' },
   ],
   // Only until a model reports its own levels.
   grok: [
