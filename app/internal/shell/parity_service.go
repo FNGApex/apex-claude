@@ -72,11 +72,13 @@ type SecretDeliveryResult struct {
 }
 
 type pendingSecretReq struct {
-	req    SecretRequest
-	ctx    context.Context
-	done   chan struct{}
-	result SecretDeliveryResult
-	err    error
+	req       SecretRequest
+	ctx       context.Context
+	cancel    context.CancelFunc
+	resolving bool
+	done      chan struct{}
+	result    SecretDeliveryResult
+	err       error
 }
 
 type dynamicPRFetcher struct {
@@ -745,7 +747,7 @@ func (s *ParityService) RequestSecret(ctx context.Context, req SecretRequest) (S
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	pending := &pendingSecretReq{req: req, ctx: ctx, done: make(chan struct{})}
+	pending := &pendingSecretReq{req: req, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 
 	s.secretMu.Lock()
 	if err := s.secretRequestError(pending); err != nil {
@@ -836,20 +838,25 @@ func (s *ParityService) resolveSecret(id, value, reason string) error {
 	if id == "" {
 		return errors.New("parity: secret request id is required")
 	}
-	// Serialize approval and registration with cancellation, revoke and
-	// shutdown. No in-flight writer can outlive the session cleanup pass.
 	s.secretMu.Lock()
 	pending := s.pendingSecrets[id]
-	if pending == nil {
+	if pending == nil || pending.resolving {
 		s.secretMu.Unlock()
 		return errSecretNotFound
 	}
-	if pending.err = s.secretRequestError(pending); pending.err == nil {
-		if value != "" {
-			pending.result, pending.err = s.deliverSecretLocked(pending.req.ThreadID, value)
-		} else {
-			pending.result.Reason = reason
+	pending.err = s.secretRequestError(pending)
+	if pending.err == nil && value != "" {
+		// Keep the prompt reserved and cancellable during sharing retries.
+		pending.resolving = true
+		s.secretMu.Unlock()
+		file, err := s.createSecret(pending.ctx, value)
+		s.secretMu.Lock()
+		if !s.finishSecretLocked(pending, file, err) {
+			s.secretMu.Unlock()
+			return errSecretNotFound
 		}
+	} else if pending.err == nil {
+		pending.result.Reason = reason
 	}
 	delete(s.pendingSecrets, id)
 	close(pending.done)

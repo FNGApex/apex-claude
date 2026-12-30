@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -45,23 +46,39 @@ func apexProcess(name string, pid int) bool {
 	return strings.HasPrefix(name, "apexcode") || strings.HasPrefix(name, "apex-swarmd") || strings.EqualFold(name, filepath.Base(os.Args[0]))
 }
 
-func (s *ParityService) deliverSecretLocked(thread, value string) (SecretDeliveryResult, error) {
+func (s *ParityService) createSecret(ctx context.Context, value string) (*privatefs.SecretFile, error) {
 	data := []byte(value)
 	defer clear(data)
-	file, err := privatefs.CreateSecret(s.secretDir(), data)
+	file, err := privatefs.NewRetryBudget(ctx).CreateSecret(s.secretDir(), data)
+	if err != nil {
+		return file, errSecretProtection
+	}
+	return file, nil
+}
+
+// Teardown or timeout can retire the request while creation is unlocked.
+// Only the original waiter may receive a result, even if IDs are reused.
+func (s *ParityService) finishSecretLocked(p *pendingSecretReq, file *privatefs.SecretFile, err error) bool {
+	current := s.pendingSecrets[p.req.ID] == p
+	if current {
+		if invalid := s.secretRequestError(p); invalid != nil {
+			err = invalid
+		}
+		p.err = err
+	}
+	// Even failed writes and cancelled approvals may own a file. Track it
+	// before removal so a blocked delete retains its identity for retries.
 	if file != nil {
-		entry := &secretDelivery{thread: thread, file: file}
+		entry := &secretDelivery{thread: p.req.ThreadID, file: file}
 		s.ephemeralFiles[file.Path()] = entry
-		if err != nil {
+		if !current || err != nil {
 			s.removeSecretLocked(file.Path())
 		} else {
 			s.scheduleRemovalLocked(entry, s.secretTTL)
+			p.result = SecretDeliveryResult{Approved: true, Delivery: SecretDeliveryFile, FilePath: file.Path()}
 		}
 	}
-	if err != nil {
-		return SecretDeliveryResult{}, errSecretProtection
-	}
-	return SecretDeliveryResult{Approved: true, Delivery: SecretDeliveryFile, FilePath: file.Path()}, nil
+	return current
 }
 
 func (s *ParityService) scheduleRemovalLocked(entry *secretDelivery, delay time.Duration) {
@@ -137,6 +154,7 @@ func (s *ParityService) endSecrets(thread string, all bool, changeToken func() e
 	for id, p := range s.pendingSecrets {
 		if all || p.req.ThreadID == thread {
 			delete(s.pendingSecrets, id)
+			p.cancel()
 			p.err = errParityClosed
 			close(p.done)
 			changed = true
