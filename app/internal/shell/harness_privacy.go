@@ -180,10 +180,12 @@ func prepareCodexTools(dir string) error {
 }
 
 func writeCredential(path string, data []byte) error {
-	return writeCredentialWith(privatefs.NewRetryBudget(context.Background()), path, data)
+	return writeCredentialWith(privatefs.NewRetryBudget(context.Background()), path, data, nil)
 }
 
-func writeCredentialWith(b *privatefs.RetryBudget, path string, data []byte) error {
+// A nil expected pointer is unconditional. A pointer to a nil slice means the
+// Windows destination must still be absent.
+func writeCredentialWith(b *privatefs.RetryBudget, path string, data []byte, expected *[]byte) error {
 	if runtime.GOOS != "windows" {
 		return store.WriteMode(filepath.Dir(path), filepath.Base(path), data, 0o600, os.Rename)
 	}
@@ -191,7 +193,16 @@ func writeCredentialWith(b *privatefs.RetryBudget, path string, data []byte) err
 	if err := protectExistingCredential(b, path); err != nil {
 		return err
 	}
-	if err := b.WritePrivateFileAtomic(path, data); err != nil {
+	var err error
+	if expected == nil {
+		err = b.WritePrivateFileAtomic(path, data)
+	} else {
+		err = b.WritePrivateFileAtomicIfUnchanged(path, data, *expected)
+	}
+	if errors.Is(err, privatefs.ErrFileChanged) {
+		return errLoginFilesChanged
+	}
+	if err != nil {
 		return errCredentialProtection
 	}
 	return nil

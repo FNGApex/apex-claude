@@ -38,6 +38,38 @@ func TestAtomicStateAndPrivateParent(t *testing.T) {
 	}
 }
 
+func TestAtomicIfUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	write := NewRetryBudget(t.Context()).WritePrivateFileAtomicIfUnchanged
+	empty := []byte{}
+	if err := write(path, []byte("wrong"), empty); err != ErrFileChanged {
+		t.Fatalf("missing file matched empty: %v", err)
+	}
+	must(t, write(path, empty, nil))
+	if err := write(path, []byte("wrong"), nil); err != ErrFileChanged {
+		t.Fatalf("empty file matched absent: %v", err)
+	}
+	long := bytes.Repeat([]byte("x"), (32<<10)+1)
+	must(t, write(path, long, empty))
+	different := bytes.Clone(long)
+	different[len(long)-1] = 'y'
+	for _, expected := range [][]byte{long[:len(long)-1], different, append(bytes.Clone(long), 'x')} {
+		if err := write(path, []byte("wrong"), expected); err != ErrFileChanged {
+			t.Fatalf("missed size or content mismatch: %v", err)
+		}
+	}
+	must(t, write(path, []byte("final"), long))
+	data, err := os.ReadFile(path)
+	must(t, err)
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	if string(data) != "final" || len(entries) != 1 {
+		t.Fatal("wrong destination or leaked temporary file")
+	}
+	checkACL(t, path, false, true, "")
+}
+
 func TestAtomicRejectLinks(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
 	path := filepath.Join(outside, "file")
@@ -58,6 +90,9 @@ func TestAtomicRejectLinks(t *testing.T) {
 		refused(t, write(h, nil))
 		refused(t, write(j, nil))
 	}
+	conditional := NewRetryBudget(t.Context()).WritePrivateFileAtomicIfUnchanged
+	refused(t, conditional(filepath.Join(j, "file"), nil, []byte("old")))
+	refused(t, conditional(h, nil, []byte("old")))
 	entries, err := os.ReadDir(root)
 	must(t, err)
 	data, err := os.ReadFile(path)

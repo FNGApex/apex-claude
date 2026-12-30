@@ -370,7 +370,7 @@ func (p *loginPromotion) promote(b *privatefs.RetryBudget, staged ownDir) error 
 		if f.old == nil {
 			continue
 		}
-		if err := writeCredentialWith(b, filepath.Join(dir, filepath.Base(f.name)), f.old); err != nil {
+		if err := writeCredentialWith(b, filepath.Join(dir, filepath.Base(f.name)), f.old, nil); err != nil {
 			return err
 		}
 	}
@@ -378,8 +378,13 @@ func (p *loginPromotion) promote(b *privatefs.RetryBudget, staged ownDir) error 
 		if err := prepareCredentialParents(b, f.dir, f.name); err != nil {
 			return err
 		}
-		p.changes = append(p.changes, f) // before the change: undoing nothing does no harm
-		if err := f.write(b, f.login); err != nil {
+		// A failed Windows rename changed nothing. Even a file with the
+		// staged bytes could belong to another sign-in.
+		err := f.write(b, f.login, f.old)
+		if err == nil || runtime.GOOS != "windows" {
+			p.changes = append(p.changes, f)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -413,8 +418,8 @@ func (p *loginPromotion) undo() error {
 	return errors.Join(errs...)
 }
 
-func (f promotedFile) write(b *privatefs.RetryBudget, data []byte) error {
-	return writeCredentialWith(b, filepath.Join(f.dir, f.name), data)
+func (f promotedFile) write(b *privatefs.RetryBudget, data, expected []byte) error {
+	return writeCredentialWith(b, filepath.Join(f.dir, f.name), data, &expected)
 }
 
 // restore puts the old file back, unless another program changed it to something that keep accepts, or deleted it.
@@ -436,7 +441,7 @@ func (f promotedFile) restore(b *privatefs.RetryBudget, keep func(got []byte) bo
 		case f.old == nil:
 			return os.Remove(filepath.Join(f.dir, f.name))
 		}
-		if err := f.write(b, f.old); err != nil {
+		if err := f.write(b, f.old, got); err != nil {
 			return err
 		}
 		if got, err := readPlainFile(f.dir, f.name); err != nil || !bytes.Equal(got, f.old) {

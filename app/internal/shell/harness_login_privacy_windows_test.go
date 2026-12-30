@@ -13,34 +13,70 @@ import (
 )
 
 func TestLoginPrivacyUndoChangedFile(t *testing.T) {
-	f := promotedFile{dir: t.TempDir(), name: "auth.json", login: []byte("fake-new")}
-	path := filepath.Join(f.dir, f.name)
-	if err := os.WriteFile(path, f.login, 0600); err != nil {
-		t.Fatal(err)
-	}
-	reader, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	synctest.Test(t, func(t *testing.T) {
-		// The original account had no file. Undo must recheck before
-		// deleting a file that was busy during the first attempt.
-		time.AfterFunc(500*time.Millisecond, func() {
-			if err := reader.Close(); err != nil {
-				t.Error(err)
+	for _, tc := range []struct {
+		name   string
+		old    []byte
+		remove bool
+	}{
+		{"initially-absent", nil, false},
+		{"changed", []byte("fake-old"), false},
+		{"removed", []byte("fake-old"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := promotedFile{dir: t.TempDir(), name: "auth.json", old: tc.old, login: []byte("fake-new")}
+			path := filepath.Join(f.dir, f.name)
+			if err := os.WriteFile(path, f.login, 0600); err != nil {
+				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, []byte("fake-other"), 0600); err != nil {
-				t.Error(err)
+			reader, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			synctest.Test(t, func(t *testing.T) {
+				// Block both replacement and removal until another login intervenes.
+				time.AfterFunc(500*time.Millisecond, func() {
+					if err := reader.Close(); err != nil {
+						t.Error(err)
+					}
+					if tc.remove {
+						if err := os.Remove(path); err != nil {
+							t.Error(err)
+						}
+					} else if err := os.WriteFile(path, []byte("fake-other"), 0600); err != nil {
+						t.Error(err)
+					}
+				})
+				err := f.restore(privatefs.NewRetryBudget(t.Context()), func([]byte) bool { return true })
+				if err != errLoginFilesChanged {
+					t.Errorf("expected changed-file warning, got %v", err)
+				}
+			})
+			got, err := os.ReadFile(path)
+			if tc.remove {
+				if !os.IsNotExist(err) {
+					t.Fatal("undo recreated a removed login")
+				}
+			} else if err != nil || string(got) != "fake-other" {
+				t.Fatal("undo lost another login")
 			}
 		})
-		err := f.restore(privatefs.NewRetryBudget(t.Context()), func([]byte) bool { return true })
-		if err != errLoginFilesChanged {
-			t.Fatalf("expected changed-file warning, got %v", err)
-		}
-	})
-	if got, err := os.ReadFile(path); err != nil || string(got) != "fake-other" {
-		t.Fatal("undo removed another login")
+	}
+}
+
+func TestLoginPrivacyUndoBlank(t *testing.T) {
+	f := promotedFile{dir: t.TempDir(), name: "auth.json", old: []byte{}, login: []byte("fake-new")}
+	path := filepath.Join(f.dir, f.name)
+	if err := os.WriteFile(path, []byte(`{"tokens":null}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.restore(privatefs.NewRetryBudget(t.Context()), func(got []byte) bool {
+		return !blankLogin("codex", got)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || len(got) != 0 {
+		t.Fatal("undo did not restore an existing zero-length file")
 	}
 }
 
@@ -70,7 +106,108 @@ func TestLoginPrivacyBusyAncestor(t *testing.T) {
 	assertPrivacy(t, acc.ConfigDir, true, false)
 }
 
-func TestLoginPrivacyBusyPromotion(t *testing.T) {
+func TestLoginPrivacyChangedPromotion(t *testing.T) {
+	const updated = `{"version":1,"entries":{"test":"fake-other"}}`
+	for _, tc := range []struct {
+		name          string
+		block, change int
+		update        []byte
+		absentSecond  bool
+	}{
+		{"changed-primary", 0, 0, []byte(updated), false},
+		{"removed-primary", 0, 0, nil, false},
+		// A concurrent update identical to the staged bytes is still not ours to undo.
+		{"changed-second", 1, 1, []byte(`{"method":"new"}`), false},
+		{"appeared-second", 0, 1, []byte{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, acc := loginPrivacyVibeAccount(t)
+			l := NewHarnessLogins(m)
+			target := loginTarget{harness: "vibe", accDir: acc.ConfigDir, spec: loginSpecs["vibe"]}
+			b := privatefs.NewRetryBudget(t.Context())
+			staged, err := m.newStagedDir(b, "vibe")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := [][]byte{[]byte(`{"version":1,"entries":{"test":"fake-old"}}`), []byte(`{"method":"old"}`)}
+			next := []string{`{"version":1,"entries":{"test":"fake-new"}}`, `{"method":"new"}`}
+			if tc.absentSecond {
+				old[1] = nil
+			}
+			var paths []string
+			for i, name := range target.spec.files {
+				path := filepath.Join(acc.ConfigDir, name)
+				paths = append(paths, path)
+				if old[i] != nil {
+					if err := writeCredential(path, old[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writeCredential(filepath.Join(staged.path(), name), []byte(next[i])); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader, err := os.Open(paths[tc.block])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			synctest.Test(t, func(t *testing.T) {
+				lg := newHarnessLogin()
+				defer lg.cancel()
+				lg.st.AccountID = acc.ID
+				time.AfterFunc(500*time.Millisecond, func() {
+					if tc.block == 1 {
+						if data, err := os.ReadFile(paths[0]); err != nil || string(data) != next[0] {
+							t.Error("first file was not promoted")
+						}
+					}
+					if err := reader.Close(); err != nil {
+						t.Error(err)
+					}
+					if tc.update == nil {
+						if err := os.Remove(paths[tc.change]); err != nil {
+							t.Error(err)
+						}
+					} else if err := os.WriteFile(paths[tc.change], tc.update, 0600); err != nil {
+						t.Error(err)
+					}
+				})
+				if state, msg := l.saveLogin(target, lg, staged); state != swarm.HarnessLoginFailed || msg != loginFilesChanged {
+					t.Error("missing changed-file warning")
+				}
+			})
+			check := func(path string, want []byte) {
+				t.Helper()
+				got, err := os.ReadFile(path)
+				if want == nil {
+					if !os.IsNotExist(err) {
+						t.Error("unexpected file")
+					}
+				} else if err != nil || string(got) != string(want) {
+					t.Error("wrong file contents")
+				}
+			}
+			for i, path := range paths {
+				if i == tc.change {
+					check(path, tc.update)
+				} else {
+					check(path, old[i])
+				}
+			}
+			backups := m.loginBackups(b, "vibe", acc.ID)
+			if len(backups) != 1 {
+				t.Fatal("missing backup")
+			}
+			for i, name := range target.spec.files {
+				check(filepath.Join(backups[0].path(), name), old[i])
+			}
+		})
+	}
+}
+
+func loginPrivacyVibeAccount(t *testing.T) (*HarnessManager, HarnessAccount) {
+	t.Helper()
 	// As in TestHarnessPrivacyLogin, keep t.TempDir under trusted ancestors.
 	app, err := filepath.Abs("../..")
 	if err != nil {
@@ -78,7 +215,11 @@ func TestLoginPrivacyBusyPromotion(t *testing.T) {
 	}
 	t.Setenv("GOTMPDIR", app)
 	// Vibe has two files and a local, file-only auth probe.
-	m, acc := privacyAccount(t, "vibe")
+	return privacyAccount(t, "vibe")
+}
+
+func TestLoginPrivacyBusyPromotion(t *testing.T) {
+	m, acc := loginPrivacyVibeAccount(t)
 	l := NewHarnessLogins(m)
 	target := loginTarget{harness: "vibe", accDir: acc.ConfigDir, spec: loginSpecs["vibe"]}
 	lg := newHarnessLogin()

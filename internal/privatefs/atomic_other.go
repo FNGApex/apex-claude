@@ -25,6 +25,11 @@ func (b *RetryBudget) WritePrivateFileAtomic(path string, data []byte) error {
 	return b.writeAtomic(path, data, true)
 }
 
+// WritePrivateFileAtomicIfUnchanged is only supported on Windows.
+func (b *RetryBudget) WritePrivateFileAtomicIfUnchanged(path string, data, expected []byte) error {
+	return errors.ErrUnsupported
+}
+
 func (b *RetryBudget) writeAtomic(path string, data []byte, private bool) error {
 	if err := b.err(); err != nil {
 		return err

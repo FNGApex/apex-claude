@@ -721,7 +721,8 @@ func (l *HarnessLogins) saveLogin(t loginTarget, lg *harnessLogin, staged ownDir
 	backups := l.m.loginBackups(lg.budget, t.harness, accountID) // of earlier sign-ins that could not be undone
 	p := loginPromotion{m: l.m, t: t, account: accountID}
 	msg := ""
-	if err := p.promote(lg.budget, staged); err != nil {
+	promoteErr := p.promote(lg.budget, staged)
+	if promoteErr != nil {
 		msg = loginNotSaved
 	} else if !l.probeLogin(t.harness, p.account, t.accDir, lg.stop) || !savedLogin(t.harness, t.accDir) {
 		msg = loginNotSeen
@@ -732,7 +733,7 @@ func (l *HarnessLogins) saveLogin(t loginTarget, lg *harnessLogin, staged ownDir
 	l.mu.Unlock()
 	if msg != "" || stopped {
 		switch err := p.undo(); { // the backup stays after an error
-		case errors.Is(err, errLoginFilesChanged):
+		case errors.Is(promoteErr, errLoginFilesChanged), errors.Is(err, errLoginFilesChanged):
 			return swarm.HarnessLoginFailed, loginFilesChanged
 		case err != nil:
 			return swarm.HarnessLoginFailed, loginNotRestored
