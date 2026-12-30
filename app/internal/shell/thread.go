@@ -155,8 +155,8 @@ type thread struct {
 	lastActiveAt   time.Time
 	accountID      string
 	requestedModel string
-	// requestedEffort is what a start that has not settled was asked for. effort, which is persisted, never holds an
-	// unconfirmed persistent.
+	// requestedEffort is what a start that has not settled was asked for. effort, which is persisted, takes it only once
+	// the start succeeds and nothing shows the session to run on another.
 	requestedEffort string
 	effort          string
 	agentStarted   bool // launched by another agent, which holds Codex to quota.AutoModel and quota.AutoEffort
@@ -673,10 +673,7 @@ func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
 	model, effort := splitRequested(rawModel, rawEffort)
 	t.mu.Lock()
 	t.requestedModel = model
-	t.requestedEffort, t.effort = effort, effort
-	if effort == quota.EffortPersistent {
-		t.effort = ""
-	}
+	t.requestedEffort, t.effort = effort, ""
 	if model != "" && t.model == "" {
 		t.model = model
 	}
@@ -1267,10 +1264,15 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 			}
 			if targetVal != "" {
 				if next, cfgErr := client.SetConfigOption(ctx, sessID, opt.ID, targetVal); cfgErr == nil {
-					appliedMode = targetVal
+					// As with model and effort, Codex runs in the mode only if it reports it.
+					codex := quota.NormalizeHarness(harness) == quota.HarnessCodex
 					if len(next) > 0 {
 						sessConfig = keepModelOption(sessConfig, next)
-					} else {
+						if !codex || confirmedOptionValue(next, targetVal, "mode") != "" {
+							appliedMode = targetVal
+						}
+					} else if !codex {
+						appliedMode = targetVal
 						opt.CurrentValue = targetVal
 					}
 				}
@@ -1327,6 +1329,8 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 			// A resumed thread keeps the effort that last worked; a new one has none. A reported effort replaces
 			// either below.
 			t.effort = ""
+		} else if !unconfirmedEffort(harness, sessConfig, reqEffort, appliedEffort) && reqEffort != "" {
+			t.effort = reqEffort // taken from the environment, or replaced below by the reported one
 		}
 		if appliedMode != "" {
 			t.mode = appliedMode
@@ -2978,7 +2982,7 @@ func (t *thread) onUpdate(gen uint64, n acp.SessionNotification) {
 			return []SessionEvent{t.stateEventLocked()}
 		case acp.UpdateConfigOption:
 			t.configOptions = convertConfigOptions(u.ConfigOptions)
-			t.syncFromConfigOptionsLocked()
+			t.syncLiveConfigLocked()
 			return []SessionEvent{t.stateEventLocked()}
 		case acp.UpdateUsage:
 			if u.Usage == nil {

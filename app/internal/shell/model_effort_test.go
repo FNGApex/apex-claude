@@ -468,7 +468,8 @@ func TestEffortUnconfirmed(t *testing.T) {
 
 // envSparse runs the test binary as an agent whose session/set_config_option succeeds with a reply that confirms less
 // than asked: "empty" lists no option, "model" only the model option, "effort" only the effort option.
-// "none" offers no option at all.
+// "none" offers no option at all. "switch" starts on the persistent effort and then replies like "model". Every
+// mode but "none" also offers a permission mode option, which no reply confirms.
 const envSparse = "APEX_TEST_SPARSE_REPLY"
 
 func init() {
@@ -487,7 +488,11 @@ func init() {
 	}
 	modelOpt := func() map[string]any { return option("model", "model", model, "gpt-6.2-astra", "gpt-6.3-astra") }
 	effortOpt := func() map[string]any {
-		return option("reasoning_effort", "thought_level", "medium", "medium", "high", "persistent")
+		current := "medium"
+		if mode == "switch" {
+			current = "persistent"
+		}
+		return option("reasoning_effort", "thought_level", current, "medium", "high", "persistent")
 	}
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	for {
@@ -512,14 +517,14 @@ func init() {
 		case "session/new":
 			result["sessionId"] = "sparse-1"
 			if mode != "none" {
-				result["configOptions"] = []any{modelOpt(), effortOpt()}
+				result["configOptions"] = []any{modelOpt(), effortOpt(), option("mode", "mode", "ask", "ask", "bypass")}
 			}
 		case "session/set_config_option":
 			options := []any{}
 			if mode == "effort" {
 				options = append(options, effortOpt())
 			}
-			if mode == "model" {
+			if mode == "model" || mode == "switch" {
 				if m.Params.ConfigID == "model" {
 					model = m.Params.Value
 				}
@@ -605,11 +610,87 @@ func TestEffortOnlyReplyAtStartKeepsReportedModel(t *testing.T) {
 	}
 }
 
-// An agent that reports no model leaves it unknown.
+// An agent that reports no model leaves it unknown. Loading the state again keeps the model asked for.
 func TestUnreportedModelStaysUnknown(t *testing.T) {
-	th := sparseThread(t, "custom", "none", "gpt-6.3-astra", "")
-	if snap, meta := th.Snapshot(), th.persistedMeta(); snap.Model != "" || meta.Model != "" || meta.RequestedModel != "gpt-6.3-astra" {
-		t.Errorf("model %q, persisted %q, requested %q", snap.Model, meta.Model, meta.RequestedModel)
+	var env atomic.Pointer[[]string]
+	env.Store(&[]string{})
+	open := openCodexStore(t, &env)
+	sparse := func() *SessionManager {
+		m := open()
+		m.lookup = func(string) (acp.AgentConfig, error) {
+			return acp.AgentConfig{ID: "custom", Command: acptest.Command(), Args: acptest.Args(),
+				Env: []string{envSparse + "=none", "GORACE=atexit_sleep_ms=0"}}, nil
+		}
+		return m
+	}
+	m := sparse()
+	id := createThread(t, m, CreateThreadRequest{Harness: "custom", Model: "gpt-6.3-astra"}).ThreadID
+	waitThreadState(t, m, id, StateIdle)
+	for _, stage := range []string{"started", "reloaded"} {
+		th, err := m.get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, meta := th.Snapshot(), th.persistedMeta()
+		if meta.RequestedModel != "gpt-6.3-astra" {
+			t.Errorf("%s: requested %q", stage, meta.RequestedModel)
+		}
+		// A stopped thread is stored without a model and shows the one asked for, so only a live one is checked.
+		if stage == "started" && (snap.Model != "" || meta.Model != "") {
+			t.Errorf("model %q, persisted %q", snap.Model, meta.Model)
+		}
+		if stage == "started" {
+			m.Shutdown()
+			m = sparse()
+		}
+	}
+}
+
+func TestEffortDoesNotFollowToAnotherModel(t *testing.T) {
+	for _, harness := range []string{"codex", "custom"} {
+		th := sparseThread(t, harness, "switch", "gpt-6.2-astra", "persistent")
+		if got := th.persistedMeta().Effort; got != "persistent" {
+			t.Fatalf("%s: started at %q", harness, got)
+		}
+		if err := th.SetConfigOption(t.Context(), "model", "gpt-6.3-astra"); err != nil {
+			t.Fatal(err)
+		}
+		if meta := th.persistedMeta(); meta.Model != "gpt-6.3-astra" || meta.Effort != "" {
+			t.Errorf("%s: persisted %q/%q", harness, meta.Model, meta.Effort)
+		}
+		if _, e := th.getModelAndEffort(); e != "" {
+			t.Errorf("%s: a resume would request %q", harness, e)
+		}
+	}
+	// The same through session/set_model, for an agent without a model option.
+	th := sparseThread(t, "custom", "none", "gpt-6.2-astra", "high")
+	if got := th.persistedMeta().Effort; got != "high" {
+		t.Fatalf("started at %q", got)
+	}
+	if err := th.SetModel(t.Context(), "gpt-6.3-astra"); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := th.getModelAndEffort(); e != "" || th.persistedMeta().Effort != "" {
+		t.Errorf("after set_model: effort %q", e)
+	}
+}
+
+func TestBypassModeUnconfirmedOnCodex(t *testing.T) {
+	for _, tc := range []struct{ harness, want string }{{"codex", "ask"}, {"custom", "bypass"}} {
+		th := newThread(&eventLog{}, t.TempDir())
+		th.lookup = func(string) (acp.AgentConfig, error) {
+			return acp.AgentConfig{ID: tc.harness, Command: acptest.Command(), Args: acptest.Args(),
+				Env: []string{envSparse + "=empty", "GORACE=atexit_sleep_ms=0"}}, nil
+		}
+		t.Cleanup(th.Stop)
+		th.autoApprovePermissions = true
+		if _, err := th.Start(StartSessionRequest{Harness: tc.harness}); err != nil {
+			t.Fatal(err)
+		}
+		snap := th.Snapshot()
+		if snap.PermissionMode != tc.want || currentValue(snap, "mode") != tc.want {
+			t.Errorf("%s: mode %q, option %q", tc.harness, snap.PermissionMode, currentValue(snap, "mode"))
+		}
 	}
 }
 
@@ -668,23 +749,25 @@ func TestCodexAutoResumeWithoutOptionsDropsPersistent(t *testing.T) {
 	}
 }
 
-func TestPersistentEffortIsNotPersistedBeforeTheHandshake(t *testing.T) {
+func TestEffortIsNotPersistedBeforeTheHandshake(t *testing.T) {
 	for _, tc := range []struct {
-		name, env string
-		state     RunState
+		name, env, effort string
+		state             RunState
 	}{
-		{"failed start", acptest.EnvAuthFail + "=1", StateError},
-		{"interrupted start", acptest.EnvHangInit + "=1", StateStarting},
+		{"failed start", acptest.EnvAuthFail + "=1", "persistent", StateError},
+		{"interrupted start", acptest.EnvHangInit + "=1", "persistent", StateStarting},
+		{"failed start", acptest.EnvAuthFail + "=1", "xhigh", StateError},
+		{"interrupted start", acptest.EnvHangInit + "=1", "xhigh", StateStarting},
 	} {
 		var env atomic.Pointer[[]string]
 		env.Store(&[]string{codexAccount, tc.env})
 		open := openCodexStore(t, &env)
 		m := open()
-		id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: "persistent"}).ThreadID
+		id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: tc.effort}).ThreadID
 		waitThreadState(t, m, id, tc.state)
 		th, _ := m.get(id)
 		if got := th.persistedMeta().Effort; got != "" {
-			t.Errorf("%s: persisted %q", tc.name, got)
+			t.Errorf("%s %s: persisted %q", tc.name, tc.effort, got)
 		}
 		m.Shutdown()
 
@@ -692,10 +775,10 @@ func TestPersistentEffortIsNotPersistedBeforeTheHandshake(t *testing.T) {
 		m = open()
 		th, _ = m.get(id)
 		if got := th.persistedMeta().Effort; got != "" {
-			t.Errorf("%s: reloaded %q", tc.name, got)
+			t.Errorf("%s %s: reloaded %q", tc.name, tc.effort, got)
 		}
 		if _, requested := resumeAndRequested(t, m, id); requested != "high" {
-			t.Errorf("%s: resume requested %q", tc.name, requested)
+			t.Errorf("%s %s: resume requested %q", tc.name, tc.effort, requested)
 		}
 	}
 }
