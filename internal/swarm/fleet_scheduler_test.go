@@ -10,7 +10,7 @@ func boolPtr(v bool) *bool          { return &v }
 func intPtr(v int) *int             { return &v }
 func float64Ptr(v float64) *float64 { return &v }
 
-func makeGPU(index int, name string, totalMB, freeMB int, utilPct, tempC float64) GPUInfo {
+func schedMakeGPU(index int, name string, totalMB, freeMB int, utilPct, tempC float64) GPUInfo {
 	return GPUInfo{
 		Index:       index,
 		Name:        name,
@@ -126,7 +126,7 @@ func TestSelectFleetHost_TieBreakers(t *testing.T) {
 
 	t.Run("level2_most_available_slots", func(t *testing.T) {
 		// Same GPU readings -> identical gpu_cuda score; differ only in AvailableSlots.
-		gpu := []GPUInfo{makeGPU(0, "RTX 4090", 24576, 16384, 10, 45)}
+		gpu := []GPUInfo{schedMakeGPU(0, "RTX 4090", 24576, 16384, 10, 45)}
 		a := makeHost("host-a", "A", "linux", false, 8, 100, 20, 24, 32, nil, nil, gpu)
 		b := makeHost("host-b", "B", "linux", false, 8, 100, 20, 24, 32, nil, nil, gpu)
 		a.Watchdog.Slots = []WorkloadSlotOffer{{Class: WorkloadGPUCUDA, Available: 1, Max: 1, Pressure: "available"}}
@@ -145,7 +145,7 @@ func TestSelectFleetHost_TieBreakers(t *testing.T) {
 
 	t.Run("level3_lowest_cpu_and_cpu_unknown_worst", func(t *testing.T) {
 		// Same GPU score & same AvailableSlots; tie breaks by lowest known CPU%, with CPUUnknown worst.
-		gpu := []GPUInfo{makeGPU(0, "RTX 4090", 24576, 16384, 10, 45)}
+		gpu := []GPUInfo{schedMakeGPU(0, "RTX 4090", 24576, 16384, 10, 45)}
 		highCPU := makeHost("host-a", "HighCPU", "linux", false, 8, 100, 85, 24, 32, nil, nil, gpu)
 		lowCPU := makeHost("host-b", "LowCPU", "linux", false, 8, 100, 15, 24, 32, nil, nil, gpu)
 		unknownCPU := makeHost("host-0", "UnknownCPU", "linux", false, 8, 100, 0, 24, 32, nil, nil, gpu)
@@ -183,7 +183,7 @@ func TestSelectFleetHost_TieBreakers(t *testing.T) {
 	})
 
 	t.Run("level4_both_cpu_unknown_falls_through_to_host_id", func(t *testing.T) {
-		gpu := []GPUInfo{makeGPU(0, "RTX 4090", 24576, 16384, 10, 45)}
+		gpu := []GPUInfo{schedMakeGPU(0, "RTX 4090", 24576, 16384, 10, 45)}
 		slot := []WorkloadSlotOffer{{Class: WorkloadGPUCUDA, Available: 1, Max: 1, Pressure: "available"}}
 		a := makeHost("host-a", "A", "linux", false, 8, 100, 0, 24, 32, nil, nil, gpu)
 		b := makeHost("host-b", "B", "linux", false, 8, 100, 0, 24, 32, nil, nil, gpu)
@@ -294,9 +294,9 @@ func TestSelectFleetHost_SpecExamples(t *testing.T) {
 	t.Run("gpu_cuda_5080_idle_then_spills_to_2080ti_when_busy_or_hot", func(t *testing.T) {
 		// Both idle -> RTX 5080 (16GB) beats RTX 2080 Ti (11GB).
 		win5080 := makeHost("win-5080", "Win RTX 5080", "windows", true, 16, 200, 10, 24, 32, nil, nil,
-			[]GPUInfo{makeGPU(0, "NVIDIA GeForce RTX 5080", 16384, 15500, 5, 38)})
+			[]GPUInfo{schedMakeGPU(0, "NVIDIA GeForce RTX 5080", 16384, 15500, 5, 38)})
 		linux2080 := makeHost("linux-2080ti", "Linux RTX 2080 Ti", "linux", false, 12, 85, 10, 48, 64, nil, nil,
-			[]GPUInfo{makeGPU(0, "NVIDIA GeForce RTX 2080 Ti", 11264, 10500, 5, 42)})
+			[]GPUInfo{schedMakeGPU(0, "NVIDIA GeForce RTX 2080 Ti", 11264, 10500, 5, 42)})
 
 		decIdle := SelectFleetHost(
 			[]FleetHostCandidate{linux2080, win5080},
@@ -309,7 +309,7 @@ func TestSelectFleetHost_SpecExamples(t *testing.T) {
 
 		// RTX 5080 under load (high util, low free VRAM, warm) -> naturally spills to idle RTX 2080 Ti!
 		win5080Busy := makeHost("win-5080", "Win RTX 5080", "windows", true, 16, 200, 10, 24, 32, nil, nil,
-			[]GPUInfo{makeGPU(0, "NVIDIA GeForce RTX 5080", 16384, 2500, 88, 79)})
+			[]GPUInfo{schedMakeGPU(0, "NVIDIA GeForce RTX 5080", 16384, 2500, 88, 79)})
 		decBusy := SelectFleetHost(
 			[]FleetHostCandidate{win5080Busy, linux2080},
 			FleetSchedulerPreferences{PreferLinux: false},
@@ -321,7 +321,7 @@ func TestSelectFleetHost_SpecExamples(t *testing.T) {
 
 		// RTX 5080 thermally throttled (>= 85°C) -> ineligible, RTX 2080 Ti wins.
 		win5080Hot := makeHost("win-5080", "Win RTX 5080", "windows", true, 16, 200, 10, 24, 32, nil, nil,
-			[]GPUInfo{makeGPU(0, "NVIDIA GeForce RTX 5080", 16384, 14000, 20, 86)})
+			[]GPUInfo{schedMakeGPU(0, "NVIDIA GeForce RTX 5080", 16384, 14000, 20, 86)})
 		decHot := SelectFleetHost(
 			[]FleetHostCandidate{win5080Hot, linux2080},
 			FleetSchedulerPreferences{},
@@ -533,7 +533,7 @@ func TestSelectFleetHost_LocalFallback(t *testing.T) {
 			{
 				name: "gpu_cuda_with_overheated_gpu",
 				local: makeHost("local", "Local Win", "windows", true, 16, 150, 96, 16, 32, []string{"claude"}, nil,
-					[]GPUInfo{makeGPU(0, "RTX 5080", 16384, 12000, 10, 88)}),
+					[]GPUInfo{schedMakeGPU(0, "RTX 5080", 16384, 12000, 10, 88)}),
 				req: PlacementRequest{WorkloadClass: WorkloadGPUCUDA, AllowLocalFallback: boolPtr(true)},
 			},
 			{
@@ -610,7 +610,7 @@ func TestSelectFleetHost_LocalFallback(t *testing.T) {
 
 	t.Run("fallback_allows_gpu_cuda_when_local_has_healthy_gpu_but_watchdog_throttled", func(t *testing.T) {
 		localGPU := makeHost("local", "Local GPU", "windows", true, 16, 150, 96, 16, 32, []string{"claude"}, nil,
-			[]GPUInfo{makeGPU(0, "RTX 5080", 16384, 12000, 10, 45)})
+			[]GPUInfo{schedMakeGPU(0, "RTX 5080", 16384, 12000, 10, 45)})
 		localGPU.Watchdog.Throttled = true
 
 		dec := SelectFleetHost(
