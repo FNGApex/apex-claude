@@ -275,6 +275,8 @@ type SwarmSnapshot struct {
 	PendingHITLCount int               `json:"pendingHitlCount"`
 	ReflectionCount  int               `json:"reflectionCount"`
 
+	ToolRequests []HardwareToolStatus `json:"toolRequests,omitempty"`
+
 	PowerState        string              `json:"powerState,omitempty"`
 	SleepingAt        string              `json:"sleepingAt,omitempty"`
 	SleepReason       string              `json:"sleepReason,omitempty"`
