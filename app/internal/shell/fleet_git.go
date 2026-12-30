@@ -161,7 +161,8 @@ func (s *SwarmService) FetchBranchFromHost(ctx context.Context, hostID, remoteRe
 		return swarm.GitBundleImport{}, fmt.Errorf("host returned invalid commit sha: %w", err)
 	}
 	imported, err := swarm.ImportBranchBundleBase64(ctx, resolvedLocal, branch, fetched.BundleBase64, swarm.GitBundleImportOptions{
-		MaxBytes: swarm.DefaultMaxGitBundleBytes,
+		MaxBytes:       swarm.DefaultMaxGitBundleBytes,
+		ExpectedCommit: fetched.Commit,
 	})
 	if err != nil {
 		return swarm.GitBundleImport{}, err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,8 +17,9 @@ import (
 )
 
 var (
-	fleetRemoteCreateTimeout = swarmHostPowerTimeout
-	fleetRemoteProbeTimeout  = swarmHostProbeTimeout
+	fleetRemoteCreateTimeout      = swarmHostPowerTimeout
+	fleetRemoteProbeTimeout       = swarmHostProbeTimeout
+	ErrRemoteSwarmHostUnavailable = errors.New("remote swarm host is unavailable")
 )
 
 // SelectFleetHost deterministically chooses the best local or paired host for req
@@ -51,6 +53,11 @@ func (s *SwarmService) selectFleetHost(ctx context.Context, req swarm.PlacementR
 	}
 	redact := s.currentHostInfoRedactor(doc)
 	snap := s.fleetTelemetry(ctx)
+	for _, h := range snap.Hosts {
+		if h.HostID != localSwarmHostID && h.Hardware != nil && strings.TrimSpace(h.Hardware.OS) != "" {
+			s.recordHostOS(h.HostID, h.Hardware.OS)
+		}
+	}
 	candidates := fleetCandidatesFromTelemetry(snap, nil)
 	decision := swarm.SelectFleetHost(candidates, toSchedulerPrefs(prefs), req)
 	return redactPlacementDecision(decision, redact), nil
@@ -149,6 +156,11 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	}
 	redact := s.currentHostInfoRedactor(doc)
 	snap := s.fleetTelemetry(ctx)
+	for _, h := range snap.Hosts {
+		if h.HostID != localSwarmHostID && h.Hardware != nil && strings.TrimSpace(h.Hardware.OS) != "" {
+			s.recordHostOS(h.HostID, h.Hardware.OS)
+		}
+	}
 
 	storedByID := make(map[string]storedSwarmHost, len(doc.Hosts))
 	for _, h := range doc.Hosts {
@@ -305,7 +317,7 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 			var recovered swarm.SwarmSnapshot
 			probeErr := client.Call(probeCtx, "swarm.get", map[string]any{"swarmId": remoteReq.SwarmID}, &recovered)
 			probeCancel()
-			if probeErr == nil && recovered.SwarmID != "" {
+			if probeErr == nil && recovered.SwarmID == remoteReq.SwarmID {
 				created = recovered
 			} else {
 				return swarm.SwarmSnapshot{}, errors.New("remote swarm creation timed out or failed ambiguously; refusing local fallback to avoid duplicate swarm")
@@ -315,16 +327,23 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 		}
 	}
 
-	if created.SwarmID != "" {
-		s.recordSwarmHost(created.SwarmID, hostID)
-		if rt := strings.TrimSpace(req.RootThreadID); rt != "" {
-			s.mu.Lock()
-			if s.roots == nil {
-				s.roots = make(map[string]string)
-			}
-			s.roots[created.SwarmID] = rt
-			s.mu.Unlock()
+	if created.SwarmID == "" || created.SwarmID != remoteReq.SwarmID {
+		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched swarmId")
+	}
+
+	s.recordSwarmHost(created.SwarmID, hostID)
+	if len(created.RepoPaths) > 0 {
+		s.recordSwarmRepos(created.SwarmID, created.RepoPaths)
+	} else if hasLocalRepo && verifiedRemoteRepo[hostID] != "" {
+		s.recordSwarmRepos(created.SwarmID, []string{verifiedRemoteRepo[hostID]})
+	}
+	if rt := strings.TrimSpace(req.RootThreadID); rt != "" {
+		s.mu.Lock()
+		if s.roots == nil {
+			s.roots = make(map[string]string)
 		}
+		s.roots[created.SwarmID] = rt
+		s.mu.Unlock()
 	}
 
 	remoteInfo := remoteRepoInfos[hostID]
@@ -496,31 +515,198 @@ func formatNoEligibleHostError(decision swarm.PlacementDecision, redact hostInfo
 
 // --- Remote swarm ownership tracking & cross-host discovery ---
 
+func (s *SwarmService) localSwarmExists(swarmID string) bool {
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmID == "" {
+		return false
+	}
+	s.mu.RLock()
+	owner := s.swarmHosts[swarmID]
+	_, hasRoot := s.roots[swarmID]
+	s.mu.RUnlock()
+	if owner == localSwarmHostID {
+		return true
+	}
+	if owner == "" && hasRoot {
+		return true
+	}
+	if s.stateDir != "" && swarm.IsSafeSwarmID(swarmID) {
+		if _, err := os.Stat(filepath.Join(s.stateDir, "swarms", swarmID, "swarm.json")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *SwarmService) recordSwarmHost(swarmID, hostID string) {
 	swarmID = strings.TrimSpace(swarmID)
 	hostID = strings.TrimSpace(hostID)
-	if swarmID == "" || hostID == "" || hostID == localSwarmHostID {
+	if swarmID == "" || hostID == "" {
+		return
+	}
+	if hostID != localSwarmHostID && s.localSwarmExists(swarmID) {
 		return
 	}
 	s.mu.Lock()
 	if s.swarmHosts == nil {
 		s.swarmHosts = make(map[string]string)
 	}
-	s.swarmHosts[swarmID] = hostID
+	if hostID == localSwarmHostID {
+		s.swarmHosts[swarmID] = localSwarmHostID
+		delete(s.swarmRepos, swarmID)
+	} else if existing := s.swarmHosts[swarmID]; existing == "" || existing == hostID {
+		s.swarmHosts[swarmID] = hostID
+	}
 	s.mu.Unlock()
 }
 
-func (s *SwarmService) forgetSwarmHost(swarmID string) {
+func (s *SwarmService) recordLocalSwarms(snaps []swarm.SwarmSnapshot) {
+	for _, snap := range snaps {
+		if snap.SwarmID != "" {
+			s.recordSwarmHost(snap.SwarmID, localSwarmHostID)
+		}
+	}
+}
+
+func (s *SwarmService) forgetSwarmHost(swarmID, hostID string) {
 	swarmID = strings.TrimSpace(swarmID)
-	if swarmID == "" {
+	hostID = strings.TrimSpace(hostID)
+	if swarmID == "" || hostID == "" {
 		return
 	}
 	s.mu.Lock()
-	delete(s.swarmHosts, swarmID)
+	if s.swarmHosts[swarmID] == hostID {
+		delete(s.swarmHosts, swarmID)
+		delete(s.swarmRepos, swarmID)
+	}
 	s.mu.Unlock()
 }
 
-// SwarmHostID returns the cached paired host ID owning swarmID, or "" if unknown/local.
+func (s *SwarmService) recordSwarmRepos(swarmID string, repos []string) {
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmID == "" || len(repos) == 0 {
+		return
+	}
+	clean := make([]string, 0, len(repos))
+	for _, r := range repos {
+		if t := strings.TrimSpace(r); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.swarmHosts[swarmID] == localSwarmHostID {
+		s.mu.Unlock()
+		return
+	}
+	if s.swarmRepos == nil {
+		s.swarmRepos = make(map[string][]string)
+	}
+	s.swarmRepos[swarmID] = clean
+	s.mu.Unlock()
+}
+
+func (s *SwarmService) knownSwarmRepos(swarmID string) []string {
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	repos := slices.Clone(s.swarmRepos[swarmID])
+	s.mu.RUnlock()
+	return repos
+}
+
+func hostOSFromInfo(info *swarm.HostInfo) string {
+	if info == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(info.OS); v != "" {
+		return strings.ToLower(v)
+	}
+	if info.Hardware != nil {
+		if v := strings.TrimSpace(info.Hardware.OS); v != "" {
+			return strings.ToLower(v)
+		}
+	}
+	return ""
+}
+
+func (s *SwarmService) recordHostOS(hostID, osName string) {
+	hostID = strings.TrimSpace(hostID)
+	osName = strings.ToLower(strings.TrimSpace(osName))
+	if hostID == "" || hostID == localSwarmHostID || osName == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.hostOS == nil {
+		s.hostOS = make(map[string]string)
+	}
+	s.hostOS[hostID] = osName
+	s.mu.Unlock()
+}
+
+func (s *SwarmService) remoteHostOS(hostID string) string {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" || hostID == localSwarmHostID {
+		return ""
+	}
+	s.hosts.mu.Lock()
+	if h := s.hosts.findLocked(hostID); h != nil {
+		if osName := hostOSFromInfo(h.info); osName != "" {
+			s.hosts.mu.Unlock()
+			return osName
+		}
+	}
+	s.hosts.mu.Unlock()
+	s.mu.RLock()
+	osName := s.hostOS[hostID]
+	s.mu.RUnlock()
+	return osName
+}
+
+func looksLikeWindowsPath(p string) bool {
+	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
+		return true
+	}
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+}
+
+// sanitizeRemoteRequestRepoPath prevents local-only paths (such as Windows drive/UNC paths on
+// non-Windows remote hosts or paths outside a remote swarm's verified repoPaths) from leaking
+// to a remote daemon's swarm.request RPC.
+func (s *SwarmService) sanitizeRemoteRequestRepoPath(hostID, swarmID, repoPath string) string {
+	rp := strings.TrimSpace(repoPath)
+	if rp == "" {
+		return ""
+	}
+	hostOS := s.remoteHostOS(hostID)
+	if looksLikeWindowsPath(rp) {
+		if hostOS != "" && hostOS != "windows" {
+			return ""
+		}
+		if defRepo := s.cachedHostDefaultRepoPath(hostID); strings.HasPrefix(defRepo, "/") {
+			return ""
+		}
+	}
+	if known := s.knownSwarmRepos(swarmID); len(known) > 0 {
+		for _, k := range known {
+			if hostOS == "windows" {
+				if strings.EqualFold(rp, k) {
+					return rp
+				}
+			} else if rp == k {
+				return rp
+			}
+		}
+		return ""
+	}
+	return rp
+}
+
+// SwarmHostID returns the cached host ID owning swarmID ("local" or paired host ID), or "" if unknown.
 func (s *SwarmService) SwarmHostID(swarmID string) string {
 	swarmID = strings.TrimSpace(swarmID)
 	if swarmID == "" {
@@ -532,16 +718,19 @@ func (s *SwarmService) SwarmHostID(swarmID string) string {
 	return hostID
 }
 
-func (s *SwarmService) cachedRemoteHost(swarmID string) (string, *swarm.Client, bool) {
+// cachedRemoteHost returns (hostID, client, isRemote, err).
+// When swarmID is tracked on a remote host, isRemote is true; if the host client is unavailable,
+// err is ErrRemoteSwarmHostUnavailable so callers fail closed rather than falling through to local.
+func (s *SwarmService) cachedRemoteHost(swarmID string) (string, *swarm.Client, bool, error) {
 	hostID := s.SwarmHostID(swarmID)
 	if hostID == "" || hostID == localSwarmHostID {
-		return "", nil, false
+		return "", nil, false, nil
 	}
 	client, _, err := s.hostClient(hostID)
 	if err != nil || client == nil {
-		return "", nil, false
+		return hostID, nil, true, ErrRemoteSwarmHostUnavailable
 	}
-	return hostID, client, true
+	return hostID, client, true, nil
 }
 
 func (s *SwarmService) hasLocalSwarm(swarmID string) bool {
@@ -566,18 +755,22 @@ func (s *SwarmService) hasLocalSwarm(swarmID string) bool {
 
 // remoteHostForSwarm returns the paired host ID and client owning swarmID if cached or
 // discoverable on a connected paired host (only probing paired hosts when local does not own it).
-func (s *SwarmService) remoteHostForSwarm(ctx context.Context, swarmID string) (string, *swarm.Client, bool) {
-	if hostID, client, ok := s.cachedRemoteHost(swarmID); ok {
-		return hostID, client, true
+func (s *SwarmService) remoteHostForSwarm(ctx context.Context, swarmID string) (string, *swarm.Client, bool, error) {
+	if hostID, client, isRemote, err := s.cachedRemoteHost(swarmID); isRemote {
+		return hostID, client, true, err
+	}
+	if s.SwarmHostID(swarmID) == localSwarmHostID {
+		return "", nil, false, nil
 	}
 	if !s.hasConnectedRemoteHosts() {
-		return "", nil, false
+		return "", nil, false, nil
 	}
 	if s.hasLocalSwarm(swarmID) {
-		return "", nil, false
+		s.recordSwarmHost(swarmID, localSwarmHostID)
+		return "", nil, false, nil
 	}
 	hostID, client, _, ok := s.discoverRemoteSwarmHost(ctx, swarmID)
-	return hostID, client, ok
+	return hostID, client, ok, nil
 }
 
 func (s *SwarmService) hasConnectedRemoteHosts() bool {
@@ -593,7 +786,7 @@ func (s *SwarmService) hasConnectedRemoteHosts() bool {
 
 func (s *SwarmService) discoverRemoteSwarmHost(ctx context.Context, swarmID string) (string, *swarm.Client, swarm.SwarmSnapshot, bool) {
 	swarmID = strings.TrimSpace(swarmID)
-	if swarmID == "" {
+	if swarmID == "" || s.SwarmHostID(swarmID) == localSwarmHostID || s.localSwarmExists(swarmID) {
 		return "", nil, swarm.SwarmSnapshot{}, false
 	}
 	if ctx == nil {
@@ -623,7 +816,7 @@ func (s *SwarmService) discoverRemoteSwarmHost(ctx context.Context, swarmID stri
 			pctx, cancel := context.WithTimeout(ctx, fleetRemoteProbeTimeout)
 			defer cancel()
 			var snap swarm.SwarmSnapshot
-			if err := h.client.Call(pctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap); err == nil && snap.SwarmID != "" {
+			if err := h.client.Call(pctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap); err == nil && snap.SwarmID == swarmID {
 				results[i] = &foundHost{hostID: h.id, client: h.client, snap: snap}
 			}
 		})
@@ -632,6 +825,9 @@ func (s *SwarmService) discoverRemoteSwarmHost(ctx context.Context, swarmID stri
 	for _, res := range results {
 		if res != nil {
 			s.recordSwarmHost(res.snap.SwarmID, res.hostID)
+			if len(res.snap.RepoPaths) > 0 {
+				s.recordSwarmRepos(res.snap.SwarmID, res.snap.RepoPaths)
+			}
 			return res.hostID, res.client, res.snap, true
 		}
 	}

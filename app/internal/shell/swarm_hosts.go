@@ -578,6 +578,9 @@ func (s *SwarmService) setRemoteHostState(h *remoteSwarmHost, info swarm.HostInf
 		h.lastErr = err.Error()
 	}
 	set.mu.Unlock()
+	if connected {
+		s.recordHostOS(h.id, hostOSFromInfo(&info))
+	}
 	if seenAt != "" {
 		// Best effort: the timestamp is informational.
 		_ = s.updateSwarmHosts(func(doc *swarmHostsDocument) bool {
@@ -699,9 +702,12 @@ func (s *SwarmService) handleHostEvent(hostID string, ev swarm.DaemonEvent) {
 		if snap.SwarmID != "" {
 			if !snap.Live {
 				s.forgetHostLock(hostID, snap.SwarmID)
-				s.forgetSwarmHost(snap.SwarmID)
-			} else if hostID != localSwarmHostID {
+				s.forgetSwarmHost(snap.SwarmID, hostID)
+			} else {
 				s.recordSwarmHost(snap.SwarmID, hostID)
+				if hostID != localSwarmHostID && len(snap.RepoPaths) > 0 {
+					s.recordSwarmRepos(snap.SwarmID, snap.RepoPaths)
+				}
 			}
 		}
 		s.tagSnapshot(&snap, hostID)
@@ -1572,6 +1578,7 @@ func (s *SwarmService) AddHost(req AddSwarmHostRequest) (SwarmHostStatus, error)
 	}
 	status := h.status()
 	set.mu.Unlock()
+	s.recordHostOS(h.id, hostOSFromInfo(&hostInfo))
 
 	// Held leases move to the new client, which may carry a rotated token.
 	k := s.locks
@@ -1703,6 +1710,9 @@ func (s *SwarmService) ListHostSwarms(hostID string) ([]swarm.SwarmSnapshot, err
 		s.tagSnapshot(&out[i], hostID)
 		if out[i].Live && out[i].SwarmID != "" {
 			s.recordSwarmHost(out[i].SwarmID, hostID)
+			if len(out[i].RepoPaths) > 0 {
+				s.recordSwarmRepos(out[i].SwarmID, out[i].RepoPaths)
+			}
 		}
 	}
 	s.observeReadLocks(hostID, out, mark)
@@ -1734,8 +1744,14 @@ func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) 
 	if err := client.Call(ctx, "swarm.create", createSwarmParams(req), &snap); err != nil {
 		return swarm.SwarmSnapshot{}, hostCallError(err, client)
 	}
+	if reqID := strings.TrimSpace(req.SwarmID); reqID != "" && snap.SwarmID != reqID {
+		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched swarmId")
+	}
 	if snap.SwarmID != "" {
 		s.recordSwarmHost(snap.SwarmID, hostID)
+		if len(snap.RepoPaths) > 0 {
+			s.recordSwarmRepos(snap.SwarmID, snap.RepoPaths)
+		}
 	}
 	s.tagSnapshot(&snap, hostID)
 	if snap.SwarmID != "" {

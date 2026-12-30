@@ -1,5 +1,5 @@
 import type { BackendClient } from './backend';
-import { formatError, formatSafeError } from './backend';
+import { formatSafeError } from './backend';
 import { parseSlashCommand, type SlashCommand } from './commands';
 import { findLeaf, openThreadInPane } from './layout';
 import { cleanSwarmGoal, isSwarmBoardCommand } from './swarm';
@@ -85,11 +85,14 @@ export async function startPersistentSwarm(
   }
   if (!goal) return { swarm, task: null };
 
+  const isRemoteSwarm = Boolean(swarm.hostId && swarm.hostId !== 'local');
   const task = await client.submitSwarmRequest({
     swarmId: swarm.swarmId,
     prompt: goal,
     title,
-    repoPath: options.repoPath || swarm.repoPaths[0] || '',
+    repoPath: isRemoteSwarm
+      ? swarm.repoPaths[0] || ''
+      : options.repoPath || swarm.repoPaths[0] || '',
     preferredHarness: options.harness,
   });
   void client
@@ -166,7 +169,9 @@ export async function quickLaunch(
     .catch((err) => {
       // The launcher is gone by now, so the message has to carry the task for a retry.
       const retry = opts.initialPrompt ? `/swarm ${opts.initialPrompt}` : '/swarm on';
-      hooks.onSwarmError(`Swarm launch failed: ${formatError(err)}. Retry in the thread with: ${retry}`);
+      hooks.onSwarmError(
+        `Swarm launch failed: ${formatSafeError(err)}. Retry in the thread with: ${retry}`,
+      );
     });
   return { swarmStarted };
 }

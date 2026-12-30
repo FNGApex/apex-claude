@@ -78,7 +78,8 @@ type GitBundleExport struct {
 
 // GitBundleImportOptions configures branch bundle verification and quarantine import.
 type GitBundleImportOptions struct {
-	MaxBytes int64
+	MaxBytes       int64
+	ExpectedCommit string
 }
 
 // GitBundleImport reports the quarantine ref populated from an imported bundle.
@@ -468,7 +469,7 @@ func ExportBranchBundleToFile(ctx context.Context, repoPath, branch, bundlePath 
 
 	// Re-check target path immediately before atomic rename to prevent symlink replacement.
 	if fi, lErr := os.Lstat(absTarget); lErr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || fi.IsDir() {
 			return GitBundleExport{}, fmt.Errorf("%w: target path is symlink or directory", ErrGitBundlePathInvalid)
 		}
 	} else if !errors.Is(lErr, os.ErrNotExist) {
@@ -553,7 +554,8 @@ func ImportBranchBundleFromFile(ctx context.Context, repoPath, branch, bundlePat
 
 // ImportBranchBundleFromReader streams r into a private 0600 temp file (aborting immediately if
 // it exceeds MaxBytes), verifies the bundle contains ONLY refs/heads/<branch>, runs git bundle
-// verify, and fetches without force + with fsck into a unique quarantine ref.
+// verify + unbundle with fsck, verifies the target object is strictly a commit, and atomically
+// creates a unique quarantine ref without modifying HEAD or any existing ref.
 func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, r io.Reader, opts GitBundleImportOptions) (GitBundleImport, error) {
 	ctx, cancel := ensureGitContext(ctx)
 	defer cancel()
@@ -567,6 +569,11 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	}
 	if err := ValidateGitBranchName(branch); err != nil {
 		return GitBundleImport{}, err
+	}
+	if opts.ExpectedCommit != "" {
+		if err := ValidateGitCommitSHA(opts.ExpectedCommit); err != nil {
+			return GitBundleImport{}, err
+		}
 	}
 	maxBytes := normalizeMaxBundleBytes(opts.MaxBytes)
 
@@ -637,13 +644,44 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	if err != nil {
 		return GitBundleImport{}, err
 	}
+	if opts.ExpectedCommit != "" && advertisedSHA != opts.ExpectedCommit {
+		return GitBundleImport{}, fmt.Errorf("%w: advertised commit does not match expected commit", ErrGitBundleInvalid)
+	}
 
 	// 2. Verify bundle integrity and prerequisites inside target repo.
 	if _, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "bundle", "verify", "--", tmpPath); err != nil {
 		return GitBundleImport{}, fmt.Errorf("%w: bundle verify failed", ErrGitBundleInvalid)
 	}
 
-	// 3. Construct a unique quarantine ref and ensure it does NOT already exist.
+	// 3. Unbundle objects directly via git bundle unbundle (bypasses URL transport / url.*.insteadOf
+	// rewriting completely while still running index-pack with transfer.fsckObjects=true).
+	unbundleOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "bundle", "unbundle", "--", tmpPath)
+	if err != nil {
+		return GitBundleImport{}, fmt.Errorf("%w: bundle unbundle failed", ErrGitBundleInvalid)
+	}
+	unbundledSHA, err := parseSingleBundleHead(unbundleOut, expectedRef)
+	if err != nil {
+		return GitBundleImport{}, err
+	}
+	if unbundledSHA != advertisedSHA {
+		return GitBundleImport{}, fmt.Errorf("%w: unbundled commit mismatch", ErrGitBundleInvalid)
+	}
+	if opts.ExpectedCommit != "" && unbundledSHA != opts.ExpectedCommit {
+		return GitBundleImport{}, fmt.Errorf("%w: unbundled commit does not match expected commit", ErrGitBundleInvalid)
+	}
+
+	// 4. Verify the unpacked object is strictly a commit BEFORE creating any ref.
+	objType, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "cat-file", "-t", "--", advertisedSHA)
+	if err != nil || strings.TrimSpace(objType) != "commit" {
+		return GitBundleImport{}, fmt.Errorf("%w: imported object is not a commit", ErrGitBundleInvalid)
+	}
+	commitOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
+		"rev-parse", "--verify", "--quiet", "--end-of-options", advertisedSHA+"^{commit}")
+	if err != nil || strings.TrimSpace(commitOut) != advertisedSHA {
+		return GitBundleImport{}, fmt.Errorf("%w: imported object failed commit verification", ErrGitBundleInvalid)
+	}
+
+	// 5. Construct a unique quarantine ref and atomically create-only (empty oldvalue enforces create-only).
 	quarantineRef, err := newQuarantineRef(branch)
 	if err != nil {
 		return GitBundleImport{}, err
@@ -655,22 +693,23 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	if exists {
 		return GitBundleImport{}, fmt.Errorf("%w: %s", ErrGitQuarantineCollision, quarantineRef)
 	}
-
-	// 4. Fetch ONLY refs/heads/<branch> into the new quarantine ref WITHOUT force ('+') and with fsck.
-	refspec := expectedRef + ":" + quarantineRef
 	if _, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
-		"fetch", "--no-tags", "--no-recurse-submodules", "--", tmpPath, refspec); err != nil {
-		return GitBundleImport{}, fmt.Errorf("%w: bundle fetch failed", ErrGitBundleInvalid)
+		"update-ref", "--no-deref", "--", quarantineRef, advertisedSHA, ""); err != nil {
+		if existsAfter, eErr := gitRefExists(ctx, gitPath, resolved, hooksDir, quarantineRef); eErr == nil && existsAfter {
+			return GitBundleImport{}, fmt.Errorf("%w: %s", ErrGitQuarantineCollision, quarantineRef)
+		}
+		return GitBundleImport{}, fmt.Errorf("%w: create quarantine ref failed", ErrGitBundleInvalid)
 	}
 
-	// 5. Confirm the imported quarantine ref resolves to the exact advertised commit SHA.
+	// 6. Confirm the imported quarantine ref resolves to the exact advertised commit SHA.
 	gotOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
 		"rev-parse", "--verify", "--quiet", "--end-of-options", quarantineRef+"^{commit}")
-	if err != nil {
-		return GitBundleImport{}, fmt.Errorf("%w: verify imported quarantine ref", ErrGitBundleInvalid)
-	}
-	gotSHA := strings.TrimSpace(gotOut)
-	if gotSHA != advertisedSHA {
+	if err != nil || strings.TrimSpace(gotOut) != advertisedSHA {
+		_, _, _ = runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
+			"update-ref", "-d", "--no-deref", "--", quarantineRef)
+		if err != nil {
+			return GitBundleImport{}, fmt.Errorf("%w: verify imported quarantine ref", ErrGitBundleInvalid)
+		}
 		return GitBundleImport{}, fmt.Errorf("%w: imported commit mismatch", ErrGitBundleInvalid)
 	}
 
@@ -741,12 +780,28 @@ func validateBundleFilePath(bundlePath string, mustExist bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrGitBundlePathInvalid, err)
 	}
+	// Walk abs and every ancestor directory up to the filesystem root, rejecting any symlink or
+	// Windows junction/reparse point component.
+	for cur := abs; ; {
+		if lfi, lErr := os.Lstat(cur); lErr == nil {
+			if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				return "", fmt.Errorf("%w: symlink component in bundle path rejected", ErrGitBundlePathInvalid)
+			}
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: stat bundle path component", ErrGitBundlePathInvalid)
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
 	parent := filepath.Dir(abs)
 	pfi, err := os.Lstat(parent)
 	if err != nil {
 		return "", fmt.Errorf("%w: parent directory inaccessible", ErrGitBundlePathInvalid)
 	}
-	if pfi.Mode()&os.ModeSymlink != 0 || !pfi.IsDir() {
+	if pfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !pfi.IsDir() {
 		return "", fmt.Errorf("%w: parent directory is symlink or not a directory", ErrGitBundlePathInvalid)
 	}
 
@@ -755,7 +810,7 @@ func validateBundleFilePath(bundlePath string, mustExist bool) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%w: bundle file inaccessible", ErrGitBundlePathInvalid)
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			return "", fmt.Errorf("%w: symlink bundle path rejected", ErrGitBundlePathInvalid)
 		}
 		if !fi.Mode().IsRegular() {
@@ -764,7 +819,7 @@ func validateBundleFilePath(bundlePath string, mustExist bool) (string, error) {
 		return abs, nil
 	}
 	if err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			return "", fmt.Errorf("%w: symlink bundle path rejected", ErrGitBundlePathInvalid)
 		}
 		if fi.IsDir() {
@@ -793,13 +848,19 @@ func resolveGitBinary() (string, error) {
 }
 
 func newHardenedGitCommand(ctx context.Context, gitPath, repoPath, hooksDir string, args ...string) *exec.Cmd {
-	fullArgs := make([]string, 0, len(args)+18)
+	fullArgs := make([]string, 0, len(args)+30)
 	fullArgs = append(fullArgs,
 		"--no-optional-locks",
 		"-C", repoPath,
 		"-c", "core.hooksPath="+hooksDir,
 		"-c", "core.fsmonitor=false",
 		"-c", "core.symlinks=false",
+		"-c", "core.sshCommand=false",
+		"-c", "core.askPass=",
+		"-c", "credential.helper=",
+		"-c", "core.pager=cat",
+		"-c", "protocol.allow=never",
+		"-c", "protocol.file.allow=always",
 		"-c", "protocol.ext.allow=never",
 		"-c", "transfer.fsckObjects=true",
 		"-c", "fetch.fsckObjects=true",
@@ -816,14 +877,14 @@ func newHardenedGitCommand(ctx context.Context, gitPath, repoPath, hooksDir stri
 
 func hardenedGitEnv() []string {
 	inherited := os.Environ()
-	env := make([]string, 0, len(inherited)+4)
+	env := make([]string, 0, len(inherited)+5)
 	for _, kv := range inherited {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
 		upper := strings.ToUpper(key)
-		if strings.HasPrefix(upper, "GIT_") || upper == "LC_ALL" {
+		if strings.HasPrefix(upper, "GIT_") || upper == "SSH_ASKPASS" || upper == "LC_ALL" {
 			continue
 		}
 		env = append(env, kv)
@@ -831,6 +892,7 @@ func hardenedGitEnv() []string {
 	env = append(env,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"LC_ALL=C",
 	)
 	return env

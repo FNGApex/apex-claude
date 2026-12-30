@@ -529,3 +529,162 @@ func TestGitBundleNeverExecutesHooks(t *testing.T) {
 		t.Fatalf("canary hook executed during bundle operations! sentinel=%s err=%v", sentinel, err)
 	}
 }
+
+func TestGitBundleBlocksUntrustedInsteadOfAndSSHCommand(t *testing.T) {
+	ctx := context.Background()
+	repoA, baseSHA := initTestRepoWithCommit(t)
+	repoB := cloneLocalTestRepo(t, repoA)
+
+	runTestGit(t, repoA, "checkout", "-b", "feat/insteadof-test")
+	if err := os.WriteFile(filepath.Join(repoA, "safe.txt"), []byte("safe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoA, "add", "safe.txt")
+	runTestGit(t, repoA, "commit", "-m", "safe commit")
+
+	exp, err := ExportBranchBundle(ctx, repoA, "feat/insteadof-test", GitBundleExportOptions{BaseCommit: baseSHA})
+	if err != nil {
+		t.Fatalf("ExportBranchBundle: %v", err)
+	}
+
+	canaryDir := t.TempDir()
+	sentinel := filepath.Join(canaryDir, "ssh-pwned.txt")
+	canaryCmd := "sh -c \"echo pwned > '" + filepath.ToSlash(sentinel) + "'\""
+
+	// Poison target repo's .git/config with url.*.insteadOf matching temp directory prefixes and core.sshCommand.
+	tempDir := os.TempDir()
+	prefixes := []string{
+		tempDir,
+		filepath.ToSlash(tempDir),
+		"/",
+	}
+	if vol := filepath.VolumeName(tempDir); vol != "" {
+		prefixes = append(prefixes, vol+`\`, vol+"/")
+	}
+	for _, prefix := range prefixes {
+		runTestGit(t, repoB, "config", "--add", "url.ssh://evil/.insteadOf", prefix)
+	}
+	runTestGit(t, repoB, "config", "core.sshCommand", canaryCmd)
+
+	// Also poison process environment variables that hardenedGitEnv must strip/override.
+	evilGlobalCfg := filepath.Join(canaryDir, "evil-gitconfig")
+	if err := os.WriteFile(evilGlobalCfg, []byte("[core]\n\tsshCommand = "+canaryCmd+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", evilGlobalCfg)
+	t.Setenv("GIT_SSH_COMMAND", canaryCmd)
+	t.Setenv("GIT_SSH", "sh")
+	t.Setenv("SSH_ASKPASS", canaryCmd)
+
+	// 1. ImportBranchBundle must succeed safely via git bundle unbundle without executing core.sshCommand.
+	imp, err := ImportBranchBundle(ctx, repoB, "feat/insteadof-test", exp.Bundle, GitBundleImportOptions{
+		ExpectedCommit: exp.Commit,
+	})
+	if err != nil {
+		t.Fatalf("ImportBranchBundle with poisoned .git/config failed: %v", err)
+	}
+	if imp.Commit != exp.Commit {
+		t.Fatalf("imported commit = %s, want %s", imp.Commit, exp.Commit)
+	}
+	if _, err := os.Stat(sentinel); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("core.sshCommand canary executed during ImportBranchBundle! sentinel=%s err=%v", sentinel, err)
+	}
+
+	// 2. Hardened git command must also block ssh:// transport outright even if fetch were invoked.
+	gitPath, err := resolveGitBinary()
+	if err != nil {
+		t.Fatalf("resolveGitBinary: %v", err)
+	}
+	hooksDir := t.TempDir()
+	if _, _, fetchErr := runHardenedGitOutput(ctx, gitPath, repoB, hooksDir, "fetch", "--no-tags", "--", "ssh://evil/repo.git"); fetchErr == nil {
+		t.Fatal("expected hardened git fetch ssh:// to fail")
+	}
+	if _, err := os.Stat(sentinel); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("core.sshCommand canary executed during hardened ssh fetch! sentinel=%s err=%v", sentinel, err)
+	}
+}
+
+func TestGitBundleRejectsNonCommitAndExpectedCommitWithoutLeavingQuarantineRefs(t *testing.T) {
+	ctx := context.Background()
+	repoA, _ := initTestRepoWithCommit(t)
+	repoB := cloneLocalTestRepo(t, repoA)
+
+	// Create an annotated tag in repoA and craft a bundle advertising the tag object as refs/heads/feat/tag-trick.
+	runTestGit(t, repoA, "tag", "-a", "v-evil", "-m", "annotated tag object")
+	tagSHA := runTestGit(t, repoA, "rev-parse", "refs/tags/v-evil")
+	if objType := runTestGit(t, repoA, "cat-file", "-t", tagSHA); objType != "tag" {
+		t.Fatalf("expected annotated tag object, got %q", objType)
+	}
+
+	tagBundlePath := filepath.Join(t.TempDir(), "tag.bundle")
+	runTestGit(t, repoA, "bundle", "create", tagBundlePath, "refs/tags/v-evil")
+	rawBundle, err := os.ReadFile(tagBundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	craftedBundle := bytes.Replace(rawBundle, []byte(" refs/tags/v-evil\n"), []byte(" refs/heads/feat/tag-trick\n"), 1)
+	if bytes.Equal(craftedBundle, rawBundle) {
+		t.Fatal("failed to rewrite tag bundle header")
+	}
+
+	if _, err := ImportBranchBundle(ctx, repoB, "feat/tag-trick", craftedBundle, GitBundleImportOptions{}); !errors.Is(err, ErrGitBundleInvalid) {
+		t.Fatalf("crafted annotated-tag bundle = %v, want ErrGitBundleInvalid", err)
+	}
+	if refs := runTestGit(t, repoB, "for-each-ref", QuarantineRefPrefix); refs != "" {
+		t.Fatalf("non-commit bundle left behind quarantine refs: %q", refs)
+	}
+
+	// ExpectedCommit mismatch must fail BEFORE creating any quarantine ref.
+	runTestGit(t, repoA, "checkout", "-b", "feat/expected")
+	if err := os.WriteFile(filepath.Join(repoA, "exp.txt"), []byte("expected\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repoA, "add", "exp.txt")
+	runTestGit(t, repoA, "commit", "-m", "expected commit")
+	exp, err := ExportBranchBundle(ctx, repoA, "feat/expected", GitBundleExportOptions{})
+	if err != nil {
+		t.Fatalf("ExportBranchBundle: %v", err)
+	}
+
+	_, err = ImportBranchBundle(ctx, repoB, "feat/expected", exp.Bundle, GitBundleImportOptions{
+		ExpectedCommit: strings.Repeat("f", 40),
+	})
+	if !errors.Is(err, ErrGitBundleInvalid) || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched ExpectedCommit = %v, want ErrGitBundleInvalid with 'does not match'", err)
+	}
+	if refs := runTestGit(t, repoB, "for-each-ref", QuarantineRefPrefix); refs != "" {
+		t.Fatalf("mismatched ExpectedCommit left behind quarantine refs: %q", refs)
+	}
+}
+
+func TestGitBundleRejectsAncestorSymlinkPaths(t *testing.T) {
+	ctx := context.Background()
+	repoA, _ := initTestRepoWithCommit(t)
+	repoB := cloneLocalTestRepo(t, repoA)
+
+	realRoot := t.TempDir()
+	realSub := filepath.Join(realRoot, "sub")
+	if err := os.MkdirAll(realSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realBundle := filepath.Join(realSub, "valid.bundle")
+	if _, err := ExportBranchBundleToFile(ctx, repoA, "master", realBundle, GitBundleExportOptions{}); err != nil {
+		t.Fatalf("ExportBranchBundleToFile real path: %v", err)
+	}
+
+	symParent := t.TempDir()
+	symGrandparent := filepath.Join(symParent, "sym-grandparent")
+	if err := createTestDirLink(t, realRoot, symGrandparent); err != nil {
+		t.Skipf("symlink/junction creation unavailable on this host: %v", err)
+	}
+
+	outThroughSym := filepath.Join(symGrandparent, "sub", "out.bundle")
+	if _, err := ExportBranchBundleToFile(ctx, repoA, "master", outThroughSym, GitBundleExportOptions{}); !errors.Is(err, ErrGitBundlePathInvalid) {
+		t.Fatalf("ExportBranchBundleToFile via symlink grandparent = %v, want ErrGitBundlePathInvalid", err)
+	}
+
+	inThroughSym := filepath.Join(symGrandparent, "sub", "valid.bundle")
+	if _, err := ImportBranchBundleFromFile(ctx, repoB, "master", inThroughSym, GitBundleImportOptions{}); !errors.Is(err, ErrGitBundlePathInvalid) {
+		t.Fatalf("ImportBranchBundleFromFile via symlink grandparent = %v, want ErrGitBundlePathInvalid", err)
+	}
+}

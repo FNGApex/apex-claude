@@ -244,8 +244,12 @@ func TestFleetGitRedactionAndTamperedHostRejection(t *testing.T) {
 		t.Fatalf("PushBranchToHost error leaked secret or URL: %q", err.Error())
 	}
 
-	// 3. FetchBranchFromHost must reject a tampered host whose metadata SHA doesn't match the bundle.
+	// 3. FetchBranchFromHost must reject a tampered host whose metadata SHA doesn't match the bundle
+	// AND must leave zero quarantine refs behind.
 	if _, err := svc.FetchBranchFromHost(ctx, "host-leak", "", localRepo, "master", ""); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("tampered fetch = %v, want commit mismatch error", err)
+	}
+	if refs := runFleetTestGit(t, localRepo, "for-each-ref", swarm.QuarantineRefPrefix); refs != "" {
+		t.Fatalf("tampered fetch left behind quarantine refs: %q", refs)
 	}
 }

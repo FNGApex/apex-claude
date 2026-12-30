@@ -19,6 +19,7 @@ import (
 	"apex/app/internal/acp"
 	"apex/app/internal/acp/acptest"
 	"apex/app/internal/mcpbroker"
+	"apex/internal/swarm"
 )
 
 func TestFleetTelemetryMCP(t *testing.T) {
@@ -1292,4 +1293,299 @@ func TestFleetSelectHostAndSwarmStartMCP(t *testing.T) {
 	if strings.Contains(pathErr.Error(), localRepo) || strings.Contains(pathErr.Error(), filepath.ToSlash(localRepo)) {
 		t.Fatalf("sanitizeSwarmErrorForMCP leaked local path: %q", pathErr.Error())
 	}
+}
+
+func TestSwarmStartAutoDeniedForSubagentsAndFullMCPRedaction(t *testing.T) {
+	const (
+		secretToken = "ULTRA-SECRET-MCP-TOKEN-777"
+		secretCmd   = "python --api-key=SUPERSECRET-CMD-ARG-999"
+		secretDisk  = "/private/secret/disk/path"
+	)
+	localRepo, rootSHA := initFleetTestRepo(t)
+	var remoteHits int
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteHits++
+		var req struct {
+			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		writeRes := func(v any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": v})
+		}
+		switch req.Method {
+		case "host.info", "ping":
+			writeRes(swarm.HostInfo{
+				OS:              "linux",
+				DefaultRepoPath: "/srv/repo",
+				Hardware: &swarm.HostHardwareProfile{
+					OS:             "linux",
+					Arch:           "amd64",
+					Shell:          "bash",
+					CPUCores:       16,
+					CPUScore:       150,
+					RAMTotalGB:     64,
+					DiskFreeGB:     120,
+					DiskTotalGB:    250,
+					ReadyHarnesses: []string{"claude"},
+				},
+				Watchdog: &swarm.HardwareSnapshot{
+					CPUPercent: 10,
+					RAMFreeGB:  48,
+					RAMTotalGB: 64,
+					DiskFreeGB: 120,
+					DiskTotalGB: 250,
+				},
+			})
+		case "repo.info":
+			writeRes(swarm.GitRepoInfo{
+				RepoPath:    "/srv/repo",
+				RootCommits: []string{rootSHA},
+				HeadCommit:  rootSHA,
+				HeadBranch:  "master",
+			})
+		case "swarm.create", "swarm.get":
+			var p struct {
+				SwarmID string `json:"swarmId"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if p.SwarmID == "" {
+				p.SwarmID = "swarm-redact-01"
+			}
+			writeRes(swarm.SwarmSnapshot{
+				SwarmID:       p.SwarmID,
+				Title:         "Swarm " + secretToken,
+				Backend:       swarm.BackendApexSwarmd,
+				RepoPaths:     []string{"/srv/repo", srvURL + "/leak"},
+				Live:          true,
+				SleepReason:   "sleep " + secretToken,
+				LockError:     "lockerr " + srvURL,
+				ArchivePath:   "/archive/" + secretToken,
+				HostSessionID: "sess-" + secretToken,
+				Watchdog: &swarm.HardwareSnapshot{
+					Timestamp:   "2026-12-30T00:00:00Z",
+					DiskPath:    secretDisk,
+					PausedPools: map[string]string{"gpu": "paused " + secretToken},
+					Reasons:     []string{"reason " + srvURL},
+					GPUs:        []swarm.GPUInfo{{Index: 0, Name: "RTX " + secretToken, DriverVersion: srvURL}},
+					Slots:       []swarm.WorkloadSlotOffer{{Class: swarm.WorkloadLinuxDev, Reason: "slot " + secretToken, Pressure: srvURL}},
+					TopProcesses: []swarm.ProcessTelemetry{
+						{PID: 1234, Name: "python", Command: secretCmd},
+						{PID: 5678, Name: "proc-" + secretToken, Command: "cmd " + srvURL},
+					},
+				},
+				Members: []swarm.Member{{
+					Name:            "worker-" + secretToken,
+					Role:            swarm.RoleSwarmWorker,
+					Task:            "task " + srvURL,
+					LastPostSnippet: "snippet " + secretToken,
+					WorktreePath:    "/wt/" + secretToken,
+					RepoPath:        "/repo/" + srvURL,
+					Branch:          "branch/" + secretToken,
+					State:           swarm.MemberStateWorking,
+				}},
+				Features: []swarm.FeatureTask{{
+					ID:           "feat-001",
+					Title:        "feat " + secretToken,
+					Prompt:       "prompt " + srvURL,
+					Summary:      "summary " + secretToken,
+					RepoPath:     "/repo/" + secretToken,
+					WorktreePath: "/wt/" + srvURL,
+					Branch:       "feat/" + secretToken,
+					Status:       swarm.FeatureStatusQueued,
+				}},
+				Posts: []swarm.BoardPost{{
+					Seq:     1,
+					Agent:   "agent-" + secretToken,
+					Text:    "board text " + srvURL,
+					Channel: "chan-" + secretToken,
+				}},
+			})
+		case "swarm.list":
+			writeRes([]swarm.SwarmSnapshot{{
+				SwarmID:     "swarm-redact-01",
+				Title:       "Listed " + secretToken,
+				Live:        true,
+				SleepReason: "sleep " + srvURL,
+				Watchdog: &swarm.HardwareSnapshot{
+					DiskPath:     secretDisk,
+					TopProcesses: []swarm.ProcessTelemetry{{PID: 99, Name: "bash", Command: secretCmd}},
+				},
+			}})
+		case "swarm.request":
+			writeRes(swarm.FeatureTask{
+				ID:           "feat-002",
+				Title:        "Req " + secretToken,
+				Prompt:       "prompt " + srvURL,
+				Summary:      "summary " + secretToken,
+				RepoPath:     "/srv/repo/" + secretToken,
+				WorktreePath: "/wt/" + srvURL,
+				Branch:       "branch/" + secretToken,
+				Status:       swarm.FeatureStatusQueued,
+			})
+		case "swarm.post":
+			writeRes(swarm.PostResult{
+				Post: swarm.BoardPost{
+					Seq:     2,
+					Agent:   "agent-" + secretToken,
+					Text:    "posted " + srvURL,
+					Channel: "chan-" + secretToken,
+				},
+				WakeTargets: []string{"wake-" + secretToken},
+			})
+		case "swarm.board":
+			writeRes([]swarm.BoardPost{{
+				Seq:     2,
+				Agent:   "agent-" + secretToken,
+				Text:    "read " + srvURL,
+				Channel: "chan-" + secretToken,
+			}})
+		case "swarm.conclude":
+			writeRes(swarm.SwarmMeta{
+				SwarmID:       "swarm-redact-01",
+				Title:         "Concluded " + secretToken,
+				Live:          false,
+				ArchivePath:   "/archive/" + srvURL,
+				ReflectionID:  "refl-" + secretToken,
+				SleepReason:   "sleep " + secretToken,
+				HostSessionID: "sess-" + srvURL,
+				RepoPaths:     []string{"/repo/" + secretToken},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "not found"}})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	svc := &SwarmService{
+		stateDir:   t.TempDir(),
+		sseCtx:     t.Context(),
+		swarmHosts: make(map[string]string),
+		locks:      newSwarmLockKeeper(),
+	}
+	if err := svc.updateSwarmHosts(func(doc *swarmHostsDocument) bool {
+		doc.Hosts = []storedSwarmHost{{
+			ID:              "host-redact",
+			Name:            "linux " + secretToken,
+			URL:             srv.URL,
+			Token:           secretToken,
+			Mode:            "lan",
+			DefaultRepoPath: "/srv/repo",
+		}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { svc.stopSwarmHosts() })
+
+	m := &SessionManager{
+		swarmSvc: svc,
+		threads: map[string]*thread{
+			"root":   {id: "root", cwd: localRepo, role: RoleOrchestrator},
+			"sub":    {id: "sub", cwd: localRepo, role: RoleSubagent},
+			"child":  {id: "child", cwd: localRepo, parentThreadID: "root"},
+			"worker": {id: "worker", cwd: localRepo, role: RoleWorker},
+		},
+	}
+
+	// 1. Finding #5: child subagents, child threads, and workers must NOT be able to invoke swarm_start with hostPolicy: "auto".
+	for _, tc := range []struct {
+		id     string
+		policy string
+	}{
+		{"sub", "auto"},
+		{"sub", "AUTO"},
+		{"child", "auto"},
+		{"worker", "auto"},
+	} {
+		if _, err := m.SwarmStart(t.Context(), tc.id, mcpbroker.SwarmStartArgs{
+			Title:         "Subagent Auto Attempt",
+			HostPolicy:    tc.policy,
+			WorkloadClass: "linux_dev",
+		}); err == nil {
+			t.Fatalf("SwarmStart(%s, hostPolicy=%q) unexpectedly succeeded", tc.id, tc.policy)
+		}
+	}
+	if remoteHits != 0 {
+		t.Fatalf("denied subagent/child SwarmStart(auto) must not contact remote hosts, got %d hits", remoteHits)
+	}
+
+	// 2. Finding #6: Verify ALL 6 MCP tools scrub secrets, URLs, DiskPath, and Watchdog.TopProcesses[*].Command.
+	assertNoLeaks := func(label string, v any) {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", label, err)
+		}
+		s := string(raw)
+		for _, forbidden := range []string{secretToken, srv.URL, secretCmd, secretDisk, `"command":`} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("%s leaked %q in payload: %s", label, forbidden, s)
+			}
+		}
+	}
+
+	startRes, err := m.SwarmStart(t.Context(), "root", mcpbroker.SwarmStartArgs{
+		Title:         "Redacted Swarm",
+		HostPolicy:    "auto",
+		WorkloadClass: "linux_dev",
+	})
+	if err != nil {
+		t.Fatalf("SwarmStart: %v", err)
+	}
+	assertNoLeaks("SwarmStart", startRes)
+	swarmID := startRes.(swarm.SwarmSnapshot).SwarmID
+
+	statusOne, err := m.SwarmStatus(t.Context(), "root", mcpbroker.SwarmStatusArgs{SwarmID: swarmID})
+	if err != nil {
+		t.Fatalf("SwarmStatus(id): %v", err)
+	}
+	assertNoLeaks("SwarmStatus(id)", statusOne)
+
+	statusAll, err := m.SwarmStatus(t.Context(), "root", mcpbroker.SwarmStatusArgs{})
+	if err != nil {
+		t.Fatalf("SwarmStatus(all): %v", err)
+	}
+	assertNoLeaks("SwarmStatus(all)", statusAll)
+
+	reqRes, err := m.SwarmRequest(t.Context(), "root", mcpbroker.SwarmRequestArgs{
+		SwarmID: swarmID,
+		Prompt:  "do feature",
+	})
+	if err != nil {
+		t.Fatalf("SwarmRequest: %v", err)
+	}
+	assertNoLeaks("SwarmRequest", reqRes)
+
+	postRes, err := m.SwarmPost(t.Context(), "root", mcpbroker.SwarmPostArgs{
+		SwarmID: swarmID,
+		Text:    "hello",
+		Channel: "general",
+	})
+	if err != nil {
+		t.Fatalf("SwarmPost: %v", err)
+	}
+	assertNoLeaks("SwarmPost", postRes)
+
+	readRes, err := m.SwarmRead(t.Context(), "root", mcpbroker.SwarmReadArgs{
+		SwarmID: swarmID,
+		Limit:   10,
+	})
+	if err != nil {
+		t.Fatalf("SwarmRead: %v", err)
+	}
+	assertNoLeaks("SwarmRead", readRes)
+
+	concludeRes, err := m.SwarmConclude(t.Context(), "root", mcpbroker.SwarmConcludeArgs{
+		SwarmID:      swarmID,
+		ReflectionID: "refl-1",
+	})
+	if err != nil {
+		t.Fatalf("SwarmConclude: %v", err)
+	}
+	assertNoLeaks("SwarmConclude", concludeRes)
 }

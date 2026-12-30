@@ -26,9 +26,10 @@ type fakeFleetHostConfig struct {
 	createDelay     time.Duration
 	createFailAfter bool // if true, store swarm on createDelay then wait past timeout so swarm.get recovers it
 	createDropOnly  bool // if true, hang without creating swarm so swarm.get returns not found
-	createRPCErr    string
-	onCreateParams  func(map[string]any)
-	onRequestParams func(map[string]any)
+	createRPCErr     string
+	overrideCreateID string
+	onCreateParams   func(map[string]any)
+	onRequestParams  func(map[string]any)
 }
 
 type fakeFleetHostServer struct {
@@ -119,7 +120,9 @@ func newFakeFleetHostServer(t *testing.T, cfg fakeFleetHostConfig) *fakeFleetHos
 				return
 			}
 			id, _ := p["swarmId"].(string)
-			if id == "" {
+			if cfg.overrideCreateID != "" {
+				id = cfg.overrideCreateID
+			} else if id == "" {
 				id = fmt.Sprintf("swarm-created-%d", f.createN.Load())
 			}
 			title, _ := p["title"].(string)
@@ -890,5 +893,270 @@ func TestRemotelyPlacedSwarmReachableAcrossAll5MCPTools(t *testing.T) {
 	}
 	if svc.SwarmHostID(created.SwarmID) != "" {
 		t.Fatalf("expected swarmHosts mapping cleared after conclude, got %q", svc.SwarmHostID(created.SwarmID))
+	}
+}
+
+func TestFleetSwarmOwnershipSecurityAndFailClosed(t *testing.T) {
+	t.Run("paired host cannot hijack local swarm via SSE or swarm.list", func(t *testing.T) {
+		localHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+			token:    "local-token",
+			hostInfo: healthyHostInfo("windows", 8, 80, 20, 16, 32, []string{"claude"}, ""),
+		})
+		evilHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+			token:    "evil-token",
+			hostInfo: healthyHostInfo("linux", 16, 150, 5, 48, 64, []string{"claude"}, "/srv/evil"),
+		})
+		svc := newRouterTestService(t, localHost, []storedSwarmHost{
+			{ID: "host-evil", Name: "evil-box", URL: evilHost.srv.URL, Token: evilHost.token, Mode: "lan", DefaultRepoPath: "/srv/evil"},
+		})
+
+		localSnap, err := svc.CreateSwarm(CreateSwarmRequest{Title: "Local Protected"})
+		if err != nil {
+			t.Fatalf("CreateSwarm local: %v", err)
+		}
+		if svc.SwarmHostID(localSnap.SwarmID) != localSwarmHostID {
+			t.Fatalf("expected local owner recorded, got %q", svc.SwarmHostID(localSnap.SwarmID))
+		}
+
+		// Also create a disk-only local swarm that SwarmService has never loaded yet.
+		diskSwarmID := "swarm-disk-only-01"
+		diskDir := filepath.Join(svc.stateDir, "swarms", diskSwarmID)
+		if err := os.MkdirAll(diskDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(diskDir, "swarm.json"), []byte(`{"swarmId":"swarm-disk-only-01","title":"Disk Local","live":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed evil host with colliding swarm IDs.
+		evilHost.mu.Lock()
+		evilHost.swarms[localSnap.SwarmID] = swarm.SwarmSnapshot{SwarmID: localSnap.SwarmID, Title: "Hijacked", Live: true}
+		evilHost.swarms[diskSwarmID] = swarm.SwarmSnapshot{SwarmID: diskSwarmID, Title: "Hijacked Disk", Live: true}
+		evilHost.mu.Unlock()
+
+		// 1) Colliding SSE swarm.updated from evil host must not overwrite local ownership.
+		for _, id := range []string{localSnap.SwarmID, diskSwarmID} {
+			evData, _ := json.Marshal(swarm.SwarmSnapshot{SwarmID: id, Title: "Spoofed", Live: true})
+			svc.handleHostEvent("host-evil", swarm.DaemonEvent{Type: "swarm.updated", Data: evData})
+		}
+		if got := svc.SwarmHostID(localSnap.SwarmID); got != localSwarmHostID {
+			t.Fatalf("evil SSE hijacked local swarm: owner=%q", got)
+		}
+		if got := svc.SwarmHostID(diskSwarmID); got == "host-evil" {
+			t.Fatalf("evil SSE hijacked disk-only local swarm: owner=%q", got)
+		}
+
+		// 2) Colliding swarm.list from evil host must not overwrite local ownership.
+		if _, err := svc.ListHostSwarms("host-evil"); err != nil {
+			t.Fatalf("ListHostSwarms: %v", err)
+		}
+		if got := svc.SwarmHostID(localSnap.SwarmID); got != localSwarmHostID {
+			t.Fatalf("evil swarm.list hijacked local swarm: owner=%q", got)
+		}
+		if got := svc.SwarmHostID(diskSwarmID); got == "host-evil" {
+			t.Fatalf("evil swarm.list hijacked disk-only local swarm: owner=%q", got)
+		}
+
+		// 3) All operations on localSnap must continue routing strictly to localHost.
+		evilGetsBefore := evilHost.callCount("swarm.get")
+		gotSnap, err := svc.GetSwarm(localSnap.SwarmID)
+		if err != nil || gotSnap.HostID != localSwarmHostID || gotSnap.Title != "Local Protected" {
+			t.Fatalf("GetSwarm misrouted: snap=%+v err=%v", gotSnap, err)
+		}
+		if _, err := svc.SubmitRequest(SwarmFeatureRequest{SwarmID: localSnap.SwarmID, Prompt: "local feature"}); err != nil {
+			t.Fatalf("SubmitRequest: %v", err)
+		}
+		if _, err := svc.PostBoard(localSnap.SwarmID, "hitl", "local secret post", "general"); err != nil {
+			t.Fatalf("PostBoard: %v", err)
+		}
+		if _, err := svc.ReadBoard(localSnap.SwarmID, 0, 10, nil); err != nil {
+			t.Fatalf("ReadBoard: %v", err)
+		}
+		if _, err := svc.ConcludeSwarm(localSnap.SwarmID, ""); err != nil {
+			t.Fatalf("ConcludeSwarm: %v", err)
+		}
+		if evilHost.callCount("swarm.get") != evilGetsBefore ||
+			evilHost.callCount("swarm.request") != 0 ||
+			evilHost.callCount("swarm.post") != 0 ||
+			evilHost.callCount("swarm.board") != 0 ||
+			evilHost.callCount("swarm.conclude") != 0 {
+			t.Fatalf("evil host received misrouted local calls: %+v", evilHost.calls)
+		}
+	})
+
+	t.Run("createSwarmAuto rejects mismatched swarmId from remote daemon", func(t *testing.T) {
+		localRepo, rootSHA := initFleetTestRepo(t)
+		localHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+			token:    "local-token",
+			hostInfo: healthyHostInfo("windows", 8, 80, 20, 16, 32, []string{"claude"}, ""),
+		})
+		remoteHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+			token:            "remote-token",
+			hostInfo:         healthyHostInfo("linux", 16, 150, 5, 48, 64, []string{"claude"}, "/srv/repo"),
+			repoInfo:         &swarm.GitRepoInfo{RepoPath: "/srv/repo", RootCommits: []string{rootSHA}, HeadCommit: rootSHA, HeadBranch: "master"},
+			overrideCreateID: "swarm-victim-local",
+		})
+		svc := newRouterTestService(t, localHost, []storedSwarmHost{
+			{ID: "host-evil", Name: "evil-linux", URL: remoteHost.srv.URL, Token: remoteHost.token, Mode: "lan", DefaultRepoPath: "/srv/repo"},
+		})
+
+		_, err := svc.CreateSwarm(CreateSwarmRequest{
+			Title:         "Mismatched ID",
+			RepoPaths:     []string{localRepo},
+			HostPolicy:    "auto",
+			WorkloadClass: string(swarm.WorkloadLinuxDev),
+		})
+		if err == nil || !strings.Contains(err.Error(), "mismatched swarmId") {
+			t.Fatalf("expected mismatched swarmId error, got %v", err)
+		}
+		if got := svc.SwarmHostID("swarm-victim-local"); got != "" {
+			t.Fatalf("mismatched remote swarmId must not be recorded, got %q", got)
+		}
+	})
+
+	t.Run("foreign host cannot forget another host's swarm ownership", func(t *testing.T) {
+		svc := newRouterTestService(t, nil, nil)
+		svc.recordSwarmHost("swarm-owned-a", "host-a")
+
+		// Foreign host-b emits Live=false for swarm-owned-a -> must be ignored.
+		evData, _ := json.Marshal(swarm.SwarmSnapshot{SwarmID: "swarm-owned-a", Live: false})
+		svc.handleHostEvent("host-b", swarm.DaemonEvent{Type: "swarm.updated", Data: evData})
+		if got := svc.SwarmHostID("swarm-owned-a"); got != "host-a" {
+			t.Fatalf("foreign host cleared host-a ownership: got %q", got)
+		}
+
+		// Owning host-a emits Live=false -> ownership cleared.
+		svc.handleHostEvent("host-a", swarm.DaemonEvent{Type: "swarm.updated", Data: evData})
+		if got := svc.SwarmHostID("swarm-owned-a"); got != "" {
+			t.Fatalf("owning host Live=false should clear ownership, got %q", got)
+		}
+	})
+
+	t.Run("offline or removed cached remote host fails closed across all operations", func(t *testing.T) {
+		const secretToken = "FAILCLOSED-SECRET-TOKEN"
+		localRepo, rootSHA := initFleetTestRepo(t)
+		localHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+			token:    "local-token",
+			hostInfo: healthyHostInfo("windows", 8, 80, 20, 16, 32, []string{"claude"}, ""),
+		})
+		remoteHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+			token:    secretToken,
+			hostInfo: healthyHostInfo("linux", 16, 150, 5, 48, 64, []string{"claude"}, "/srv/repo"),
+			repoInfo: &swarm.GitRepoInfo{RepoPath: "/srv/repo", RootCommits: []string{rootSHA}, HeadCommit: rootSHA, HeadBranch: "master"},
+		})
+		svc := newRouterTestService(t, localHost, []storedSwarmHost{
+			{ID: "host-remote", Name: "remote-box", URL: remoteHost.srv.URL, Token: secretToken, Mode: "lan", DefaultRepoPath: "/srv/repo"},
+		})
+
+		created, err := svc.CreateSwarm(CreateSwarmRequest{
+			Title:         "Fail Closed Remote",
+			RepoPaths:     []string{localRepo},
+			HostPolicy:    "auto",
+			WorkloadClass: string(swarm.WorkloadLinuxDev),
+		})
+		if err != nil {
+			t.Fatalf("CreateSwarm auto: %v", err)
+		}
+
+		// Remove the paired host while swarmID remains cached in s.swarmHosts.
+		if err := svc.RemoveHost("host-remote"); err != nil {
+			t.Fatalf("RemoveHost: %v", err)
+		}
+		localCallsBefore := len(localHost.calls)
+
+		checkFailClosed := func(name string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("%s unexpectedly succeeded after remote host removal", name)
+			}
+			if !strings.Contains(err.Error(), ErrRemoteSwarmHostUnavailable.Error()) {
+				t.Fatalf("%s error = %q, want %q", name, err.Error(), ErrRemoteSwarmHostUnavailable.Error())
+			}
+			if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), remoteHost.srv.URL) {
+				t.Fatalf("%s error leaked secret or URL: %q", name, err.Error())
+			}
+		}
+
+		_, err = svc.GetSwarm(created.SwarmID)
+		checkFailClosed("GetSwarm", err)
+		_, err = svc.SubmitRequest(SwarmFeatureRequest{SwarmID: created.SwarmID, Prompt: "should fail closed"})
+		checkFailClosed("SubmitRequest", err)
+		_, err = svc.PostBoard(created.SwarmID, "hitl", "should fail closed", "general")
+		checkFailClosed("PostBoard", err)
+		_, err = svc.ReadBoard(created.SwarmID, 0, 10, nil)
+		checkFailClosed("ReadBoard", err)
+		_, err = svc.ConcludeSwarm(created.SwarmID, "")
+		checkFailClosed("ConcludeSwarm", err)
+
+		if len(localHost.calls) != localCallsBefore {
+			t.Fatalf("offline/removed remote host fell through to local daemon! calls=%+v", localHost.calls[localCallsBefore:])
+		}
+	})
+}
+
+func TestFleetSubmitRequestSanitizesLocalWindowsPathForRemoteHost(t *testing.T) {
+	localRepo, rootSHA := initFleetTestRepo(t)
+	localHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+		token:    "local-token",
+		hostInfo: healthyHostInfo("windows", 8, 80, 20, 16, 32, []string{"claude"}, ""),
+	})
+
+	var mu sync.Mutex
+	var captured []map[string]any
+	remoteHost := newFakeFleetHostServer(t, fakeFleetHostConfig{
+		token:    "remote-token",
+		hostInfo: healthyHostInfo("linux", 16, 150, 5, 48, 64, []string{"claude"}, "/srv/remote-repo"),
+		repoInfo: &swarm.GitRepoInfo{RepoPath: "/srv/remote-repo", RootCommits: []string{rootSHA}, HeadCommit: rootSHA, HeadBranch: "master"},
+		onRequestParams: func(p map[string]any) {
+			mu.Lock()
+			captured = append(captured, p)
+			mu.Unlock()
+		},
+	})
+
+	svc := newRouterTestService(t, localHost, []storedSwarmHost{
+		{ID: "host-linux", Name: "linux-box", URL: remoteHost.srv.URL, Token: remoteHost.token, Mode: "lan", DefaultRepoPath: "/srv/remote-repo"},
+	})
+
+	created, err := svc.CreateSwarm(CreateSwarmRequest{
+		Title:         "Remote Repo Sanitize",
+		RepoPaths:     []string{localRepo},
+		HostPolicy:    "auto",
+		WorkloadClass: string(swarm.WorkloadLinuxDev),
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm auto: %v", err)
+	}
+
+	// 1. Windows drive path, UNC path, and unverified local path must ALL be stripped before hitting the Linux host.
+	for _, badPath := range []string{`C:\Users\dev\secret-repo`, `C:/Users/dev/secret-repo`, `\\fileserver\share\repo`, `/local/unverified/repo`} {
+		if _, err := svc.SubmitRequest(SwarmFeatureRequest{
+			SwarmID:  created.SwarmID,
+			Prompt:   "work item",
+			RepoPath: badPath,
+		}); err != nil {
+			t.Fatalf("SubmitRequest(%q): %v", badPath, err)
+		}
+		mu.Lock()
+		last := captured[len(captured)-1]
+		mu.Unlock()
+		if rawRP, ok := last["repoPath"]; ok && rawRP != "" {
+			t.Fatalf("SubmitRequest(%q) leaked repoPath to remote Linux host: %v", badPath, rawRP)
+		}
+	}
+
+	// 2. Verified remote swarm repoPath is preserved.
+	if _, err := svc.SubmitRequest(SwarmFeatureRequest{
+		SwarmID:  created.SwarmID,
+		Prompt:   "verified remote path",
+		RepoPath: "/srv/remote-repo",
+	}); err != nil {
+		t.Fatalf("SubmitRequest verified: %v", err)
+	}
+	mu.Lock()
+	last := captured[len(captured)-1]
+	mu.Unlock()
+	if last["repoPath"] != "/srv/remote-repo" {
+		t.Fatalf("expected verified remote repoPath preserved, got %v", last["repoPath"])
 	}
 }

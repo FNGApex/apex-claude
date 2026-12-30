@@ -76,7 +76,9 @@ type SwarmService struct {
 	client        *swarm.Client
 	closed        bool
 	roots         map[string]string           // swarmID -> rootThreadID cache
-	swarmHosts    map[string]string           // swarmID -> hostID for remote swarms
+	swarmHosts    map[string]string           // swarmID -> hostID ("local" or paired hostID)
+	swarmRepos    map[string][]string         // swarmID -> verified remote repoPaths
+	hostOS        map[string]string           // paired hostID -> normalized OS
 	deliveredHITL map[string]map[int]struct{} // swarmID -> delivered HITL seqs
 	refusedAcks   map[string]int              // swarmID -> highest HITL seq whose ack a lock refused
 
@@ -399,7 +401,11 @@ func (s *SwarmService) flushUnackedHITL(client *swarm.Client) {
 		if s.sseCtx.Err() != nil {
 			return
 		}
-		if !snap.Live || snap.SwarmID == "" || snap.RootThreadID == "" {
+		if !snap.Live || snap.SwarmID == "" {
+			continue
+		}
+		s.recordSwarmHost(snap.SwarmID, localSwarmHostID)
+		if snap.RootThreadID == "" {
 			continue
 		}
 		s.mu.Lock()
@@ -614,6 +620,7 @@ func (s *SwarmService) ListSwarms() ([]swarm.SwarmSnapshot, error) {
 				out = []swarm.SwarmSnapshot{}
 			}
 			s.cacheRoots(out)
+			s.recordLocalSwarms(out)
 			s.tagLocal(out)
 			s.observeReadLocks(localSwarmHostID, out, mark)
 			return out, nil
@@ -627,6 +634,7 @@ func (s *SwarmService) ListSwarms() ([]swarm.SwarmSnapshot, error) {
 		out = []swarm.SwarmSnapshot{}
 	}
 	s.cacheRoots(out)
+	s.recordLocalSwarms(out)
 	s.tagLocal(out)
 	s.observeReadLocks(localSwarmHostID, out, mark)
 	return out, nil
@@ -651,12 +659,18 @@ func (s *SwarmService) cacheRoots(snaps []swarm.SwarmSnapshot) {
 // GetSwarm returns one swarm snapshot from apex-swarmd (local or paired host) or falls back to the local store.
 func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
 	mark := s.lockReadMark()
-	if hostID, client, ok := s.cachedRemoteHost(swarmID); ok {
+	if hostID, client, isRemote, err := s.cachedRemoteHost(swarmID); isRemote {
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
 		ctx, cancel := context.WithTimeout(s.serviceCtx(), swarmdRPCTimeout)
 		defer cancel()
 		var snap swarm.SwarmSnapshot
 		if err := client.Call(ctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap); err != nil {
-			return swarm.SwarmSnapshot{}, hostCallError(err, client)
+			return swarm.SwarmSnapshot{}, redactFleetGitError(hostCallError(err, client), s.currentRedactor())
+		}
+		if len(snap.RepoPaths) > 0 {
+			s.recordSwarmRepos(snap.SwarmID, snap.RepoPaths)
 		}
 		s.tagSnapshot(&snap, hostID)
 		s.observeReadLock(hostID, snap.SwarmID, snap.Lock, mark)
@@ -667,6 +681,9 @@ func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
 		defer cancel()
 		var snap swarm.SwarmSnapshot
 		if err := c.Call(ctx, "swarm.get", map[string]any{"swarmId": swarmID}, &snap); err == nil {
+			if snap.SwarmID != "" {
+				s.recordSwarmHost(snap.SwarmID, localSwarmHostID)
+			}
 			if snap.SwarmID != "" && snap.RootThreadID != "" {
 				s.mu.Lock()
 				if s.roots == nil {
@@ -682,6 +699,9 @@ func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
 	}
 	snap, err := swarm.NewStore(s.stateDir).LoadSwarm(swarmID)
 	if err == nil {
+		if snap.SwarmID != "" {
+			s.recordSwarmHost(snap.SwarmID, localSwarmHostID)
+		}
 		if snap.SwarmID != "" && snap.RootThreadID != "" {
 			s.mu.Lock()
 			if s.roots == nil {
@@ -694,10 +714,12 @@ func (s *SwarmService) GetSwarm(swarmID string) (swarm.SwarmSnapshot, error) {
 		s.observeReadLock(localSwarmHostID, snap.SwarmID, snap.Lock, mark)
 		return snap, nil
 	}
-	if hostID, _, remoteSnap, ok := s.discoverRemoteSwarmHost(s.serviceCtx(), swarmID); ok {
-		s.tagSnapshot(&remoteSnap, hostID)
-		s.observeReadLock(hostID, remoteSnap.SwarmID, remoteSnap.Lock, mark)
-		return remoteSnap, nil
+	if s.SwarmHostID(swarmID) != localSwarmHostID {
+		if hostID, _, remoteSnap, ok := s.discoverRemoteSwarmHost(s.serviceCtx(), swarmID); ok {
+			s.tagSnapshot(&remoteSnap, hostID)
+			s.observeReadLock(hostID, remoteSnap.SwarmID, remoteSnap.Lock, mark)
+			return remoteSnap, nil
+		}
 	}
 	return swarm.SwarmSnapshot{}, err
 }
@@ -728,6 +750,9 @@ func (s *SwarmService) createLocalSwarm(req CreateSwarmRequest, placement *swarm
 	var snap swarm.SwarmSnapshot
 	if err := c.Call(ctx, "swarm.create", createSwarmParams(req), &snap); err != nil {
 		return swarm.SwarmSnapshot{}, err
+	}
+	if snap.SwarmID != "" {
+		s.recordSwarmHost(snap.SwarmID, localSwarmHostID)
 	}
 	if snap.SwarmID != "" && snap.RootThreadID != "" {
 		s.mu.Lock()
@@ -783,9 +808,6 @@ func (s *SwarmService) SubmitRequest(req SwarmFeatureRequest) (swarm.FeatureTask
 	if t := strings.TrimSpace(req.Title); t != "" {
 		params["title"] = t
 	}
-	if rp := strings.TrimSpace(req.RepoPath); rp != "" {
-		params["repoPath"] = rp
-	}
 	if tier := strings.TrimSpace(req.Tier); tier != "" {
 		params["tier"] = tier
 	}
@@ -793,21 +815,32 @@ func (s *SwarmService) SubmitRequest(req SwarmFeatureRequest) (swarm.FeatureTask
 		params["preferredHarness"] = ph
 	}
 
-	if hostID, client, ok := s.cachedRemoteHost(swarmID); ok {
-		var ft swarm.FeatureTask
-		if err := s.callHostFenced(hostID, client, swarmID, "swarm.request", params, &ft); err != nil {
-			return swarm.FeatureTask{}, err
+	submitRemote := func(hostID string, client *swarm.Client) (swarm.FeatureTask, error) {
+		if safeRP := s.sanitizeRemoteRequestRepoPath(hostID, swarmID, req.RepoPath); safeRP != "" {
+			params["repoPath"] = safeRP
 		}
-		return ft, nil
-	}
-	if hostID, client, ok := s.remoteHostForSwarm(s.serviceCtx(), swarmID); ok {
 		var ft swarm.FeatureTask
 		if err := s.callHostFenced(hostID, client, swarmID, "swarm.request", params, &ft); err != nil {
-			return swarm.FeatureTask{}, err
+			return swarm.FeatureTask{}, redactFleetGitError(err, s.currentRedactor())
 		}
 		return ft, nil
 	}
 
+	if hostID, client, isRemote, err := s.cachedRemoteHost(swarmID); isRemote {
+		if err != nil {
+			return swarm.FeatureTask{}, err
+		}
+		return submitRemote(hostID, client)
+	}
+	if hostID, client, ok, err := s.remoteHostForSwarm(s.serviceCtx(), swarmID); err != nil {
+		return swarm.FeatureTask{}, err
+	} else if ok {
+		return submitRemote(hostID, client)
+	}
+
+	if rp := strings.TrimSpace(req.RepoPath); rp != "" {
+		params["repoPath"] = rp
+	}
 	c, _, err := s.ensureClient()
 	if err != nil {
 		return swarm.FeatureTask{}, err
@@ -830,17 +863,22 @@ func (s *SwarmService) PostBoard(swarmID, agent, text, channel string) (swarm.Po
 		"text":    text,
 		"channel": channel,
 	}
-	if hostID, client, ok := s.cachedRemoteHost(swarmID); ok {
+	if hostID, client, isRemote, err := s.cachedRemoteHost(swarmID); isRemote {
+		if err != nil {
+			return swarm.PostResult{}, err
+		}
 		var res swarm.PostResult
 		if err := s.callHostFenced(hostID, client, swarmID, "swarm.post", params, &res); err != nil {
-			return swarm.PostResult{}, err
+			return swarm.PostResult{}, redactFleetGitError(err, s.currentRedactor())
 		}
 		return res, nil
 	}
-	if hostID, client, ok := s.remoteHostForSwarm(s.serviceCtx(), swarmID); ok {
+	if hostID, client, ok, err := s.remoteHostForSwarm(s.serviceCtx(), swarmID); err != nil {
+		return swarm.PostResult{}, err
+	} else if ok {
 		var res swarm.PostResult
 		if err := s.callHostFenced(hostID, client, swarmID, "swarm.post", params, &res); err != nil {
-			return swarm.PostResult{}, err
+			return swarm.PostResult{}, redactFleetGitError(err, s.currentRedactor())
 		}
 		return res, nil
 	}
@@ -867,12 +905,15 @@ func (s *SwarmService) ReadBoard(swarmID string, since, limit int, seqs []int) (
 	if len(seqs) > 0 {
 		params["seqs"] = seqs
 	}
-	if _, client, ok := s.cachedRemoteHost(swarmID); ok {
+	if _, client, isRemote, err := s.cachedRemoteHost(swarmID); isRemote {
+		if err != nil {
+			return nil, err
+		}
 		ctx, cancel := context.WithTimeout(s.serviceCtx(), swarmdRPCTimeout)
 		defer cancel()
 		var posts []swarm.BoardPost
 		if err := client.Call(ctx, "swarm.board", params, &posts); err != nil {
-			return nil, hostCallError(err, client)
+			return nil, redactFleetGitError(hostCallError(err, client), s.currentRedactor())
 		}
 		if posts == nil {
 			posts = []swarm.BoardPost{}
@@ -884,6 +925,7 @@ func (s *SwarmService) ReadBoard(swarmID string, since, limit int, seqs []int) (
 		defer cancel()
 		var posts []swarm.BoardPost
 		if err := c.Call(ctx, "swarm.board", params, &posts); err == nil {
+			s.recordSwarmHost(swarmID, localSwarmHostID)
 			if posts == nil {
 				posts = []swarm.BoardPost{}
 			}
@@ -892,22 +934,25 @@ func (s *SwarmService) ReadBoard(swarmID string, since, limit int, seqs []int) (
 	}
 	posts, err := swarm.NewStore(s.stateDir).ReadBoard(swarmID, since, limit, seqs)
 	if err == nil {
+		s.recordSwarmHost(swarmID, localSwarmHostID)
 		if posts == nil {
 			posts = []swarm.BoardPost{}
 		}
 		return posts, nil
 	}
-	if _, client, _, ok := s.discoverRemoteSwarmHost(s.serviceCtx(), swarmID); ok {
-		ctx, cancel := context.WithTimeout(s.serviceCtx(), swarmdRPCTimeout)
-		defer cancel()
-		var remotePosts []swarm.BoardPost
-		if rErr := client.Call(ctx, "swarm.board", params, &remotePosts); rErr != nil {
-			return nil, hostCallError(rErr, client)
+	if s.SwarmHostID(swarmID) != localSwarmHostID {
+		if _, client, _, ok := s.discoverRemoteSwarmHost(s.serviceCtx(), swarmID); ok {
+			ctx, cancel := context.WithTimeout(s.serviceCtx(), swarmdRPCTimeout)
+			defer cancel()
+			var remotePosts []swarm.BoardPost
+			if rErr := client.Call(ctx, "swarm.board", params, &remotePosts); rErr != nil {
+				return nil, redactFleetGitError(hostCallError(rErr, client), s.currentRedactor())
+			}
+			if remotePosts == nil {
+				remotePosts = []swarm.BoardPost{}
+			}
+			return remotePosts, nil
 		}
-		if remotePosts == nil {
-			remotePosts = []swarm.BoardPost{}
-		}
-		return remotePosts, nil
 	}
 	return nil, err
 }
@@ -1123,35 +1168,31 @@ func (s *SwarmService) ArchiveCheckpoint(swarmID string) (swarm.ArchiveCheckpoin
 // swarms into <stateDir>/swarms-archive/<swarmId>/, and notifies connected UIs to remove it.
 func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmMeta, error) {
 	params := map[string]any{"swarmId": swarmID, "reflectionId": strings.TrimSpace(reflectionID)}
-	if hostID, client, ok := s.cachedRemoteHost(swarmID); ok {
+	concludeRemote := func(hostID string, client *swarm.Client) (swarm.SwarmMeta, error) {
 		var meta swarm.SwarmMeta
 		if err := s.callHostFenced(hostID, client, swarmID, "swarm.conclude", params, &meta); err != nil {
-			return swarm.SwarmMeta{}, err
+			return swarm.SwarmMeta{}, redactFleetGitError(err, s.currentRedactor())
 		}
 		if s.locks != nil {
 			s.forgetHostLock(hostID, swarmID)
 		}
-		s.forgetSwarmHost(swarmID)
+		s.forgetSwarmHost(swarmID, hostID)
 		s.mu.Lock()
 		delete(s.roots, swarmID)
 		delete(s.deliveredHITL, swarmID)
 		s.mu.Unlock()
 		return meta, nil
 	}
-	if hostID, client, ok := s.remoteHostForSwarm(s.serviceCtx(), swarmID); ok {
-		var meta swarm.SwarmMeta
-		if err := s.callHostFenced(hostID, client, swarmID, "swarm.conclude", params, &meta); err != nil {
+	if hostID, client, isRemote, err := s.cachedRemoteHost(swarmID); isRemote {
+		if err != nil {
 			return swarm.SwarmMeta{}, err
 		}
-		if s.locks != nil {
-			s.forgetHostLock(hostID, swarmID)
-		}
-		s.forgetSwarmHost(swarmID)
-		s.mu.Lock()
-		delete(s.roots, swarmID)
-		delete(s.deliveredHITL, swarmID)
-		s.mu.Unlock()
-		return meta, nil
+		return concludeRemote(hostID, client)
+	}
+	if hostID, client, ok, err := s.remoteHostForSwarm(s.serviceCtx(), swarmID); err != nil {
+		return swarm.SwarmMeta{}, err
+	} else if ok {
+		return concludeRemote(hostID, client)
 	}
 	if c := s.tryConnect(); c != nil {
 		var meta swarm.SwarmMeta
@@ -1161,6 +1202,7 @@ func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmM
 		if s.locks != nil {
 			s.forgetHostLock(localSwarmHostID, swarmID)
 		}
+		s.forgetSwarmHost(swarmID, localSwarmHostID)
 		s.mu.Lock()
 		delete(s.roots, swarmID)
 		delete(s.deliveredHITL, swarmID)
@@ -1175,6 +1217,7 @@ func (s *SwarmService) ConcludeSwarm(swarmID, reflectionID string) (swarm.SwarmM
 	if err != nil {
 		return swarm.SwarmMeta{}, err
 	}
+	s.forgetSwarmHost(swarmID, localSwarmHostID)
 	s.mu.Lock()
 	delete(s.roots, swarmID)
 	delete(s.deliveredHITL, swarmID)

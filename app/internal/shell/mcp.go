@@ -1368,6 +1368,9 @@ func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, ar
 	if svc == nil {
 		return nil, errors.New("swarm service unavailable")
 	}
+	if strings.EqualFold(strings.TrimSpace(args.HostPolicy), "auto") && !m.FleetTelemetryEnabled(callerThreadID) {
+		return nil, errors.New("auto fleet placement unavailable for this thread")
+	}
 	repos := args.RepoPaths
 	if len(repos) == 0 && cwd != "" {
 		repos = []string{cwd}
@@ -1416,7 +1419,7 @@ func (m *SessionManager) SwarmRequest(ctx context.Context, callerThreadID string
 	if repoPath == "" {
 		hostID := svc.SwarmHostID(args.SwarmID)
 		if hostID == "" {
-			if hid, _, ok := svc.remoteHostForSwarm(ctx, args.SwarmID); ok {
+			if hid, _, ok, _ := svc.remoteHostForSwarm(ctx, args.SwarmID); ok {
 				hostID = hid
 			}
 		}
@@ -1435,7 +1438,7 @@ func (m *SessionManager) SwarmRequest(ctx context.Context, callerThreadID string
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), cwd, svc.stateDir)
 	}
-	return ft, nil
+	return sanitizeFeatureTaskForMCP(ft, svc.currentRedactor()), nil
 }
 
 // SwarmStatus implements mcpbroker.SwarmQuotaBackend.
@@ -1483,7 +1486,7 @@ func (m *SessionManager) SwarmPost(_ context.Context, callerThreadID string, arg
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
 	}
-	return res, nil
+	return sanitizePostResultForMCP(res, svc.currentRedactor()), nil
 }
 
 // SwarmRead implements mcpbroker.SwarmQuotaBackend.
@@ -1499,7 +1502,7 @@ func (m *SessionManager) SwarmRead(_ context.Context, callerThreadID string, arg
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
 	}
-	return posts, nil
+	return sanitizeBoardPostsForMCP(posts, svc.currentRedactor()), nil
 }
 
 // SwarmConclude implements mcpbroker.SwarmQuotaBackend.
@@ -1522,7 +1525,7 @@ func (m *SessionManager) SwarmConclude(_ context.Context, callerThreadID string,
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
 	}
-	return meta, nil
+	return sanitizeSwarmMetaForMCP(meta, svc.currentRedactor()), nil
 }
 
 // QuotaStatus implements mcpbroker.SwarmQuotaBackend.
