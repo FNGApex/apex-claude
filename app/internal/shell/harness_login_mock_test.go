@@ -93,6 +93,9 @@ func mockCredential(name string) string {
 // with code 1.
 func runMockHarness() {
 	scenario := os.Getenv(mockLoginEnv)
+	if want := os.Getenv("APEX_TEST_LOGIN_PATH"); want != "" && os.Getenv("PATH") != want {
+		os.Exit(98)
+	}
 	args := os.Args[1:]
 	has := func(arg string) bool { return slices.Contains(args, arg) }
 	switch {

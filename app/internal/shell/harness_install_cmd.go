@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"apex/app/internal/acp"
 	"apex/internal/swarm"
 )
 
@@ -19,10 +20,10 @@ func hostCLIOnPath(id string) bool {
 		return false
 	}
 	dirs := filepath.SplitList(os.Getenv("PATH"))
-	return findHostTool(dirs, id, false) != "" || (id == "vibe" && findHostTool(dirs, "vibe-acp", false) != "")
+	return findHostTool(dirs, id, nil) != "" || (id == "vibe" && findHostTool(dirs, "vibe-acp", nil) != "")
 }
 
-func findHostTool(dirs []string, name string, trusted bool) string {
+func findHostTool(dirs []string, name string, trusted func(string) bool) string {
 	for _, dir := range dirs {
 		if !filepath.IsAbs(dir) || (runtime.GOOS == "windows" && strings.HasPrefix(dir, `\\`)) {
 			continue
@@ -30,7 +31,7 @@ func findHostTool(dirs []string, name string, trusted bool) string {
 		tool, err := exec.LookPath(filepath.Join(dir, name))
 		if err == nil {
 			// A nested command (npm's env node, or curl from bash) would use the first match too.
-			if trusted && !trustedInstallPath(tool) {
+			if trusted != nil && !trusted(tool) {
 				return ""
 			}
 			return tool
@@ -39,22 +40,89 @@ func findHostTool(dirs []string, name string, trusted bool) string {
 	return ""
 }
 
-func installSearchDirs() []string {
+// The zero value retains desktop lookup. A daemon command and its children
+// must use the same filtered search path, including on thin systemd hosts.
+type harnessTools struct {
+	dirs    []string
+	trusted func(string) bool
+}
+
+func (m *HarnessManager) hostTools() harnessTools {
+	trusted := m.trustToolPath
+	if trusted == nil {
+		trusted = trustedInstallPath
+	}
 	dirs := filepath.SplitList(os.Getenv("PATH"))
 	if runtime.GOOS == "linux" {
 		dirs = append(dirs, "/usr/local/bin", "/usr/bin", "/bin", "/snap/bin")
 	}
 	var safe []string
 	for _, dir := range dirs {
-		if filepath.IsAbs(dir) && !slices.Contains(safe, dir) && trustedInstallPath(dir) {
-			safe = append(safe, dir)
+		if !filepath.IsAbs(dir) || slices.Contains(safe, dir) || !trusted(dir) {
+			continue
 		}
+		// An otherwise trusted directory can contain a node link through
+		// writable parents. Keep it out of /usr/bin/env node's search too.
+		if node, err := exec.LookPath(filepath.Join(dir, "node")); err == nil && !trusted(node) {
+			continue
+		}
+		safe = append(safe, dir)
 	}
-	return safe
+	return harnessTools{dirs: safe, trusted: trusted}
 }
 
-func hostInstallerCommand(dirs []string, name string, args ...string) (*exec.Cmd, error) {
-	tool := func(name string) string { return findHostTool(dirs, name, true) }
+func (t harnessTools) pathEnv() string {
+	if len(t.dirs) == 0 && runtime.GOOS != "windows" {
+		// Empty PATH components search the working directory on Unix.
+		return "PATH=" + os.DevNull
+	}
+	return "PATH=" + strings.Join(t.dirs, string(os.PathListSeparator))
+}
+
+func (t harnessTools) lookup(id string, override bool) (acp.AgentConfig, error) {
+	for _, cfg := range acp.Agents() {
+		if cfg.ID != id {
+			continue
+		}
+		// An explicit absolute dev/test override is the operator's command.
+		// Bare names, including overrides, still require trusted resolution.
+		if override && filepath.IsAbs(cfg.Command) {
+			return acp.Lookup(id)
+		}
+		if filepath.Base(cfg.Command) == cfg.Command {
+			if path := findHostTool(t.dirs, cfg.Command, t.trusted); path != "" {
+				cfg.Command = path
+				return cfg, nil
+			}
+		}
+		break
+	}
+	return acp.AgentConfig{}, ErrHarnessNotInstalled
+}
+
+func (t harnessTools) node() (string, error) {
+	if t.trusted == nil {
+		return acp.Resolve("node", acp.FallbackDirs())
+	}
+	if node := findHostTool(t.dirs, "node", t.trusted); node != "" {
+		return node, nil
+	}
+	return "", swarm.HarnessInstallNeedsNode
+}
+
+func (t harnessTools) environ(extraDirs ...string) []string {
+	if t.trusted == nil {
+		return acp.EnrichedEnviron(extraDirs...)
+	}
+	env := slices.DeleteFunc(acp.SanitizedEnviron(), func(pair string) bool {
+		key, _, _ := strings.Cut(pair, "=")
+		return strings.EqualFold(key, "PATH")
+	})
+	return append(env, t.pathEnv())
+}
+
+func (t harnessTools) hostInstallerCommand(name string, args ...string) (*exec.Cmd, error) {
+	tool := func(name string) string { return findHostTool(t.dirs, name, t.trusted) }
 	var path string
 	switch name {
 	case "npm":
@@ -66,7 +134,7 @@ func hostInstallerCommand(dirs []string, name string, args ...string) (*exec.Cmd
 		if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe") {
 			// Avoid cmd.exe interpretation of --prefix, including metacharacters in the state directory.
 			cli := filepath.Join(filepath.Dir(path), "node_modules", "npm", "bin", "npm-cli.js")
-			if !trustedInstallPath(cli) {
+			if !t.trusted(cli) {
 				return nil, swarm.HarnessInstallNeedsNode
 			}
 			path, args = node, append([]string{cli}, args...)
@@ -75,6 +143,9 @@ func hostInstallerCommand(dirs []string, name string, args ...string) (*exec.Cmd
 		path = tool("uv")
 		if path == "" {
 			return nil, swarm.HarnessInstallNeedsUV
+		}
+		if tool("node") == "" {
+			return nil, swarm.HarnessInstallNeedsNode
 		}
 	case "sh":
 		path = tool("bash")
@@ -100,16 +171,16 @@ func hostInstallerCommand(dirs []string, name string, args ...string) (*exec.Cmd
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
 	}
-	cmd.Env = append(cmd.Env, "PATH="+strings.Join(dirs, string(os.PathListSeparator)), "CI=1", "NO_COLOR=1")
+	cmd.Env = append(cmd.Env, t.pathEnv(), "CI=1", "NO_COLOR=1")
 	return cmd, nil
 }
 
-func runHostInstaller(ctx context.Context, dir, name string, args ...string) error {
-	cmd, err := hostInstallerCommand(installSearchDirs(), name, args...)
+func runHostInstaller(ctx context.Context, dir ownDir, name string, args ...string) error {
+	cmd, err := dir.m.hostTools().hostInstallerCommand(name, args...)
 	if err != nil {
 		return err
 	}
-	cmd.Dir = dir
+	cmd.Dir = dir.path()
 	return runInstallProcess(ctx, cmd)
 }
 

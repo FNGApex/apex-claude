@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 
 	"apex/internal/swarm"
 )
@@ -92,13 +94,14 @@ func (m *HarnessManager) checkInstallRoot() error {
 		return swarm.HarnessInstallPermissions
 	}
 	for _, dir := range []string{m.stateDir, m.root} {
-		if info, err := os.Lstat(dir); err != nil || !info.IsDir() || !installOwner(info) {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() || !installPathOwner(dir, info) {
 			return swarm.HarnessInstallPermissions
 		}
 	}
 	for _, name := range []string{"registry.json", "registry.lock"} {
-		info, err := os.Lstat(filepath.Join(m.root, name))
-		if !errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular() || !installOwner(info)) {
+		path := filepath.Join(m.root, name)
+		info, err := os.Lstat(path)
+		if !errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular() || !installPathOwner(path, info)) {
 			return swarm.HarnessInstallPermissions
 		}
 	}
@@ -116,7 +119,7 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 	if err != nil {
 		return swarm.HarnessInstallPermissions
 	}
-	if info, err := os.Lstat(bin); err != nil || !installOwner(info) {
+	if info, err := os.Lstat(bin); err != nil || !installPathOwner(bin, info) {
 		return swarm.HarnessInstallPermissions
 	}
 	marker := m.installMarker(id)
@@ -131,7 +134,7 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 		return swarm.HarnessInstallPermissions
 	}
 	owned, err := m.ownDir("bin", id)
-	if err != nil || !owned.info.IsDir() {
+	if err != nil || !owned.info.IsDir() || !installPathOwner(dir, owned.info) {
 		return swarm.HarnessInstallPermissions
 	}
 	committed := false
@@ -152,25 +155,65 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 }
 
 func (d ownDir) validateInstall(binPath string, spec harnessSpec) error {
-	if d.m.checkInstallRoot() != nil || d.check() != nil {
+	if d.check() != nil {
 		return swarm.HarnessInstallPermissions
 	}
+	return d.m.validateHostInstall(binPath, spec)
+}
+
+// Check both the recorded program and the auxiliary programs actually used by
+// probes, logins and sessions. A pre-existing installation gets the same checks
+// as a fresh one. Missing optional CLIs disable sign-in, never enable PATH lookup.
+func (m *HarnessManager) validateHostInstall(binPath string, spec harnessSpec) error {
+	if m.checkInstallRoot() != nil {
+		return swarm.HarnessInstallPermissions
+	}
+	dir := m.installDir(spec.id)
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		if info, err := os.Lstat(path); err != nil || !info.IsDir() || !installPathOwner(path, info) {
+			return swarm.HarnessInstallPermissions
+		}
+	}
 	// Allow npm's relative .bin links, but never a target outside this installation.
-	root, err := os.OpenRoot(d.path())
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return swarm.HarnessInstallPermissions
 	}
 	defer root.Close()
 	paths := []string{binPath}
-	if spec.installKind == "claude-sdk" {
-		paths = append(paths, claudeSDKEntryPath(d.path()))
+	switch spec.id {
+	case "claude":
+		paths = append(paths, claudeSDKEntryPath(dir))
+		if cli := resolveManagedClaudeCLI(dir); cli != "" {
+			paths = append(paths, cli)
+		}
+	case "codex":
+		if cli := resolveManagedBin(dir, filepath.Join("node_modules", ".bin", "codex")); cli != "" {
+			paths = append(paths, cli)
+		}
+		for _, path := range []string{codexCLIPath(dir), codexACPIndexPath(dir)} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				paths = append(paths, path)
+			}
+		}
+	case "vibe":
+		paths = append(paths, vibeServerPath(dir))
+		bridge := filepath.Join(dir, "vibe-app-server-acp.mjs")
+		if _, err := os.Lstat(bridge); !errors.Is(err, os.ErrNotExist) {
+			paths = append(paths, bridge)
+		}
 	}
 	for _, p := range paths {
-		rel, err := filepath.Rel(d.path(), p)
-		if err != nil {
+		rel, err := filepath.Rel(dir, p)
+		if err != nil || filepath.Clean(p) != p || !filepath.IsLocal(rel) || !trustedManagedInstallPath(dir, rel) {
 			return swarm.HarnessInstallPermissions
 		}
 		if info, err := root.Stat(rel); err != nil || !info.Mode().IsRegular() {
+			return swarm.HarnessInstallPermissions
+		}
+	}
+	if spec.id == "vibe" && runtime.GOOS != "windows" {
+		if _, err := exec.LookPath(vibeServerPath(dir)); err != nil {
 			return swarm.HarnessInstallPermissions
 		}
 	}
