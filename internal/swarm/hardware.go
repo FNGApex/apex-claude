@@ -46,10 +46,11 @@ func (w *Watchdog) HostTelemetry(repoPath string) (HostHardwareProfile, Hardware
 			}
 			if h.live != nil {
 				s.GPUs, s.TopProcesses = h.live()
+				s.TopProcesses = topProcesses(slices.Clone(s.TopProcesses))
 			} else if !h.injected {
 				s.GPUs, s.TopProcesses = liveHardware()
 			}
-			s.TopProcesses = topProcesses(slices.Clone(s.TopProcesses))
+
 			h.expires = w.now().Add(3 * time.Second)
 		} else {
 			// A repository switch changes disk and lease data, not the GPU sample.
@@ -109,15 +110,16 @@ var localProfile = sync.OnceValue(func() HostHardwareProfile {
 // seven reduces scheduling noise. One million steps/ms on 16 CPUs = 100.
 func measureCPU(cores int) float64 {
 	start := time.Now()
+	elapsed := cpuTimer()
 	var best float64
 	x := uint64(1)
 	for trial := 0; trial < 7 && time.Since(start) < 25*time.Millisecond; trial++ {
-		t := time.Now()
+		t := elapsed()
 		for range 1000000 {
 			x ^= x >> 17
 			x *= 0x9e3779b97f4a7c15
 		}
-		if d := time.Since(t); d > 0 {
+		if d := elapsed() - t; d > 0 {
 			best = max(best, float64(time.Millisecond)/float64(d))
 		}
 	}

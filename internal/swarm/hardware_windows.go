@@ -123,3 +123,21 @@ func hostProcesses(ctx context.Context) []ProcessTelemetry {
 	}
 	return out
 }
+
+func addProcessCommands(context.Context, []ProcessTelemetry) {}
+
+// Windows time.Now can quantize sub-millisecond trials to a full clock tick.
+func cpuTimer() func() time.Duration {
+	counter := modKernel32.NewProc("QueryPerformanceCounter")
+	var freq, base int64
+	ok, _, _ := modKernel32.NewProc("QueryPerformanceFrequency").Call(uintptr(unsafe.Pointer(&freq)))
+	if ok == 0 || freq <= 0 {
+		return func() time.Duration { return 0 }
+	}
+	counter.Call(uintptr(unsafe.Pointer(&base)))
+	return func() time.Duration {
+		var now int64
+		counter.Call(uintptr(unsafe.Pointer(&now)))
+		return time.Duration((now - base) * int64(time.Second) / freq)
+	}
+}

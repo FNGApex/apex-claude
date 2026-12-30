@@ -70,22 +70,31 @@ func safeRAM() (float64, float64) {
 	}
 	total, _ := strconv.ParseFloat(systemOutput("/usr/sbin/sysctl", "-n", "hw.memsize"), 64)
 	data := systemOutput("/usr/bin/vm_stat")
-	var size, pages float64
-	for _, line := range strings.Split(data, "\n") {
-		if _, v, ok := strings.Cut(line, "page size of "); ok {
-			fmt.Sscan(v, &size)
-		}
-		key, v, _ := strings.Cut(line, ":")
-		switch key {
-		case "Pages free", "Pages inactive", "Pages speculative":
-			var count float64
-			fmt.Sscan(v, &count)
-			pages += count
-		}
-	}
-	return min(total, pages*size) / gibBytes, total / gibBytes
+	return parseVMStat(total, data)
 }
 
+func addProcessCommands(ctx context.Context, ps []ProcessTelemetry) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	for i, p := range ps {
+		if ctx.Err() != nil {
+			return
+		}
+		switch p.Name {
+		case "go", "git", "npm":
+			f, err := os.Open("/proc/" + strconv.Itoa(p.PID) + "/cmdline")
+			if err != nil {
+				continue
+			}
+			data, err := io.ReadAll(io.LimitReader(f, 4097))
+			f.Close()
+			if err == nil {
+				ps[i].Command = safeCommand(p.Name, data)
+			}
+		}
+	}
+}
 func hostProcesses(ctx context.Context) []ProcessTelemetry {
 	data := probeCommand(ctx, "/bin/ps", "-A", "-o", "pid=,pcpu=,rss=,comm=")
 	var out []ProcessTelemetry
@@ -106,4 +115,9 @@ func hostProcesses(ctx context.Context) []ProcessTelemetry {
 		out = append(out, ProcessTelemetry{PID: pid, CPUPct: reading(fields[1], 1000000), MemMB: rss / 1024, Name: name})
 	}
 	return out
+}
+
+func cpuTimer() func() time.Duration {
+	start := time.Now()
+	return func() time.Duration { return time.Since(start) }
 }
