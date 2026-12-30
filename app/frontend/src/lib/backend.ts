@@ -2858,6 +2858,16 @@ function reading(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+// The watchdog sends zero totals and free space when a probe fails.
+function capacity(value: unknown): number | undefined {
+  const total = reading(value);
+  return total !== undefined && total > 0 ? total : undefined;
+}
+
+function freeSpace(value: unknown, total: unknown): number | undefined {
+  return capacity(total) === undefined ? undefined : reading(value);
+}
+
 function records(value: unknown) {
   return Array.isArray(value) ? value.filter(isRecord) : [];
 }
@@ -2865,7 +2875,7 @@ function records(value: unknown) {
 function gpuList(value: unknown) {
   return records(value).map(g => ({
     index: asNumber(g.index), name: asString(g.name),
-    vramTotalMb: reading(g.vramTotalMb), vramFreeMb: reading(g.vramFreeMb),
+    vramTotalMb: capacity(g.vramTotalMb), vramFreeMb: freeSpace(g.vramFreeMb, g.vramTotalMb),
     utilPct: reading(g.utilPct), tempC: reading(g.tempC),
     driverVersion: asString(g.driverVersion), cudaVersion: asString(g.cudaVersion),
   }));
@@ -2875,8 +2885,8 @@ function hardwareProfile(h: Record<string, unknown>): HostHardwareProfile {
   return {
     os: asString(h.os), arch: asString(h.arch), shell: asString(h.shell),
     cpuModel: asString(h.cpuModel), cpuCores: reading(h.cpuCores), cpuScore: reading(h.cpuScore),
-    ramTotalGb: reading(h.ramTotalGb), gpus: gpuList(h.gpus),
-    diskPath: asString(h.diskPath), diskFreeGb: reading(h.diskFreeGb), diskTotalGb: reading(h.diskTotalGb),
+    ramTotalGb: capacity(h.ramTotalGb), gpus: gpuList(h.gpus),
+    diskPath: asString(h.diskPath), diskFreeGb: freeSpace(h.diskFreeGb, h.diskTotalGb), diskTotalGb: capacity(h.diskTotalGb),
     readyHarnesses: asStringArray(h.readyHarnesses), tags: asStringArray(h.tags),
   };
 }
@@ -2903,9 +2913,10 @@ function fleetTelemetry(raw: unknown): FleetTelemetrySnapshot {
       // Legacy watchdog consumers expect numeric defaults. Preserve absent readings here.
       watchdog: w && {
         ...normalizeSwarmHardwareSnapshot(w),
-        cpuPercent: reading(w.cpuPercent), cpuCount: reading(w.cpuCount),
-        ramFreeGb: reading(w.ramFreeGb), ramTotalGb: reading(w.ramTotalGb),
-        diskFreeGb: reading(w.diskFreeGb), diskTotalGb: reading(w.diskTotalGb),
+        cpuPercent: w.cpuUnknown === true ? undefined : reading(w.cpuPercent), cpuCount: reading(w.cpuCount),
+        ramFreeGb: freeSpace(w.ramFreeGb, w.ramTotalGb), ramTotalGb: capacity(w.ramTotalGb),
+        ramUsedPercent: capacity(w.ramTotalGb) ? reading(w.ramUsedPercent) : undefined,
+        diskFreeGb: freeSpace(w.diskFreeGb, w.diskTotalGb), diskTotalGb: capacity(w.diskTotalGb),
       },
     };
   }) };
@@ -2932,6 +2943,7 @@ export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnaps
     activeCheckouts: Math.max(0, Math.floor(asNumber(rec.activeCheckouts, 0))),
     throttled: Boolean(rec.throttled),
   };
+  if (rec.cpuUnknown === true) out.cpuUnknown = true;
   if (Array.isArray(rec.gpus)) out.gpus = gpuList(rec.gpus);
   if (Array.isArray(rec.topProcesses)) out.topProcesses = records(rec.topProcesses).map(p => ({
     pid: asNumber(p.pid), name: asString(p.name), command: asString(p.command),

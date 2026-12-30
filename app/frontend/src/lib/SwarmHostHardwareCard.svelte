@@ -66,7 +66,7 @@
       <span>{profile.cpuModel || 'Unknown CPU'} · {profile.cpuCores ?? live?.cpuCount ?? '—'} cores</span>
       <span>CPU {metric(live?.cpuPercent, '%')} · score {metric(profile.cpuScore)}</span>
       <span>RAM {metric(live?.ramFreeGb)}/{metric(live?.ramTotalGb ?? profile.ramTotalGb)} GB free</span>
-      <span>Disk {metric(live?.diskFreeGb ?? profile.diskFreeGb)} GB free</span>
+      <span>Disk {metric(live ? live.diskFreeGb : profile.diskFreeGb)} GB free</span>
     </div>
     <div class="line">
       {#each live?.gpus ?? [] as gpu}
