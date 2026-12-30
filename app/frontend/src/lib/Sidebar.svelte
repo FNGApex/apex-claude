@@ -29,7 +29,6 @@
   import type {
     AccountUsage,
     AgentInfo,
-    AgySwarmSnapshot,
     SwarmQuotaHostContext,
     ThreadInfo,
     ThreadsUsagePrefs,
@@ -51,7 +50,6 @@
     detachedWindows: ReadonlyMap<string, WindowInfo>;
     activeThreadId: string | null;
     activeTabId?: string | null;
-    agySwarms?: Record<string, AgySwarmSnapshot>;
     agents: AgentInfo[];
     usageSnapshot?: UsageSnapshot | null;
     usageDisplay?: ThreadsUsagePrefs;
@@ -92,7 +90,6 @@
     detachedWindows,
     activeThreadId,
     activeTabId = null,
-    agySwarms = {},
     agents,
     usageSnapshot = null,
     usageDisplay,
@@ -288,7 +285,7 @@
     const nativeByParent: Record<string, NativeSubagentItem[]> = {};
     for (const root of roots) {
       const tid = root.record.info.threadId;
-      const native = extractNativeSubagents(root.record, agySwarms[tid] ?? null);
+      const native = extractNativeSubagents(root.record);
       if (native.length > 0) {
         nativeByParent[tid] = native;
       }

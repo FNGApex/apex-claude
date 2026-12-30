@@ -4392,7 +4392,7 @@
 
                   <div class="settings-card shortcut-card">
                     <div class="shortcut-row"><code class="slash-key">/</code><span>Open ACP command &amp; custom skills menu</span></div>
-                    <div class="shortcut-row"><code class="slash-key">/swarm [task | --apex | board]</code><span>Start persistent cross-ACP or AGY swarm, or open Swarm Board</span></div>
+                    <div class="shortcut-row"><code class="slash-key">/swarm [on | task | board]</code><span>Start a persistent cross-ACP swarm (apex-swarmd) on any harness, or open Swarm Board</span></div>
                     <div class="shortcut-row"><code class="slash-key">/improve [filter]</code><span>Run sign-off reflection Improvement Cycle</span></div>
                     <div class="shortcut-row"><code class="slash-key">/rename &lt;title&gt;</code><span>Rename thread &amp; window title</span></div>
                     <div class="shortcut-row"><code class="slash-key">/archive</code><span>Archive and settle chat session</span></div>

@@ -110,10 +110,7 @@ type SessionManager struct {
 	reaperCancel context.CancelFunc
 	reaperDone   chan struct{}
 
-	agySwarmAppDataDirs []string // guarded by regMu; optional override for deterministic tests
-	swarmCancel         context.CancelFunc
-	swarmDone           chan struct{}
-	swarmWake           chan struct{} // buffered size 1; non-blocking wake signal for swarm watcher
+	agyAppDataDirsOverride []string // guarded by regMu; optional override for deterministic tests
 }
 
 // SetObserver registers the observer of closes and renames. Call it before the app runs.
@@ -241,7 +238,6 @@ func NewSessionManager(emitter Emitter, workspaces *WorkspaceRegistry) *SessionM
 		threads:         map[string]*thread{},
 		relocating:      map[string]bool{},
 		repoLocks:       map[string]*sync.Mutex{},
-		swarmWake:       make(chan struct{}, 1),
 		remotes:         newRemoteThreads(),
 	}
 }
@@ -2030,10 +2026,6 @@ func (m *SessionManager) Shutdown() {
 	reaperCancel := m.reaperCancel
 	reaperDone := m.reaperDone
 	m.reaperCancel = nil
-	swarmCancel := m.swarmCancel
-	swarmDone := m.swarmDone
-	m.swarmCancel = nil
-	m.swarmDone = nil
 	threads := slices.Clone(m.order)
 	m.regMu.Unlock()
 
@@ -2043,12 +2035,6 @@ func (m *SessionManager) Shutdown() {
 	}
 	if reaperDone != nil {
 		<-reaperDone
-	}
-	if swarmCancel != nil {
-		swarmCancel()
-	}
-	if swarmDone != nil {
-		<-swarmDone
 	}
 	if broker != nil {
 		_ = broker.Close()
@@ -2256,7 +2242,6 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 	t.revokeVaultMCP = m.revokeVaultMCPToken
 	t.revokeBrowserMCP = m.revokeBrowserMCPToken
 	t.onTurnDone = m.onThreadTurnDone
-	t.onSwarmHint = m.NotifySwarmHint
 	t.onUsage = func(harness, accountID, model string, inputTok, outputTok int64, costUSD float64) {
 		if u := m.usageService(); u != nil {
 			u.RecordUsage(harness, accountID, model, inputTok, outputTok, costUSD)

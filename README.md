@@ -70,8 +70,7 @@ Wails) for running multiple coding agents side by side over the Agent Client Pro
   Orchestrator → MA Feature Orchestrator combs + sequential per-repo DevOps Merge Resolver + deterministic/on-demand
   Hardware Watchdog + subagent-free Swarm Workers; elastic lifecycle that survives TUI disconnects and buffers HITL
   updates and auto-wakes the parent HITL agent thread via `deliverIncoming`; opt-in per orchestrator via
-  `metadata.swarm: true` or `.apex/config.json` `orchestration.mode: "swarm"`) alongside native Google Antigravity
-  **`/swarm`** support inside one unified `SwarmPane` (with persisted Swarm menu zoom, **Overview** with Watchdog
+  `metadata.swarm: true` or `.apex/config.json` `orchestration.mode: "swarm"`), shown in `SwarmPane` (with persisted Swarm menu zoom, **Overview** with Watchdog
   telemetry / Feature Combs / Merge Queue / compact expandable HITL Inbox / Reflections, per-agent **Board** showing
   each message separately, **Members** + transcript viewer, and expanding radial Core-Hub **Graph** with free pan/zoom
   camera, auto-pruning of finished features, and progressive timeline replay), `/swarm [task | --apex

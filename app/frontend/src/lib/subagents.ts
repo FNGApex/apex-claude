@@ -1,12 +1,11 @@
 import type { ToolCallBlock } from './stream';
 import type { ThreadRecord } from './threads';
-import type { AgySwarmSnapshot } from './types';
 
 export type NativeSubagentStatus = 'running' | 'completed' | 'failed';
-export type NativeSubagentSource = 'agy' | 'agy-swarm' | 'claude' | 'native';
+export type NativeSubagentSource = 'agy' | 'claude' | 'native';
 
 export interface NativeSubagentItem {
-  /** Stable ID within the parent thread (`tool:<toolCallId>` or `swarm:<memberName>`). */
+  /** Stable ID within the parent thread (`tool:<toolCallId>`). */
   id: string;
   parentThreadId: string;
   source: NativeSubagentSource;
@@ -17,7 +16,6 @@ export interface NativeSubagentItem {
   progressLog: string;
   outputText: string;
   conversationId?: string;
-  swarmMemberName?: string;
   model?: string;
   timestamp?: string;
 }
@@ -202,59 +200,21 @@ function detectNativeSubagentTool(
 
 /**
  * Extracts all harness-native subagents spawned inside a thread (Claude Agent/Task, AGY
- * invoke_subagent + /swarm members) while excluding ApexCode MCP spawns
+ * invoke_subagent) while excluding ApexCode MCP spawns
  * (which already appear as full child ThreadRecords).
  */
 export function extractNativeSubagents(
   thread: ThreadRecord | null | undefined,
-  agySwarm?: AgySwarmSnapshot | null,
 ): NativeSubagentItem[] {
   if (!thread) return [];
   const items: NativeSubagentItem[] = [];
-  const seenConvIds = new Set<string>();
   const harness = thread.session.harness || thread.info.harness;
 
   for (const block of thread.session.blocks) {
     if (block.kind !== 'tool_call') continue;
     const item = detectNativeSubagentTool(block, thread.info.threadId, harness);
     if (!item) continue;
-    if (item.conversationId) {
-      seenConvIds.add(item.conversationId);
-    }
     items.push(item);
-  }
-
-  if (agySwarm?.exists && Array.isArray(agySwarm.members)) {
-    for (const member of agySwarm.members) {
-      if (!member.name || member.role === 'coordinator' || member.name === 'coordinator') {
-        continue;
-      }
-      if (member.conversationId && seenConvIds.has(member.conversationId)) {
-        continue;
-      }
-      const status: NativeSubagentStatus = member.killed
-        ? 'failed'
-        : member.state === 'working'
-          ? 'running'
-          : 'completed';
-      items.push({
-        id: `swarm:${member.name}`,
-        parentThreadId: thread.info.threadId,
-        source: 'agy-swarm',
-        title: member.name,
-        role: member.role || 'swarm worker',
-        status,
-        prompt: member.task || '',
-        progressLog: member.lastPostSnippet || '',
-        outputText: member.lastPostSnippet || '',
-        ...(member.conversationId ? { conversationId: member.conversationId } : {}),
-        swarmMemberName: member.name,
-        ...(member.appliedModel || member.model
-          ? { model: member.appliedModel || member.model }
-          : {}),
-        ...(member.lastPostTime ? { timestamp: member.lastPostTime } : {}),
-      });
-    }
   }
 
   return items;
@@ -264,8 +224,6 @@ export function nativeSubagentBadge(source: NativeSubagentSource): string {
   switch (source) {
     case 'agy':
       return 'AGY·nat';
-    case 'agy-swarm':
-      return 'SWARM';
     case 'claude':
       return 'CLD·nat';
     default:

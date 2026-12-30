@@ -43,6 +43,9 @@ describe('parseSlashCommand', () => {
     });
     expect(parseSlashCommand('/swarm')).toEqual({ kind: 'swarm', goal: '' });
     expect(parseSlashCommand('/swarm fix auth')).toEqual({ kind: 'swarm', goal: 'fix auth' });
+    for (const goal of ['on', 'board', '--apex', '--apex fix auth']) {
+      expect(parseSlashCommand(`/swarm ${goal}`)).toEqual({ kind: 'swarm', goal });
+    }
     expect(parseSlashCommand('/improve')).toEqual({ kind: 'improve' });
     expect(parseSlashCommand('  /IMPROVE  ')).toEqual({ kind: 'improve' });
     expect(parseSlashCommand('/improve swarm=sw-1')).toEqual({
