@@ -13,10 +13,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"apex/internal/privatefs"
 )
 
 const (
@@ -63,14 +66,18 @@ func readDaemonInfo(stateDir string, readFile func(string) ([]byte, error)) (Dae
 // WriteDaemonInfo writes <stateDir>/swarmd.json atomically with 0600 permissions.
 func WriteDaemonInfo(stateDir string, info DaemonInfo) error {
 	dir := filepath.Clean(stateDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+	// Preserve the POSIX state directory mode. On Windows only privatefs
+	// should create parents, so a junction cannot redirect directory creation.
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(DaemonInfoPath(dir), append(data, '\n'))
+	return privatefs.WriteFileAtomic(DaemonInfoPath(dir), append(data, '\n'))
 }
 
 // RemoveDaemonInfo deletes <stateDir>/swarmd.json if present.

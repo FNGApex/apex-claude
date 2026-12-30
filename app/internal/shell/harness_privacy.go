@@ -118,17 +118,7 @@ func prepareCredentialParents(dir, name string) error {
 }
 
 func protectExistingCredential(path string) error {
-	if runtime.GOOS != "windows" {
-		return nil
-	}
-	err := privatefs.Protect(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return errCredentialProtection
-	}
-	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+	if err := privatefs.ProtectFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errCredentialProtection
 	}
 	return nil
@@ -181,36 +171,16 @@ func prepareCodexTools(dir string) error {
 	return errors.Join(skills, prepare(filepath.Join("tmp", "arg0-windows")))
 }
 
-// Never write the bytes until the open parent and the temporary file are
-// private. Use the same directory handle for cleanup and atomic replacement.
 func writeCredential(path string, data []byte) error {
-	dir, name := filepath.Dir(path), filepath.Base(path)
 	if runtime.GOOS != "windows" {
-		return store.WriteMode(dir, name, data, 0o600, os.Rename)
+		return store.WriteMode(filepath.Dir(path), filepath.Base(path), data, 0o600, os.Rename)
 	}
+	// Repair the old file too, in case replacement fails and it stays in use.
 	if err := protectExistingCredential(path); err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
+	if err := privatefs.WritePrivateFileAtomic(path, data); err != nil {
 		return errCredentialProtection
-	}
-	defer root.Close()
-	tmp, err := privatefs.CreatePrivateTemp(dir, ".tmp-*")
-	if err != nil {
-		return errCredentialProtection
-	}
-	base := filepath.Base(tmp.Name())
-	_, err = tmp.Write(data)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil || retryFile(func() error { return root.Rename(base, name) }) != nil {
-		_ = root.Remove(base)
-		return errors.New("cannot save the harness credentials")
 	}
 	return nil
 }
