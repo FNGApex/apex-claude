@@ -160,6 +160,80 @@ func TestHostHarnessOutdatedDaemon(t *testing.T) {
 	if _, err := svc.StartHostHarnessLogin(id, "claude", "acc-1"); err != errHostHarnessOutdated {
 		t.Fatalf("start: %v", err)
 	}
+	if err := svc.InstallHostHarness(id, "claude"); err != swarm.HarnessInstallUnsupported {
+		t.Fatalf("install: %v", err)
+	}
+}
+
+func TestInstallHostHarness(t *testing.T) {
+	svc := answeringHost(t, func(w http.ResponseWriter, params string) {
+		if params != `{"harness":"codex"}` {
+			t.Errorf("unexpected params: %s", params)
+		}
+		_, _ = w.Write([]byte(`{"result":{"ok":true}}`))
+	})
+	if err := svc.InstallHostHarness("h1", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.InstallHostHarness(localSwarmHostID, "codex"); err == nil {
+		t.Fatal("accepted local host")
+	}
+	if err := svc.InstallHostHarness("h1", "../codex"); err != swarm.HarnessInstallUnknown {
+		t.Errorf("invalid ID: %v", err)
+	}
+	legacy := answeringHost(t, func(w http.ResponseWriter, _ string) {
+		_, _ = w.Write([]byte(`{"result":{"harnesses":[{"id":"codex"}],"logins":[]}}`))
+	})
+	if list, err := legacy.ListHostHarnesses("h1"); err != nil || !list.Supported || list.InstallSupported {
+		t.Errorf("host with accounts only: %+v %v", list, err)
+	}
+}
+
+func TestHostHarnessInstallErrors(t *testing.T) {
+	const leak = "/home/operator/secret"
+	svc := answeringHost(t, func(w http.ResponseWriter, _ string) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": swarm.RPCError{
+			Code: swarm.RPCHarnessError, Message: leak + testHostToken,
+		}})
+	})
+	if err := svc.InstallHostHarness("h1", "codex"); err != swarm.HarnessInstallFailed {
+		t.Errorf("unsafe install refusal: %v", err)
+	}
+	if _, err := svc.ListHostHarnesses("h1"); err == nil || strings.Contains(err.Error(), leak) || strings.Contains(err.Error(), testHostToken) {
+		t.Errorf("unsafe list refusal: %v", err)
+	}
+
+	harnesses := []swarm.HostHarness{
+		{ID: "codex", Installing: true, OnPath: true},
+		{ID: "vibe", InstallError: swarm.HarnessInstallNeedsUV.Error()},
+		{ID: "grok", InstallError: leak + testHostToken},
+	}
+	svc = answeringHost(t, func(w http.ResponseWriter, _ string) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": swarm.HostHarnessList{
+			InstallSupported: true, Harnesses: harnesses,
+		}})
+	})
+	list, err := svc.ListHostHarnesses("h1")
+	if err != nil || !list.InstallSupported || len(list.Harnesses) != len(harnesses) {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	em := svc.emitter.(*captureEmitter)
+	for i, h := range harnesses {
+		data, _ := json.Marshal(h)
+		svc.handleHostHarnessEvent("h1", swarm.DaemonEvent{Type: swarm.EventHarnessChanged, Data: data})
+		ev := waitHarnessEvent(t, em, h.ID, func(ev SwarmHostHarnessEvent) bool {
+			return ev.HostID == "h1" && ev.Harness != nil && ev.Harness.ID == h.ID
+		})
+		want := h.InstallError
+		if h.ID == "grok" {
+			want = swarm.HarnessInstallFailed.Error()
+		}
+		for _, got := range []swarm.HostHarness{list.Harnesses[i], *ev.Harness} {
+			if got.InstallError != want || got.OnPath != h.OnPath || got.Installing != h.Installing || got.Installed {
+				t.Errorf("install state: %+v", got)
+			}
+		}
+	}
 }
 
 func TestOpenHostHarnessLogin(t *testing.T) {

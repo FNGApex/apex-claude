@@ -146,6 +146,7 @@ func cleanTime(s string) string {
 }
 
 func cleanHostHarness(h *swarm.HostHarness) {
+	h.InstallError = swarm.SafeInstallError(h.InstallError)
 	for i := range h.Accounts {
 		cleanHostAccount(&h.Accounts[i])
 	}
@@ -182,6 +183,8 @@ func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, err
 	err := s.callHostHarness(hostID, "harness.list", nil, &out.HostHarnessList)
 	if errors.Is(err, errHostHarnessOutdated) {
 		out.Supported, err = false, nil
+	} else if err != nil {
+		return SwarmHostHarnesses{}, errors.New("could not list harnesses on this host; check the connection and retry")
 	}
 	if out.Harnesses == nil {
 		out.Harnesses = []swarm.HostHarness{}
@@ -196,6 +199,20 @@ func (s *SwarmService) ListHostHarnesses(hostID string) (SwarmHostHarnesses, err
 		cleanHostLogin(&out.Logins[i])
 	}
 	return out, err
+}
+
+// InstallHostHarness starts a managed install on a paired host. ListHostHarnesses reports its progress.
+func (s *SwarmService) InstallHostHarness(hostID, harness string) error {
+	if hostID == localSwarmHostID {
+		return errors.New("install harnesses on this computer in Settings, under Harnesses")
+	}
+	client, _, err := s.hostClient(hostID)
+	if err != nil {
+		return swarm.HarnessInstallUnavailable
+	}
+	ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostHarnessTimeout)
+	defer cancel()
+	return client.InstallHarness(ctx, harness)
 }
 
 // AddHostHarnessAccount creates an account on a paired host. It still needs a sign-in.
