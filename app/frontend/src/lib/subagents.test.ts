@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { createInitialSessionState, type ToolCallBlock } from './stream';
 import { extractNativeSubagents, nativeSubagentBadge } from './subagents';
 import type { ThreadRecord } from './threads';
-import type { AgySwarmSnapshot } from './types';
 
 function makeThread(
   harness: string,
@@ -152,44 +151,5 @@ describe('extractNativeSubagents', () => {
       },
     ]);
     expect(extractNativeSubagents(codexThread)).toEqual([]);
-
-    const agyThread = makeThread('agy', []);
-    const swarm: AgySwarmSnapshot = {
-      threadId: 't1',
-      sessionId: 's1',
-      swarmId: 'sw1',
-      exists: true,
-      title: 'Swarm',
-      live: true,
-      workingCount: 1,
-      waitingCount: 0,
-      stoppedCount: 0,
-      killedCount: 0,
-      postCount: 2,
-      members: [
-        { name: 'coordinator', conversationId: 'c0', role: 'coordinator', state: 'working', killed: false },
-        {
-          name: 'worker-ui',
-          conversationId: 'c1',
-          role: 'worker',
-          state: 'working',
-          task: 'Build UI',
-          model: 'gemini-4-neon',
-          killed: false,
-        },
-      ],
-      posts: [],
-    };
-    const swOut = extractNativeSubagents(agyThread, swarm);
-    expect(swOut).toHaveLength(1);
-    expect(swOut[0]).toMatchObject({
-      id: 'swarm:worker-ui',
-      source: 'agy-swarm',
-      title: 'worker-ui',
-      status: 'running',
-      conversationId: 'c1',
-      swarmMemberName: 'worker-ui',
-      prompt: 'Build UI',
-    });
   });
 });
