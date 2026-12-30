@@ -269,6 +269,24 @@ func TestRepoBundlePushAndFetchRPC(t *testing.T) {
 		t.Fatalf("repoB HEAD moved: %s != %s", got, repoBHeadBefore)
 	}
 
+	// Scoped imports bind the known branch tip to an exact create-only host ref.
+	scoped := map[string]any{"branch": fetched.Branch, "bundleBase64": fetched.BundleBase64, "hostId": "paired"}
+	for _, tc := range []struct{ host, sha string }{
+		{"paired", ""}, {"../escape", featSHA}, {"nested/id", featSHA}, {"paired", baseSHA}, {"", featSHA},
+	} {
+		scoped["hostId"], scoped["expectedCommit"] = tc.host, tc.sha
+		if err := clientB.Call(ctx, "repo.bundle.push", scoped, nil); err == nil || strings.Contains(err.Error(), repoB) {
+			t.Fatalf("invalid scoped import %+v: %v", tc, err)
+		}
+	}
+	scoped["hostId"], scoped["expectedCommit"] = "paired", featSHA
+	if err := clientB.Call(ctx, "repo.bundle.push", scoped, &pushed); err != nil || pushed.QuarantineRef != "refs/apex-fleet/paired/feat/rpc-test" || pushed.Commit != featSHA {
+		t.Fatalf("scoped push: %+v, %v", pushed, err)
+	}
+	if err := clientB.Call(ctx, "repo.bundle.push", scoped, nil); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("repeated scoped push: %v", err)
+	}
+
 	// 3. Oversized base64 push must be rejected BEFORE decoding with safe error.
 	origLimit := repoBundleMaxBytes
 	repoBundleMaxBytes = 128

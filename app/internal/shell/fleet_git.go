@@ -148,14 +148,14 @@ func (s *SwarmService) FetchBranchFromHost(ctx context.Context, hostID, remoteRe
 	if err != nil {
 		return swarm.GitBundleImport{}, err
 	}
-	return fetchFleetBundle(ctx, client, redact, remoteRepoPath, resolvedLocal, branch, baseCommit, "")
+	return fetchFleetBundle(ctx, client, redact, remoteRepoPath, resolvedLocal, branch, baseCommit, swarm.GitBundleImportOptions{})
 }
 
-func fetchFleetBundle(ctx context.Context, client *swarm.Client, redact hostInfoRedactor, remoteRepoPath, resolvedLocal, branch, baseCommit, hostID string) (swarm.GitBundleImport, error) {
+func fetchFleetBundle(ctx context.Context, client *swarm.Client, redact hostInfoRedactor, remoteRepoPath, resolvedLocal, branch, baseCommit string, opts swarm.GitBundleImportOptions) (swarm.GitBundleImport, error) {
 	params := map[string]any{
 		"branch": branch,
 	}
-	if hostID != "" {
+	if opts.HostID != "" {
 		params["preferIncremental"] = true
 	}
 	if p := strings.TrimSpace(remoteRepoPath); p != "" {
@@ -179,17 +179,18 @@ func fetchFleetBundle(ctx context.Context, client *swarm.Client, redact hostInfo
 	if err := swarm.ValidateGitCommitSHA(fetched.Commit); err != nil {
 		return swarm.GitBundleImport{}, fmt.Errorf("host returned invalid commit sha: %w", err)
 	}
-	if hostID != "" {
-		size := int64(base64.StdEncoding.DecodedLen(len(fetched.BundleBase64))) - int64(len(fetched.BundleBase64)-len(strings.TrimRight(fetched.BundleBase64, "=")))
-		if size != fetched.Bytes || size <= 0 || redact(fetched.Commit) != fetched.Commit {
+	if opts.ExpectedCommit != "" && fetched.Commit != opts.ExpectedCommit {
+		return swarm.GitBundleImport{}, errors.New("paired branch tip changed during fetch")
+	}
+	if opts.HostID != "" {
+		pad := len(fetched.BundleBase64) - len(strings.TrimRight(fetched.BundleBase64, "="))
+		size := base64.StdEncoding.DecodedLen(len(fetched.BundleBase64)) - pad
+		if pad > 2 || int64(size) != fetched.Bytes || size <= 0 || redact(fetched.Commit) != fetched.Commit {
 			return swarm.GitBundleImport{}, errors.New("invalid bundle metadata")
 		}
 	}
-	imported, err := swarm.ImportBranchBundleBase64(ctx, resolvedLocal, branch, fetched.BundleBase64, swarm.GitBundleImportOptions{
-		MaxBytes:       swarm.DefaultMaxGitBundleBytes,
-		ExpectedCommit: fetched.Commit,
-		HostID:         hostID,
-	})
+	opts.ExpectedCommit = fetched.Commit
+	imported, err := swarm.ImportBranchBundleBase64(ctx, resolvedLocal, branch, fetched.BundleBase64, opts)
 	if err != nil {
 		return swarm.GitBundleImport{}, err
 	}

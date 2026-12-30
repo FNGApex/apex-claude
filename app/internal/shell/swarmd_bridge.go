@@ -83,6 +83,8 @@ type SwarmService struct {
 	deliveredHITL map[string]map[int]struct{} // swarmID -> delivered HITL seqs
 	refusedAcks   map[string]int              // swarmID -> highest HITL seq whose ack a lock refused
 
+	fleetSyncAttempts [8]time.Time // guarded by mu, shared across UI, MCP and placement
+
 	hosts swarmHostSet
 	locks *swarmLockKeeper
 

@@ -234,7 +234,7 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 					}
 
 					rInfo, rErr := queryHostRepoInfo(probeCtx, client, redact, remoteRepoPath)
-					if rErr != nil {
+					if rErr != nil || (req.SyncBranch && !validFleetSyncRepo(rInfo, remoteRepoPath)) {
 						mu.Lock()
 						preRejects[hostID] = "host cannot verify repository identity"
 						mu.Unlock()
@@ -289,7 +289,7 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	}
 
 	hostID := decision.SelectedHostID
-	client, _, err := s.hostClient(hostID)
+	client, host, err := s.hostClient(hostID)
 	if err != nil {
 		return swarm.SwarmSnapshot{}, redactFleetGitError(err, redact)
 	}
@@ -305,6 +305,16 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	}
 	if remoteReq.SwarmID == "" {
 		remoteReq.SwarmID = newAutoSwarmID()
+	}
+
+	var synced *swarm.SwarmPlacementInfo
+	if req.SyncBranch {
+		var remotePath string
+		synced, remotePath, err = s.pushBeforeCreate(ctx, client, host, req, localInfo, remoteRepoInfos[hostID])
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+		remoteReq.RepoPaths = []string{remotePath}
 	}
 
 	createCtx, createCancel := context.WithTimeout(ctx, fleetRemoteCreateTimeout)
@@ -354,7 +364,10 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	localHead := strings.TrimSpace(localInfo.HeadCommit)
 	var commitsMatch *bool
 	var syncNote string
-	if localHead != "" && remoteHead != "" && remoteHead != "unknown" {
+	if synced != nil {
+		remoteHead, remoteInfo.HeadBranch = synced.RemoteHeadCommit, synced.RemoteBranch
+		localHead, commitsMatch, syncNote = synced.LocalHeadCommit, synced.CommitsMatch, synced.RepoSyncNote
+	} else if localHead != "" && remoteHead != "" && remoteHead != "unknown" {
 		match := strings.EqualFold(localHead, remoteHead)
 		commitsMatch = &match
 		if match {

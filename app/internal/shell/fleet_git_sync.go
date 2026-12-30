@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -29,6 +30,20 @@ type FleetSyncBranchResult struct {
 	Summary       string `json:"summary"`
 }
 
+// Reserve before Git or RPC work, including failed attempts. Keep a bounded
+// sliding window across all hosts so rotating host IDs cannot bypass the limit.
+func (s *SwarmService) reserveFleetSync(now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, at := range s.fleetSyncAttempts {
+		if now.Sub(at) >= time.Minute {
+			s.fleetSyncAttempts[i] = now
+			return nil
+		}
+	}
+	return errors.New("fleet sync rate limit reached, retry in a minute")
+}
+
 // SyncFleetBranch transfers one branch to a create-only quarantine ref.
 // RepoPath is always local. Only the paired host's default is sent over RPC.
 func (s *SwarmService) SyncFleetBranch(req FleetSyncBranchRequest) (FleetSyncBranchResult, error) {
@@ -46,6 +61,12 @@ func (s *SwarmService) SyncFleetBranch(req FleetSyncBranchRequest) (FleetSyncBra
 		return none, swarm.ErrGitBranchInvalid
 	}
 	if err := swarm.ValidateFleetHostID(req.HostID); err != nil {
+		return none, err
+	}
+	if !filepath.IsAbs(req.RepoPath) || strings.ContainsAny(req.RepoPath, "\x00\r\n") {
+		return none, swarm.ErrGitRepoInvalid
+	}
+	if err := s.reserveFleetSync(time.Now()); err != nil {
 		return none, err
 	}
 	client, host, err := s.hostClient(req.HostID)
@@ -77,8 +98,7 @@ func (s *SwarmService) fleetSyncRepos(ctx context.Context, client *swarm.Client,
 	if configured == "" {
 		configured = s.cachedHostDefaultRepoPath(host.ID)
 	}
-	doc, _ := readSwarmHosts(s.stateDir)
-	redact := s.currentHostInfoRedactor(doc)
+	redact := s.currentRedactor()
 	remote, err := queryHostRepoInfo(ctx, client, redact, configured)
 	if err != nil || !validFleetSyncRepo(remote, configured) || !hasCommonRootCommit(local.RootCommits, remote.RootCommits) {
 		return none, none, errors.New("cannot verify matching paired repository and path")
@@ -89,12 +109,14 @@ func (s *SwarmService) fleetSyncRepos(ctx context.Context, client *swarm.Client,
 func validFleetSyncRepo(info swarm.GitRepoInfo, configured string) bool {
 	// The peer may run a different OS. Accept clean absolute Unix and drive paths.
 	p := strings.ReplaceAll(info.RepoPath, "\\", "/")
-	if p == "" || strings.TrimSpace(p) != p || strings.ContainsAny(p, "\x00\r\n") || strings.Contains(p, "[redacted]") ||
+	if p == "" || strings.TrimSpace(p) != p || strings.ContainsAny(p, "\x00\r\n\t") || strings.Contains(p, "[redacted]") ||
 		(configured != "" && p != strings.ReplaceAll(configured, "\\", "/")) {
 		return false
 	}
 	if looksLikeWindowsPath(p) && len(p) >= 3 && p[1] == ':' {
 		p = p[2:]
+	} else if p != info.RepoPath {
+		return false
 	}
 	if !path.IsAbs(p) || path.Clean(p) != p || swarm.ValidateGitCommitSHA(info.HeadCommit) != nil ||
 		(info.HeadBranch != "" && swarm.ValidateGitBranchName(info.HeadBranch) != nil) {
@@ -114,8 +136,7 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 	if err != nil {
 		return none, err
 	}
-	doc, _ := readSwarmHosts(s.stateDir)
-	redact := s.currentHostInfoRedactor(doc)
+	redact := s.currentRedactor()
 	if redact(ref) != ref {
 		return none, errors.New("unsafe fleet reference")
 	}
@@ -132,6 +153,9 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 			}
 			return none, errors.New("cannot export local branch")
 		}
+		if redact(exp.Commit) != exp.Commit {
+			return none, errors.New("unsafe branch metadata")
+		}
 		if req.ExpectedCommit != "" {
 			current, e := s.GetLocalRepoInfo(ctx, local.RepoPath)
 			if e != nil || current.HeadBranch != req.Branch || current.HeadCommit != req.ExpectedCommit || exp.Commit != req.ExpectedCommit {
@@ -140,9 +164,13 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 		}
 		imported, err = pushFleetBundle(ctx, client, redact, remote.RepoPath, exp, req.HostID)
 	} else {
-		imported, err = fetchFleetBundle(ctx, client, redact, remote.RepoPath, local.RepoPath, req.Branch, local.HeadCommit, req.HostID)
+		opts := swarm.GitBundleImportOptions{HostID: req.HostID}
+		if req.Branch == remote.HeadBranch {
+			opts.ExpectedCommit = remote.HeadCommit
+		}
+		imported, err = fetchFleetBundle(ctx, client, redact, remote.RepoPath, local.RepoPath, req.Branch, local.HeadCommit, opts)
 	}
-	if err != nil || imported.QuarantineRef != ref || redact(imported.Commit) != imported.Commit {
+	if err != nil || imported.QuarantineRef != ref || swarm.ValidateGitCommitSHA(imported.Commit) != nil || redact(imported.Commit) != imported.Commit {
 		// Never reflect raw Git diagnostics, paths or peer errors into UI/MCP.
 		return none, errors.New("fleet bundle transfer failed or quarantine ref already exists")
 	}
@@ -151,4 +179,50 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 		CommitSHA: imported.Commit, QuarantineRef: ref,
 		Summary: fmt.Sprintf("Stored %s in %s quarantine at %s. HEAD and checkout are unchanged.", shortCommitSHA(imported.Commit), destination, ref),
 	}, nil
+}
+
+// pushBeforeCreate uses the same paired client for inspection, transfer and
+// creation. Recheck the selected repository after auto placement's probes.
+func (s *SwarmService) pushBeforeCreate(ctx context.Context, client *swarm.Client, host SwarmHostProfile, req CreateSwarmRequest, selectedLocal, selectedRemote swarm.GitRepoInfo) (*swarm.SwarmPlacementInfo, string, error) {
+	if len(req.RepoPaths) != 1 {
+		return nil, "", errors.New("syncBranch requires one local repository")
+	}
+	if err := swarm.ValidateFleetHostID(host.ID); err != nil {
+		return nil, "", err
+	}
+	if err := s.reserveFleetSync(time.Now()); err != nil {
+		return nil, "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	local, remote, err := s.fleetSyncRepos(ctx, client, host, req.RepoPaths[0])
+	if err != nil {
+		return nil, "", err
+	}
+	if local.HeadBranch == "" {
+		return nil, "", errors.New("syncBranch requires an attached local branch")
+	}
+	if selectedLocal.RepoPath != "" && (selectedLocal.RepoPath != local.RepoPath ||
+		selectedLocal.HeadCommit != local.HeadCommit || selectedLocal.HeadBranch != local.HeadBranch ||
+		selectedRemote.RepoPath != remote.RepoPath) {
+		return nil, "", errors.New("repository or local HEAD changed during placement")
+	}
+	res, err := s.transferFleetBranch(ctx, client, FleetSyncBranchRequest{
+		Direction: "push", HostID: host.ID, Branch: local.HeadBranch, ExpectedCommit: local.HeadCommit,
+	}, local, remote)
+	if err != nil {
+		return nil, "", err
+	}
+	match := local.HeadCommit == remote.HeadCommit
+	redact := s.currentRedactor()
+	note := "Remote HEAD matches local HEAD. "
+	if !match {
+		note = "Remote HEAD differs from local HEAD. "
+	}
+	return &swarm.SwarmPlacementInfo{
+		HostPolicy: "explicit", SelectedHostID: host.ID, SelectedHostName: redact(host.Name),
+		RemoteHeadCommit: remote.HeadCommit, RemoteBranch: remote.HeadBranch,
+		LocalHeadCommit: local.HeadCommit, CommitsMatch: &match,
+		RepoSyncNote: redact(note + res.Summary),
+	}, remote.RepoPath, nil
 }
