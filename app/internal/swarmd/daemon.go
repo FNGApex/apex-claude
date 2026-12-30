@@ -1410,6 +1410,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			PreferredHarness: d.getPreferredHarness(p.SwarmID),
 			RepoPath:         p.RepoPath,
 			FeatureID:        p.FeatureID,
+			SpawnedBy:        swarm.RoleHITL,
 			Branch:           p.Branch,
 			Worktree:         p.Worktree,
 			Lazy:             p.Role == swarm.RoleHardwareWatchdog && strings.TrimSpace(p.Brief) == "",

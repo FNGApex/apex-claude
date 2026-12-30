@@ -800,6 +800,8 @@ func (s *Store) AddMember(swarmID string, m Member) (Member, error) {
 		return Member{}, err
 	}
 	m.Name = strings.TrimSpace(m.Name)
+	m.FeatureID = strings.TrimSpace(m.FeatureID)
+	m.SpawnedBy = strings.TrimSpace(m.SpawnedBy)
 	if err := validateMemberName(m.Name); err != nil {
 		return Member{}, err
 	}
@@ -842,6 +844,36 @@ func (s *Store) AddMember(swarmID string, m Member) (Member, error) {
 	mf.Members[m.Name] = m
 	if err := writeJSONAtomic(dir, fileMembersJSON, mf); err != nil {
 		return Member{}, err
+	}
+
+	if m.Role == RoleSwarmWorker && (m.FeatureID != "" || m.SpawnedBy != "") {
+		features, err := readFeaturesFile(dir)
+		if err != nil {
+			return Member{}, err
+		}
+		matchIdx := -1
+		if m.FeatureID != "" {
+			for i := range features {
+				if features[i].ID == m.FeatureID {
+					matchIdx = i
+					break
+				}
+			}
+		} else {
+			for i := range features {
+				if features[i].OrchestratorName == m.SpawnedBy {
+					matchIdx = i
+					break
+				}
+			}
+		}
+		if matchIdx >= 0 && m.Name != features[matchIdx].OrchestratorName && !slices.Contains(features[matchIdx].WorkerNames, m.Name) {
+			features[matchIdx].WorkerNames = append(nonNilStrings(features[matchIdx].WorkerNames), m.Name)
+			features[matchIdx].UpdatedAt = s.stamp()
+			if err := writeJSONAtomic(dir, fileFeaturesJSON, features); err != nil {
+				return Member{}, err
+			}
+		}
 	}
 
 	// Track any new repo path in swarm.json.

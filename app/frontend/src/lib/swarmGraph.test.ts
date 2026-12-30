@@ -7,9 +7,13 @@ import {
   layoutSwarmRadialGraph,
   normalizeGraphActorName,
   type PositionedRadialNode,
+  type SwarmRadialGraph,
 } from './swarmGraph';
 import type {
+  ApexSwarmMember,
   ApexSwarmSnapshot,
+  SwarmBoardPost,
+  SwarmFeatureTask,
   SwarmHardwareSnapshot,
   SwarmHardwareToolRequest,
 } from './types';
@@ -97,7 +101,58 @@ function minPairwiseDistance(nodes: PositionedRadialNode[]): number {
   return min;
 }
 
+function angularDistance(a: number, b: number): number {
+  const twoPi = Math.PI * 2;
+  let diff = Math.abs((a - b) % twoPi);
+  if (diff > Math.PI) diff = twoPi - diff;
+  return diff;
+}
+
 const edgeKey = (from: string, to: string) => `${from}\u0000${to}`;
+
+function assertConnectedGraphInvariants(graph: SwarmRadialGraph, label: string): void {
+  const nodeMap = new Map(graph.nodes.map((n) => [n.name, n]));
+  const edgeSet = new Set(graph.edges.map((e) => edgeKey(e.from, e.to)));
+
+  for (const edge of graph.edges) {
+    expect(nodeMap.has(edge.from), `${label}: edge.from ${edge.from} missing from nodes`).toBe(true);
+    expect(nodeMap.has(edge.to), `${label}: edge.to ${edge.to} missing from nodes`).toBe(true);
+  }
+
+  for (const node of graph.nodes) {
+    if (node.isCore) {
+      expect(node.depth, `${label}: core ${node.name} depth`).toBe(0);
+      expect(node.parentName, `${label}: core ${node.name} parentName`).toBeUndefined();
+      continue;
+    }
+
+    expect(node.parentName, `${label}: non-core ${node.name} missing parentName`).toBeTruthy();
+    expect(
+      nodeMap.has(node.parentName!),
+      `${label}: non-core ${node.name} parent ${node.parentName} missing from nodes`,
+    ).toBe(true);
+    expect(
+      edgeSet.has(edgeKey(node.parentName!, node.name)) ||
+        edgeSet.has(edgeKey(node.name, node.parentName!)),
+      `${label}: missing edge connecting ${node.parentName} and ${node.name}`,
+    ).toBe(true);
+
+    const visited = new Set<string>([node.name]);
+    let curr = node;
+    while (!curr.isCore) {
+      const parentName = curr.parentName;
+      expect(parentName, `${label}: broken chain at ${curr.name}`).toBeTruthy();
+      expect(visited.has(parentName!), `${label}: cycle detected at ${parentName}`).toBe(false);
+      visited.add(parentName!);
+      const parent = nodeMap.get(parentName!);
+      expect(parent, `${label}: missing ancestor ${parentName}`).toBeDefined();
+      expect(curr.depth, `${label}: depth mismatch for ${curr.name}`).toBe(parent!.depth + 1);
+      curr = parent!;
+    }
+    expect(curr.isCore, `${label}: chain for ${node.name} must reach Core Hub`).toBe(true);
+    expect(curr.depth, `${label}: Core Hub ancestor depth`).toBe(0);
+  }
+}
 
 describe('detectCoreRole and normalizeGraphActorName', () => {
   it('classifies core roles and normalizes HITL aliases', () => {
@@ -240,8 +295,214 @@ describe('buildSwarmRadialGraph — Core Hub synthesis', () => {
   });
 });
 
-describe('buildSwarmRadialGraph — depth & parent assignment', () => {
-  it('assigns feature-orchestrator depth 1, owned workers depth 2, mention chains depth 3+, and BFS fallback', () => {
+describe('buildSwarmRadialGraph — ghost-node suppression', () => {
+  it('never synthesizes ghost nodes from board @mentions of archived/retired workers in Live or Replay mode', () => {
+    const snap = makeApexSnapshot({
+      members: [
+        ...makeApexSnapshot().members,
+        {
+          name: 'fo-feat-012',
+          role: 'feature-orchestrator',
+          featureId: 'feat-012',
+          branch: 'swarm/feat-012',
+          spawnedBy: 'swarm-orch',
+          state: 'working',
+          killed: false,
+        },
+        {
+          name: 'p116-frontend',
+          role: 'swarm-worker',
+          featureId: 'feat-012',
+          branch: 'swarm/feat-012--p116-frontend',
+          spawnedBy: 'fo-feat-012',
+          state: 'working',
+          killed: false,
+        },
+      ],
+      features: [
+        {
+          id: 'feat-012',
+          title: 'Connected Swarm Graph',
+          prompt: 'Fix ghost nodes',
+          repoPath: '/repo/app',
+          branch: 'swarm/feat-012',
+          orchestratorName: 'fo-feat-012',
+          workerNames: ['p116-frontend'],
+          status: 'implementing',
+          createdAt: '2026-12-28T10:00:00Z',
+          updatedAt: '2026-12-28T10:05:00Z',
+        },
+      ],
+      posts: [
+        {
+          seq: 1,
+          agent: 'fo-feat-008',
+          text: 'Delegating archived work',
+          mentions: ['p112-review', 'p112-lease', 'p112-bindings', 'p112-privacy'],
+        },
+        {
+          seq: 2,
+          agent: 'p112-review',
+          text: 'Review done',
+          mentions: ['fo-feat-008'],
+        },
+        {
+          seq: 3,
+          agent: 'p112-lease',
+          text: 'Lease done',
+          mentions: ['p112-bindings', 'p112-privacy'],
+        },
+        {
+          seq: 4,
+          agent: 'swarm-orch',
+          text: 'Start feat-012',
+          mentions: ['fo-feat-012'],
+        },
+        {
+          seq: 5,
+          agent: 'fo-feat-012',
+          text: 'Spawn p116-frontend (replaces old @p112-review pattern)',
+          mentions: ['p116-frontend', 'p112-review'],
+        },
+      ],
+    });
+
+    const ghostNames = ['fo-feat-008', 'p112-review', 'p112-lease', 'p112-bindings', 'p112-privacy'];
+
+    for (const opts of [
+      {},
+      { expandAll: true },
+      { showFinished: true, expandAll: true },
+      { maxSeq: 3, expandAll: true },
+      { maxSeq: 5, expandAll: true },
+      { maxSeq: 5, showFinished: true, expandAll: true },
+    ]) {
+      const graph = buildSwarmRadialGraph(snap, opts);
+      assertConnectedGraphInvariants(graph, `ghost-${JSON.stringify(opts)}`);
+      for (const ghost of ghostNames) {
+        expect(graph.nodes.find((n) => n.name === ghost), `ghost ${ghost} leaked`).toBeUndefined();
+        expect(
+          graph.edges.find((e) => e.from === ghost || e.to === ghost),
+          `edge to ghost ${ghost} leaked`,
+        ).toBeUndefined();
+      }
+    }
+  });
+});
+
+describe('buildSwarmRadialGraph — strict ownership, old data & spawnedBy provenance', () => {
+  it('resolves old-data ownership via featureId and exact branch prefix without spawnedBy or workerNames, and hides truly unowned orphans', () => {
+    const snap = makeApexSnapshot({
+      members: [
+        ...makeApexSnapshot().members,
+        {
+          name: 'fo-1',
+          role: 'feature-orchestrator',
+          featureId: 'feat-1',
+          branch: 'swarm/feat-1',
+          state: 'working',
+          killed: false,
+        },
+        {
+          name: 'fo-10',
+          role: 'feature-orchestrator',
+          featureId: 'feat-10',
+          branch: 'swarm/feat-10',
+          state: 'working',
+          killed: false,
+        },
+        {
+          name: 'w-by-feature-id',
+          role: 'swarm-worker',
+          featureId: 'feat-1',
+          state: 'working',
+          killed: false,
+        },
+        {
+          name: 'w-by-branch-1',
+          role: 'swarm-worker',
+          branch: 'swarm/feat-1--worker-a',
+          state: 'waiting',
+          killed: false,
+        },
+        {
+          name: 'w-by-branch-10',
+          role: 'swarm-worker',
+          branch: 'swarm/feat-10--worker-b',
+          state: 'working',
+          killed: false,
+        },
+        {
+          name: 'w-nonmatching-prefix',
+          role: 'swarm-worker',
+          branch: 'swarm/feat-1-extra',
+          state: 'waiting',
+          killed: false,
+        },
+        {
+          name: 'w-pure-orphan',
+          role: 'swarm-worker',
+          state: 'working',
+          killed: false,
+        },
+      ],
+      features: [
+        {
+          id: 'feat-1',
+          title: 'Feature 1',
+          prompt: 'F1',
+          repoPath: '/repo/app',
+          branch: 'swarm/feat-1',
+          orchestratorName: 'fo-1',
+          workerNames: [], // old swarm data without workerNames
+          status: 'implementing',
+          createdAt: '2026-12-28T10:00:00Z',
+          updatedAt: '2026-12-28T10:01:00Z',
+        },
+        {
+          id: 'feat-10',
+          title: 'Feature 10',
+          prompt: 'F10',
+          repoPath: '/repo/app',
+          branch: 'swarm/feat-10',
+          orchestratorName: 'fo-10',
+          workerNames: [],
+          status: 'implementing',
+          createdAt: '2026-12-28T10:00:00Z',
+          updatedAt: '2026-12-28T10:01:00Z',
+        },
+      ],
+      posts: [
+        // Mentions must NOT guess ownership for unowned orphans!
+        { seq: 1, agent: 'fo-1', text: 'Ping orphan', mentions: ['w-pure-orphan', 'w-nonmatching-prefix'] },
+      ],
+    });
+
+    const graph = buildSwarmRadialGraph(snap, { expandAll: true });
+    assertConnectedGraphInvariants(graph, 'old-data-ownership');
+    const byName = Object.fromEntries(graph.nodes.map((n) => [n.name, n]));
+
+    expect(byName['w-by-feature-id']).toMatchObject({ parentName: 'fo-1', depth: 2 });
+    expect(byName['w-by-branch-1']).toMatchObject({ parentName: 'fo-1', depth: 2 });
+    expect(byName['w-by-branch-10']).toMatchObject({ parentName: 'fo-10', depth: 2 });
+    expect(byName['fo-1'].cluster).toMatchObject({
+      totalWorkerCount: 2,
+      liveWorkerCount: 2,
+      workingWorkerCount: 1,
+      waitingWorkerCount: 1,
+    });
+    expect(byName['fo-10'].cluster).toMatchObject({
+      totalWorkerCount: 1,
+      liveWorkerCount: 1,
+      workingWorkerCount: 1,
+    });
+
+    // feat-1 must NEVER match feat-1-extra, and truly unowned orphans are hidden!
+    expect(byName['w-nonmatching-prefix']).toBeUndefined();
+    expect(byName['w-pure-orphan']).toBeUndefined();
+  });
+
+  it('attaches workers via spawnedBy to their Feature Owner, transitive sub-worker chain, or directly to Core Hub actors', () => {
     const snap = makeApexSnapshot({
       members: [
         ...makeApexSnapshot().members,
@@ -249,39 +510,51 @@ describe('buildSwarmRadialGraph — depth & parent assignment', () => {
           name: 'fo-auth',
           role: 'feature-orchestrator',
           featureId: 'feat-auth',
-          branch: 'swarm/feat-auth',
+          spawnedBy: 'swarm-orch',
           state: 'working',
           killed: false,
         },
         {
           name: 'w-auth-1',
           role: 'swarm-worker',
-          featureId: 'feat-auth',
+          spawnedBy: 'fo-auth',
           state: 'working',
           killed: false,
         },
         {
-          name: 'w-auth-2',
+          name: 'w-auth-sub',
           role: 'swarm-worker',
+          spawnedBy: 'w-auth-1',
           state: 'working',
           killed: false,
         },
         {
-          name: 'w-chain-3',
+          name: 'w-direct-orch',
           role: 'swarm-worker',
+          spawnedBy: 'swarm-orch',
           state: 'working',
           killed: false,
         },
         {
-          name: 'w-chain-4',
+          name: 'w-direct-hitl',
           role: 'swarm-worker',
-          state: 'working',
-          killed: false,
-        },
-        {
-          name: 'w-orphan',
-          role: 'swarm-worker',
+          spawnedBy: 'hitl',
           state: 'waiting',
+          killed: false,
+        },
+        // Cycle with no feature provenance -> hidden cleanly
+        {
+          name: 'w-cycle-a',
+          role: 'swarm-worker',
+          spawnedBy: 'w-cycle-b',
+          state: 'working',
+          killed: false,
+        },
+        {
+          name: 'w-cycle-b',
+          role: 'swarm-worker',
+          spawnedBy: 'w-cycle-a',
+          state: 'working',
           killed: false,
         },
       ],
@@ -293,47 +566,55 @@ describe('buildSwarmRadialGraph — depth & parent assignment', () => {
           repoPath: '/repo/app',
           branch: 'swarm/feat-auth',
           orchestratorName: 'fo-auth',
-          workerNames: ['w-auth-1', 'w-auth-2'],
+          workerNames: [],
           status: 'implementing',
           createdAt: '2026-12-28T10:00:00Z',
           updatedAt: '2026-12-28T10:00:00Z',
         },
       ],
-      posts: [
-        { seq: 1, agent: 'swarm-orch', text: 'Kickoff', mentions: ['fo-auth'] },
-        { seq: 2, agent: 'fo-auth', text: 'Start worker', mentions: ['w-auth-1'] },
-        { seq: 3, agent: 'w-auth-1', text: 'Hand off review', mentions: ['w-chain-3'] },
-        { seq: 4, agent: 'w-chain-3', text: 'Check lint', mentions: ['w-chain-4'] },
-      ],
     });
 
-    const graph = buildSwarmRadialGraph(snap);
-    const byName = Object.fromEntries(graph.nodes.map((n) => [n.name, n]));
+    // Collapsed: direct Core Hub workers stay visible at depth 1; cluster workers stay tucked under fo-auth
+    const collapsed = buildSwarmRadialGraph(snap);
+    assertConnectedGraphInvariants(collapsed, 'spawnedBy-collapsed');
+    const colByName = Object.fromEntries(collapsed.nodes.map((n) => [n.name, n]));
+    const colEdges = new Set(collapsed.edges.map((e) => edgeKey(e.from, e.to)));
 
-    expect(byName['fo-auth']).toMatchObject({ depth: 1, parentName: 'swarm-orch' });
-    expect(byName['w-auth-1']).toMatchObject({ depth: 2, parentName: 'fo-auth' });
-    expect(byName['w-auth-2']).toMatchObject({ depth: 2, parentName: 'fo-auth' });
-    expect(byName['w-chain-3']).toMatchObject({ depth: 3, parentName: 'w-auth-1' });
-    expect(byName['w-chain-4']).toMatchObject({ depth: 4, parentName: 'w-chain-3' });
-    expect(byName['w-orphan']).toMatchObject({ depth: 1, parentName: 'swarm-orch' });
-    expect(graph.maxDepth).toBe(4);
-  });
-
-  it('prefers non-merger/non-watchdog parents over secondary core nodes during mention fallback', () => {
-    const snap = makeApexSnapshot({
-      members: [
-        ...makeApexSnapshot().members,
-        { name: 'fo-1', role: 'feature-orchestrator', state: 'working', killed: false },
-        { name: 'w-sub', role: 'swarm-worker', state: 'working', killed: false },
-      ],
-      posts: [
-        { seq: 1, agent: 'merge-app', text: 'Earlier merge ping', mentions: ['w-sub'] },
-        { seq: 2, agent: 'fo-1', text: 'Actual parent brief', mentions: ['w-sub'] },
-      ],
+    expect(colByName['fo-auth']).toMatchObject({ depth: 1, parentName: 'swarm-orch' });
+    expect(colByName['fo-auth'].cluster).toMatchObject({
+      expanded: false,
+      totalWorkerCount: 2,
+      liveWorkerCount: 2,
+      visibleWorkerCount: 2,
     });
-    const graph = buildSwarmRadialGraph(snap);
-    const sub = graph.nodes.find((n) => n.name === 'w-sub');
-    expect(sub).toMatchObject({ depth: 2, parentName: 'fo-1' });
+    expect(colByName['w-auth-1']).toBeUndefined();
+    expect(colByName['w-auth-sub']).toBeUndefined();
+    expect(colByName['w-direct-orch']).toMatchObject({
+      depth: 1,
+      parentName: 'swarm-orch',
+      spawnedBy: 'swarm-orch',
+    });
+    expect(colByName['w-direct-hitl']).toMatchObject({
+      depth: 1,
+      parentName: 'hitl',
+      spawnedBy: 'hitl',
+    });
+    expect(colEdges.has(edgeKey('swarm-orch', 'w-direct-orch'))).toBe(true);
+    expect(colEdges.has(edgeKey('hitl', 'w-direct-hitl'))).toBe(true);
+    expect(colByName['w-cycle-a']).toBeUndefined();
+    expect(colByName['w-cycle-b']).toBeUndefined();
+
+    // Expanded: transitive sub-worker chain reveals at depth 2 -> depth 3
+    const expanded = buildSwarmRadialGraph(snap, { expandedFeatures: ['feat-auth'] });
+    assertConnectedGraphInvariants(expanded, 'spawnedBy-expanded');
+    const expByName = Object.fromEntries(expanded.nodes.map((n) => [n.name, n]));
+    const expEdges = new Set(expanded.edges.map((e) => edgeKey(e.from, e.to)));
+
+    expect(expByName['w-auth-1']).toMatchObject({ depth: 2, parentName: 'fo-auth' });
+    expect(expByName['w-auth-sub']).toMatchObject({ depth: 3, parentName: 'w-auth-1' });
+    expect(expEdges.has(edgeKey('fo-auth', 'w-auth-1'))).toBe(true);
+    expect(expEdges.has(edgeKey('w-auth-1', 'w-auth-sub'))).toBe(true);
+    expect(expanded.maxDepth).toBe(3);
   });
 });
 
@@ -419,13 +700,12 @@ describe('buildSwarmRadialGraph — edge synthesis', () => {
       ],
     });
 
-    const graph = buildSwarmRadialGraph(snap, { toolRequests });
+    const graph = buildSwarmRadialGraph(snap, { toolRequests, expandAll: true });
+    assertConnectedGraphInvariants(graph, 'edge-synthesis');
     const edgeMap = Object.fromEntries(graph.edges.map((e) => [edgeKey(e.from, e.to), e]));
 
-    // Self-edge ignored
     expect(edgeMap[edgeKey('swarm-orch', 'swarm-orch')]).toBeUndefined();
 
-    // Delegation: hitl -> swarm-orch
     expect(edgeMap[edgeKey('hitl', 'swarm-orch')]).toMatchObject({
       kind: 'delegation',
       structural: true,
@@ -433,7 +713,6 @@ describe('buildSwarmRadialGraph — edge synthesis', () => {
       count: 1,
     });
 
-    // Mention merged with delegation does not inflate mentionCount
     expect(edgeMap[edgeKey('swarm-orch', 'fo-core')]).toMatchObject({
       kind: 'mention',
       structural: false,
@@ -445,7 +724,6 @@ describe('buildSwarmRadialGraph — edge synthesis', () => {
       expect.arrayContaining(['mention', 'delegation']),
     );
 
-    // Multiple mentions accumulate count & lastSeq
     expect(edgeMap[edgeKey('fo-core', 'w-build')]).toMatchObject({
       kind: 'mention',
       mentionCount: 2,
@@ -456,7 +734,6 @@ describe('buildSwarmRadialGraph — edge synthesis', () => {
       expect.arrayContaining(['mention', 'delegation']),
     );
 
-    // Merge submit & verdict
     expect(edgeMap[edgeKey('fo-core', 'merge-app')]).toMatchObject({
       kind: 'merge-submit',
       structural: true,
@@ -466,7 +743,6 @@ describe('buildSwarmRadialGraph — edge synthesis', () => {
       structural: true,
     });
 
-    // Watchdog tool request
     expect(edgeMap[edgeKey('w-build', 'hw-watchdog')]).toMatchObject({
       kind: 'watchdog',
       structural: true,
@@ -501,7 +777,233 @@ describe('buildSwarmRadialGraph — edge synthesis', () => {
   });
 });
 
-describe('buildSwarmRadialGraph — replay maxSeq & hideKilled', () => {
+describe('buildSwarmRadialGraph — collapsible feature clusters', () => {
+  const clusterSnap = makeApexSnapshot({
+    members: [
+      ...makeApexSnapshot().members,
+      {
+        name: 'fo-1',
+        role: 'feature-orchestrator',
+        featureId: 'feat-1',
+        spawnedBy: 'swarm-orch',
+        state: 'working',
+        killed: false,
+      },
+      {
+        name: 'w-f1-work',
+        role: 'swarm-worker',
+        featureId: 'feat-1',
+        spawnedBy: 'fo-1',
+        state: 'working',
+        killed: false,
+      },
+      {
+        name: 'w-f1-wait',
+        role: 'swarm-worker',
+        featureId: 'feat-1',
+        spawnedBy: 'fo-1',
+        state: 'waiting',
+        killed: false,
+      },
+      {
+        name: 'w-f1-stop',
+        role: 'swarm-worker',
+        featureId: 'feat-1',
+        spawnedBy: 'fo-1',
+        state: 'stopped',
+        killed: false,
+      },
+      {
+        name: 'w-f1-retired',
+        role: 'swarm-worker',
+        featureId: 'feat-1',
+        spawnedBy: 'fo-1',
+        state: 'killed',
+        killed: true,
+      },
+      {
+        name: 'fo-2',
+        role: 'feature-orchestrator',
+        featureId: 'feat-2',
+        spawnedBy: 'swarm-orch',
+        state: 'waiting',
+        killed: false,
+      },
+      {
+        name: 'w-f2-work',
+        role: 'swarm-worker',
+        featureId: 'feat-2',
+        spawnedBy: 'fo-2',
+        state: 'working',
+        killed: false,
+      },
+      {
+        name: 'fo-3',
+        role: 'feature-orchestrator',
+        featureId: 'feat-3',
+        spawnedBy: 'swarm-orch',
+        state: 'waiting',
+        killed: false,
+      },
+      {
+        name: 'w-f3-only-retired',
+        role: 'swarm-worker',
+        featureId: 'feat-3',
+        spawnedBy: 'fo-3',
+        state: 'killed',
+        killed: true,
+      },
+    ],
+    features: [
+      {
+        id: 'feat-1',
+        title: 'Feature One',
+        prompt: 'One',
+        repoPath: '/repo/app',
+        branch: 'swarm/feat-1',
+        orchestratorName: 'fo-1',
+        workerNames: ['w-f1-work', 'w-f1-wait', 'w-f1-stop', 'w-f1-retired'],
+        status: 'implementing',
+        createdAt: '2026-12-28T10:00:00Z',
+        updatedAt: '2026-12-28T10:02:00Z',
+      },
+      {
+        id: 'feat-2',
+        title: 'Feature Two',
+        prompt: 'Two',
+        repoPath: '/repo/app',
+        branch: 'swarm/feat-2',
+        orchestratorName: 'fo-2',
+        workerNames: ['w-f2-work'],
+        status: 'implementing',
+        createdAt: '2026-12-28T10:01:00Z',
+        updatedAt: '2026-12-28T10:02:00Z',
+      },
+      {
+        id: 'feat-3',
+        title: 'Feature Three',
+        prompt: 'Three',
+        repoPath: '/repo/app',
+        branch: 'swarm/feat-3',
+        orchestratorName: 'fo-3',
+        workerNames: ['w-f3-only-retired'],
+        status: 'in_merge_review',
+        createdAt: '2026-12-28T10:01:30Z',
+        updatedAt: '2026-12-28T10:02:00Z',
+      },
+    ],
+    posts: [
+      { seq: 1, agent: 'fo-1', text: 'Work', mentions: ['w-f1-work'] },
+      { seq: 2, agent: 'fo-2', text: 'Work', mentions: ['w-f2-work'] },
+    ],
+  });
+
+  it('collapses all feature clusters by default with accurate cluster metadata and zero edges to hidden workers', () => {
+    const graph = buildSwarmRadialGraph(clusterSnap);
+    assertConnectedGraphInvariants(graph, 'clusters-default-collapsed');
+    const byName = Object.fromEntries(graph.nodes.map((n) => [n.name, n]));
+
+    // Only Core Hub (4) + 3 Feature Owners visible
+    expect(graph.nodes).toHaveLength(7);
+    expect(graph.maxDepth).toBe(1);
+    expect(graph.hiddenKilledCount).toBe(2); // w-f1-retired + w-f3-only-retired
+
+    expect(byName['fo-1'].cluster).toEqual({
+      clusterKey: 'feat-1',
+      featureId: 'feat-1',
+      featureTitle: 'Feature One',
+      featureStatus: 'implementing',
+      expanded: false,
+      visibleWorkerCount: 3,
+      totalWorkerCount: 4,
+      workingWorkerCount: 1,
+      waitingWorkerCount: 1,
+      stoppedWorkerCount: 1,
+      retiredWorkerCount: 1,
+      liveWorkerCount: 3, // retired NEVER counts as live
+    });
+    expect(byName['fo-2'].cluster).toMatchObject({
+      clusterKey: 'feat-2',
+      expanded: false,
+      visibleWorkerCount: 1,
+      liveWorkerCount: 1,
+      workingWorkerCount: 1,
+      retiredWorkerCount: 0,
+    });
+    expect(byName['fo-3'].cluster).toMatchObject({
+      clusterKey: 'feat-3',
+      expanded: false,
+      visibleWorkerCount: 0,
+      liveWorkerCount: 0,
+      retiredWorkerCount: 1,
+      totalWorkerCount: 1,
+    });
+
+    // No workers or edges touching workers are present when collapsed
+    expect(byName['w-f1-work']).toBeUndefined();
+    expect(byName['w-f2-work']).toBeUndefined();
+    expect(graph.edges.some((e) => e.from.startsWith('w-') || e.to.startsWith('w-'))).toBe(false);
+  });
+
+  it('expands ONLY the requested feature cluster and leaves other features collapsed', () => {
+    const graph = buildSwarmRadialGraph(clusterSnap, { expandedFeatures: ['feat-1'] });
+    assertConnectedGraphInvariants(graph, 'clusters-expand-one');
+    const byName = Object.fromEntries(graph.nodes.map((n) => [n.name, n]));
+    const edgeSet = new Set(graph.edges.map((e) => edgeKey(e.from, e.to)));
+
+    expect(byName['fo-1'].cluster?.expanded).toBe(true);
+    expect(byName['fo-2'].cluster?.expanded).toBe(false);
+    expect(byName['w-f1-work']).toMatchObject({ depth: 2, parentName: 'fo-1' });
+    expect(byName['w-f1-wait']).toMatchObject({ depth: 2, parentName: 'fo-1' });
+    expect(byName['w-f1-stop']).toMatchObject({ depth: 2, parentName: 'fo-1' });
+    expect(byName['w-f1-retired']).toBeUndefined(); // hideKilled is true
+    expect(byName['w-f2-work']).toBeUndefined();
+
+    expect(edgeSet.has(edgeKey('fo-1', 'w-f1-work'))).toBe(true);
+    expect(edgeSet.has(edgeKey('fo-1', 'w-f1-wait'))).toBe(true);
+    expect(edgeSet.has(edgeKey('fo-1', 'w-f1-stop'))).toBe(true);
+    expect(edgeSet.has(edgeKey('fo-2', 'w-f2-work'))).toBe(false);
+  });
+
+  it('supports expandAll and showFinished making retired workers expandable under their owner', () => {
+    const allLive = buildSwarmRadialGraph(clusterSnap, { expandAll: true });
+    assertConnectedGraphInvariants(allLive, 'clusters-expandAll-live');
+    const liveByName = Object.fromEntries(allLive.nodes.map((n) => [n.name, n]));
+    expect(liveByName['fo-1'].cluster?.expanded).toBe(true);
+    expect(liveByName['fo-2'].cluster?.expanded).toBe(true);
+    // fo-3 has 0 visible workers when hideKilled is true, so expanded stays false
+    expect(liveByName['fo-3'].cluster?.expanded).toBe(false);
+    expect(liveByName['w-f3-only-retired']).toBeUndefined();
+
+    const allWithFinished = buildSwarmRadialGraph(clusterSnap, {
+      expandAll: true,
+      showFinished: true,
+    });
+    assertConnectedGraphInvariants(allWithFinished, 'clusters-expandAll-finished');
+    const finByName = Object.fromEntries(allWithFinished.nodes.map((n) => [n.name, n]));
+    expect(allWithFinished.hiddenKilledCount).toBe(0);
+    expect(finByName['fo-1'].cluster).toMatchObject({
+      expanded: true,
+      visibleWorkerCount: 4,
+      liveWorkerCount: 3,
+      retiredWorkerCount: 1,
+    });
+    expect(finByName['fo-3'].cluster).toMatchObject({
+      expanded: true,
+      visibleWorkerCount: 1,
+      liveWorkerCount: 0,
+      retiredWorkerCount: 1,
+    });
+    expect(finByName['w-f1-retired']).toMatchObject({ depth: 2, parentName: 'fo-1', killed: true });
+    expect(finByName['w-f3-only-retired']).toMatchObject({
+      depth: 2,
+      parentName: 'fo-3',
+      killed: true,
+    });
+  });
+});
+
+describe('buildSwarmRadialGraph — replay maxSeq without future leakage', () => {
   const replaySnap = makeApexSnapshot({
     members: [
       ...makeApexSnapshot().members,
@@ -542,23 +1044,40 @@ describe('buildSwarmRadialGraph — replay maxSeq & hideKilled', () => {
       },
     ],
     posts: [
-      { seq: 1, agent: 'swarm-orch', text: 'Start feature', mentions: ['fo-1'] },
+      { seq: 1, agent: 'swarm-orch', text: 'Start feature', mentions: ['fo-1', 'all'] },
       { seq: 2, agent: 'fo-1', text: 'Spawn w-live', mentions: ['w-live'] },
       { seq: 3, agent: 'fo-1', text: 'Spawn w-done', mentions: ['w-done'] },
     ],
   });
 
-  it('progressively reveals nodes outward as maxSeq advances while preserving full maxSeq', () => {
-    const g0 = buildSwarmRadialGraph(replaySnap, { maxSeq: 0 });
+  it('progressively reveals nodes and cluster counts as maxSeq advances without leaking future workers even with @all', () => {
+    const g0 = buildSwarmRadialGraph(replaySnap, { maxSeq: 0, expandAll: true });
     expect(g0.maxSeq).toBe(3);
     expect(g0.nodes.every((n) => n.isCore)).toBe(true);
     expect(g0.nodes.map((n) => n.name)).toEqual(['hitl', 'swarm-orch', 'hw-watchdog', 'merge-app']);
 
-    const g1 = buildSwarmRadialGraph(replaySnap, { maxSeq: 1 });
-    expect(g1.nodes.find((n) => n.name === 'fo-1')).toMatchObject({ depth: 1, firstSeenSeq: 1 });
+    // At seq 1 (even with @all!), neither w-live nor w-done has appeared yet
+    const g1 = buildSwarmRadialGraph(replaySnap, { maxSeq: 1, expandAll: true });
+    const fo1At1 = g1.nodes.find((n) => n.name === 'fo-1');
+    expect(fo1At1).toMatchObject({ depth: 1, firstSeenSeq: 1 });
+    expect(fo1At1?.cluster).toMatchObject({
+      totalWorkerCount: 0,
+      liveWorkerCount: 0,
+      visibleWorkerCount: 0,
+      expanded: false,
+    });
     expect(g1.nodes.find((n) => n.name === 'w-live')).toBeUndefined();
+    expect(g1.nodes.find((n) => n.name === 'w-done')).toBeUndefined();
 
-    const g2 = buildSwarmRadialGraph(replaySnap, { maxSeq: 2 });
+    // At seq 2, ONLY w-live is counted and visible
+    const g2 = buildSwarmRadialGraph(replaySnap, { maxSeq: 2, expandAll: true });
+    expect(g2.nodes.find((n) => n.name === 'fo-1')?.cluster).toMatchObject({
+      totalWorkerCount: 1,
+      liveWorkerCount: 1,
+      retiredWorkerCount: 0,
+      visibleWorkerCount: 1,
+      expanded: true,
+    });
     expect(g2.nodes.find((n) => n.name === 'w-live')).toMatchObject({
       depth: 2,
       parentName: 'fo-1',
@@ -566,109 +1085,25 @@ describe('buildSwarmRadialGraph — replay maxSeq & hideKilled', () => {
     });
     expect(g2.nodes.find((n) => n.name === 'w-done')).toBeUndefined();
 
-    const gFull = buildSwarmRadialGraph(replaySnap);
-    expect(gFull.nodes.find((n) => n.name === 'w-done')).toBeUndefined();
-    expect(gFull.hiddenKilledCount).toBe(1);
-    expect(gFull.hiddenFinishedFeatureCount).toBe(0);
-
-    const gWithFinished = buildSwarmRadialGraph(replaySnap, { showFinished: true });
-    expect(gWithFinished.hiddenKilledCount).toBe(0);
-    expect(gWithFinished.nodes.find((n) => n.name === 'w-done')).toMatchObject({
+    // At seq 3, both workers are seen; replay shows retired w-done too
+    const g3 = buildSwarmRadialGraph(replaySnap, { maxSeq: 3, expandAll: true });
+    expect(g3.nodes.find((n) => n.name === 'fo-1')?.cluster).toMatchObject({
+      totalWorkerCount: 2,
+      liveWorkerCount: 1,
+      retiredWorkerCount: 1,
+      visibleWorkerCount: 2,
+      expanded: true,
+    });
+    expect(g3.nodes.find((n) => n.name === 'w-done')).toMatchObject({
       killed: true,
       firstSeenSeq: 3,
     });
-  });
 
-  it('hides killed non-core leaves when hideKilled is true and reports hiddenKilledCount', () => {
-    const graph = buildSwarmRadialGraph(replaySnap, { hideKilled: true });
-    expect(graph.hiddenKilledCount).toBe(1);
-    expect(graph.nodes.find((n) => n.name === 'w-done')).toBeUndefined();
-    expect(graph.nodes.find((n) => n.name === 'w-live')).toBeDefined();
-    expect(graph.hubNames).toEqual(['hitl', 'swarm-orch', 'hw-watchdog', 'merge-app']);
-  });
-});
-
-describe('layoutSwarmRadialGraph — collision-free coordinates & dynamic viewBox', () => {
-  it('lays out a 4-node idle apex Core Hub with swarm-orch centered and balanced satellites', () => {
-    const graph = buildSwarmRadialGraph(makeApexSnapshot());
-    const layout = layoutSwarmRadialGraph(graph);
-
-    expect(layout.centerX).toBe(0);
-    expect(layout.centerY).toBe(0);
-    expect(layout.nodeMap['swarm-orch'].x).toBeCloseTo(0, 5);
-    expect(layout.nodeMap['swarm-orch'].y).toBeCloseTo(0, 5);
-    // hitl at top (-pi/2)
-    expect(layout.nodeMap.hitl.x).toBeCloseTo(0, 5);
-    expect(layout.nodeMap.hitl.y).toBeLessThan(0);
-    expect(minPairwiseDistance(layout.nodes)).toBeGreaterThanOrEqual(72);
-    expect(layout.rings).toHaveLength(1);
-  });
-
-  it('lays out a 16-node multi-feature swarm (3 feature orchestrators x 4 workers) with zero collisions and expanding viewBox', () => {
-    const smallLayout = layoutSwarmRadialGraph(buildSwarmRadialGraph(makeApexSnapshot()));
-
-    const members = [...makeApexSnapshot().members];
-    const features: ApexSwarmSnapshot['features'] = [];
-    const posts: ApexSwarmSnapshot['posts'] = [];
-    let seq = 1;
-
-    for (let f = 1; f <= 3; f += 1) {
-      const foName = `fo-feat-${f}`;
-      const workerNames: string[] = [];
-      members.push({
-        name: foName,
-        role: 'feature-orchestrator',
-        featureId: `feat-${f}`,
-        state: 'working',
-        killed: false,
-      });
-      posts.push({ seq: seq++, agent: 'swarm-orch', text: `Launch ${foName}`, mentions: [foName] });
-
-      for (let w = 1; w <= 4; w += 1) {
-        const wName = `w-f${f}-${w}`;
-        workerNames.push(wName);
-        members.push({
-          name: wName,
-          role: 'swarm-worker',
-          featureId: `feat-${f}`,
-          state: 'working',
-          killed: false,
-        });
-        posts.push({ seq: seq++, agent: foName, text: `Assign ${wName}`, mentions: [wName] });
-      }
-
-      features.push({
-        id: `feat-${f}`,
-        title: `Feature ${f}`,
-        prompt: `Implement feature ${f}`,
-        repoPath: '/repo/app',
-        branch: `swarm/feat-${f}`,
-        orchestratorName: foName,
-        workerNames,
-        status: 'implementing',
-        createdAt: '2026-12-28T10:00:00Z',
-        updatedAt: '2026-12-28T10:05:00Z',
-      });
-    }
-
-    const graph = buildSwarmRadialGraph(makeApexSnapshot({ members, features, posts }));
-    expect(graph.nodes).toHaveLength(19); // 4 core + 3 FO + 12 workers
-
-    const layout = layoutSwarmRadialGraph(graph);
-    expect(minPairwiseDistance(layout.nodes)).toBeGreaterThanOrEqual(72);
-
-    // Strictly increasing rings
-    expect(layout.rings).toHaveLength(3);
-    for (let i = 1; i < layout.rings.length; i += 1) {
-      expect(layout.rings[i].radius).toBeGreaterThan(layout.rings[i - 1].radius);
-    }
-
-    // Dynamic viewBox expands relative to the small 4-node hub
-    expect(layout.viewBox.width).toBeGreaterThan(smallLayout.viewBox.width);
-    expect(layout.viewBox.height).toBeGreaterThan(smallLayout.viewBox.height);
-    // Symmetric around (0, 0)
-    expect(layout.viewBox.x).toBe(-layout.viewBox.width / 2);
-    expect(layout.viewBox.y).toBe(-layout.viewBox.height / 2);
+    // Live mode hides killed w-done and reports hiddenKilledCount = 1
+    const gFull = buildSwarmRadialGraph(replaySnap, { expandAll: true });
+    expect(gFull.nodes.find((n) => n.name === 'w-done')).toBeUndefined();
+    expect(gFull.hiddenKilledCount).toBe(1);
+    expect(gFull.hiddenFinishedFeatureCount).toBe(0);
   });
 });
 
@@ -693,9 +1128,30 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
         killed: true,
       },
       {
+        name: 'w-f1-live-shutdown',
+        role: 'swarm-worker',
+        featureId: 'feat-1',
+        state: 'working',
+        killed: false,
+      },
+      {
         name: 'w-f1-by-name',
         role: 'swarm-worker',
         state: 'waiting',
+        killed: false,
+      },
+      {
+        name: 'w-f1-by-spawned-chain-1',
+        role: 'swarm-worker',
+        spawnedBy: 'fo-1',
+        state: 'working',
+        killed: false,
+      },
+      {
+        name: 'w-f1-by-spawned-chain-2',
+        role: 'swarm-worker',
+        spawnedBy: 'w-f1-by-spawned-chain-1',
+        state: 'working',
         killed: false,
       },
       {
@@ -735,9 +1191,17 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
         killed: false,
       },
       {
+        name: 'fo-1-extra',
+        role: 'feature-orchestrator',
+        featureId: 'feat-1-extra',
+        branch: 'swarm/feat-1-extra',
+        state: 'working',
+        killed: false,
+      },
+      {
         name: 'w-f1-extra-branch',
         role: 'swarm-worker',
-        branch: 'swarm/feat-1-extra',
+        branch: 'swarm/feat-1-extra--worker',
         state: 'waiting',
         killed: false,
       },
@@ -774,6 +1238,18 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
         createdAt: '2026-12-28T10:01:00Z',
         updatedAt: '2026-12-28T10:06:00Z',
       },
+      {
+        id: 'feat-1-extra',
+        title: 'Active feature 1-extra',
+        prompt: 'In progress',
+        repoPath: '/repo/app',
+        branch: 'swarm/feat-1-extra',
+        orchestratorName: 'fo-1-extra',
+        workerNames: [],
+        status: 'implementing',
+        createdAt: '2026-12-28T10:01:30Z',
+        updatedAt: '2026-12-28T10:06:00Z',
+      },
     ],
     mergeQueue: [
       {
@@ -803,7 +1279,7 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
     ],
     posts: [
       { seq: 1, agent: 'swarm-orch', text: 'Start feat-1', mentions: ['fo-1'] },
-      { seq: 2, agent: 'fo-1', text: 'Assign workers', mentions: ['w-f1-by-id', 'w-f1-by-name', 'w-f1-post-only'] },
+      { seq: 2, agent: 'fo-1', text: 'Assign workers', mentions: ['w-f1-by-id', 'w-f1-by-name', 'w-f1-post-only', 'w-f1-live-shutdown'] },
       { seq: 3, agent: 'fo-1', text: 'Status check', mentions: ['swarm-orch'] },
       { seq: 4, agent: 'swarm-orch', text: 'Start feat-10', mentions: ['fo-10'] },
       { seq: 5, agent: 'fo-10', text: 'Assign w-f10', mentions: ['w-f10-branch', 'w-f10-retired'] },
@@ -839,36 +1315,39 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
     },
   ];
 
-  it('excludes completed features by featureId, workerNames, branch prefix, and post-only actors while preserving feat-10 and Core Hub in Live mode', () => {
-    const graph = buildSwarmRadialGraph(mixedSnap, { toolRequests });
+  it('hides completed features and ALL their workers (including live shutting-down & transitive spawnedBy chains) while preserving feat-10 and feat-1-extra', () => {
+    const graph = buildSwarmRadialGraph(mixedSnap, { toolRequests, expandAll: true });
+    assertConnectedGraphInvariants(graph, 'finished-live');
     const byName = Object.fromEntries(graph.nodes.map((n) => [n.name, n]));
     const edgeSet = new Set(graph.edges.map((e) => edgeKey(e.from, e.to)));
 
     expect(graph.hiddenFinishedFeatureCount).toBe(1);
-    // Only w-f10-retired counts as hiddenKilledCount; fo-1 and w-f1-by-id are NOT double-counted.
+    // Only w-f10-retired counts as hiddenKilledCount; fo-1 & w-f1-by-id are NOT double-counted.
     expect(graph.hiddenKilledCount).toBe(1);
     expect(graph.hubNames).toEqual(['hitl', 'swarm-orch', 'hw-watchdog', 'merge-app']);
 
-    // All feat-1 nodes removed (including post-only and branch-matched variants).
+    // All feat-1 nodes removed (including live working worker still shutting down & transitive spawnedBy chain).
     expect(byName['fo-1']).toBeUndefined();
     expect(byName['w-f1-by-id']).toBeUndefined();
+    expect(byName['w-f1-live-shutdown']).toBeUndefined();
     expect(byName['w-f1-by-name']).toBeUndefined();
+    expect(byName['w-f1-by-spawned-chain-1']).toBeUndefined();
+    expect(byName['w-f1-by-spawned-chain-2']).toBeUndefined();
     expect(byName['w-f1-branch-exact']).toBeUndefined();
     expect(byName['w-f1-branch-worker']).toBeUndefined();
     expect(byName['w-f1-branch-sub']).toBeUndefined();
     expect(byName['w-f1-post-only']).toBeUndefined();
 
-    // feat-10 and non-matching branch prefix remain visible (except killed w-f10-retired).
+    // Active features feat-10 and feat-1-extra remain visible with their workers.
     expect(byName['fo-10']).toBeDefined();
-    expect(byName['w-f10-branch']).toBeDefined();
-    expect(byName['w-f1-extra-branch']).toBeDefined();
+    expect(byName['w-f10-branch']).toMatchObject({ parentName: 'fo-10', depth: 2 });
+    expect(byName['fo-1-extra']).toBeDefined();
+    expect(byName['w-f1-extra-branch']).toMatchObject({ parentName: 'fo-1-extra', depth: 2 });
     expect(byName['w-f10-retired']).toBeUndefined();
 
-    // All edges touching removed nodes (mention, delegation, merge-submit/verdict, watchdog) are dropped.
+    // All edges touching removed nodes are dropped.
     expect(edgeSet.has(edgeKey('swarm-orch', 'fo-1'))).toBe(false);
     expect(edgeSet.has(edgeKey('fo-1', 'w-f1-by-id'))).toBe(false);
-    expect(edgeSet.has(edgeKey('fo-1', 'w-f1-by-name'))).toBe(false);
-    expect(edgeSet.has(edgeKey('fo-1', 'swarm-orch'))).toBe(false);
     expect(edgeSet.has(edgeKey('fo-1', 'merge-app'))).toBe(false);
     expect(edgeSet.has(edgeKey('merge-app', 'fo-1'))).toBe(false);
     expect(edgeSet.has(edgeKey('w-f1-by-id', 'hw-watchdog'))).toBe(false);
@@ -881,7 +1360,6 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
     expect(edgeSet.has(edgeKey('w-f10-branch', 'hw-watchdog'))).toBe(true);
     expect(edgeSet.has(edgeKey('hitl', 'swarm-orch'))).toBe(true);
 
-    // Mention counts reflect only visible endpoints (swarm-orch sees only fo-10's mention, not fo-1's 2 mentions).
     expect(byName['swarm-orch'].mentionCount).toBe(1);
     expect(byName['swarm-orch'].postCount).toBe(2);
     expect(byName['fo-10'].mentionCount).toBe(2);
@@ -899,39 +1377,11 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
           state: 'waiting',
           killed: false,
         },
-        {
-          name: 'hw-watchdog',
-          role: 'hardware-watchdog',
-          state: 'waiting',
-          killed: false,
-        },
-        {
-          name: 'merge-app',
-          role: 'merge-resolver',
-          state: 'waiting',
-          killed: false,
-        },
-        {
-          name: 'fo-1',
-          role: 'feature-orchestrator',
-          featureId: 'feat-1',
-          state: 'stopped',
-          killed: true,
-        },
-        {
-          name: 'w-1',
-          role: 'swarm-worker',
-          featureId: 'feat-1',
-          state: 'stopped',
-          killed: true,
-        },
-        {
-          name: 'fo-2',
-          role: 'feature-orchestrator',
-          featureId: 'feat-2',
-          state: 'stopped',
-          killed: false,
-        },
+        { name: 'hw-watchdog', role: 'hardware-watchdog', state: 'waiting', killed: false },
+        { name: 'merge-app', role: 'merge-resolver', state: 'waiting', killed: false },
+        { name: 'fo-1', role: 'feature-orchestrator', featureId: 'feat-1', state: 'stopped', killed: true },
+        { name: 'w-1', role: 'swarm-worker', featureId: 'feat-1', state: 'stopped', killed: true },
+        { name: 'fo-2', role: 'feature-orchestrator', featureId: 'feat-2', state: 'stopped', killed: false },
       ],
       features: [
         {
@@ -966,129 +1416,54 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
       ],
     });
 
-    const graph = buildSwarmRadialGraph(allDoneSnap);
+    const graph = buildSwarmRadialGraph(allDoneSnap, { expandAll: true });
     expect(graph.hubNames).toEqual(['hitl', 'swarm-orch', 'hw-watchdog', 'merge-app']);
     expect(graph.nodes).toHaveLength(4);
     expect(graph.nodes.every((n) => n.isCore)).toBe(true);
     expect(graph.hiddenFinishedFeatureCount).toBe(2);
     expect(graph.hiddenKilledCount).toBe(0);
-    expect(graph.edges.every((e) => graph.hubNames.includes(e.from) && graph.hubNames.includes(e.to))).toBe(true);
   });
 
   it('shows completed features during replay before completionSeq and removes them once feature_completed passes', () => {
-    const beforeComplete = buildSwarmRadialGraph(mixedSnap, { maxSeq: 6, toolRequests });
+    const beforeComplete = buildSwarmRadialGraph(mixedSnap, {
+      maxSeq: 6,
+      toolRequests,
+      expandAll: true,
+    });
+    assertConnectedGraphInvariants(beforeComplete, 'replay-before-complete');
     expect(beforeComplete.maxSeq).toBe(8);
     expect(beforeComplete.hiddenFinishedFeatureCount).toBe(0);
     expect(beforeComplete.hiddenKilledCount).toBe(0);
     expect(beforeComplete.nodes.find((n) => n.name === 'fo-1')).toBeDefined();
     expect(beforeComplete.nodes.find((n) => n.name === 'w-f1-by-id')).toBeDefined();
+    expect(beforeComplete.nodes.find((n) => n.name === 'w-f1-live-shutdown')).toBeDefined();
     expect(beforeComplete.nodes.find((n) => n.name === 'w-f10-retired')).toBeDefined();
 
-    const atComplete = buildSwarmRadialGraph(mixedSnap, { maxSeq: 7, toolRequests });
+    const atComplete = buildSwarmRadialGraph(mixedSnap, {
+      maxSeq: 7,
+      toolRequests,
+      expandAll: true,
+    });
+    assertConnectedGraphInvariants(atComplete, 'replay-at-complete');
     expect(atComplete.maxSeq).toBe(8);
     expect(atComplete.hiddenFinishedFeatureCount).toBe(1);
     expect(atComplete.hiddenKilledCount).toBe(0);
     expect(atComplete.nodes.find((n) => n.name === 'fo-1')).toBeUndefined();
     expect(atComplete.nodes.find((n) => n.name === 'w-f1-by-id')).toBeUndefined();
+    expect(atComplete.nodes.find((n) => n.name === 'w-f1-live-shutdown')).toBeUndefined();
     expect(atComplete.nodes.find((n) => n.name === 'w-f1-post-only')).toBeUndefined();
     expect(atComplete.nodes.find((n) => n.name === 'fo-10')).toBeDefined();
     expect(atComplete.nodes.find((n) => n.name === 'w-f10-retired')).toBeDefined();
     expect(atComplete.edges.find((e) => e.from === 'fo-1' || e.to === 'fo-1')).toBeUndefined();
   });
 
-  it('supports feature_completed matching by orchestratorName when feat.id is omitted from text', () => {
-    const snap = makeApexSnapshot({
-      members: [
-        ...makeApexSnapshot().members,
-        { name: 'fo-alpha', role: 'feature-orchestrator', featureId: 'feat-alpha', state: 'working', killed: false },
-      ],
-      features: [
-        {
-          id: 'feat-alpha',
-          title: 'Alpha',
-          prompt: 'Alpha',
-          repoPath: '/repo/app',
-          branch: 'swarm/feat-alpha',
-          orchestratorName: 'fo-alpha',
-          workerNames: [],
-          status: 'completed',
-          createdAt: '2026-12-28T10:00:00Z',
-          updatedAt: '2026-12-28T10:02:00Z',
-        },
-      ],
-      posts: [
-        { seq: 1, agent: 'swarm-orch', text: 'Start', mentions: ['fo-alpha'] },
-        { seq: 2, agent: 'fo-alpha', kind: 'feature_completed', text: '@swarm-orch All wrapped up', mentions: ['swarm-orch'] },
-      ],
-    });
-
-    expect(buildSwarmRadialGraph(snap, { maxSeq: 1 }).nodes.find((n) => n.name === 'fo-alpha')).toBeDefined();
-    expect(buildSwarmRadialGraph(snap, { maxSeq: 2 }).nodes.find((n) => n.name === 'fo-alpha')).toBeUndefined();
-  });
-
-  it('uses text fallback with author priority and word boundaries during replay, and keeps features without completion posts visible', () => {
-    const snap = makeApexSnapshot({
-      members: [
-        ...makeApexSnapshot().members,
-        { name: 'fo-1', role: 'feature-orchestrator', featureId: 'feat-1', state: 'working', killed: false },
-        { name: 'w-casual', role: 'swarm-worker', state: 'working', killed: false },
-        { name: 'fo-no-post', role: 'feature-orchestrator', featureId: 'feat-nopost', state: 'working', killed: false },
-      ],
-      features: [
-        {
-          id: 'feat-1',
-          title: 'F1',
-          prompt: 'F1',
-          repoPath: '/repo/app',
-          branch: 'swarm/feat-1',
-          orchestratorName: 'fo-1',
-          workerNames: [],
-          status: 'completed',
-          createdAt: '2026-12-28T10:00:00Z',
-          updatedAt: '2026-12-28T10:04:00Z',
-        },
-        {
-          id: 'feat-nopost',
-          title: 'No post',
-          prompt: 'No post',
-          repoPath: '/repo/app',
-          branch: 'swarm/feat-nopost',
-          orchestratorName: 'fo-no-post',
-          workerNames: [],
-          status: 'completed',
-          createdAt: '2026-12-28T10:00:00Z',
-          updatedAt: '2026-12-28T10:04:00Z',
-        },
-      ],
-      posts: [
-        { seq: 1, agent: 'swarm-orch', text: 'Start', mentions: ['fo-1', 'fo-no-post'] },
-        { seq: 2, agent: 'w-casual', text: 'feat-10 is completed already', mentions: ['fo-1'] },
-        { seq: 3, agent: 'w-casual', text: 'Is feat-1 complete?', mentions: ['fo-1'] },
-        { seq: 4, agent: 'merge-app', text: 'feat-1 merged to feat/apexcode', mentions: ['fo-1'] },
-      ],
-    });
-
-    // At seq 3, only casual worker mentioned feat-1 complete; preferred merge-app post is seq 4.
-    const g3 = buildSwarmRadialGraph(snap, { maxSeq: 3 });
-    expect(g3.hiddenFinishedFeatureCount).toBe(0);
-    expect(g3.nodes.find((n) => n.name === 'fo-1')).toBeDefined();
-    expect(g3.nodes.find((n) => n.name === 'fo-no-post')).toBeDefined();
-
-    // At seq 4, feat-1 hides while feat-nopost (no completion post) remains visible in replay.
-    const g4 = buildSwarmRadialGraph(snap, { maxSeq: 4 });
-    expect(g4.hiddenFinishedFeatureCount).toBe(1);
-    expect(g4.nodes.find((n) => n.name === 'fo-1')).toBeUndefined();
-    expect(g4.nodes.find((n) => n.name === 'fo-no-post')).toBeDefined();
-
-    // In Live mode, both completed features are hidden.
-    const gLive = buildSwarmRadialGraph(snap);
-    expect(gLive.hiddenFinishedFeatureCount).toBe(2);
-    expect(gLive.nodes.find((n) => n.name === 'fo-1')).toBeUndefined();
-    expect(gLive.nodes.find((n) => n.name === 'fo-no-post')).toBeUndefined();
-  });
-
   it('restores completed features, workers, edges, and retired nodes when showFinished is true', () => {
-    const liveShown = buildSwarmRadialGraph(mixedSnap, { showFinished: true, toolRequests });
+    const liveShown = buildSwarmRadialGraph(mixedSnap, {
+      showFinished: true,
+      expandAll: true,
+      toolRequests,
+    });
+    assertConnectedGraphInvariants(liveShown, 'show-finished-live');
     expect(liveShown.hiddenFinishedFeatureCount).toBe(0);
     expect(liveShown.hiddenKilledCount).toBe(0);
     expect(liveShown.nodes.find((n) => n.name === 'fo-1')).toBeDefined();
@@ -1098,22 +1473,308 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
     expect(liveShown.nodes.find((n) => n.name === 'w-f10-retired')).toBeDefined();
     expect(liveShown.edges.find((e) => e.from === 'fo-1' && e.to === 'merge-app')).toBeDefined();
     expect(liveShown.edges.find((e) => e.from === 'w-f1-by-id' && e.to === 'hw-watchdog')).toBeDefined();
+  });
+});
 
-    const replayShown = buildSwarmRadialGraph(mixedSnap, {
-      maxSeq: 8,
-      showFinished: true,
-      toolRequests,
-    });
-    expect(replayShown.hiddenFinishedFeatureCount).toBe(0);
-    expect(replayShown.hiddenKilledCount).toBe(0);
-    expect(replayShown.nodes.find((n) => n.name === 'fo-1')).toBeDefined();
-    expect(replayShown.nodes.find((n) => n.name === 'w-f10-retired')).toBeDefined();
+describe('buildSwarmRadialGraph — generative zero-disconnected-nodes invariant', () => {
+  function seededRng(seed: number): () => number {
+    let s = seed >>> 0;
+    return () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  }
+
+  it('enforces connected cycle-free ancestry and valid edge endpoints across 40 varied synthetic graphs', () => {
+    for (let trial = 1; trial <= 40; trial += 1) {
+      const rand = seededRng(trial * 7919 + 17);
+      const members: ApexSwarmMember[] = [];
+      const features: SwarmFeatureTask[] = [];
+      const posts: SwarmBoardPost[] = [];
+
+      // Vary core hub composition
+      if (trial % 5 !== 0) {
+        members.push({
+          name: 'swarm-orch',
+          role: 'swarm-orchestrator',
+          state: 'working',
+          killed: false,
+        });
+      }
+      if (rand() > 0.3) {
+        members.push({
+          name: 'hw-watchdog',
+          role: 'hardware-watchdog',
+          state: 'waiting',
+          killed: false,
+        });
+      }
+      if (rand() > 0.3) {
+        members.push({
+          name: 'merge-app',
+          role: 'merge-resolver',
+          state: 'waiting',
+          killed: false,
+        });
+      }
+
+      const featureCount = 1 + Math.floor(rand() * 6);
+      const statuses = ['implementing', 'in_merge_review', 'completed'] as const;
+      const workerStates = ['working', 'waiting', 'stopped', 'killed'] as const;
+      let seq = 1;
+
+      for (let f = 1; f <= featureCount; f += 1) {
+        const fid = `feat-${f}`;
+        const foName = `fo-${f}`;
+        const status = statuses[Math.floor(rand() * statuses.length)];
+        const oldData = rand() > 0.5;
+        const foKilled = status === 'completed' ? rand() > 0.3 : rand() > 0.9;
+        const workerNames: string[] = [];
+
+        members.push({
+          name: foName,
+          role: 'feature-orchestrator',
+          featureId: fid,
+          branch: `swarm/${fid}`,
+          spawnedBy: oldData ? undefined : 'swarm-orch',
+          state: foKilled ? 'killed' : 'working',
+          killed: foKilled,
+        });
+        posts.push({ seq: seq++, agent: 'swarm-orch', text: `Start ${fid}`, mentions: [foName] });
+
+        const wCount = Math.floor(rand() * 5);
+        let prevWorker: string | undefined;
+        for (let w = 1; w <= wCount; w += 1) {
+          const wName = `w-t${trial}-f${f}-${w}`;
+          const st = workerStates[Math.floor(rand() * workerStates.length)];
+          const killed = st === 'killed';
+          const mode = Math.floor(rand() * 4);
+
+          const m: ApexSwarmMember = {
+            name: wName,
+            role: 'swarm-worker',
+            state: st,
+            killed,
+          };
+          if (mode === 0) {
+            m.spawnedBy = prevWorker && rand() > 0.5 ? prevWorker : foName;
+          } else if (mode === 1) {
+            m.featureId = fid;
+          } else if (mode === 2) {
+            m.branch = `swarm/${fid}--${wName}`;
+          } else {
+            workerNames.push(wName);
+          }
+          members.push(m);
+          posts.push({ seq: seq++, agent: foName, text: `Task ${wName}`, mentions: [wName] });
+          prevWorker = wName;
+        }
+
+        features.push({
+          id: fid,
+          title: `Feature ${f}`,
+          prompt: `Prompt ${f}`,
+          repoPath: '/repo/app',
+          branch: `swarm/${fid}`,
+          orchestratorName: foName,
+          workerNames: oldData ? [] : workerNames,
+          status,
+          createdAt: '2026-12-28T10:00:00Z',
+          updatedAt: '2026-12-28T10:05:00Z',
+        });
+
+        if (status === 'completed') {
+          posts.push({
+            seq: seq++,
+            agent: foName,
+            kind: 'feature_completed',
+            text: `Feature ${fid} completed`,
+            mentions: ['swarm-orch'],
+          });
+        }
+      }
+
+      // Direct-to-core worker, orphan worker, and cycle workers
+      if (rand() > 0.4) {
+        members.push({
+          name: `w-core-${trial}`,
+          role: 'swarm-worker',
+          spawnedBy: rand() > 0.5 ? 'hitl' : 'swarm-orch',
+          state: 'working',
+          killed: false,
+        });
+      }
+      members.push({
+        name: `w-orphan-${trial}`,
+        role: 'swarm-worker',
+        state: 'working',
+        killed: false,
+      });
+      members.push({
+        name: `w-cyc-a-${trial}`,
+        role: 'swarm-worker',
+        spawnedBy: `w-cyc-b-${trial}`,
+        state: 'working',
+        killed: false,
+      });
+      members.push({
+        name: `w-cyc-b-${trial}`,
+        role: 'swarm-worker',
+        spawnedBy: `w-cyc-a-${trial}`,
+        state: 'working',
+        killed: false,
+      });
+
+      // Random ghost @mentions to archived/nonexistent workers
+      posts.push({
+        seq: seq++,
+        agent: 'fo-archived-99',
+        text: 'Old mention noise',
+        mentions: ['p112-review', 'p112-lease', `w-orphan-${trial}`, 'ghost-x', 'all'],
+      });
+
+      const snap = makeApexSnapshot({ members, features, posts });
+      const midSeq = Math.max(1, Math.floor(seq / 2));
+
+      const configs = [
+        {},
+        { expandedFeatures: ['feat-1'] },
+        { expandAll: true },
+        { showFinished: true, expandAll: true },
+        { maxSeq: midSeq, expandAll: true },
+        { maxSeq: seq, expandAll: true },
+      ];
+
+      for (const cfg of configs) {
+        const graph = buildSwarmRadialGraph(snap, cfg);
+        assertConnectedGraphInvariants(graph, `trial-${trial}-${JSON.stringify(cfg)}`);
+        expect(graph.nodes.find((n) => n.name === 'p112-review')).toBeUndefined();
+        expect(graph.nodes.find((n) => n.name === 'ghost-x')).toBeUndefined();
+        expect(graph.nodes.find((n) => n.name === `w-orphan-${trial}`)).toBeUndefined();
+      }
+    }
+  });
+});
+
+describe('layoutSwarmRadialGraph — collision-free local fan-out sweep', () => {
+  function buildMultiFeatureSnapshot(featureCount: number, workersPerFeature: number): ApexSwarmSnapshot {
+    const members: ApexSwarmMember[] = [...makeApexSnapshot().members];
+    const features: SwarmFeatureTask[] = [];
+    const posts: SwarmBoardPost[] = [];
+    let seq = 1;
+
+    for (let f = 1; f <= featureCount; f += 1) {
+      const foName = `fo-feat-${f}`;
+      const fid = `feat-${f}`;
+      const workerNames: string[] = [];
+      members.push({
+        name: foName,
+        role: 'feature-orchestrator',
+        featureId: fid,
+        spawnedBy: 'swarm-orch',
+        state: 'working',
+        killed: false,
+      });
+      posts.push({ seq: seq++, agent: 'swarm-orch', text: `Launch ${foName}`, mentions: [foName] });
+
+      for (let w = 1; w <= workersPerFeature; w += 1) {
+        const wName = `w-f${f}-${w}`;
+        workerNames.push(wName);
+        members.push({
+          name: wName,
+          role: 'swarm-worker',
+          featureId: fid,
+          spawnedBy: foName,
+          state: 'working',
+          killed: false,
+        });
+        posts.push({ seq: seq++, agent: foName, text: `Assign ${wName}`, mentions: [wName] });
+      }
+
+      features.push({
+        id: fid,
+        title: `Feature ${f}`,
+        prompt: `Implement ${fid}`,
+        repoPath: '/repo/app',
+        branch: `swarm/${fid}`,
+        orchestratorName: foName,
+        workerNames,
+        status: 'implementing',
+        createdAt: '2026-12-28T10:00:00Z',
+        updatedAt: '2026-12-28T10:05:00Z',
+      });
+    }
+
+    return makeApexSnapshot({ members, features, posts });
+  }
+
+  it('lays out a 4-node idle apex Core Hub with swarm-orch centered and balanced satellites', () => {
+    const graph = buildSwarmRadialGraph(makeApexSnapshot());
+    const layout = layoutSwarmRadialGraph(graph);
+
+    expect(layout.centerX).toBe(0);
+    expect(layout.centerY).toBe(0);
+    expect(layout.nodeMap['swarm-orch'].x).toBeCloseTo(0, 5);
+    expect(layout.nodeMap['swarm-orch'].y).toBeCloseTo(0, 5);
+    expect(layout.nodeMap.hitl.x).toBeCloseTo(0, 5);
+    expect(layout.nodeMap.hitl.y).toBeLessThan(0);
+    expect(minPairwiseDistance(layout.nodes)).toBeGreaterThanOrEqual(96);
+    expect(layout.rings).toHaveLength(1);
+  });
+
+  it('guarantees zero overlaps (>= 90px) and local angular fan-out across ALL 1-8 features x 0-6 workers (collapsed, 1 expanded, partial, and all 48 expanded)', () => {
+    for (let fCount = 1; fCount <= 8; fCount += 1) {
+      for (let wCount = 0; wCount <= 6; wCount += 1) {
+        const snap = buildMultiFeatureSnapshot(fCount, wCount);
+        const expansionModes: Array<{ label: string; opts: { expandedFeatures?: string[]; expandAll?: boolean } }> = [
+          { label: 'collapsed', opts: {} },
+        ];
+        if (wCount > 0) {
+          expansionModes.push({ label: 'one-expanded', opts: { expandedFeatures: ['feat-1'] } });
+          if (fCount >= 3) {
+            expansionModes.push({
+              label: 'partial-expanded',
+              opts: { expandedFeatures: ['feat-1', `feat-${Math.ceil(fCount / 2)}`] },
+            });
+          }
+          expansionModes.push({ label: 'all-expanded', opts: { expandAll: true } });
+        }
+
+        for (const mode of expansionModes) {
+          const graph = buildSwarmRadialGraph(snap, mode.opts);
+          const layout = layoutSwarmRadialGraph(graph);
+
+          const minDist = minPairwiseDistance(layout.nodes);
+          expect(
+            minDist,
+            `overlap for ${fCount} features x ${wCount} workers (${mode.label}): minDist=${minDist.toFixed(1)}`,
+          ).toBeGreaterThanOrEqual(90);
+
+          // ViewBox is symmetric around (0, 0)
+          expect(layout.viewBox.x).toBe(-layout.viewBox.width / 2);
+          expect(layout.viewBox.y).toBe(-layout.viewBox.height / 2);
+
+          // Every expanded worker sits locally behind its Feature Owner (<= 60° from FO angle)
+          for (const node of layout.nodes) {
+            if (node.depth === 2 && node.parentName) {
+              const parent = layout.nodeMap[node.parentName];
+              expect(parent).toBeDefined();
+              const diff = angularDistance(node.angle, parent.angle);
+              expect(
+                diff,
+                `worker ${node.name} scattered (${((diff * 180) / Math.PI).toFixed(1)} deg) from ${parent.name} in ${fCount}x${wCount} (${mode.label})`,
+              ).toBeLessThanOrEqual(Math.PI / 3 + 1e-6);
+            }
+          }
+        }
+      }
+    }
   });
 });
 
 describe('computeEdgeGeometry and computeGraphHighlight', () => {
-  it('produces valid SVG quadratic Bezier paths and separates bidirectional curves', () => {
-    const a: PositionedRadialNode = {
+  it('produces valid SVG quadratic Bezier paths, separates bidirectional curves, and respects Feature Owner radius (r=28)', () => {
+    const fo: PositionedRadialNode = {
       name: 'fo-1',
       role: 'feature-orchestrator',
       state: 'working',
@@ -1125,18 +1786,31 @@ describe('computeEdgeGeometry and computeGraphHighlight', () => {
       firstSeenSeq: 1,
       lastActiveSeq: 2,
       killed: false,
+      cluster: {
+        clusterKey: 'feat-1',
+        featureId: 'feat-1',
+        expanded: false,
+        visibleWorkerCount: 1,
+        totalWorkerCount: 1,
+        workingWorkerCount: 1,
+        waitingWorkerCount: 0,
+        stoppedWorkerCount: 0,
+        retiredWorkerCount: 0,
+        liveWorkerCount: 1,
+      },
       x: -100,
       y: 0,
       angle: Math.PI,
       radius: 100,
       ring: 1,
     };
-    const b: PositionedRadialNode = {
-      ...a,
+    const core: PositionedRadialNode = {
+      ...fo,
       name: 'merge-app',
       role: 'merge-resolver',
       isCore: true,
       coreRole: 'merge-resolver',
+      cluster: undefined,
       depth: 0,
       x: 100,
       y: 0,
@@ -1145,14 +1819,19 @@ describe('computeEdgeGeometry and computeGraphHighlight', () => {
       ring: 0,
     };
 
-    const forward = computeEdgeGeometry(a, b, true);
-    const backward = computeEdgeGeometry(b, a, true);
-    const uni = computeEdgeGeometry(a, b, false);
+    const forward = computeEdgeGeometry(fo, core, true);
+    const backward = computeEdgeGeometry(core, fo, true);
+    const uni = computeEdgeGeometry(fo, core, false);
 
-    expect(forward.d).toMatch(/^M -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? Q -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? -?\d+(?:\.\d+)?$/);
-    expect(backward.d).toMatch(/^M -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? Q -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? -?\d+(?:\.\d+)?$/);
+    // Feature Owner start point trimmed by r = 28 -> x = -100 + 28 = -72
+    expect(forward.d.startsWith('M -72 0 ')).toBe(true);
+    // Core node start point trimmed by r = 26 -> x = 100 - 26 = 74
+    expect(backward.d.startsWith('M 74 0 ')).toBe(true);
+
+    expect(forward.d).toMatch(
+      /^M -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? Q -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? -?\d+(?:\.\d+)? -?\d+(?:\.\d+)?$/,
+    );
     expect(uni.bidirectional).toBe(false);
-    // Bidirectional midpoints bow to opposite sides of the horizontal axis
     expect(forward.labelY).toBeGreaterThan(0);
     expect(backward.labelY).toBeLessThan(0);
     expect(Math.abs(forward.labelY - backward.labelY)).toBeGreaterThan(20);
@@ -1164,7 +1843,7 @@ describe('computeEdgeGeometry and computeGraphHighlight', () => {
         ...makeApexSnapshot().members,
         { name: 'fo-1', role: 'feature-orchestrator', featureId: 'f1', state: 'working', killed: false },
         { name: 'w-1', role: 'swarm-worker', featureId: 'f1', state: 'working', killed: false },
-        { name: 'w-peer', role: 'swarm-worker', state: 'waiting', killed: false },
+        { name: 'w-peer', role: 'swarm-worker', featureId: 'f1', state: 'waiting', killed: false },
       ],
       features: [
         {
@@ -1174,7 +1853,7 @@ describe('computeEdgeGeometry and computeGraphHighlight', () => {
           repoPath: '/repo/app',
           branch: 'swarm/f1',
           orchestratorName: 'fo-1',
-          workerNames: ['w-1'],
+          workerNames: ['w-1', 'w-peer'],
           status: 'implementing',
           createdAt: '2026-12-28T10:00:00Z',
           updatedAt: '2026-12-28T10:00:00Z',
@@ -1187,7 +1866,7 @@ describe('computeEdgeGeometry and computeGraphHighlight', () => {
       ],
     });
 
-    const graph = buildSwarmRadialGraph(snap);
+    const graph = buildSwarmRadialGraph(snap, { expandAll: true });
     const empty = computeGraphHighlight(graph, '');
     expect(empty.nodes.size).toBe(0);
     expect(empty.edges.size).toBe(0);

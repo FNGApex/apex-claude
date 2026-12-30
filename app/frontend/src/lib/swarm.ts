@@ -86,6 +86,7 @@ export interface NormalizedSwarmMember {
   tier?: string;
   repoPath?: string;
   featureId?: string;
+  spawnedBy?: string;
   worktreePath?: string;
   branch?: string;
   state: SwarmMemberState;
@@ -566,6 +567,7 @@ export function normalizeApexSwarm(snap: ApexSwarmSnapshot): NormalizedSwarmSnap
     tier: m.tier,
     repoPath: m.repoPath,
     featureId: m.featureId,
+    spawnedBy: m.spawnedBy,
     worktreePath: m.worktreePath,
     branch: m.branch,
     state: m.killed ? 'killed' : m.state,

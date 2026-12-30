@@ -21,11 +21,28 @@ export type SwarmEdgeKind =
   | 'merge-verdict'
   | 'watchdog';
 
+export interface FeatureClusterInfo {
+  clusterKey: string;
+  featureId: string;
+  featureTitle?: string;
+  featureStatus?: string;
+  expanded: boolean;
+  visibleWorkerCount: number;
+  totalWorkerCount: number;
+  workingWorkerCount: number;
+  waitingWorkerCount: number;
+  stoppedWorkerCount: number;
+  retiredWorkerCount: number;
+  liveWorkerCount: number;
+}
+
 export interface RadialGraphOptions {
   maxSeq?: number;
   hideKilled?: boolean;
   showFinished?: boolean;
   toolRequests?: readonly SwarmHardwareToolRequest[];
+  expandedFeatures?: ReadonlySet<string> | readonly string[];
+  expandAll?: boolean;
 }
 
 export interface RadialGraphNode {
@@ -35,6 +52,7 @@ export interface RadialGraphNode {
   model: string;
   harness?: string;
   featureId?: string;
+  spawnedBy?: string;
   branch?: string;
   tier?: string;
   postCount: number;
@@ -48,6 +66,7 @@ export interface RadialGraphNode {
   killed: boolean;
   throttled?: boolean;
   watchdogSummary?: string;
+  cluster?: FeatureClusterInfo;
 }
 
 export interface RadialGraphEdge {
@@ -256,12 +275,6 @@ interface SeqRange {
   last: number;
 }
 
-interface MentionInteraction {
-  seq: number;
-  from: string;
-  to: string;
-}
-
 function recordSeq(map: Map<string, SeqRange>, name: string, seq: number): void {
   if (!name) return;
   const existing = map.get(name);
@@ -341,20 +354,21 @@ function findFeatureCompletionSeq(
   return fallbackSeq;
 }
 
+interface ResolvedOwnership {
+  directParent: string;
+  owningFo?: string;
+}
+
 /**
- * Builds a radial interaction-tree graph from an `ApexSwarmSnapshot`.
+ * Builds a connected, collapsible Core Hub -> Feature Owner Circles radial graph from an
+ * `ApexSwarmSnapshot`.
  *
- * When `opts.maxSeq` is provided (replay mode), non-core nodes only appear once they have authored
- * or been mentioned in at least one post with `seq <= opts.maxSeq`, while Core Hub nodes stay visible.
- *
- * By default (`showFinished: false`), Live mode hides completed features (and their non-core
- * members/edges) as well as killed non-core nodes; Replay mode keeps features visible while active
- * and removes them once their completion post passes (`maxSeq >= completionSeq`). Passing
- * `showFinished: true` restores completed features and retired workers.
- *
- * Edge merging keeps `mentionCount` equal to the number of board `@mention` interactions; when a
- * structural edge (`delegation`, `merge-submit`, `merge-verdict`, `watchdog`) shares `(from, to)`
- * with a mention edge, its kind is appended to `kinds` without inflating `mentionCount` or `count`.
+ * - Never synthesizes unattached floating ghost nodes from arbitrary board `@mentions`.
+ * - Every visible non-core node has strict provenance (`spawnedBy`, exact `featureId`,
+ *   `features[].workerNames`, or exact `swarm/<featureId>` branch prefix) and a cycle-free
+ *   ancestor chain to a visible Core Hub node with a structural `delegation` edge.
+ * - Feature clusters start collapsed by default; pass `expandedFeatures` or `expandAll` to
+ *   reveal child workers anchored to their Feature Owner.
  */
 export function buildSwarmRadialGraph(
   snapshot: ApexSwarmSnapshot,
@@ -375,6 +389,15 @@ export function buildSwarmRadialGraph(
   const replayMode = opts.maxSeq !== undefined;
   const showFinished = Boolean(opts.showFinished);
   const hideKilled = opts.hideKilled !== undefined ? opts.hideKilled : !showFinished && !replayMode;
+  const expandedSet = new Set<string>();
+  if (opts.expandedFeatures) {
+    for (const key of opts.expandedFeatures) {
+      if (typeof key === 'string' && key.trim()) {
+        expandedSet.add(key.trim());
+      }
+    }
+  }
+
   const allSortedPosts = [...posts].sort((a, b) => a.seq - b.seq);
   const filteredPosts = replayMode
     ? allSortedPosts.filter((post) => post.seq <= opts.maxSeq!)
@@ -387,7 +410,6 @@ export function buildSwarmRadialGraph(
 
   const coreNodes = new Map<string, RadialGraphNode>();
   const nonCoreMemberMap = new Map<string, RadialGraphNode>();
-  const rosterNameSet = new Set<string>();
 
   const ensureHitlCore = (): RadialGraphNode => {
     const hitlState: SwarmMemberState = pendingHitlCount > 0 ? 'working' : 'waiting';
@@ -422,17 +444,17 @@ export function buildSwarmRadialGraph(
 
   ensureHitlCore();
 
-  // Classify snapshot members into core vs non-core.
+  // Classify genuine snapshot members into Core Hub vs non-core.
   for (const member of members) {
     if (!member.name) continue;
     const normName = normalizeGraphActorName(member.name);
     if (!normName) continue;
-    rosterNameSet.add(normName);
 
     const coreRole = detectCoreRole(normName, member.role);
     const model = member.model || '';
     const killed = Boolean(member.killed);
     const state: SwarmMemberState = killed ? 'killed' : member.state;
+    const normSpawnedBy = member.spawnedBy ? normalizeGraphActorName(member.spawnedBy) || undefined : undefined;
 
     if (coreRole) {
       if (coreRole === 'hitl') {
@@ -449,6 +471,7 @@ export function buildSwarmRadialGraph(
         model,
         harness: member.harness,
         featureId: member.featureId,
+        spawnedBy: normSpawnedBy,
         branch: member.branch,
         tier: member.tier,
         postCount: 0,
@@ -470,6 +493,7 @@ export function buildSwarmRadialGraph(
       model,
       harness: member.harness,
       featureId: member.featureId,
+      spawnedBy: normSpawnedBy,
       branch: member.branch,
       tier: member.tier,
       postCount: 0,
@@ -531,28 +555,28 @@ export function buildSwarmRadialGraph(
     });
   }
 
-  const rosterNames = [...rosterNameSet];
+  // Record explicit per-actor sequence appearance from filteredPosts (never expanding @all
+  // into future/unknown actors so replay mode never leaks future workers).
   const seenSeq = new Map<string, SeqRange>();
-  const postMentions: MentionInteraction[] = [];
   const filteredPostActors = new Set<string>();
-
   for (const post of filteredPosts) {
     const from = normalizeGraphActorName(post.agent);
     if (from) {
       filteredPostActors.add(from);
       recordSeq(seenSeq, from, post.seq);
     }
-    const targets = expandPostMentions(post, from, rosterNames);
-    for (const to of targets) {
-      filteredPostActors.add(to);
-      recordSeq(seenSeq, to, post.seq);
-      if (from && to !== from) {
-        postMentions.push({ seq: post.seq, from, to });
+    for (const rawMention of post.mentions ?? []) {
+      const clean = rawMention.trim().replace(/^@+/, '').trim();
+      if (!clean || clean.toLowerCase() === 'all') continue;
+      const to = normalizeGraphActorName(clean);
+      if (to) {
+        filteredPostActors.add(to);
+        recordSeq(seenSeq, to, post.seq);
       }
     }
   }
 
-  // Ensure any core actor discovered via filteredPosts is placed in coreNodes.
+  // Ensure any Core Hub actor discovered via filteredPosts is placed in coreNodes.
   for (const actor of filteredPostActors) {
     if (coreNodes.has(actor)) continue;
     const coreRole = detectCoreRole(actor, undefined);
@@ -577,54 +601,81 @@ export function buildSwarmRadialGraph(
     });
   }
 
-  // Record explicit feature ownership from features[].workerNames and member.featureId.
-  const featureOwnerByNode = new Map<string, string>();
-  const featureNodeCandidates = new Map<
-    string,
-    { role: string; featureId: string; branch?: string }
-  >();
+  // Update lastActiveSeq for core nodes seen in filtered posts.
+  for (const coreNode of coreNodes.values()) {
+    const seq = seenSeq.get(coreNode.name);
+    if (seq) {
+      coreNode.lastActiveSeq = seq.last;
+    }
+  }
+
+  // Build genuine non-core candidates ONLY from snapshot.members and explicit snapshot.features
+  // orchestrators/workers. Never synthesize ghost nodes from raw board @mentions.
+  const explicitFoNames = new Set<string>();
+  const featureByFoName = new Map<string, SwarmFeatureTask>();
+  const allNonCoreCandidates = new Map<string, RadialGraphNode>();
+
+  for (const memberNode of nonCoreMemberMap.values()) {
+    allNonCoreCandidates.set(memberNode.name, memberNode);
+    if (memberNode.role.trim().toLowerCase() === 'feature-orchestrator') {
+      explicitFoNames.add(memberNode.name);
+    }
+  }
 
   for (const feat of features) {
     const foName = feat.orchestratorName
       ? normalizeGraphActorName(feat.orchestratorName)
       : '';
     if (foName && !coreNodes.has(foName)) {
-      if (!featureNodeCandidates.has(foName)) {
-        featureNodeCandidates.set(foName, {
+      explicitFoNames.add(foName);
+      if (!featureByFoName.has(foName)) {
+        featureByFoName.set(foName, feat);
+      }
+      const existingFo = allNonCoreCandidates.get(foName);
+      if (existingFo) {
+        if (!existingFo.featureId && feat.id) existingFo.featureId = feat.id;
+        if (!existingFo.branch && feat.branch) existingFo.branch = feat.branch;
+      } else {
+        allNonCoreCandidates.set(foName, {
+          name: foName,
           role: 'feature-orchestrator',
+          state: 'stopped',
+          model: '',
           featureId: feat.id,
           branch: feat.branch,
+          postCount: 0,
+          mentionCount: 0,
+          isCore: false,
+          depth: 1,
+          firstSeenSeq: 0,
+          lastActiveSeq: 0,
+          killed: false,
         });
       }
     }
+
     for (const rawWorker of feat.workerNames ?? []) {
       const wName = normalizeGraphActorName(rawWorker);
-      if (!wName) continue;
-      if (foName && wName !== foName && !featureOwnerByNode.has(wName)) {
-        featureOwnerByNode.set(wName, foName);
-      }
-      if (!coreNodes.has(wName) && !featureNodeCandidates.has(wName)) {
-        featureNodeCandidates.set(wName, {
-          role: 'swarm-worker',
-          featureId: feat.id,
-          branch: feat.branch,
-        });
-      }
+      if (!wName || coreNodes.has(wName) || allNonCoreCandidates.has(wName)) continue;
+      allNonCoreCandidates.set(wName, {
+        name: wName,
+        role: 'swarm-worker',
+        state: 'stopped',
+        model: '',
+        featureId: feat.id,
+        branch: feat.branch,
+        postCount: 0,
+        mentionCount: 0,
+        isCore: false,
+        depth: 1,
+        firstSeenSeq: 0,
+        lastActiveSeq: 0,
+        killed: false,
+      });
     }
   }
 
-  for (const memberNode of nonCoreMemberMap.values()) {
-    if (!memberNode.featureId) continue;
-    const feat = featureById.get(memberNode.featureId);
-    const foName = feat?.orchestratorName
-      ? normalizeGraphActorName(feat.orchestratorName)
-      : '';
-    if (foName && foName !== memberNode.name && !featureOwnerByNode.has(memberNode.name)) {
-      featureOwnerByNode.set(memberNode.name, foName);
-    }
-  }
-
-  // Identify finished features to hide.
+  // Identify finished features to hide (including all owned workers and transitive spawnedBy chains).
   const hiddenFinishedFeatureIds = new Set<string>();
   const hiddenFinishedNodeNames = new Set<string>();
 
@@ -653,126 +704,336 @@ export function buildSwarmRadialGraph(
         }
       }
     }
+
+    if (hiddenFinishedFeatureIds.size > 0 || hiddenFinishedNodeNames.size > 0) {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const node of allNonCoreCandidates.values()) {
+          if (hiddenFinishedNodeNames.has(node.name)) continue;
+          const byFeatureId = Boolean(
+            node.featureId && hiddenFinishedFeatureIds.has(node.featureId),
+          );
+          const bySpawner = Boolean(
+            node.spawnedBy && hiddenFinishedNodeNames.has(node.spawnedBy),
+          );
+          let byBranch = false;
+          if (!byFeatureId && !bySpawner && node.branch) {
+            for (const featId of hiddenFinishedFeatureIds) {
+              if (matchesFeatureBranchPrefix(node.branch, featId)) {
+                byBranch = true;
+                break;
+              }
+            }
+          }
+          if (byFeatureId || bySpawner || byBranch) {
+            hiddenFinishedNodeNames.add(node.name);
+            changed = true;
+          }
+        }
+      }
+    }
   }
 
   const hiddenFinishedFeatureCount = hiddenFinishedFeatureIds.size;
 
-  const isNodeInHiddenFinishedFeature = (node: {
-    name: string;
-    featureId?: string;
-    branch?: string;
-  }): boolean => {
-    if (hiddenFinishedFeatureIds.size === 0 && hiddenFinishedNodeNames.size === 0) {
-      return false;
-    }
-    if (coreNodes.has(node.name)) return false;
-    if (node.featureId && hiddenFinishedFeatureIds.has(node.featureId)) return true;
-    if (hiddenFinishedNodeNames.has(node.name)) return true;
-    if (node.branch) {
-      for (const featId of hiddenFinishedFeatureIds) {
-        if (matchesFeatureBranchPrefix(node.branch, featId)) return true;
-      }
-    }
-    return false;
-  };
-
-  // Assemble non-core nodes respecting replay mode (maxSeq), finished features, and hideKilled.
-  const nonCoreCandidates = new Map<string, RadialGraphNode>();
-  const includeNonCore = (node: RadialGraphNode): void => {
-    if (coreNodes.has(node.name)) return;
+  // Apply replay maxSeq gating and drop hidden finished-feature nodes.
+  const activeCandidates = new Map<string, RadialGraphNode>();
+  for (const node of allNonCoreCandidates.values()) {
+    if (hiddenFinishedNodeNames.has(node.name)) continue;
     const seq = seenSeq.get(node.name);
-    if (replayMode && !seq) return;
+    if (replayMode && !seq) continue;
     if (seq) {
       node.firstSeenSeq = seq.first;
       node.lastActiveSeq = seq.last;
     }
-    nonCoreCandidates.set(node.name, node);
-  };
-
-  for (const memberNode of nonCoreMemberMap.values()) {
-    includeNonCore(memberNode);
+    activeCandidates.set(node.name, node);
   }
 
-  if (!replayMode) {
-    for (const [name, meta] of featureNodeCandidates) {
-      if (nonCoreCandidates.has(name) || coreNodes.has(name)) continue;
-      if (hiddenFinishedFeatureIds.has(meta.featureId) || hiddenFinishedNodeNames.has(name)) {
-        continue;
-      }
-      includeNonCore({
-        name,
-        role: meta.role,
-        state: 'stopped',
-        model: '',
-        featureId: meta.featureId,
-        branch: meta.branch,
-        postCount: 0,
-        mentionCount: 0,
-        isCore: false,
-        depth: 1,
-        firstSeenSeq: 0,
-        lastActiveSeq: 0,
-        killed: false,
-      });
-    }
-  }
+  const sortedCoreNodes = [...coreNodes.values()].sort(compareCoreNodes);
+  const primarySwarmOrch = sortedCoreNodes.find((n) => n.coreRole === 'swarm-orchestrator');
+  const primaryHub =
+    primarySwarmOrch?.name ?? (coreNodes.has('hitl') ? 'hitl' : sortedCoreNodes[0]?.name);
 
-  for (const actor of filteredPostActors) {
-    if (coreNodes.has(actor) || nonCoreCandidates.has(actor)) continue;
-    const meta = featureNodeCandidates.get(actor);
-    if (
-      hiddenFinishedNodeNames.has(actor) ||
-      (meta?.featureId && hiddenFinishedFeatureIds.has(meta.featureId))
-    ) {
-      continue;
-    }
-    const memberFallback = nonCoreMemberMap.get(actor);
-    if (memberFallback && isNodeInHiddenFinishedFeature(memberFallback)) {
-      continue;
-    }
-    includeNonCore({
-      name: actor,
-      role: meta?.role ?? 'swarm-worker',
-      state: 'stopped',
-      model: '',
-      featureId: meta?.featureId,
-      branch: meta?.branch,
-      postCount: 0,
-      mentionCount: 0,
-      isCore: false,
-      depth: 1,
-      firstSeenSeq: 0,
-      lastActiveSeq: 0,
-      killed: false,
-    });
-  }
-
-  // Update lastActiveSeq for core nodes seen in filtered posts.
-  for (const coreNode of coreNodes.values()) {
-    const seq = seenSeq.get(coreNode.name);
-    if (seq) {
-      coreNode.lastActiveSeq = seq.last;
-    }
-  }
-
-  // Filter hidden finished-feature nodes and killed non-core nodes when requested.
+  // Identify visible Feature Owners (Ring 1, depth 1).
   let hiddenKilledCount = 0;
-  const visibleNodeMap = new Map<string, RadialGraphNode>();
-  for (const coreNode of coreNodes.values()) {
-    visibleNodeMap.set(coreNode.name, coreNode);
-  }
-  for (const node of nonCoreCandidates.values()) {
-    if (isNodeInHiddenFinishedFeature(node)) {
-      continue;
-    }
-    if (hideKilled && node.killed) {
+  const visibleFoNodes = new Map<string, RadialGraphNode>();
+  for (const node of activeCandidates.values()) {
+    if (!explicitFoNames.has(node.name)) continue;
+    if (hideKilled && (node.killed || node.state === 'killed')) {
       hiddenKilledCount += 1;
       continue;
     }
-    visibleNodeMap.set(node.name, node);
+    const foParent =
+      node.spawnedBy && coreNodes.has(node.spawnedBy) ? node.spawnedBy : primaryHub;
+    if (!foParent) continue;
+    node.parentName = foParent;
+    node.depth = 1;
+    visibleFoNodes.set(node.name, node);
   }
 
-  // Edge synthesis (deduped by from\0to, ignoring self-edges and hidden endpoints).
+  // Exact lookup maps for visible Feature Owners (supporting both new and legacy swarm data).
+  const foNameByFeatureId = new Map<string, string>();
+  const foNameByWorkerName = new Map<string, string>();
+
+  for (const feat of features) {
+    const foName = feat.orchestratorName
+      ? normalizeGraphActorName(feat.orchestratorName)
+      : '';
+    if (!foName || !visibleFoNodes.has(foName)) continue;
+    if (feat.id && !foNameByFeatureId.has(feat.id)) {
+      foNameByFeatureId.set(feat.id, foName);
+    }
+    for (const rawWorker of feat.workerNames ?? []) {
+      const wName = normalizeGraphActorName(rawWorker);
+      if (wName && wName !== foName && !foNameByWorkerName.has(wName)) {
+        foNameByWorkerName.set(wName, foName);
+      }
+    }
+  }
+
+  for (const fo of visibleFoNodes.values()) {
+    if (fo.featureId && !foNameByFeatureId.has(fo.featureId)) {
+      foNameByFeatureId.set(fo.featureId, fo.name);
+    }
+  }
+
+  const branchMatchEntries = [...foNameByFeatureId.entries()].sort(
+    (a, b) => b[0].length - a[0].length || a[0].localeCompare(b[0]),
+  );
+
+  // Strict worker ownership resolution (Priorities 1-4; Priority 5 hides unowned orphans).
+  const ownershipMemo = new Map<string, ResolvedOwnership | null>();
+
+  const resolveWorkerOwnership = (
+    name: string,
+    visiting: Set<string>,
+  ): ResolvedOwnership | null => {
+    if (ownershipMemo.has(name)) {
+      return ownershipMemo.get(name)!;
+    }
+    const node = activeCandidates.get(name);
+    if (!node || explicitFoNames.has(name)) {
+      ownershipMemo.set(name, null);
+      return null;
+    }
+    if (visiting.has(name)) {
+      return null;
+    }
+    visiting.add(name);
+
+    let result: ResolvedOwnership | null = null;
+
+    // 1. member.spawnedBy (normalized): Core Hub, visible Feature Owner, or another owned worker.
+    if (node.spawnedBy && node.spawnedBy !== name) {
+      const spawner = node.spawnedBy;
+      if (coreNodes.has(spawner)) {
+        result = { directParent: spawner, owningFo: undefined };
+      } else if (visibleFoNodes.has(spawner)) {
+        result = { directParent: spawner, owningFo: spawner };
+      } else if (activeCandidates.has(spawner) && !explicitFoNames.has(spawner)) {
+        const parentOwned = resolveWorkerOwnership(spawner, visiting);
+        if (parentOwned) {
+          result = {
+            directParent: spawner,
+            owningFo: parentOwned.owningFo,
+          };
+        }
+      }
+    }
+
+    // 2. Exact member.featureId match against snapshot.features / visible FO featureIds.
+    if (!result && node.featureId) {
+      const foName = foNameByFeatureId.get(node.featureId);
+      if (foName && visibleFoNodes.has(foName)) {
+        result = { directParent: foName, owningFo: foName };
+      }
+    }
+
+    // 3. Exact worker name match in features[].workerNames.
+    if (!result) {
+      const foName = foNameByWorkerName.get(name);
+      if (foName && visibleFoNodes.has(foName)) {
+        result = { directParent: foName, owningFo: foName };
+      }
+    }
+
+    // 4. Exact branch prefix match (swarm/<id>, swarm/<id>/..., swarm/<id>--...).
+    if (!result && node.branch) {
+      for (const [featId, foName] of branchMatchEntries) {
+        if (matchesFeatureBranchPrefix(node.branch, featId) && visibleFoNodes.has(foName)) {
+          result = { directParent: foName, owningFo: foName };
+          break;
+        }
+      }
+    }
+
+    visiting.delete(name);
+    if (visiting.size === 0 || result !== null) {
+      ownershipMemo.set(name, result);
+    }
+    return result;
+  };
+
+  // Partition resolved non-FO workers into feature clusters vs direct Core Hub subtrees.
+  const workersByFo = new Map<string, Array<{ node: RadialGraphNode; resolved: ResolvedOwnership }>>();
+  const directCoreWorkers: Array<{ node: RadialGraphNode; resolved: ResolvedOwnership }> = [];
+
+  for (const node of activeCandidates.values()) {
+    if (explicitFoNames.has(node.name)) continue;
+    const resolved = resolveWorkerOwnership(node.name, new Set<string>());
+    if (!resolved) {
+      // Priority 5: no provenance owner -> hide cleanly (zero floating orphans).
+      continue;
+    }
+    if (resolved.owningFo) {
+      let bucket = workersByFo.get(resolved.owningFo);
+      if (!bucket) {
+        bucket = [];
+        workersByFo.set(resolved.owningFo, bucket);
+      }
+      bucket.push({ node, resolved });
+    } else {
+      directCoreWorkers.push({ node, resolved });
+    }
+  }
+
+  // Compute FeatureClusterInfo on every visible Feature Owner and assemble visibleNodeMap.
+  const visibleNodeMap = new Map<string, RadialGraphNode>();
+  for (const coreNode of coreNodes.values()) {
+    coreNode.depth = 0;
+    coreNode.parentName = undefined;
+    visibleNodeMap.set(coreNode.name, coreNode);
+  }
+
+  for (const fo of visibleFoNodes.values()) {
+    const owned = workersByFo.get(fo.name) ?? [];
+    let workingWorkerCount = 0;
+    let waitingWorkerCount = 0;
+    let stoppedWorkerCount = 0;
+    let retiredWorkerCount = 0;
+
+    for (const { node: w } of owned) {
+      if (w.killed || w.state === 'killed') {
+        retiredWorkerCount += 1;
+      } else if (w.state === 'working') {
+        workingWorkerCount += 1;
+      } else if (w.state === 'waiting') {
+        waitingWorkerCount += 1;
+      } else {
+        stoppedWorkerCount += 1;
+      }
+    }
+
+    const liveWorkerCount = workingWorkerCount + waitingWorkerCount + stoppedWorkerCount;
+    const totalWorkerCount = liveWorkerCount + retiredWorkerCount;
+    const visibleWorkerCount = hideKilled ? liveWorkerCount : totalWorkerCount;
+
+    if (hideKilled && retiredWorkerCount > 0) {
+      hiddenKilledCount += retiredWorkerCount;
+    }
+
+    const feat =
+      (fo.featureId ? featureById.get(fo.featureId) : undefined) ?? featureByFoName.get(fo.name);
+    const featureId = fo.featureId || feat?.id || '';
+    const clusterKey = featureId || fo.name;
+    const expanded =
+      visibleWorkerCount > 0 &&
+      (opts.expandAll === true ||
+        expandedSet.has(clusterKey) ||
+        (Boolean(featureId) && expandedSet.has(featureId)) ||
+        expandedSet.has(fo.name));
+
+    fo.cluster = {
+      clusterKey,
+      featureId,
+      featureTitle: feat?.title || undefined,
+      featureStatus: feat?.status || undefined,
+      expanded,
+      visibleWorkerCount,
+      totalWorkerCount,
+      workingWorkerCount,
+      waitingWorkerCount,
+      stoppedWorkerCount,
+      retiredWorkerCount,
+      liveWorkerCount,
+    };
+
+    visibleNodeMap.set(fo.name, fo);
+
+    if (expanded) {
+      for (const { node: w } of owned) {
+        if (hideKilled && (w.killed || w.state === 'killed')) continue;
+        visibleNodeMap.set(w.name, w);
+      }
+    }
+  }
+
+  for (const { node: w } of directCoreWorkers) {
+    if (hideKilled && (w.killed || w.state === 'killed')) {
+      hiddenKilledCount += 1;
+      continue;
+    }
+    visibleNodeMap.set(w.name, w);
+  }
+
+  // Resolve visible parentName & cycle-free depth for every visible worker.
+  const resolveVisibleParent = (name: string): string | undefined => {
+    const visited = new Set<string>([name]);
+    let curr = ownershipMemo.get(name)?.directParent;
+    while (curr) {
+      if (visited.has(curr)) break;
+      visited.add(curr);
+      if (visibleNodeMap.has(curr)) return curr;
+      curr = ownershipMemo.get(curr)?.directParent;
+    }
+    const fallbackFo = ownershipMemo.get(name)?.owningFo;
+    if (fallbackFo && visibleNodeMap.has(fallbackFo)) return fallbackFo;
+    return undefined;
+  };
+
+  for (const node of [...visibleNodeMap.values()]) {
+    if (node.isCore || visibleFoNodes.has(node.name)) continue;
+    const parentName = resolveVisibleParent(node.name);
+    if (!parentName || !visibleNodeMap.has(parentName)) {
+      visibleNodeMap.delete(node.name);
+      continue;
+    }
+    node.parentName = parentName;
+  }
+
+  // Compute depths & verify cycle-free ancestry reaching a visible Core Hub node.
+  const depthMemo = new Map<string, number | null>();
+  const computeVerifiedDepth = (name: string, stack: Set<string>): number | null => {
+    if (depthMemo.has(name)) return depthMemo.get(name)!;
+    const node = visibleNodeMap.get(name);
+    if (!node) return null;
+    if (node.isCore) {
+      depthMemo.set(name, 0);
+      return 0;
+    }
+    if (!node.parentName || !visibleNodeMap.has(node.parentName) || stack.has(name)) {
+      depthMemo.set(name, null);
+      return null;
+    }
+    stack.add(name);
+    const parentDepth = computeVerifiedDepth(node.parentName, stack);
+    stack.delete(name);
+    const depth = parentDepth !== null ? parentDepth + 1 : null;
+    depthMemo.set(name, depth);
+    return depth;
+  };
+
+  for (const node of [...visibleNodeMap.values()]) {
+    const depth = computeVerifiedDepth(node.name, new Set<string>());
+    if (depth === null) {
+      visibleNodeMap.delete(node.name);
+    } else {
+      node.depth = depth;
+    }
+  }
+
+  // Edge synthesis (strictly between visible nodes, deduped by from\0to, ignoring self-edges).
   const edgeMap = new Map<string, RadialGraphEdge>();
 
   const addEdge = (
@@ -820,65 +1081,32 @@ export function buildSwarmRadialGraph(
     }
   };
 
-  // 1. Board @mention posts & per-node counters.
-  const nodesWithIncomingMention = new Set<string>();
+  // 1. Board @mention posts & per-node counters (strictly between visible nodes).
+  const visibleRosterNames = [...visibleNodeMap.keys()];
   for (const post of filteredPosts) {
     const from = normalizeGraphActorName(post.agent);
     if (from) {
       const authorNode = visibleNodeMap.get(from);
       if (authorNode) authorNode.postCount += 1;
     }
-    if (!from) continue;
-    const targets = expandPostMentions(post, from, rosterNames);
+    if (!from || !visibleNodeMap.has(from)) continue;
+    const targets = expandPostMentions(post, from, visibleRosterNames);
     for (const to of targets) {
       const targetNode = visibleNodeMap.get(to);
       if (!targetNode) continue;
-      if (!visibleNodeMap.has(from)) continue;
       targetNode.mentionCount += 1;
-      nodesWithIncomingMention.add(to);
       addEdge(from, to, 'mention', post.seq, true);
     }
   }
 
-  const sortedCoreNodes = [...coreNodes.values()].sort(compareCoreNodes);
-  const primarySwarmOrch = sortedCoreNodes.find((n) => n.coreRole === 'swarm-orchestrator');
-  const primaryHub =
-    primarySwarmOrch?.name ?? (visibleNodeMap.has('hitl') ? 'hitl' : sortedCoreNodes[0]?.name);
-
-  // 2. Feature delegation edges.
+  // 2. Structural delegation edges: HITL -> primarySwarmOrch and parentName -> node.name
+  //    for EVERY visible non-core node.
   if (primarySwarmOrch && visibleNodeMap.has('hitl')) {
     addEdge('hitl', primarySwarmOrch.name, 'delegation', 0, false);
   }
-  if (primarySwarmOrch) {
-    for (const node of visibleNodeMap.values()) {
-      if (!node.isCore && node.role.trim().toLowerCase() === 'feature-orchestrator') {
-        addEdge(primarySwarmOrch.name, node.name, 'delegation', 0, false);
-      }
-    }
-  }
-  for (const feat of features) {
-    const foName = feat.orchestratorName
-      ? normalizeGraphActorName(feat.orchestratorName)
-      : '';
-    if (!foName) continue;
-    if (primarySwarmOrch && foName !== primarySwarmOrch.name) {
-      addEdge(primarySwarmOrch.name, foName, 'delegation', 0, false);
-    }
-    for (const rawWorker of feat.workerNames ?? []) {
-      const wName = normalizeGraphActorName(rawWorker);
-      if (wName && wName !== foName) {
-        addEdge(foName, wName, 'delegation', 0, false);
-      }
-    }
-  }
   for (const node of visibleNodeMap.values()) {
-    if (node.isCore || !node.featureId) continue;
-    const feat = featureById.get(node.featureId);
-    const foName = feat?.orchestratorName
-      ? normalizeGraphActorName(feat.orchestratorName)
-      : '';
-    if (foName && foName !== node.name) {
-      addEdge(foName, node.name, 'delegation', 0, false);
+    if (!node.isCore && node.parentName) {
+      addEdge(node.parentName, node.name, 'delegation', 0, false);
     }
   }
 
@@ -904,173 +1132,6 @@ export function buildSwarmRadialGraph(
       const requester = normalizeGraphActorName(req.requestedBy);
       if (requester && requester !== primaryWatchdog) {
         addEdge(requester, primaryWatchdog, 'watchdog', 0, false);
-      }
-    }
-  }
-
-  // Deterministic tree parent & depth calculation.
-  const placed = new Set<string>();
-  const assignParent = (node: RadialGraphNode, parent: RadialGraphNode): void => {
-    if (placed.has(node.name) || node.name === parent.name) return;
-    node.parentName = parent.name;
-    node.depth = parent.depth + 1;
-    placed.add(node.name);
-  };
-
-  for (const coreNode of coreNodes.values()) {
-    coreNode.depth = 0;
-    coreNode.parentName = undefined;
-    placed.add(coreNode.name);
-  }
-
-  // Step A — Feature Orchestrators branch directly from primaryHub at depth 1.
-  if (primaryHub) {
-    const hubNode = visibleNodeMap.get(primaryHub);
-    if (hubNode) {
-      const foNodes = [...visibleNodeMap.values()]
-        .filter((n) => !n.isCore && n.role.trim().toLowerCase() === 'feature-orchestrator')
-        .sort((a, b) => a.firstSeenSeq - b.firstSeenSeq || a.name.localeCompare(b.name));
-      for (const foNode of foNodes) {
-        assignParent(foNode, hubNode);
-      }
-    }
-  }
-
-  // Step B — Explicit feature ownership (supports fixed-point chaining if needed).
-  let stepBProgress = true;
-  while (stepBProgress) {
-    stepBProgress = false;
-    const unplaced = [...visibleNodeMap.values()]
-      .filter((n) => !placed.has(n.name))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    for (const node of unplaced) {
-      const ownerName = featureOwnerByNode.get(node.name);
-      if (!ownerName || !placed.has(ownerName)) continue;
-      const ownerNode = visibleNodeMap.get(ownerName);
-      if (!ownerNode) continue;
-      assignParent(node, ownerNode);
-      stepBProgress = true;
-    }
-  }
-
-  // Step C — First interaction parent fallback (iteratively handles depth 2 -> 3 -> 4 chains).
-  const isSecondaryCore = (node: RadialGraphNode): boolean =>
-    node.coreRole === 'merge-resolver' || node.coreRole === 'hardware-watchdog';
-
-  const visibleMentionInteractions = postMentions.filter(
-    (m) => visibleNodeMap.has(m.from) && visibleNodeMap.has(m.to),
-  );
-
-  interface ParentCandidate {
-    node: RadialGraphNode;
-    parent: RadialGraphNode;
-    rolePenalty: number;
-    incomingPenalty: number;
-    seq: number;
-  }
-
-  const compareCandidates = (a: ParentCandidate, b: ParentCandidate): number =>
-    a.rolePenalty - b.rolePenalty ||
-    a.incomingPenalty - b.incomingPenalty ||
-    a.seq - b.seq ||
-    a.parent.depth - b.parent.depth ||
-    a.parent.name.localeCompare(b.parent.name);
-
-  while (true) {
-    let chosen: ParentCandidate | null = null;
-    for (const node of visibleNodeMap.values()) {
-      if (placed.has(node.name)) continue;
-      let bestForNode: ParentCandidate | null = null;
-
-      for (const interaction of visibleMentionInteractions) {
-        let parentName: string | null = null;
-        let incomingPenalty = 0;
-        if (interaction.to === node.name && placed.has(interaction.from)) {
-          parentName = interaction.from;
-          incomingPenalty = 0;
-        } else if (interaction.from === node.name && placed.has(interaction.to)) {
-          parentName = interaction.to;
-          incomingPenalty = 1;
-        }
-        if (!parentName) continue;
-        const parent = visibleNodeMap.get(parentName);
-        if (!parent) continue;
-
-        const candidate: ParentCandidate = {
-          node,
-          parent,
-          rolePenalty: isSecondaryCore(parent) ? 1 : 0,
-          incomingPenalty,
-          seq: interaction.seq,
-        };
-        if (!bestForNode || compareCandidates(candidate, bestForNode) < 0) {
-          bestForNode = candidate;
-        }
-      }
-
-      if (bestForNode) {
-        const isBetterGlobal =
-          !chosen ||
-          bestForNode.rolePenalty < chosen.rolePenalty ||
-          (bestForNode.rolePenalty === chosen.rolePenalty &&
-            (bestForNode.incomingPenalty < chosen.incomingPenalty ||
-              (bestForNode.incomingPenalty === chosen.incomingPenalty &&
-                (bestForNode.seq < chosen.seq ||
-                  (bestForNode.seq === chosen.seq &&
-                    (bestForNode.parent.depth < chosen.parent.depth ||
-                      (bestForNode.parent.depth === chosen.parent.depth &&
-                        (bestForNode.parent.name.localeCompare(chosen.parent.name) < 0 ||
-                          (bestForNode.parent.name === chosen.parent.name &&
-                            bestForNode.node.name.localeCompare(chosen.node.name) < 0)))))))));
-        if (isBetterGlobal) {
-          chosen = bestForNode;
-        }
-      }
-    }
-
-    if (!chosen) break;
-    assignParent(chosen.node, chosen.parent);
-  }
-
-  // Step D — BFS fallback over remaining undirected edges.
-  const adjacency = new Map<string, Set<string>>();
-  for (const edge of edgeMap.values()) {
-    if (!adjacency.has(edge.from)) adjacency.set(edge.from, new Set());
-    if (!adjacency.has(edge.to)) adjacency.set(edge.to, new Set());
-    adjacency.get(edge.from)!.add(edge.to);
-    adjacency.get(edge.to)!.add(edge.from);
-  }
-
-  const queue = [...visibleNodeMap.values()]
-    .filter((n) => placed.has(n.name))
-    .sort((a, b) => {
-      if (a.depth !== b.depth) return a.depth - b.depth;
-      if (a.isCore !== b.isCore) return a.isCore ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
-
-  let head = 0;
-  while (head < queue.length) {
-    const curr = queue[head++];
-    const neighbors = [...(adjacency.get(curr.name) ?? [])].sort((a, b) => a.localeCompare(b));
-    for (const neighborName of neighbors) {
-      if (placed.has(neighborName)) continue;
-      const neighbor = visibleNodeMap.get(neighborName);
-      if (!neighbor) continue;
-      assignParent(neighbor, curr);
-      queue.push(neighbor);
-    }
-  }
-
-  // Step E — Disconnected fallback attaches to primaryHub at depth 1.
-  if (primaryHub) {
-    const hubNode = visibleNodeMap.get(primaryHub);
-    if (hubNode) {
-      const remaining = [...visibleNodeMap.values()]
-        .filter((n) => !placed.has(n.name))
-        .sort((a, b) => a.name.localeCompare(b.name));
-      for (const node of remaining) {
-        assignParent(node, hubNode);
       }
     }
   }
@@ -1102,8 +1163,13 @@ export function buildSwarmRadialGraph(
 }
 
 /**
- * Computes deterministic, non-overlapping radial coordinates and weighted angular wedges
- * centered at `(0, 0)` with dynamically expanding rings and symmetric `viewBox`.
+ * Computes deterministic, collision-free radial coordinates centered at `(0, 0)`.
+ *
+ * - Core Hub stays frozen at `(0, 0)` with `swarm-orch` centered and satellites evenly spaced.
+ * - Ring 1 spaces Feature Owners (and direct Core Hub children) with >= 142px minimum chord.
+ * - Ring 2+ fans expanded child workers locally behind their Feature Owner (clamped angular
+ *   fan-out, generous inter-cluster gutters, and gentle alternating radial stagger when dense)
+ *   guaranteeing >= 96px pairwise Euclidean separation across the entire graph.
  */
 export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayout {
   if (graph.nodes.length === 0) {
@@ -1126,16 +1192,16 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
   const positionedCore: PositionedRadialNode[] = [];
   const coreAngleMap = new Map<string, number>();
   let hubRadius = 56;
+  let coreOuterRadius = 0;
 
   if (coreNodes.length === 1) {
     const solo = coreNodes[0];
     positionedCore.push({ ...solo, x: 0, y: 0, angle: 0, radius: 0, ring: 0 });
     coreAngleMap.set(solo.name, -Math.PI / 2);
     hubRadius = 56;
+    coreOuterRadius = 0;
   } else if (coreNodes.length >= 2) {
-    const centerCore = coreNodes.find(
-      (n) => n.coreRole === 'swarm-orchestrator',
-    );
+    const centerCore = coreNodes.find((n) => n.coreRole === 'swarm-orchestrator');
     if (centerCore) {
       positionedCore.push({ ...centerCore, x: 0, y: 0, angle: 0, radius: 0, ring: 0 });
       coreAngleMap.set(centerCore.name, -Math.PI / 2);
@@ -1148,13 +1214,14 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
           return rankA - rankB || a.name.localeCompare(b.name);
         });
 
-      const minSatChord = 112;
+      const minSatChord = 114;
       const chordRadius =
         satellites.length >= 2
           ? Math.ceil(minSatChord / (2 * Math.sin(Math.PI / satellites.length)))
           : 0;
-      const clusterR = Math.max(96, chordRadius);
+      const clusterR = Math.max(98, chordRadius);
       hubRadius = clusterR + 58;
+      coreOuterRadius = clusterR;
 
       satellites.forEach((sat, index) => {
         const angle = -Math.PI / 2 + (TWO_PI * index) / satellites.length;
@@ -1169,10 +1236,11 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
         const rankB = b.coreRole ? SATELLITE_ROLE_ORDER[b.coreRole] : 99;
         return rankA - rankB || a.name.localeCompare(b.name);
       });
-      const minSatChord = 112;
+      const minSatChord = 114;
       const chordRadius = Math.ceil(minSatChord / (2 * Math.sin(Math.PI / ordered.length)));
       const clusterR = Math.max(84, chordRadius);
       hubRadius = clusterR + 58;
+      coreOuterRadius = clusterR;
 
       ordered.forEach((core, index) => {
         const angle = -Math.PI / 2 + (TWO_PI * index) / ordered.length;
@@ -1201,31 +1269,31 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
     children.sort((a, b) => a.firstSeenSeq - b.firstSeenSeq || a.name.localeCompare(b.name));
   }
 
-  const weightMemo = new Map<string, number>();
-  const visiting = new Set<string>();
-  const computeWeight = (nodeName: string): number => {
-    const cached = weightMemo.get(nodeName);
+  const leafWeightMemo = new Map<string, number>();
+  const visitingWeight = new Set<string>();
+  const computeLeafWeight = (nodeName: string): number => {
+    const cached = leafWeightMemo.get(nodeName);
     if (cached !== undefined) return cached;
-    if (visiting.has(nodeName)) return 1;
-    visiting.add(nodeName);
+    if (visitingWeight.has(nodeName)) return 1;
+    visitingWeight.add(nodeName);
     const children = childrenMap.get(nodeName) ?? [];
     const weight =
       children.length === 0
         ? 1
         : Math.max(
             1,
-            children.reduce((sum, child) => sum + computeWeight(child.name), 0),
+            children.reduce((sum, child) => sum + computeLeafWeight(child.name), 0),
           );
-    visiting.delete(nodeName);
-    weightMemo.set(nodeName, weight);
+    visitingWeight.delete(nodeName);
+    leafWeightMemo.set(nodeName, weight);
     return weight;
   };
 
   for (const node of nonCoreNodes) {
-    computeWeight(node.name);
+    computeLeafWeight(node.name);
   }
 
-  // Sort top-level branches by parent satellite angle (if any), then firstSeenSeq, then name.
+  // Sort Ring 1 branches deterministically.
   rootBranches.sort((a, b) => {
     const angleA = a.parentName ? (coreAngleMap.get(a.parentName) ?? -Math.PI / 2) : -Math.PI / 2;
     const angleB = b.parentName ? (coreAngleMap.get(b.parentName) ?? -Math.PI / 2) : -Math.PI / 2;
@@ -1235,81 +1303,223 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
     return a.firstSeenSeq - b.firstSeenSeq || a.name.localeCompare(b.name);
   });
 
-  // Allocate weighted angular wedges recursively.
+  // Allocate Ring 1 wedges and local clamped fan-out angles for child workers.
   const angleMap = new Map<string, number>();
-  const assignWedge = (node: RadialGraphNode, wedgeStart: number, wedgeEnd: number): void => {
-    angleMap.set(node.name, (wedgeStart + wedgeEnd) / 2);
-    const children = childrenMap.get(node.name) ?? [];
+  const MAX_CHILD_STEP = (20 * Math.PI) / 180; // ~20° max gap keeps workers tightly anchored
+
+  const fanChildrenLocally = (
+    parent: RadialGraphNode,
+    parentAngle: number,
+    wedgeStart: number,
+    wedgeEnd: number,
+  ): void => {
+    angleMap.set(parent.name, parentAngle);
+    const children = childrenMap.get(parent.name) ?? [];
     if (children.length === 0) return;
 
-    const span = wedgeEnd - wedgeStart;
-    const totalWeight = children.reduce((sum, child) => sum + computeWeight(child.name), 0);
-    const rawGutter = children.length > 1 ? Math.min(span * 0.04, 0.06) : 0;
-    const usable =
-      children.length > 1 ? Math.max(span * 0.72, span - rawGutter * (children.length - 1)) : span;
-    const stepGutter = children.length > 1 ? (span - usable) / (children.length - 1) : 0;
+    const span = Math.max(0.05, wedgeEnd - wedgeStart);
+    if (children.length === 1) {
+      const halfSub = Math.min(span / 2, MAX_CHILD_STEP * 1.1);
+      fanChildrenLocally(children[0], parentAngle, parentAngle - halfSub, parentAngle + halfSub);
+      return;
+    }
 
-    let cursor = wedgeStart;
-    for (const child of children) {
-      const slice = (usable * computeWeight(child.name)) / Math.max(1, totalWeight);
-      const childEnd = cursor + slice;
-      assignWedge(child, cursor, childEnd);
-      cursor = childEnd + stepGutter;
+    const totalChildWeight = children.reduce(
+      (sum, child) => sum + computeLeafWeight(child.name),
+      0,
+    );
+
+    // Reserve >= 1.1 * step gutter on each side of the wedge so adjacent clusters stay separated.
+    const effectiveSlots = Math.max(children.length - 1, totalChildWeight - 1) + 2.2;
+    const step = Math.min(MAX_CHILD_STEP, span / effectiveSlots);
+    const weights = children.map((c) => computeLeafWeight(c.name));
+    const totalW = weights.reduce((a, b) => a + b, 0);
+
+    // Total fan span across child centers (proportional to subtree weights, clamped to wedge).
+    const usableSpan = Math.min(span - step * 2.2, step * Math.max(children.length - 1, totalW - 1));
+    const actualSpan = Math.max(0, usableSpan);
+
+    if (totalW === children.length) {
+      const childStep = children.length > 1 ? actualSpan / (children.length - 1) : 0;
+      const startAngle = parentAngle - actualSpan / 2;
+      children.forEach((child, idx) => {
+        const cAngle = startAngle + idx * childStep;
+        const halfSlot = Math.max(0.03, childStep / 2);
+        fanChildrenLocally(child, cAngle, cAngle - halfSlot, cAngle + halfSlot);
+      });
+    } else {
+      const startEdge = parentAngle - (actualSpan + step) / 2;
+      const fullSpan = actualSpan + step;
+      let cursor = startEdge;
+      children.forEach((child, idx) => {
+        const slot = (fullSpan * weights[idx]) / totalW;
+        const cAngle = cursor + slot / 2;
+        fanChildrenLocally(child, cAngle, cursor, cursor + slot);
+        cursor += slot;
+      });
     }
   };
 
-  if (rootBranches.length > 0) {
-    const totalRootWeight = rootBranches.reduce(
-      (sum, root) => sum + computeWeight(root.name),
-      0,
+  if (rootBranches.length === 1) {
+    const onlyRoot = rootBranches[0];
+    const parentCore = onlyRoot.parentName
+      ? positionedCore.find((c) => c.name === onlyRoot.parentName)
+      : undefined;
+    // Place a solo center-rooted feature at upper-right (-45°) so its edge avoids HITL at 12 o'clock
+    // and leaves ring guide labels unobstructed.
+    const anchorAngle =
+      parentCore && parentCore.radius > 0
+        ? (coreAngleMap.get(onlyRoot.parentName!) ?? -Math.PI / 4)
+        : -Math.PI / 4;
+    // Clamp virtual wedge so even 1 feature with 3-6 workers fans tightly behind its owner.
+    const virtualSpan = TWO_PI * 0.65;
+    fanChildrenLocally(
+      onlyRoot,
+      anchorAngle,
+      anchorAngle - virtualSpan / 2,
+      anchorAngle + virtualSpan / 2,
     );
-    const rootGutter = rootBranches.length > 1 ? Math.min(0.14, 0.5 / rootBranches.length) : 0;
-    const usable =
-      rootBranches.length > 1
-        ? Math.max(TWO_PI * 0.76, TWO_PI - rootGutter * rootBranches.length)
-        : TWO_PI;
-    const stepGutter = rootBranches.length > 1 ? (TWO_PI - usable) / rootBranches.length : 0;
+  } else if (rootBranches.length >= 2) {
+    const sectorWeights = rootBranches.map((root) => {
+      const children = childrenMap.get(root.name) ?? [];
+      if (children.length === 0) return 1;
+      const leaves = computeLeafWeight(root.name);
+      return 1 + Math.min(leaves, 12) * 0.45;
+    });
+    const totalSectorWeight = sectorWeights.reduce((sum, w) => sum + w, 0);
 
-    let cursor = -Math.PI / 2 + stepGutter / 2;
-    for (const root of rootBranches) {
-      const slice = (usable * computeWeight(root.name)) / Math.max(1, totalRootWeight);
+    // Start the first sector boundary at 12 o'clock (-π/2) so 12 o'clock stays an open gutter
+    // for the ring guide labels (CORE HUB / FEATURES / WORKERS) and avoids slicing through HITL.
+    let cursor = -Math.PI / 2;
+    rootBranches.forEach((root, idx) => {
+      const slice = (TWO_PI * sectorWeights[idx]) / totalSectorWeight;
       const rootEnd = cursor + slice;
-      assignWedge(root, cursor, rootEnd);
-      cursor = rootEnd + stepGutter;
+      const rootAngle = (cursor + rootEnd) / 2;
+      fanChildrenLocally(root, rootAngle, cursor, rootEnd);
+      cursor = rootEnd;
+    });
+  }
+
+  // Compute collision-free ring radii (with gentle alternating radial stagger when dense).
+  const MIN_PAIRWISE_DIST = 104; // safety buffer above >= 96px visual / >= 90px invariant
+  const MIN_RING1_CHORD = 142;
+  const STAGGER_OFFSET = 54;
+  const baseRing1 = hubRadius + 132;
+
+  const ringNominalRadii: number[] = [hubRadius];
+  const nodeRadiusMap = new Map<string, number>();
+
+  // Ring 1 radius
+  const ring1Nodes = nonCoreNodes.filter((n) => n.depth === 1);
+  let r1 = Math.max(baseRing1, coreOuterRadius + 120);
+  if (ring1Nodes.length >= 2) {
+    const sortedAngles = ring1Nodes
+      .map((n) => normalizeAngle(angleMap.get(n.name) ?? 0))
+      .sort((a, b) => a - b);
+    let minGap = TWO_PI;
+    for (let i = 0; i < sortedAngles.length; i += 1) {
+      const curr = sortedAngles[i];
+      const next = i + 1 < sortedAngles.length ? sortedAngles[i + 1] : sortedAngles[0] + TWO_PI;
+      const gap = next - curr;
+      if (gap < minGap) minGap = gap;
+    }
+    const sinHalf = Math.max(0.02, Math.sin(minGap / 2));
+    if (2 * r1 * sinHalf < MIN_RING1_CHORD) {
+      r1 = Math.max(r1, Math.ceil(MIN_RING1_CHORD / (2 * sinHalf)));
+    }
+  }
+  if (graph.maxDepth >= 1) {
+    ringNominalRadii[1] = r1;
+    for (const n of ring1Nodes) {
+      nodeRadiusMap.set(n.name, r1);
     }
   }
 
-  // Compute dynamically expanding ring radii guaranteeing zero overlaps.
-  const baseRing1 = hubRadius + 110;
-  const ringStep = 116;
-  const minChord = 118;
-  const ringRadii: number[] = [hubRadius];
+  let prevRingOuterRadius = graph.maxDepth >= 1 ? r1 : hubRadius;
 
-  for (let d = 1; d <= graph.maxDepth; d += 1) {
-    let r = d === 1 ? baseRing1 : ringRadii[d - 1] + ringStep;
+  // Rings 2..maxDepth
+  for (let d = 2; d <= graph.maxDepth; d += 1) {
     const ringNodes = nonCoreNodes.filter((n) => n.depth === d);
-    if (ringNodes.length >= 2) {
-      const sortedAngles = ringNodes
-        .map((n) => normalizeAngle(angleMap.get(n.name) ?? 0))
-        .sort((a, b) => a - b);
-      let minGap = TWO_PI;
-      for (let i = 0; i < sortedAngles.length; i += 1) {
-        const curr = sortedAngles[i];
-        const next = i + 1 < sortedAngles.length ? sortedAngles[i + 1] : sortedAngles[0] + TWO_PI;
-        const gap = next - curr;
+    const baseR = prevRingOuterRadius + 126;
+    if (ringNodes.length === 0) {
+      ringNominalRadii[d] = baseR;
+      prevRingOuterRadius = baseR;
+      continue;
+    }
+
+    const sortedByAngle = [...ringNodes].sort(
+      (a, b) =>
+        normalizeAngle(angleMap.get(a.name) ?? 0) - normalizeAngle(angleMap.get(b.name) ?? 0) ||
+        a.name.localeCompare(b.name),
+    );
+
+    let minGap = TWO_PI;
+    if (sortedByAngle.length >= 2) {
+      for (let i = 0; i < sortedByAngle.length; i += 1) {
+        const curr = normalizeAngle(angleMap.get(sortedByAngle[i].name) ?? 0);
+        const nextRaw =
+          i + 1 < sortedByAngle.length
+            ? normalizeAngle(angleMap.get(sortedByAngle[i + 1].name) ?? 0)
+            : normalizeAngle(angleMap.get(sortedByAngle[0].name) ?? 0) + TWO_PI;
+        const gap = nextRaw - curr;
         if (gap < minGap) minGap = gap;
       }
-      const sinHalf = Math.max(0.05, Math.sin(minGap / 2));
-      if (2 * r * Math.sin(minGap / 2) < minChord) {
-        r = Math.max(r, Math.ceil(minChord / (2 * sinHalf)));
-      }
     }
-    ringRadii[d] = r;
+
+    const sinHalf = Math.max(0.01, Math.sin(minGap / 2));
+    const unstaggeredR =
+      sortedByAngle.length >= 2
+        ? Math.max(baseR, Math.ceil(MIN_PAIRWISE_DIST / (2 * sinHalf)))
+        : baseR;
+
+    const useStagger = sortedByAngle.length >= 3 && unstaggeredR > baseR + 120;
+
+    if (!useStagger) {
+      ringNominalRadii[d] = unstaggeredR;
+      for (const n of sortedByAngle) {
+        nodeRadiusMap.set(n.name, unstaggeredR);
+      }
+      prevRingOuterRadius = unstaggeredR;
+    } else {
+      // Gentle alternating radial stagger around rCenter keeps dense multi-cluster rings compact
+      // while guaranteeing >= MIN_PAIRWISE_DIST between every pair of nodes.
+      let rCenter = Math.max(baseR + STAGGER_OFFSET, prevRingOuterRadius + 112 + STAGGER_OFFSET);
+      const angles = sortedByAngle.map((n) => angleMap.get(n.name) ?? 0);
+      const offsets = sortedByAngle.map((_, idx) => (idx % 2 === 0 ? -STAGGER_OFFSET : STAGGER_OFFSET));
+
+      // Compute exact minimum rCenter so every same-ring pair has Euclidean distance >= MIN_PAIRWISE_DIST.
+      for (let guard = 0; guard < 200; guard += 1) {
+        let worstDeficit = 0;
+        for (let i = 0; i < sortedByAngle.length; i += 1) {
+          const ri = rCenter + offsets[i];
+          const xi = ri * Math.cos(angles[i]);
+          const yi = ri * Math.sin(angles[i]);
+          for (let j = i + 1; j < sortedByAngle.length; j += 1) {
+            const rj = rCenter + offsets[j];
+            const xj = rj * Math.cos(angles[j]);
+            const yj = rj * Math.sin(angles[j]);
+            const dist = Math.hypot(xi - xj, yi - yj);
+            if (dist < MIN_PAIRWISE_DIST) {
+              const deficit = MIN_PAIRWISE_DIST - dist;
+              if (deficit > worstDeficit) worstDeficit = deficit;
+            }
+          }
+        }
+        if (worstDeficit <= 0) break;
+        rCenter += Math.max(8, Math.ceil(worstDeficit * 1.4));
+      }
+
+      ringNominalRadii[d] = rCenter;
+      sortedByAngle.forEach((n, idx) => {
+        nodeRadiusMap.set(n.name, rCenter + offsets[idx]);
+      });
+      prevRingOuterRadius = rCenter + STAGGER_OFFSET;
+    }
   }
 
   const positionedOuter: PositionedRadialNode[] = nonCoreNodes.map((node) => {
     const angle = angleMap.get(node.name) ?? 0;
-    const radius = ringRadii[node.depth] ?? baseRing1;
+    const radius = nodeRadiusMap.get(node.name) ?? ringNominalRadii[node.depth] ?? baseRing1;
     const x = radius * Math.cos(angle);
     const y = radius * Math.sin(angle);
     return {
@@ -1338,8 +1548,8 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
   for (let d = 1; d <= graph.maxDepth; d += 1) {
     rings.push({
       depth: d,
-      radius: ringRadii[d],
-      label: d === 1 ? 'Features' : `Depth ${d}`,
+      radius: ringNominalRadii[d],
+      label: d === 1 ? 'Features' : d === 2 ? 'Workers' : `Depth ${d}`,
     });
   }
 
@@ -1351,12 +1561,12 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
     if (ax > maxAbsX) maxAbsX = ax;
     if (ay > maxAbsY) maxAbsY = ay;
   }
-  const outerRingRadius = ringRadii[ringRadii.length - 1] ?? hubRadius;
+  const outerRingRadius = ringNominalRadii[ringNominalRadii.length - 1] ?? hubRadius;
   if (outerRingRadius > maxAbsX) maxAbsX = outerRingRadius;
   if (outerRingRadius > maxAbsY) maxAbsY = outerRingRadius;
 
-  const padX = 104;
-  const padY = 80;
+  const padX = 112;
+  const padY = 88;
   const halfW = Math.max(380, Math.ceil(maxAbsX + padX));
   const halfH = Math.max(250, Math.ceil(maxAbsY + padY));
 
@@ -1377,6 +1587,12 @@ export function layoutSwarmRadialGraph(graph: SwarmRadialGraph): SwarmRadialLayo
   };
 }
 
+function nodeVisualRadius(node: PositionedRadialNode): number {
+  if (node.isCore) return 26;
+  if (node.cluster) return 28;
+  return 20;
+}
+
 /**
  * Computes a smooth quadratic Bezier SVG path and label midpoint between two positioned nodes.
  * Bidirectional edge pairs curve to opposite sides using a perpendicular offset.
@@ -1386,8 +1602,8 @@ export function computeEdgeGeometry(
   to: PositionedRadialNode,
   bidirectional: boolean,
 ): RadialEdgeGeometry {
-  const fromR = from.isCore ? 26 : 21;
-  const toR = to.isCore ? 26 : 21;
+  const fromR = nodeVisualRadius(from);
+  const toR = nodeVisualRadius(to);
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy);
@@ -1462,6 +1678,10 @@ export function computeGraphHighlight(
   const nodeMap = new Map<string, RadialGraphNode>();
   for (const node of graph.nodes) {
     nodeMap.set(node.name, node);
+  }
+
+  if (!nodeMap.has(target)) {
+    return { nodes, edges, pathNodes };
   }
 
   nodes.add(target);

@@ -370,6 +370,7 @@ type SpawnMemberOpts struct {
 	PreferredHarness string
 	RepoPath         string
 	FeatureID        string
+	SpawnedBy        string
 	Branch           string
 	Worktree         *bool // nil = default by role (true for worker/feature-orch when in git repo)
 	Lazy             bool  // register member in store & wait without launching ACP subprocess until first wake
@@ -913,6 +914,7 @@ func (r *Runner) SpawnMember(ctx context.Context, opts SpawnMemberOpts) (swarm.M
 		Tier:         tier,
 		RepoPath:     repoPath,
 		FeatureID:    strings.TrimSpace(opts.FeatureID),
+		SpawnedBy:    strings.TrimSpace(opts.SpawnedBy),
 		WorktreePath: wtPath,
 		Branch:       branch,
 		State:        state,

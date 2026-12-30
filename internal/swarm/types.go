@@ -324,6 +324,7 @@ type Member struct {
 	Tier            string `json:"tier,omitempty"`
 	RepoPath        string `json:"repoPath,omitempty"`
 	FeatureID       string `json:"featureId,omitempty"`
+	SpawnedBy       string `json:"spawnedBy,omitempty"`
 	WorktreePath    string `json:"worktreePath,omitempty"`
 	Branch          string `json:"branch,omitempty"`
 	State           string `json:"state"`
