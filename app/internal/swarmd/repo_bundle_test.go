@@ -403,3 +403,15 @@ func TestRepoBundlePushAndFetchRPC(t *testing.T) {
 		t.Fatalf("oversize push = %v, want bundle exceeds size limit", err)
 	}
 }
+
+func TestRepoBundleStorageAfterApproval(t *testing.T) {
+	repo, _ := initSwarmdTestRepo(t)
+	other := cloneSwarmdTestRepo(t, repo)
+	_, client := startRepoTestDaemon(t, repo)
+	path := filepath.Join(repo, ".git", "objects", "info", "alternates")
+	data := filepath.ToSlash(filepath.Join(other, ".git", "objects")) + "\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkBundleDenial(t, client, repo, "repository is not allowed on this host")
+}

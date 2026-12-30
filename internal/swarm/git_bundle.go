@@ -268,6 +268,12 @@ func InspectGitRepo(ctx context.Context, repoPath string) (GitRepoInfo, error) {
 	}
 	defer os.RemoveAll(hooksDir)
 
+	if err := repo.checkStorage(ctx); err != nil {
+		return GitRepoInfo{}, err
+	}
+	if checkProtectedGitRef(repo.git, repo.common, "HEAD") != nil {
+		return GitRepoInfo{}, ErrGitRepoInvalid
+	}
 	info := GitRepoInfo{
 		RepoPath:    resolved,
 		RootCommits: []string{},
@@ -347,6 +353,9 @@ func ExportBranchBundle(ctx context.Context, repoPath, branch string, opts GitBu
 	}
 	defer os.RemoveAll(hooksDir)
 
+	if err := repo.checkStorage(ctx); err != nil {
+		return GitBundleExport{}, err
+	}
 	fullRef := "refs/heads/" + branch
 	if plainGitPath(repo.common, fullRef, false) != nil {
 		return GitBundleExport{}, ErrGitBranchInvalid
@@ -670,6 +679,11 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	}
 	if total == 0 {
 		return GitBundleImport{}, fmt.Errorf("%w: empty bundle", ErrGitBundleInvalid)
+	}
+
+	// Check after draining the caller's reader and before Git sees the bundle.
+	if err := repo.checkStorage(ctx); err != nil {
+		return GitBundleImport{}, err
 	}
 
 	// 1. Inspect bundle heads strictly: require EXACTLY ONE head matching refs/heads/<branch>.
