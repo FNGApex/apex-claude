@@ -86,9 +86,11 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 
 	case "repo.bundle.push":
 		var p struct {
-			RepoPath     string `json:"repoPath,omitempty"`
-			Branch       string `json:"branch"`
-			BundleBase64 string `json:"bundleBase64"`
+			RepoPath       string `json:"repoPath,omitempty"`
+			Branch         string `json:"branch"`
+			BundleBase64   string `json:"bundleBase64"`
+			HostID         string `json:"hostId,omitempty"`
+			ExpectedCommit string `json:"expectedCommit,omitempty"`
 		}
 		if rpcErr := decodeRepoRPCParams(raw, &p); rpcErr != nil {
 			return nil, rpcErr
@@ -99,6 +101,11 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 		resolved, rpcErr := d.resolveAllowedRepo(p.RepoPath)
 		if rpcErr != nil {
 			return nil, rpcErr
+		}
+		if p.HostID != "" || p.ExpectedCommit != "" {
+			if _, err := swarm.FleetQuarantineRef(p.HostID, p.Branch); err != nil || swarm.ValidateGitCommitSHA(p.ExpectedCommit) != nil {
+				return nil, &daemonRPCError{Code: -32602, Message: "invalid sync metadata"}
+			}
 		}
 		maxBytes := repoBundleMaxBytes
 		if maxBytes <= 0 {
@@ -117,7 +124,7 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 			return nil, &daemonRPCError{Code: -32000, Message: "bundle exceeds size limit"}
 		}
 		res, err := swarm.ImportBranchBundleBase64(ctx, resolved, p.Branch, p.BundleBase64, swarm.GitBundleImportOptions{
-			MaxBytes: maxBytes,
+			MaxBytes: maxBytes, HostID: p.HostID, ExpectedCommit: p.ExpectedCommit,
 		})
 		if err != nil {
 			return nil, mapRepoRPCError(method, err)
@@ -126,9 +133,10 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 
 	case "repo.bundle.fetch":
 		var p struct {
-			RepoPath   string `json:"repoPath,omitempty"`
-			Branch     string `json:"branch"`
-			BaseCommit string `json:"baseCommit,omitempty"`
+			RepoPath          string `json:"repoPath,omitempty"`
+			Branch            string `json:"branch"`
+			BaseCommit        string `json:"baseCommit,omitempty"`
+			PreferIncremental bool   `json:"preferIncremental,omitempty"`
 		}
 		if rpcErr := decodeRepoRPCParams(raw, &p); rpcErr != nil {
 			return nil, rpcErr
@@ -150,8 +158,8 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 			maxBytes = swarm.DefaultMaxGitBundleBytes
 		}
 		exp, err := swarm.ExportBranchBundle(ctx, resolved, p.Branch, swarm.GitBundleExportOptions{
-			BaseCommit: p.BaseCommit,
-			MaxBytes:   maxBytes,
+			BaseCommit: p.BaseCommit, PreferIncremental: p.PreferIncremental,
+			MaxBytes: maxBytes,
 		})
 		if err != nil {
 			return nil, mapRepoRPCError(method, err)

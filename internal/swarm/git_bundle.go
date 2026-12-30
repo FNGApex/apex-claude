@@ -73,7 +73,9 @@ type GitRepoInfo struct {
 // exceed MaxBytes on large repositories; pass BaseCommit for incremental bundles.
 type GitBundleExportOptions struct {
 	BaseCommit string
-	MaxBytes   int64
+	// PreferIncremental permits a full bounded export if the peer tip is unavailable.
+	PreferIncremental bool
+	MaxBytes          int64
 }
 
 // GitBundleExport holds a verified single-branch git bundle exported from a repository.
@@ -88,6 +90,8 @@ type GitBundleExport struct {
 type GitBundleImportOptions struct {
 	MaxBytes       int64
 	ExpectedCommit string
+	// HostID selects a stable create-only ref. Empty preserves unique legacy imports.
+	HostID string
 }
 
 // GitBundleImport reports the quarantine ref populated from an imported bundle.
@@ -137,6 +141,26 @@ func ValidateGitBranchName(branch string) error {
 		}
 	}
 	return nil
+}
+
+// ValidateFleetHostID allows one ref segment outside the legacy incoming namespace.
+func ValidateFleetHostID(hostID string) error {
+	if ValidateGitBranchName(hostID) != nil || strings.Contains(hostID, "/") ||
+		strings.EqualFold(hostID, "incoming") || strings.EqualFold(hostID, "local") || strings.EqualFold(hostID, "auto") {
+		return errors.New("invalid fleet host ID")
+	}
+	return nil
+}
+
+// FleetQuarantineRef builds the exact create-only destination for a paired host.
+func FleetQuarantineRef(hostID, branch string) (string, error) {
+	if err := ValidateFleetHostID(hostID); err != nil {
+		return "", err
+	}
+	if err := ValidateGitBranchName(branch); err != nil {
+		return "", err
+	}
+	return "refs/apex-fleet/" + hostID + "/" + branch, nil
 }
 
 // ValidateGitCommitSHA validates a full lowercase hexadecimal SHA-1 (40 chars) or SHA-256 (64 chars).
@@ -281,8 +305,10 @@ func InspectGitRepo(ctx context.Context, repoPath string) (GitRepoInfo, error) {
 		RootCommits: []string{},
 	}
 
-	if branchOut, _, bErr := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "--short", "-q", "HEAD"); bErr == nil {
-		info.HeadBranch = strings.TrimSpace(branchOut)
+	if branchOut, _, bErr := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "--no-recurse", "-q", "HEAD"); bErr == nil {
+		if branch, ok := strings.CutPrefix(strings.TrimRight(branchOut, "\r\n"), "refs/heads/"); ok {
+			info.HeadBranch = branch
+		}
 	}
 
 	headOut, _, hErr := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}")
@@ -353,8 +379,11 @@ func ExportBranchBundle(ctx context.Context, repoPath, branch string, opts GitBu
 	defer os.RemoveAll(hooksDir)
 
 	fullRef := "refs/heads/" + branch
+	if _, code, _ := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "--no-recurse", "-q", fullRef); code != 1 {
+		return GitBundleExport{}, fmt.Errorf("%w: expected direct branch", ErrGitBranchInvalid)
+	}
 	headOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
-		"rev-parse", "--verify", "--quiet", "--end-of-options", fullRef+"^{commit}")
+		"show-ref", "--verify", "--hash", "--", fullRef)
 	if err != nil {
 		return GitBundleExport{}, fmt.Errorf("%w: branch %q", ErrGitRefNotFound, branch)
 	}
@@ -368,9 +397,17 @@ func ExportBranchBundle(ctx context.Context, repoPath, branch string, opts GitBu
 		baseOut, _, bErr := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
 			"rev-parse", "--verify", "--quiet", "--end-of-options", opts.BaseCommit+"^{commit}")
 		if bErr != nil || strings.TrimSpace(baseOut) != opts.BaseCommit {
-			return GitBundleExport{}, fmt.Errorf("%w: base commit not found", ErrGitRefNotFound)
+			if !opts.PreferIncremental {
+				return GitBundleExport{}, fmt.Errorf("%w: base commit not found", ErrGitRefNotFound)
+			}
+		} else if opts.PreferIncremental {
+			// Excluding the tip itself (or a descendant) produces an empty bundle.
+			if _, code, _ := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "merge-base", "--is-ancestor", commitSHA, opts.BaseCommit); code == 1 {
+				bundleArgs = append(bundleArgs, "^"+opts.BaseCommit)
+			}
+		} else {
+			bundleArgs = append(bundleArgs, "^"+opts.BaseCommit)
 		}
-		bundleArgs = append(bundleArgs, "^"+opts.BaseCommit)
 	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -431,6 +468,12 @@ func ExportBranchBundle(ctx context.Context, repoPath, branch string, opts GitBu
 		return GitBundleExport{}, fmt.Errorf("%w: empty bundle output", ErrGitBundleInvalid)
 	}
 
+	// Ref resolution and bundle creation are separate git commands. Never send
+	// a different branch or tip if the ref moved in between.
+	header, _, ok := bytes.Cut(out.Bytes(), gitBundleHeaderEnd)
+	if !ok || !bytes.HasSuffix(header, []byte("\n"+commitSHA+" "+fullRef)) {
+		return GitBundleExport{}, fmt.Errorf("%w: branch changed during export", ErrGitBundleInvalid)
+	}
 	return GitBundleExport{
 		Branch: branch,
 		Commit: commitSHA,
@@ -579,6 +622,13 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	if err := ValidateGitBranchName(branch); err != nil {
 		return GitBundleImport{}, err
 	}
+	var quarantineRef string
+	if opts.HostID != "" {
+		quarantineRef, err = FleetQuarantineRef(opts.HostID, branch)
+		if err != nil {
+			return GitBundleImport{}, err
+		}
+	}
 	if opts.ExpectedCommit != "" {
 		if err := ValidateGitCommitSHA(opts.ExpectedCommit); err != nil {
 			return GitBundleImport{}, err
@@ -682,10 +732,15 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 		return GitBundleImport{}, fmt.Errorf("%w: imported object failed commit verification", ErrGitBundleInvalid)
 	}
 
-	// 5. Construct a unique quarantine ref and atomically create-only (empty oldvalue enforces create-only).
-	quarantineRef, err := newQuarantineRef(branch)
-	if err != nil {
-		return GitBundleImport{}, err
+	// 5. Create only. Even a dangling symbolic ref counts as a collision.
+	if quarantineRef == "" {
+		quarantineRef, err = newQuarantineRef(branch)
+		if err != nil {
+			return GitBundleImport{}, err
+		}
+	}
+	if _, code, _ := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "symbolic-ref", "--no-recurse", "-q", quarantineRef); code != 1 {
+		return GitBundleImport{}, ErrGitQuarantineCollision
 	}
 	exists, err := gitRefExists(ctx, gitPath, resolved, hooksDir, quarantineRef)
 	if err != nil {
@@ -707,7 +762,7 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 		"rev-parse", "--verify", "--quiet", "--end-of-options", quarantineRef+"^{commit}")
 	if err != nil || strings.TrimSpace(gotOut) != advertisedSHA {
 		_, _, _ = runHardenedGitOutput(ctx, gitPath, resolved, hooksDir,
-			"update-ref", "-d", "--no-deref", "--", quarantineRef)
+			"update-ref", "-d", "--no-deref", "--", quarantineRef, advertisedSHA)
 		if err != nil {
 			return GitBundleImport{}, fmt.Errorf("%w: verify imported quarantine ref", ErrGitBundleInvalid)
 		}
@@ -965,6 +1020,8 @@ func hardenedGitEnv() []string {
 	}
 	env = append(env,
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"LC_ALL=C",

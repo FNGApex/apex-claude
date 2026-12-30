@@ -1376,6 +1376,16 @@ func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, ar
 	if len(repos) == 0 && cwd != "" {
 		repos = []string{cwd}
 	}
+	if args.SyncBranch {
+		if strings.TrimSpace(args.HostPolicy) != "auto" || len(repos) != 1 {
+			return nil, errors.New("syncBranch requires auto placement and one local repository")
+		}
+		root, err := m.fleetSyncRepo(callerThreadID, repos[0])
+		if err != nil {
+			return nil, err
+		}
+		repos = []string{root}
+	}
 	localPaths := make([]string, 0, len(repos)+2)
 	if cwd != "" {
 		localPaths = append(localPaths, cwd)
@@ -1392,6 +1402,7 @@ func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, ar
 		PreferredHarness: args.PreferredHarness,
 		HostPolicy:       args.HostPolicy,
 		WorkloadClass:    args.WorkloadClass,
+		SyncBranch:       args.SyncBranch,
 	})
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), localPaths...)
