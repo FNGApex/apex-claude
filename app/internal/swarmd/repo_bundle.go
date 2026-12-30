@@ -7,7 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"apex/internal/swarm"
 )
@@ -23,14 +27,111 @@ type repoBundleFetchResult struct {
 	Bytes        int64  `json:"bytes"`
 }
 
-// allowedRepoPaths returns the daemon's served repository allowlist: DefaultRepoPath
-// plus RepoPaths of all live swarms. Always returns a non-nil slice so ResolveGitRepoPath
-// fails closed when no repositories are served.
-func (d *Daemon) allowedRepoPaths() []string {
-	allowlist := make([]string, 0, 4)
-	if p := strings.TrimSpace(d.cfg.DefaultRepoPath); p != "" {
-		allowlist = append(allowlist, p)
+type repoApproval struct {
+	root, gitDir, commonDir string
+}
+
+type repoTransfers struct {
+	approved map[string]repoApproval // immutable after startup
+	mu       sync.Mutex
+	active   int
+	attempts [16]time.Time
+}
+
+// Take a snapshot before accepting RPCs. A missing mount must not silently
+// become approved later, or promote another repository to be the default.
+func newRepoTransfers(cfg *Config) *repoTransfers {
+	r := &repoTransfers{approved: make(map[string]repoApproval)}
+	paths, defaultPath := cfg.ApprovedRepoPaths, cfg.DefaultRepoPath
+	if paths != nil {
+		cfg.DefaultRepoPath = ""
+	} else if defaultPath != "" {
+		// Embedded daemons also use DefaultRepoPath for non-Git sessions.
+		paths = []string{defaultPath}
 	}
+	cfg.ApprovedRepoPaths = make([]string, 0, len(paths))
+	for _, path := range paths {
+		repo, ok := approveRepo(path)
+		if !ok {
+			log.Printf("swarmd: warning: ignoring invalid or unavailable --repo %q until restart", path)
+			continue
+		}
+		cfg.ApprovedRepoPaths = append(cfg.ApprovedRepoPaths, repo.root)
+		r.approved[filepath.Clean(path)] = repo
+		r.approved[repo.root] = repo
+		if path == defaultPath {
+			cfg.DefaultRepoPath = repo.root
+		}
+	}
+	return r
+}
+
+func approveRepo(path string) (repoApproval, bool) {
+	root, err := swarm.ResolveGitRepoPath(path, nil)
+	if err != nil {
+		return repoApproval{}, false
+	}
+	gitDir, commonDir, err := swarm.ResolveFleetGitDirs(context.Background(), root)
+	if err != nil {
+		return repoApproval{}, false
+	}
+	for _, dir := range []string{gitDir, commonDir} {
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || rel == "." || !filepath.IsLocal(rel) || filepath.Join(root, rel) != dir {
+			return repoApproval{}, false
+		}
+	}
+	return repoApproval{root, gitDir, commonDir}, true
+}
+
+// Both directions share one sliding window and two execution slots. Charge
+// failed attempts too, and never queue expensive work behind a busy daemon.
+func (r *repoTransfers) acquire(now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active >= 2 {
+		return false
+	}
+	for i, at := range r.attempts {
+		if now.Sub(at) >= time.Minute {
+			r.attempts[i] = now
+			r.active++
+			return true
+		}
+	}
+	return false
+}
+
+func (r *repoTransfers) release() {
+	r.mu.Lock()
+	r.active--
+	r.mu.Unlock()
+}
+
+// Look up the caller's path without probing the filesystem. The Git helpers
+// recheck the pinned directories before using them for the transfer.
+func (d *Daemon) admitTransfer(ctx context.Context, requested string) (context.Context, string, *daemonRPCError) {
+	if requested == "" {
+		requested = d.cfg.DefaultRepoPath
+	}
+	repo, ok := d.transfers.approved[filepath.Clean(requested)]
+	if !ok {
+		return ctx, "", repoRefusal()
+	}
+	if !d.transfers.acquire(time.Now()) {
+		return ctx, "", &daemonRPCError{Code: -32000, Message: "repository transfer limit reached; try again later"}
+	}
+	return swarm.WithFleetGitDirs(ctx, repo.gitDir, repo.commonDir), repo.root, nil
+}
+
+func repoRefusal() *daemonRPCError {
+	return &daemonRPCError{Code: -32000, Message: "repository is not allowed on this host"}
+}
+
+// Only repo.info may also inspect live swarm paths. A non-nil empty slice
+// makes ResolveGitRepoPath fail closed when no repositories are served.
+func (d *Daemon) infoRepoPaths() []string {
+	allowlist := append([]string{}, d.cfg.ApprovedRepoPaths...)
 	if swarms, err := d.store.ListSwarms(); err == nil {
 		for _, sw := range swarms {
 			if !sw.Live {
@@ -74,7 +175,7 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 		if rpcErr := decodeRepoRPCParams(raw, &p); rpcErr != nil {
 			return nil, rpcErr
 		}
-		resolved, rpcErr := d.resolveAllowedRepo(p.RepoPath)
+		resolved, rpcErr := d.resolveInfoRepo(p.RepoPath)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -98,10 +199,11 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 		if err := swarm.ValidateGitBranchName(p.Branch); err != nil {
 			return nil, mapRepoRPCError(method, err)
 		}
-		resolved, rpcErr := d.resolveAllowedRepo(p.RepoPath)
+		ctx, resolved, rpcErr := d.admitTransfer(ctx, p.RepoPath)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		defer d.transfers.release()
 		if p.HostID != "" || p.ExpectedCommit != "" {
 			if _, err := swarm.FleetQuarantineRef(p.HostID, p.Branch); err != nil || swarm.ValidateGitCommitSHA(p.ExpectedCommit) != nil {
 				return nil, &daemonRPCError{Code: -32602, Message: "invalid sync metadata"}
@@ -151,10 +253,11 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 				return nil, mapRepoRPCError(method, err)
 			}
 		}
-		resolved, rpcErr := d.resolveAllowedRepo(p.RepoPath)
+		ctx, resolved, rpcErr := d.admitTransfer(ctx, p.RepoPath)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		defer d.transfers.release()
 		maxBytes := repoBundleMaxBytes
 		if maxBytes <= 0 {
 			maxBytes = swarm.DefaultMaxGitBundleBytes
@@ -179,18 +282,18 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 	}
 }
 
-func (d *Daemon) resolveAllowedRepo(requested string) (string, *daemonRPCError) {
+func (d *Daemon) resolveInfoRepo(requested string) (string, *daemonRPCError) {
 	target := strings.TrimSpace(requested)
 	if target == "" {
 		target = strings.TrimSpace(d.cfg.DefaultRepoPath)
 	}
 	if target == "" {
-		return "", &daemonRPCError{Code: -32000, Message: "repository is not allowed on this host"}
+		return "", repoRefusal()
 	}
-	resolved, err := swarm.ResolveGitRepoPath(target, d.allowedRepoPaths())
+	resolved, err := swarm.ResolveGitRepoPath(target, d.infoRepoPaths())
 	if err != nil {
 		// Return one uniform message to avoid leaking whether unallowed local paths exist.
-		return "", &daemonRPCError{Code: -32000, Message: "repository is not allowed on this host"}
+		return "", repoRefusal()
 	}
 	return resolved, nil
 }
@@ -200,7 +303,7 @@ func (d *Daemon) resolveAllowedRepo(requested string) (string, *daemonRPCError) 
 func mapRepoRPCError(method string, err error) *daemonRPCError {
 	switch {
 	case errors.Is(err, swarm.ErrGitRepoNotAllowed), errors.Is(err, swarm.ErrGitRepoInvalid):
-		return &daemonRPCError{Code: -32000, Message: "repository is not allowed on this host"}
+		return repoRefusal()
 	case errors.Is(err, swarm.ErrGitBranchInvalid):
 		return &daemonRPCError{Code: -32602, Message: "invalid branch name"}
 	case errors.Is(err, swarm.ErrGitCommitInvalid):

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"apex/internal/swarm"
 )
@@ -146,7 +148,7 @@ func TestRepoInfoAllowlistAndSafeErrors(t *testing.T) {
 	swarmRepo, swarmRoot := initSwarmdTestRepo(t)
 	unservedRepo, _ := initSwarmdTestRepo(t)
 
-	d, client := startRepoTestDaemon(t, defaultRepo)
+	_, client := startRepoTestDaemon(t, defaultRepo)
 
 	// 1. Default repo (omitted repoPath) succeeds.
 	var info swarm.GitRepoInfo
@@ -157,11 +159,10 @@ func TestRepoInfoAllowlistAndSafeErrors(t *testing.T) {
 		t.Fatalf("unexpected default repo.info: %+v", info)
 	}
 
-	// 2. Repo attached to a live swarm becomes allowed.
-	if _, err := d.store.CreateSwarm(swarm.CreateSwarmOpts{
-		Title:     "live swarm",
-		RepoPaths: []string{swarmRepo},
-	}); err != nil {
+	// 2. RPC-created live swarm paths are visible only to repo.info.
+	if err := client.Call(ctx, "swarm.create", map[string]any{
+		"title": "live swarm", "repoPaths": []string{swarmRepo}, "autoStart": false,
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var swarmInfo swarm.GitRepoInfo
@@ -171,6 +172,7 @@ func TestRepoInfoAllowlistAndSafeErrors(t *testing.T) {
 	if !slices.Equal(swarmInfo.RootCommits, []string{swarmRoot}) {
 		t.Fatalf("unexpected swarm repo.info: %+v", swarmInfo)
 	}
+	checkBundleDenial(t, client, swarmRepo, "repository is not allowed on this host")
 
 	// 3. Unserved repo must be rejected with safe error text (no path, no git stderr, no token).
 	for _, tc := range []struct {
@@ -218,6 +220,86 @@ func TestRepoInfoAllowlistAndSafeErrors(t *testing.T) {
 	}
 	if err := client.Call(ctx, "repo.info", map[string]any{"unexpectedField": "boom"}, nil); err == nil || !strings.Contains(err.Error(), "invalid params") {
 		t.Fatalf("unknown field = %v", err)
+	}
+}
+
+func checkBundleDenial(t *testing.T, client *swarm.Client, path, want string) {
+	t.Helper()
+	for _, method := range []string{"repo.bundle.push", "repo.bundle.fetch"} {
+		params := map[string]string{"repoPath": path, "branch": "master"}
+		if method == "repo.bundle.push" {
+			params["bundleBase64"] = "YWJjZA=="
+		}
+		err := client.Call(t.Context(), method, params, nil)
+		var rpc *swarm.RPCError
+		if !errors.As(err, &rpc) || rpc.Code != -32000 || rpc.Message != want || len(rpc.Data) != 0 {
+			t.Fatalf("%s: got %v, want %q", method, err, want)
+		}
+	}
+}
+
+func TestRepoBundleMetadataContainment(t *testing.T) {
+	repo, _ := initSwarmdTestRepo(t)
+	_, before := startRepoTestDaemon(t, repo)
+	// Change the approved worktree to one with external Git metadata.
+	external := filepath.Join(t.TempDir(), "external")
+	runRepoTestGit(t, repo, "init", "--separate-git-dir", external)
+	runRepoTestGit(t, repo, "rev-parse", "--verify", "HEAD")
+	checkBundleDenial(t, before, repo, "repository is not allowed on this host")
+	_, after := startRepoTestDaemon(t, repo)
+	checkBundleDenial(t, after, repo, "repository is not allowed on this host")
+}
+
+func TestRepoBundleExternalCommonDir(t *testing.T) {
+	main, _ := initSwarmdTestRepo(t)
+	linked := filepath.Join(t.TempDir(), "linked")
+	runRepoTestGit(t, main, "worktree", "add", "--detach", linked)
+	// Move only the private gitdir under the linked root. Keep commondir
+	// pointing at the main repo so checking the private gitdir alone fails.
+	private := runRepoTestGit(t, linked, "rev-parse", "--absolute-git-dir")
+	local := filepath.Join(linked, "metadata")
+	if err := os.Rename(private, local); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(linked, ".git"), []byte("gitdir: metadata\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "commondir"), []byte(filepath.ToSlash(filepath.Join(main, ".git"))+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runRepoTestGit(t, linked, "rev-parse", "--verify", "HEAD")
+	_, client := startRepoTestDaemon(t, linked)
+	checkBundleDenial(t, client, linked, "repository is not allowed on this host")
+}
+
+func TestRepoBundleAdmission(t *testing.T) {
+	repo, _ := initSwarmdTestRepo(t)
+	d, c := startRepoTestDaemon(t, repo)
+	const limited = "repository transfer limit reached; try again later"
+	now := time.Now()
+	if !d.transfers.acquire(now) || !d.transfers.acquire(now) {
+		t.Fatal("expected two available transfer slots")
+	}
+	checkBundleDenial(t, c, repo, limited)
+	d.transfers.release()
+	d.transfers.release()
+
+	// Failed pushes consume the same rate budget as fetches and release
+	// their execution slot on every early return.
+	for i := 2; i < len(d.transfers.attempts); i++ {
+		err := c.Call(t.Context(), "repo.bundle.push", map[string]string{"branch": "master"}, nil)
+		if err == nil || !strings.Contains(err.Error(), "bundleBase64 is required") {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	checkBundleDenial(t, c, repo, limited)
+	if d.transfers.acquire(now.Add(time.Minute-time.Nanosecond)) || !d.transfers.acquire(now.Add(time.Minute)) {
+		t.Fatal("expected admission to resume at sliding window boundary")
+	}
+	d.transfers.release()
+	_, other := startRepoTestDaemon(t, repo)
+	if err := other.Call(t.Context(), "repo.bundle.fetch", map[string]string{"branch": "master"}, nil); err != nil {
+		t.Fatalf("another daemon shared admission state: %v", err)
 	}
 }
 
