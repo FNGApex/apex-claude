@@ -2544,6 +2544,7 @@ export interface ProcessTelemetry {
 
 export type WorkloadClass =
   | 'linux_dev'
+  | 'linux_only'
   | 'cpu_heavy'
   | 'ram_heavy'
   | 'gpu_cuda'
@@ -2628,6 +2629,24 @@ export interface HostHardwarePrefs {
   maxCpuHeavySlots?: number;
   maxAgentSlots?: number;
   autoRouteDisabled?: boolean;
+}
+
+export type FleetSyncBranchRequest = {
+  hostId: string;
+  repoPath: string;
+} & (
+  | { direction: 'push' | 'fetch'; branch: string; expectedCommit?: never; expectedSwarmId?: never }
+  | { direction: 'push'; branch?: never; expectedCommit: string; expectedSwarmId: string }
+);
+
+export interface FleetSyncBranchResult {
+  ok: boolean;
+  direction: 'push' | 'fetch';
+  hostId: string;
+  branch: string;
+  commitSha: string;
+  quarantineRef: string;
+  summary: string;
 }
 
 export interface FleetPreferences {
@@ -2741,6 +2760,7 @@ export interface ApexSwarmSnapshot {
 
 export interface CreateSwarmRequest {
   title: string;
+  syncBranch?: boolean;
   rootThreadId?: string;
   repoPaths?: string[];
   preferredHarness?: string;

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -96,6 +97,7 @@ const (
 	ToolSwarmConclude    = "swarm_conclude"
 	ToolFleetTelemetry   = "fleet_telemetry"
 	ToolFleetSelectHost  = "fleet_select_host"
+	ToolFleetSyncBranch  = "fleet_sync_branch"
 	ToolQuotaStatus      = "quota_status"
 	ToolQuotaSelect      = "quota_select"
 	ToolReflectionList   = "reflection_list"
@@ -338,6 +340,14 @@ type SwarmStartArgs struct {
 	PreferredHarness string   `json:"preferredHarness,omitempty"`
 	HostPolicy       string   `json:"hostPolicy,omitempty"`
 	WorkloadClass    string   `json:"workloadClass,omitempty"`
+	SyncBranch       bool     `json:"syncBranch,omitempty"`
+}
+
+type FleetSyncBranchArgs struct {
+	Direction string `json:"direction"`
+	HostID    string `json:"hostId"`
+	RepoPath  string `json:"repoPath"`
+	Branch    string `json:"branch"`
 }
 
 // FleetSelectHostArgs are the arguments to fleet_select_host.
@@ -417,6 +427,12 @@ type FleetBackend interface {
 // FleetSelectBackend is an optional extension of FleetBackend exposing read-only host placement selection.
 type FleetSelectBackend interface {
 	FleetSelectHost(ctx context.Context, threadID string, args FleetSelectHostArgs) (any, error)
+}
+
+// FleetSyncBackend grants branch transfer separately from read-only telemetry.
+type FleetSyncBackend interface {
+	FleetSyncEnabled(threadID string) bool
+	FleetSyncBranch(ctx context.Context, threadID string, args FleetSyncBranchArgs) (any, error)
 }
 
 // SwarmQuotaBackend is an optional interface implemented by Backend to expose persistent
@@ -1220,6 +1236,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 				tools = append(tools, fleetSelectHostToolDefinition())
 			}
 		}
+		if syncer, ok := b.backend.(FleetSyncBackend); ok && syncer.FleetSyncEnabled(callerID) {
+			tools = append(tools, fleetSyncBranchToolDefinition())
+		}
 		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
 			tools = append(tools, swarmQuotaToolDefinitions()...)
 		}
@@ -1388,6 +1407,26 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		}
 		res, err := selector.FleetSelectHost(ctx, callerID, args)
 		return toolOutcome(res, err), nil
+	case ToolFleetSyncBranch:
+		syncer, ok := b.backend.(FleetSyncBackend)
+		if !ok || !syncer.FleetSyncEnabled(callerID) {
+			auditFleetSync(callerID, name, "denied")
+			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_sync_branch unavailable"}
+		}
+		var args FleetSyncBranchArgs
+		if decodeStrict(rawArgs, &args) != nil || (args.Direction != "push" && args.Direction != "fetch") ||
+			strings.TrimSpace(args.HostID) == "" || strings.TrimSpace(args.Branch) == "" || strings.TrimSpace(args.RepoPath) == "" {
+			auditFleetSync(callerID, name, "invalid")
+			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_sync_branch requires direction (push or fetch), hostId, repoPath and branch"}
+		}
+		res, err := syncer.FleetSyncBranch(ctx, callerID, args)
+		auditFleetSyncResult(callerID, name, err)
+		out := toolOutcome(res, err)
+		if err != nil && res != nil {
+			// A host refusal carries a safe, structured remediation alongside isError.
+			out.StructuredContent = res
+		}
+		return out, nil
 	case ToolSwarmStart, ToolSwarmRequest, ToolSwarmStatus, ToolSwarmPost, ToolSwarmRead, ToolSwarmConclude,
 		ToolQuotaStatus, ToolQuotaSelect, ToolReflectionList, ToolReflectionDigest:
 		sq, ok := b.backend.(SwarmQuotaBackend)
@@ -1470,14 +1509,41 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 	return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
 }
 
+// Only record the authenticated caller and fixed labels. Arguments, RPC errors
+// and results can contain local paths, credentials or remote-controlled text.
+func auditFleetSync(callerID, tool, outcome string) {
+	slog.Info("fleet sync audit", "caller", callerID, "tool", tool, "outcome", outcome)
+}
+
+func auditFleetSyncResult(callerID, tool string, err error) {
+	outcome := "ok"
+	if err != nil {
+		outcome = "error"
+	}
+	auditFleetSync(callerID, tool, outcome)
+}
+
 func (b *Broker) callSwarmQuotaTool(ctx context.Context, sq SwarmQuotaBackend, callerID, name string, rawArgs json.RawMessage) (any, *rpcError) {
 	switch name {
 	case ToolSwarmStart:
 		var args SwarmStartArgs
 		if err := decodeStrict(rawArgs, &args); err != nil {
+			if args.SyncBranch {
+				auditFleetSync(callerID, name, "invalid")
+				return nil, &rpcError{Code: codeInvalidParams, Message: "invalid swarm_start syncBranch arguments"}
+			}
 			return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_start arguments: " + err.Error()}
 		}
+		if args.SyncBranch {
+			if syncer, ok := b.backend.(FleetSyncBackend); !ok || !syncer.FleetSyncEnabled(callerID) {
+				auditFleetSync(callerID, name, "denied")
+				return nil, &rpcError{Code: codeInvalidParams, Message: "swarm_start syncBranch unavailable"}
+			}
+		}
 		res, err := sq.SwarmStart(ctx, callerID, args)
+		if args.SyncBranch {
+			auditFleetSyncResult(callerID, name, err)
+		}
 		return toolOutcome(res, err), nil
 	case ToolSwarmRequest:
 		var args SwarmRequestArgs
@@ -2268,19 +2334,37 @@ func backgroundCommandToolDefinitions() []toolDefinition {
 	}
 }
 
+func fleetSyncBranchToolDefinition() toolDefinition {
+	return toolDefinition{
+		Name:        ToolFleetSyncBranch,
+		Description: "Transfer a branch between a local repository and a paired host's default repository into a quarantine ref. No checkout or merge. Operator or orchestrator only.",
+		InputSchema: objectSchema(map[string]any{
+			"direction": prop("string", "Push to the host or fetch from the host.", "push", "fetch"),
+			"hostId":    prop("string", "Paired host ID."),
+			"repoPath":  prop("string", "Absolute local repository root within the caller's workspace."),
+			"branch":    prop("string", "Explicit short branch name, e.g. feature/fix."),
+		}, "direction", "hostId", "repoPath", "branch"),
+	}
+}
+
+func fleetWorkloadClassProperty() map[string]any {
+	return prop("string", "Optional workload class for auto placement. linux_dev can fall back to local Windows. linux_only requires Linux.",
+		"linux_dev", "linux_only", "cpu_heavy", "ram_heavy", "gpu_cuda", "general", "windows_only")
+}
+
 func fleetSelectHostToolDefinition() toolDefinition {
 	return toolDefinition{
 		Name:        ToolFleetSelectHost,
 		Description: "Read-only. Deterministically select the best local or paired host for a workload class and hardware constraints. Does not create a swarm or reserve slots.",
 		InputSchema: objectSchema(map[string]any{
-			"workloadClass":      prop("string", "Optional workload class.", "linux_dev", "cpu_heavy", "ram_heavy", "gpu_cuda", "general", "windows_only"),
+			"workloadClass":      fleetWorkloadClassProperty(),
 			"requiredHarness":    prop("string", "Optional required ready harness id (claude, agy, codex, grok, vibe)."),
 			"minRamFreeGb":       prop("number", "Optional minimum free RAM in GiB (non-negative)."),
 			"minVramFreeMb":      prop("integer", "Optional minimum free GPU VRAM in MiB (non-negative)."),
 			"requiredTags":       stringArray("Optional tags the host must carry."),
 			"preferredTags":      stringArray("Optional tie-breaking preferred tags."),
 			"excludeHostIds":     stringArray("Optional host IDs to exclude."),
-			"allowLocalFallback": prop("boolean", "Allow falling back to local when no host has open slots and no hard requirements are unmet (default true)."),
+			"allowLocalFallback": prop("boolean", "Allow local fallback when no host has open slots and all hard requirements are met. Defaults to false for linux_only and true otherwise. linux_only always requires Linux."),
 		}),
 	}
 }
@@ -2297,7 +2381,8 @@ func swarmQuotaToolDefinitions() []toolDefinition {
 					"repoPaths":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository paths managed by the swarm."},
 					"preferredHarness": map[string]any{"type": "string", "description": "Optional preferred harness (claude, agy, codex, grok, vibe)."},
 					"hostPolicy":       map[string]any{"type": "string", "enum": []string{"local", "auto"}, "description": "Optional host placement policy: \"local\" (default) or \"auto\" (fleet scheduler)."},
-					"workloadClass":    map[string]any{"type": "string", "enum": []string{"linux_dev", "cpu_heavy", "ram_heavy", "gpu_cuda", "general", "windows_only"}, "description": "Optional workload class for \"auto\" host placement."},
+					"workloadClass":    fleetWorkloadClassProperty(),
+					"syncBranch":       prop("boolean", "For auto placement with one local repository, push the current branch into quarantine before a remote start. Operator or orchestrator only. Defaults to false."),
 				},
 				"required":             []string{"title"},
 				"additionalProperties": false,

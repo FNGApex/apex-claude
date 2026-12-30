@@ -8,10 +8,14 @@ import (
 	"strings"
 )
 
+// WorkloadLinuxOnly uses linux_dev capacity but never falls back to Windows.
+const WorkloadLinuxOnly WorkloadClass = "linux_only"
+
 // ValidWorkloadClass reports whether c is one of the supported fleet placement workload classes.
 func ValidWorkloadClass(c WorkloadClass) bool {
 	switch c {
 	case WorkloadLinuxDev,
+		WorkloadLinuxOnly,
 		WorkloadCPUHeavy,
 		WorkloadRAMHeavy,
 		WorkloadGPUCUDA,
@@ -139,7 +143,10 @@ func SelectFleetHost(candidates []FleetHostCandidate, prefs FleetSchedulerPrefer
 	reqHarness := normalizeToken(req.RequiredHarness)
 	reqTags := normalizeSortedUnique(req.RequiredTags)
 	prefTags := normalizeSortedUnique(req.PreferredTags)
-	allowFallback := req.AllowLocalFallback == nil || *req.AllowLocalFallback
+	allowFallback := req.WorkloadClass != WorkloadLinuxOnly
+	if req.AllowLocalFallback != nil {
+		allowFallback = *req.AllowLocalFallback
+	}
 
 	var eligible []evaluatedCandidate
 	var ineligible []evaluatedCandidate
@@ -188,7 +195,9 @@ func SelectFleetHost(candidates []FleetHostCandidate, prefs FleetSchedulerPrefer
 		if fb, ok := findLocalFallback(ineligible, excluded, reqHarness, reqTags, req); ok {
 			resolvedClass := resolveSelectedWorkloadClass(req.WorkloadClass, prefs.PreferLinux, fb.isLinux)
 			reason := "local fallback used (no eligible host with open slots; ignoring local load limits)"
-			if !fb.raw.Reachable || fb.raw.Hardware == nil || fb.raw.Watchdog == nil {
+			if req.WorkloadClass == WorkloadLinuxDev && isWindowsHost(fb.raw.Hardware) {
+				reason = "no eligible Linux host available; falling back to local Windows"
+			} else if !fb.raw.Reachable || fb.raw.Hardware == nil || fb.raw.Watchdog == nil {
 				reason = "local fallback used (no eligible host; local telemetry unavailable and no hard requirements unmet)"
 			}
 			return PlacementDecision{
@@ -269,7 +278,7 @@ func evaluateCandidate(
 	}
 
 	// Hard OS requirements for explicitly requested OS-pinned classes.
-	if req.WorkloadClass == WorkloadLinuxDev && !ev.isLinux {
+	if (req.WorkloadClass == WorkloadLinuxDev || req.WorkloadClass == WorkloadLinuxOnly) && !ev.isLinux {
 		return reject("requires linux host")
 	}
 	if req.WorkloadClass == WorkloadWindowsOnly && !isWindowsHost(c.Hardware) {
@@ -397,7 +406,7 @@ func evaluateCandidate(
 	case WorkloadGPUCUDA:
 		score = bestGPUScore + tagBonus
 
-	case WorkloadLinuxDev, WorkloadWindowsOnly:
+	case WorkloadLinuxDev, WorkloadLinuxOnly, WorkloadWindowsOnly:
 		score = 50*idle + 25*min(1, freeRAM/32) + 15*min(1, spare/16) + tagBonus
 
 	default:
@@ -445,6 +454,14 @@ func findLocalFallback(
 	ev := ineligible[idx]
 	c := ev.raw
 
+	// Relax only the OS preference for cross-platform fallback. Require a
+	// reachable local Windows host with open general slots and all constraints.
+	if req.WorkloadClass == WorkloadLinuxDev && isWindowsHost(c.Hardware) {
+		req.WorkloadClass = WorkloadWindowsOnly
+		win := evaluateCandidate(c, ev.pref, FleetSchedulerPreferences{}, req, excluded, reqHarness, reqTags, nil)
+		return win, win.cand.Eligible
+	}
+
 	// Never bypass explicit pre-rejection, exclusion, or auto-route disable.
 	if strings.TrimSpace(c.PreRejectReason) != "" {
 		return evaluatedCandidate{}, false
@@ -462,7 +479,7 @@ func findLocalFallback(
 			return evaluatedCandidate{}, false
 		}
 	}
-	if req.WorkloadClass == WorkloadLinuxDev {
+	if req.WorkloadClass == WorkloadLinuxDev || req.WorkloadClass == WorkloadLinuxOnly {
 		if c.Hardware == nil || !isLinuxHost(c.Hardware) {
 			return evaluatedCandidate{}, false
 		}
@@ -523,6 +540,8 @@ func findLocalFallback(
 
 func resolveSlotClass(reqClass WorkloadClass, preferLinux bool, isLinux bool) WorkloadClass {
 	switch reqClass {
+	case WorkloadLinuxOnly:
+		return WorkloadLinuxDev
 	case "":
 		if preferLinux && isLinux {
 			return WorkloadLinuxDev

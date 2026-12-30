@@ -125,6 +125,13 @@ func parseOptions(args []string, defaultState string) (options, error) {
 	cfg.Version = version
 	fs := flag.NewFlagSet("apex-swarmd", flag.ContinueOnError)
 	fs.StringVar(&cfg.StateDir, "state-dir", defaultState, "state directory for swarm data and swarmd.json")
+	fs.Func("repo", "absolute repository path approved for bundle transfers (repeatable, first is default)", func(path string) error {
+		if len(cfg.ApprovedRepoPaths) == 0 {
+			cfg.DefaultRepoPath = path
+		}
+		cfg.ApprovedRepoPaths = append(cfg.ApprovedRepoPaths, path)
+		return nil
+	})
 	fs.StringVar(&cfg.ListenAddr, "listen", "127.0.0.1:0", "listen address (overrides --lan default)")
 	lan := fs.Bool("lan", false, "listen on all interfaces and persist a pairing token")
 	port := fs.Int("port", 48910, "LAN port unless --listen is set")

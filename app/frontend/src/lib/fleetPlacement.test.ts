@@ -1,9 +1,13 @@
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryClient, type BackendClient } from './backend';
+import FleetBranchSync from './FleetBranchSync.svelte';
 import SwarmFleetPlacementPanel from './SwarmFleetPlacementPanel.svelte';
 import {
   FLEET_PREVIEW_DISCLAIMER,
+  buildPlacementRequest,
+  fleetLaunchRepo,
+  fleetMismatchPush,
   createAutoFleetSwarm,
   createPlacementPreviewLoader,
   type PlacementPreviewState,
@@ -14,6 +18,7 @@ function renderPanel(props: {
   initialDecision?: PlacementDecision | null;
   initialError?: string;
   initialCreated?: ApexSwarmSnapshot | null;
+  initialRepoPath?: string;
   revision?: number;
   disabled?: boolean;
 }) {
@@ -26,6 +31,7 @@ function renderPanel(props: {
       initialDecision: props.initialDecision,
       initialError: props.initialError,
       initialCreated: props.initialCreated,
+      initialRepoPath: props.initialRepoPath,
     },
   }).body;
 }
@@ -154,6 +160,84 @@ describe('SwarmFleetPlacementPanel', () => {
     expect(html).toContain('auto-routing disabled in host preferences');
     expect(html).toContain(FLEET_PREVIEW_DISCLAIMER);
     expect(html).toContain('Create &amp; Attach (Auto Fleet)');
+  });
+
+  it('distinguishes Linux Dev fallback from strict Linux placement', () => {
+    const html = renderPanel({});
+    expect(html).toContain('Linux Dev (local Windows fallback)');
+    expect(html).toContain('Linux Only (no Windows fallback)');
+    expect(buildPlacementRequest('linux_dev', '')).toEqual({ workloadClass: 'linux_dev', allowLocalFallback: true });
+    expect(buildPlacementRequest('linux_only', '')).toEqual({ workloadClass: 'linux_only', allowLocalFallback: false });
+  });
+
+  it('keeps ordinary host launches unchanged and requires a local path to opt in', () => {
+    expect(fleetLaunchRepo(' /host/repo ', false)).toStrictEqual({ repoPaths: ['/host/repo'] });
+    expect(fleetLaunchRepo('')).toStrictEqual({ repoPaths: undefined });
+    expect(fleetLaunchRepo(' /local/repo ', true)).toStrictEqual({ repoPaths: ['/local/repo'], syncBranch: true });
+    expect(() => fleetLaunchRepo(' ', true)).toThrow('local repository');
+    expect(renderPanel({})).toContain('Push the current branch to quarantine before remote launch');
+  });
+
+  it('offers explicit push and fetch for a paired host, with no implicit branch', () => {
+    const html = render(FleetBranchSync, {
+      props: { client: createMemoryClient(), hostId: 'node' },
+    }).body;
+    expect(html).toContain('Local repo path');
+    expect(html).toContain('Branch');
+    expect(html).toContain('Push Branch to Host');
+    expect(html).toContain('Fetch Branch from Host');
+    expect(html).toContain('quarantine ref');
+    expect(html).toContain('restart apex-swarmd on the host');
+    expect(html).toContain('--repo');
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(2);
+  });
+
+  const mismatch = {
+    swarmId: 'created', hostId: 'node', repoPaths: ['/remote/repo'],
+    placement: {
+      hostPolicy: 'auto', selectedHostId: 'node', commitsMatch: false,
+      localHeadCommit: 'a'.repeat(40), remoteHeadCommit: 'b'.repeat(40), remoteBranch: 'other',
+    },
+  } as ApexSwarmSnapshot;
+  const launch = { title: 'Test', repoPath: ' /local/repo ', workloadClass: 'linux_dev' as const, harness: '' };
+
+  it('keeps a mismatch visible before attaching and pins the local launch path and HEAD', async () => {
+    const createSwarmOnHost = vi.fn<BackendClient['createSwarmOnHost']>().mockResolvedValue(mismatch);
+    const attach = vi.fn();
+    const created = await createAutoFleetSwarm({ createSwarmOnHost }, launch, attach);
+    expect(createSwarmOnHost.mock.calls[0][1]).not.toHaveProperty('syncBranch');
+    expect(attach).not.toHaveBeenCalled();
+    expect(fleetMismatchPush(created, launch)).toStrictEqual({
+      direction: 'push', hostId: 'node', repoPath: '/local/repo', expectedCommit: 'a'.repeat(40), expectedSwarmId: 'created',
+    });
+    expect(fleetMismatchPush({ ...created, swarmId: '' }, launch)).toBeNull();
+    const html = renderPanel({ initialCreated: created, initialRepoPath: launch.repoPath });
+    expect(html).toContain('Sync Branch to Host');
+    expect(html).toContain('Attach to Created Swarm');
+    expect(html).toContain('Sync leaves its starting commit unchanged');
+    expect(html).toContain('/local/repo');
+    expect(html).not.toContain('/remote/repo');
+    expect(html).not.toContain('Fetch Branch');
+    expect(renderPanel({ initialCreated: created })).not.toContain('Sync Branch to Host');
+    for (const invalid of [{ commitsMatch: true }, { commitsMatch: undefined }, { selectedHostId: 'local' },
+      { selectedHostId: 'different' }, { localHeadCommit: '' }, { hostPolicy: 'local' }]) {
+      expect(fleetMismatchPush({ ...created, placement: { ...created.placement, ...invalid } }, launch)).toBeNull();
+    }
+  });
+
+  it('opts in only with a local repository and avoids a redundant push after pre-launch sync', async () => {
+    const createSwarmOnHost = vi.fn<BackendClient['createSwarmOnHost']>().mockResolvedValue(mismatch);
+    const attach = vi.fn();
+    const input = { ...launch, syncBranch: true };
+    await expect(createAutoFleetSwarm({ createSwarmOnHost }, { ...input, repoPath: ' ' }, attach))
+      .rejects.toThrow('local repository');
+    expect(createSwarmOnHost).not.toHaveBeenCalled();
+    await createAutoFleetSwarm({ createSwarmOnHost }, input, attach);
+    expect(createSwarmOnHost).toHaveBeenCalledWith('auto', expect.objectContaining({
+      syncBranch: true, repoPaths: ['/local/repo'], workloadClass: 'linux_dev',
+    }));
+    expect(attach).toHaveBeenCalledWith('node', mismatch);
+    expect(fleetMismatchPush(mismatch, input)).toBeNull();
   });
 
   it('renders No eligible host when decision has no selectedHostId', () => {

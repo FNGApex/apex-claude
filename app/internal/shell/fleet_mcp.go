@@ -1,6 +1,116 @@
 package shell
 
-import "apex/internal/swarm"
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+
+	"apex/app/internal/mcpbroker"
+	"apex/internal/swarm"
+)
+
+// FleetSyncEnabled is narrower than telemetry access. An agent-launched
+// thread can have no parent or role, but is not an operator session.
+func (m *SessionManager) FleetSyncEnabled(id string) bool {
+	return m.fleetSyncCaller(id) != nil
+}
+
+func (m *SessionManager) fleetSyncCaller(id string) *thread {
+	t, err := m.get(id)
+	if err != nil || m.swarmService() == nil {
+		return nil
+	}
+	t.mu.Lock()
+	allowed := !t.closed && !t.agentStarted && t.parentThreadID == "" && t.workerID == "" &&
+		(t.role == "" || t.role == RoleOrchestrator)
+	t.mu.Unlock()
+	if !allowed {
+		return nil
+	}
+	if isolated, _, _, _ := m.threadIsolationContext(t); isolated {
+		return nil
+	}
+	return t
+}
+
+// Both MCP sync paths operate on a local checkout within the caller's
+// workspace (or cwd for projectless sessions). Preserve the specified
+// worktree's HEAD, but also check authority over its shared repository.
+func (m *SessionManager) authorizeFleetSyncRepo(ctx context.Context, id, path string) (root, gitDir, commonDir string, err error) {
+	denied := errors.New("fleet sync requires an authorized local repository root")
+	t := m.fleetSyncCaller(id)
+	if t == nil {
+		return "", "", "", errors.New("fleet sync unavailable for this thread")
+	}
+	t.mu.Lock()
+	ws, cwd := t.workspaceID, t.cwd
+	t.mu.Unlock()
+	if (ws != "" && m.workspaces == nil) || !filepath.IsAbs(path) || strings.HasPrefix(filepath.ToSlash(path), "//") {
+		return "", "", "", denied
+	}
+	dir, err := m.resolveSessionCwd(ws, cwd, path)
+	if err != nil {
+		return "", "", "", denied
+	}
+	root, err = swarm.ResolveGitRepoPath(path, []string{dir})
+	if err != nil {
+		return "", "", "", denied
+	}
+	gitDir, commonDir, err = swarm.ResolveFleetGitDirs(ctx, root)
+	if err != nil {
+		return "", "", "", denied
+	}
+	for _, metadata := range []string{gitDir, commonDir} {
+		if authorized, err := m.resolveSessionCwd(ws, cwd, metadata); err != nil || authorized != metadata {
+			return "", "", "", denied
+		}
+	}
+	return root, gitDir, commonDir, nil
+}
+
+func (m *SessionManager) fleetSyncRepo(id, path string) (string, error) {
+	root, _, _, err := m.authorizeFleetSyncRepo(context.Background(), id, path)
+	return root, err
+}
+
+func bindFleetGitDirs(ctx context.Context, gitDir, commonDir string) context.Context {
+	if gitDir == "" && commonDir == "" {
+		return ctx
+	}
+	return swarm.WithFleetGitDirs(ctx, gitDir, commonDir)
+}
+
+// FleetSyncBranch implements mcpbroker.FleetSyncBackend. Only the UI can
+// request implicit branch resolution using an expected placement commit.
+func (m *SessionManager) FleetSyncBranch(ctx context.Context, id string, args mcpbroker.FleetSyncBranchArgs) (any, error) {
+	if swarm.ValidateGitBranchName(args.Branch) != nil {
+		return nil, errors.New("fleet sync requires a valid explicit branch name")
+	}
+	root, gitDir, commonDir, err := m.authorizeFleetSyncRepo(ctx, id, args.RepoPath)
+	if err != nil {
+		return nil, err
+	}
+	svc := m.swarmService()
+	if svc == nil || ctx.Err() != nil {
+		return nil, errors.New("fleet sync unavailable")
+	}
+	result, err := svc.SyncFleetBranch(FleetSyncBranchRequest{
+		Direction: args.Direction, HostID: args.HostID, RepoPath: root, Branch: args.Branch,
+		fleetGitDir: gitDir, fleetCommonDir: commonDir,
+	})
+	if err != nil {
+		if errors.Is(err, errFleetRepoApproval) {
+			redact := svc.currentRedactor()
+			return FleetSyncBranchResult{
+				Direction: args.Direction, HostID: redact(args.HostID), Branch: redact(args.Branch),
+				Summary: errFleetRepoApproval.Error(),
+			}, errFleetRepoApproval
+		}
+		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir, root)
+	}
+	return result, nil
+}
 
 // Explicitly project nested fields too. Process arguments, paths, diagnostic
 // text and future daemon fields must not enter a model's context.
