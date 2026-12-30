@@ -23,6 +23,12 @@ If the local `CodexSandboxUsers` group exists, ApexCode grants it read and execu
 
 ApexCode prepares these directories before launching a session. It never creates the group. Creating or recreating the group after preparation can leave the grant absent or tied to an old SID until the next session preparation or startup repair. A running sandbox may need a fresh session.
 
+### Global skill sync
+
+For managed Codex accounts on Windows, ApexCode skips the entire skill if its source contains a symlink, junction, other reparse point or hard-linked file. This prevents copying private files into a sandbox-readable directory. Other harnesses and macOS and Linux retain support for linked source files. All harnesses refuse linked destination directories and linked sync markers. A warning reports the number of skipped skills and the reason without including paths.
+
+Startup and session preparation keep previous Codex mirrors private until sync can rebuild them. Sync publishes only complete copies. It retires stale copies, including those whose sources have disappeared or become unsafe, only from real directories with a regular, single-link `.apexcode-synced` marker. Unmarked account skills remain user overrides. A busy or inaccessible entry can prevent removal or permission repair.
+
 ## Which commands can still read private files?
 
 [Codex ACP 2.17.0](https://github.com/agentclientprotocol/codex-acp/blob/v2.17.0/src/CodexJsonRpcConnection.ts) starts the Codex server as the launching user. It can read login, configuration, rules and session data. ApexCode does not force a Windows sandbox backend. This table describes the [Codex 0.179.0 sources](https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs/windows-sandbox-rs/src). Installed versions and policy may differ.

@@ -25,7 +25,7 @@ func (m *HarnessManager) repairHarnessPrivacy() {
 	for _, name := range []string{"accounts", stagingName, backupsName} {
 		var policy func(string) privatefs.Mode
 		if name == "accounts" {
-			policy = accountPrivacy
+			policy = skillPrivacyPolicy(filepath.Join(m.root, name), true)
 		}
 		err := privatefs.ProtectTree(filepath.Join(m.root, name), policy)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -156,19 +156,21 @@ func (m *HarnessManager) prepareAccountSignIn(harness, id string) error {
 // First launch may precede both skill sync and Codex's creation of PATH aliases.
 // Refresh these two exceptions before sessions in case the group appeared later.
 func prepareCodexTools(dir string) error {
-	read := func(string) privatefs.Mode { return privatefs.SandboxRead }
-	prepare := func(name string) error {
-		path := filepath.Join(dir, name)
-		if privatefs.MkdirAll(path) != nil || privatefs.ProtectTree(path, read) != nil {
-			return errCredentialProtection
-		}
-		return nil
+	skills := filepath.Join(dir, "skills")
+	var result error
+	if privatefs.MkdirAll(skills) != nil {
+		result = errCredentialProtection
+	} else if privatefs.ProtectTree(skills, skillPrivacyPolicy(skills, false)) != nil {
+		// A linked child must not suppress refresh of its safe siblings. Sync
+		// pins the root again and checks every destination independently.
+		log.Print(harnessPrivacyWarning)
 	}
-	skills := prepare("skills")
-	if privatefs.MkdirAll(filepath.Join(dir, "tmp")) != nil {
+	aliases := filepath.Join(dir, "tmp", "arg0-windows")
+	read := func(string) privatefs.Mode { return privatefs.SandboxRead }
+	if privatefs.MkdirAll(filepath.Dir(aliases)) != nil || privatefs.MkdirAll(aliases) != nil || privatefs.ProtectTree(aliases, read) != nil {
 		return errCredentialProtection
 	}
-	return errors.Join(skills, prepare(filepath.Join("tmp", "arg0-windows")))
+	return result
 }
 
 func writeCredential(path string, data []byte) error {

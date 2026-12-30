@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -238,81 +239,5 @@ func SyncAccountGlobalSkills(harnessID, accDir string) {
 	default:
 		return
 	}
-	syncSkillsFromRoots(sources, dest)
-}
-
-func syncSkillsFromRoots(sources []string, dest string) {
-	cleanDest := filepath.Clean(dest)
-	seenSkills := map[string]bool{}
-	for _, srcRoot := range sources {
-		cleanSrc := filepath.Clean(srcRoot)
-		if cleanSrc == "" || strings.EqualFold(cleanSrc, cleanDest) {
-			continue
-		}
-		entries, err := os.ReadDir(cleanSrc)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-				continue
-			}
-			name := e.Name()
-			if seenSkills[name] {
-				continue
-			}
-			srcSkillDir := filepath.Join(cleanSrc, name)
-			if st, err := os.Stat(filepath.Join(srcSkillDir, "SKILL.md")); err != nil || st.IsDir() {
-				continue
-			}
-			seenSkills[name] = true
-			dstSkillDir := filepath.Join(cleanDest, name)
-			markerPath := filepath.Join(dstSkillDir, accountSyncedMarker)
-			if _, err := os.Stat(filepath.Join(dstSkillDir, "SKILL.md")); err == nil {
-				// Respect manual account-local overrides that lack our synced marker.
-				if _, mErr := os.Stat(markerPath); mErr != nil {
-					continue
-				}
-			}
-			if err := mirrorSkillDir(srcSkillDir, dstSkillDir); err != nil {
-				log.Printf("apexcode: sync global skill %s -> %s: %v", srcSkillDir, dstSkillDir, err)
-				continue
-			}
-			_ = writeFileAtomic(markerPath, []byte("synced by ApexCode\n"), 0o644)
-		}
-	}
-}
-
-func mirrorSkillDir(srcDir, dstDir string) error {
-	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return os.MkdirAll(dstDir, 0o755)
-		}
-		// Never copy foreign markers into the synced copy.
-		if d.Name() == accountSyncedMarker {
-			return nil
-		}
-		target := filepath.Join(dstDir, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if existing, rErr := os.ReadFile(target); rErr == nil && bytes.Equal(existing, data) {
-			return nil
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		return writeFileAtomic(target, data, 0o644)
-	})
+	syncSkillsFromRoots(sources, dest, runtime.GOOS == "windows" && harnessID == "codex")
 }
