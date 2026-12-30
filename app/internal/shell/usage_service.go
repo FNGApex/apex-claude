@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"math"
 	"os/exec"
 	"strings"
 	"sync"
@@ -150,12 +151,13 @@ func recomputeAccountHeadroom(u *quota.AccountUsage, now time.Time) {
 		if !w.ResetsAt.IsZero() && !w.ResetsAt.After(now) {
 			continue
 		}
-		wh := 1.0 - w.Utilization
-		if wh < 0 {
-			wh = 0
-		} else if wh > 1 {
-			wh = 1
+		util := w.Utilization
+		if math.IsNaN(util) || util < 0 {
+			util = 0
+		} else if math.IsInf(util, 1) || util > 1 {
+			util = 1
 		}
+		wh := 1.0 - util
 		if wh < headroom {
 			headroom = wh
 		}

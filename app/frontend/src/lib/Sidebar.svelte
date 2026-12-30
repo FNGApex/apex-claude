@@ -13,7 +13,13 @@
     resolveThreadsUsagePrefs,
     USAGE_HARNESS_IDS,
   } from './prefs';
-  import { missingUsageText } from './providerUsage';
+  import {
+    formatUsageWindowLine,
+    missingUsageText,
+    pickTightestUsageWindow,
+    remainingToneClass,
+    utilizationToRemainingPct,
+  } from './providerUsage';
   import {
     extractNativeSubagents,
     nativeSubagentBadge,
@@ -27,7 +33,6 @@
     type ThreadTreeRow,
   } from './threads';
   import type {
-    AccountUsage,
     AgentInfo,
     SwarmQuotaHostContext,
     ThreadInfo,
@@ -423,31 +428,12 @@
     win5h: UsageWindow | null;
     winWeekly: UsageWindow | null;
     winMonthly: UsageWindow | null;
-    pct5hUsed: number | null;
-    pctWeeklyUsed: number | null;
+    pct5hLeft: number | null;
+    pctWeeklyLeft: number | null;
     cooldown: boolean;
     cooldownReason: string;
     totalTokens: number;
     costUsd: number;
-  }
-
-  function pickUsageWindow(accounts: AccountUsage[], matchNames: string[]): UsageWindow | null {
-    let wildcardMatch: UsageWindow | null = null;
-    let maxFamilyMatch: UsageWindow | null = null;
-    for (const acc of accounts) {
-      for (const w of acc.windows ?? []) {
-        const wn = w.name.toLowerCase();
-        if (!matchNames.includes(wn)) continue;
-        if (acc.modelFamily === '*') {
-          if (!wildcardMatch || w.utilization > wildcardMatch.utilization) {
-            wildcardMatch = w;
-          }
-        } else if (!maxFamilyMatch || w.utilization > maxFamilyMatch.utilization) {
-          maxFamilyMatch = w;
-        }
-      }
-    }
-    return wildcardMatch ?? maxFamilyMatch;
   }
 
   function formatResetRelative(iso?: string): string {
@@ -464,14 +450,6 @@
     return remH > 0 ? `resets in ${days}d ${remH}h` : `resets in ${days}d`;
   }
 
-  function usageToneClass(pctUsed: number | null, cooldown: boolean): string {
-    if (cooldown) return 'tone-err';
-    if (pctUsed === null) return 'tone-none';
-    if (pctUsed >= 90) return 'tone-err';
-    if (pctUsed >= 70) return 'tone-warn';
-    return 'tone-ok';
-  }
-
   function formatUsageRowTooltip(row: ACPUsageSummary): string {
     const lines = [`${row.name} (${row.badge})`];
     if (row.cooldown) {
@@ -482,26 +460,21 @@
     if (!alwaysListed && !row.win5h && !row.winWeekly && !row.winMonthly) {
       lines.push(missingUsageText(row.harness));
     }
-    if (row.pct5hUsed !== null) {
-      const reset = formatResetRelative(row.win5h?.resetsAt);
-      lines.push(
-        `5-hour limit: ${row.pct5hUsed}% used (${100 - row.pct5hUsed}% left)${reset ? ` · ${reset}` : ''}`,
-      );
+    if (row.win5h) {
+      const reset = formatResetRelative(row.win5h.resetsAt);
+      lines.push(formatUsageWindowLine('5-hour limit', row.win5h, reset));
     } else if (alwaysListed) {
       lines.push('5-hour limit: no live window yet');
     }
-    if (row.pctWeeklyUsed !== null) {
-      const reset = formatResetRelative(row.winWeekly?.resetsAt);
-      lines.push(
-        `Weekly limit: ${row.pctWeeklyUsed}% used (${100 - row.pctWeeklyUsed}% left)${reset ? ` · ${reset}` : ''}`,
-      );
+    if (row.winWeekly) {
+      const reset = formatResetRelative(row.winWeekly.resetsAt);
+      lines.push(formatUsageWindowLine('Weekly limit', row.winWeekly, reset));
     } else if (alwaysListed) {
       lines.push('Weekly limit: no live window yet');
     }
     if (row.winMonthly) {
-      const pct = Math.round(Math.max(0, Math.min(1, row.winMonthly.utilization)) * 100);
       const reset = formatResetRelative(row.winMonthly.resetsAt);
-      lines.push(`Monthly limit: ${pct}% used (${100 - pct}% left)${reset ? ` · ${reset}` : ''}`);
+      lines.push(formatUsageWindowLine('Monthly limit', row.winMonthly, reset));
     }
     if (row.totalTokens > 0 || row.costUsd > 0) {
       const tokStr =
@@ -528,9 +501,9 @@
       const matching = allAccounts.filter((a) => a.harness.toLowerCase() === h);
       const activeAcc = matching.find((a) => a.active);
       const scoped = activeAcc ? [activeAcc] : matching;
-      const win5h = pickUsageWindow(scoped, ['5h', 'five_hour', '5_hour']);
-      const winWeekly = pickUsageWindow(scoped, ['7d', 'weekly', 'seven_day', '7_day']);
-      const winMonthly = pickUsageWindow(scoped, ['month']);
+      const win5h = pickTightestUsageWindow(scoped, ['5h', 'five_hour', '5_hour']);
+      const winWeekly = pickTightestUsageWindow(scoped, ['7d', 'weekly', 'seven_day', '7_day']);
+      const winMonthly = pickTightestUsageWindow(scoped, ['month']);
       const cooldownAcc = scoped.find((a) => a.status === 'cooldown');
       const totalTokens = scoped.reduce((acc, a) => acc + (a.totalTokens || 0), 0);
       const costUsd = scoped.reduce((acc, a) => acc + (a.costUsd || 0), 0);
@@ -541,10 +514,8 @@
         win5h,
         winWeekly,
         winMonthly,
-        pct5hUsed: win5h ? Math.round(Math.max(0, Math.min(1, win5h.utilization)) * 100) : null,
-        pctWeeklyUsed: winWeekly
-          ? Math.round(Math.max(0, Math.min(1, winWeekly.utilization)) * 100)
-          : null,
+        pct5hLeft: win5h ? utilizationToRemainingPct(win5h.utilization) : null,
+        pctWeeklyLeft: winWeekly ? utilizationToRemainingPct(winWeekly.utilization) : null,
         cooldown: Boolean(cooldownAcc),
         cooldownReason: cooldownAcc?.cooldownReason ?? '',
         totalTokens,
@@ -1299,7 +1270,7 @@
       {/if}
 
       {#if resolvedUsage.enabled}
-        <div class="threads-usage-footer" data-slot="threads-usage-box" aria-label="ACP usage limits">
+        <div class="threads-usage-footer" data-slot="threads-usage-box" aria-label="ACP usage limits remaining">
           {#if usageConfigOpen}
             <div class="usage-cfg-popover" role="region" aria-label="Configure threads usage display">
               <div class="usage-cfg-row">
@@ -1391,7 +1362,7 @@
                 type="button"
                 class="usage-foot-btn"
                 class:active={usageConfigOpen}
-                title="Configure usage display (5h, weekly, ACPs)"
+                title="Configure usage display (5h, weekly, ACPs — % left)"
                 aria-label="Configure usage display"
                 aria-expanded={usageConfigOpen}
                 onclick={() => (usageConfigOpen = !usageConfigOpen)}
@@ -1412,32 +1383,46 @@
                 <span class="usage-acp-badge" translate="no">{row.badge}</span>
                 <div class="usage-windows">
                   {#if resolvedUsage.show5h}
-                    {@const tone5h = usageToneClass(row.pct5hUsed, row.cooldown)}
+                    {@const tone5h = remainingToneClass(row.pct5hLeft, row.cooldown)}
                     <span class="usage-win {tone5h}">
                       <span class="usage-win-lbl">5h</span>
                       {#if row.cooldown}
                         <span class="usage-win-val">429</span>
-                      {:else if row.pct5hUsed !== null}
-                        <span class="usage-bar" aria-hidden="true">
-                          <span class="usage-bar-fill" style:width={`${row.pct5hUsed}%`}></span>
+                      {:else if row.pct5hLeft !== null}
+                        <span
+                          class="usage-bar"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={row.pct5hLeft}
+                          aria-label={`${row.name} 5-hour limit ${row.pct5hLeft}% left`}
+                        >
+                          <span class="usage-bar-fill" style:width={`${row.pct5hLeft}%`}></span>
                         </span>
-                        <span class="usage-win-val">{row.pct5hUsed}%</span>
+                        <span class="usage-win-val">{row.pct5hLeft}%</span>
                       {:else}
                         <span class="usage-win-val dim">—</span>
                       {/if}
                     </span>
                   {/if}
                   {#if resolvedUsage.showWeekly}
-                    {@const toneWk = usageToneClass(row.pctWeeklyUsed, row.cooldown)}
+                    {@const toneWk = remainingToneClass(row.pctWeeklyLeft, row.cooldown)}
                     <span class="usage-win {toneWk}">
                       <span class="usage-win-lbl">wk</span>
                       {#if row.cooldown && !resolvedUsage.show5h}
                         <span class="usage-win-val">429</span>
-                      {:else if row.pctWeeklyUsed !== null}
-                        <span class="usage-bar" aria-hidden="true">
-                          <span class="usage-bar-fill" style:width={`${row.pctWeeklyUsed}%`}></span>
+                      {:else if row.pctWeeklyLeft !== null}
+                        <span
+                          class="usage-bar"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={row.pctWeeklyLeft}
+                          aria-label={`${row.name} weekly limit ${row.pctWeeklyLeft}% left`}
+                        >
+                          <span class="usage-bar-fill" style:width={`${row.pctWeeklyLeft}%`}></span>
                         </span>
-                        <span class="usage-win-val">{row.pctWeeklyUsed}%</span>
+                        <span class="usage-win-val">{row.pctWeeklyLeft}%</span>
                       {:else}
                         <span class="usage-win-val dim">—</span>
                       {/if}
@@ -1828,6 +1813,10 @@
     height: 100%;
     border-radius: 999px;
     background: var(--accent);
+  }
+
+  .usage-win.tone-ok .usage-bar-fill {
+    background: var(--ok);
   }
 
   .usage-win.tone-warn {

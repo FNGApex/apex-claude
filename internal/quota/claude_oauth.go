@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -246,13 +247,14 @@ func parseClaudeOAuthWindows(r claudeOAuthUsageResponse) []UsageWindow {
 	return account
 }
 
-// Anthropic's OAuth usage endpoint reports utilization as 0..100 percentages;
-// values already in [0, 1] are kept as fractions.
+// normalizeOAuthUtilization converts a 0..100 OAuth percentage (used by both
+// Anthropic's /api/oauth/usage and Codex's /backend-api/wham/usage) to a
+// clamped [0, 1] utilization fraction.
 func normalizeOAuthUtilization(v float64) float64 {
-	if v > 1.0 {
-		v = v / 100.0
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
 	}
-	return clamp01(v)
+	return clamp01(v / 100.0)
 }
 
 func parseRFC3339(s string) time.Time {

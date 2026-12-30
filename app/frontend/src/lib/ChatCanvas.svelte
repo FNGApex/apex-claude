@@ -2971,7 +2971,7 @@
             class:warn={worstQuota === 'constrained'}
             class:err={worstQuota === 'throttled' || worstQuota === 'cooldown'}
             title={constrainedQuotaAccounts
-              .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(a.headroom * 100)}% headroom)`)
+              .map((a) => `${a.harness}/${a.modelFamily}: ${a.status} (${Math.round(Math.max(0, Math.min(1, a.headroom)) * 100)}% left)`)
               .join('\n')}
             onclick={() => {
               if (swarmQuotaCtx) {
