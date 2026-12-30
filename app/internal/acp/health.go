@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -178,35 +179,81 @@ func runVersionProbe(parent context.Context, binPath string, timeout time.Durati
 	probeCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(probeCtx, binPath, "--version")
+	if ctxErr := probeCtx.Err(); ctxErr != nil {
+		return "", "", ctxErr, errors.Is(ctxErr, context.DeadlineExceeded) && parent.Err() == nil
+	}
+
+	cmd := exec.Command(binPath, "--version")
 	cmd.Stdin = nil // /dev/null: never block on interactive terminal reads
 	var extraDirs []string
 	if d := filepath.Dir(binPath); d != "" && d != "." {
 		extraDirs = append(extraDirs, d)
 	}
 	cmd.Env = append(EnrichedEnviron(extraDirs...), "CI=1", "NO_COLOR=1", "TERM=dumb")
-	setProcAttr(cmd)
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return kill(cmd.Process)
+
+	// Own pipes so draining stays bounded even if a descendant briefly holds stdout/stderr open.
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return "", "", err, false
 	}
-	cmd.WaitDelay = 100 * time.Millisecond
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		closeAll(stdoutR, stdoutW)
+		return "", "", err, false
+	}
+	cmd.Stdout, cmd.Stderr = stdoutW, stderrW
+
+	closeTree, err := startProcess(cmd)
+	if err != nil {
+		closeAll(stdoutR, stdoutW, stderrR, stderrW)
+		return "", "", err, false
+	}
+	closeAll(stdoutW, stderrW)
 
 	var stdout, stderr cappedBuffer
 	stdout.max = maxProbeOutputBytes
 	stderr.max = maxProbeOutputBytes
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&stdout, stdoutR)
+		_ = stdoutR.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&stderr, stderrR)
+		_ = stderrR.Close()
+	}()
 
-	runErr := cmd.Run()
+	stop := context.AfterFunc(probeCtx, closeTree)
+	runErr := cmd.Wait()
+	stop()
+	closeTree()
+
+	pipesDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(pipesDone)
+	}()
+	timer := time.NewTimer(100 * time.Millisecond)
+	select {
+	case <-pipesDone:
+		timer.Stop()
+	case <-timer.C:
+		closeAll(stdoutR, stderrR)
+		<-pipesDone
+	}
+
 	outStr := stdout.String()
 	errStr := stderr.String()
 	combined = strings.TrimSpace(outStr + "\n" + errStr)
 
 	if errors.Is(probeCtx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
 		return "", combined, probeCtx.Err(), true
+	}
+	if pErr := parent.Err(); pErr != nil {
+		return "", combined, pErr, false
 	}
 	if runErr != nil {
 		return "", combined, runErr, false

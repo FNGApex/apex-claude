@@ -33,7 +33,7 @@ const CODE_INTERNAL_ERROR = -32603;
 
 // How long a cancelled turn may take to end before its prompt is answered anyway.
 const CANCEL_TIMEOUT_MS = 10000;
-const SERVER_EXIT_TIMEOUT_MS = 3000;
+const SERVER_EXIT_TIMEOUT_MS = 1000;
 // Running command output is resent whole on every change, so it is sent at most this often and only its tail.
 const OUTPUT_INTERVAL_MS = 250;
 const MAX_OUTPUT_CHARS = 64 * 1024;
@@ -81,30 +81,14 @@ function safeProtocol(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 999999 ? String(value) : 'unknown';
 }
 
-/** Terminates a child process and (on POSIX) its detached process group, even if the leader exited. */
-function killTree(child, groupPid) {
-  if (process.platform === 'win32') {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill();
-      } catch {
-        // already exited
-      }
-    }
-    return;
-  }
-  const pid = groupPid || child?.pid;
-  if (!pid) return;
+/** Terminates the child process directly; descendants stay in the ACP-owned process group or Job Object. */
+function killChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   try {
-    process.kill(-pid, 'SIGKILL');
+    if (process.platform === 'win32') child.kill();
+    else child.kill('SIGKILL');
   } catch {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // already exited
-      }
-    }
+    // already exited
   }
 }
 
@@ -126,9 +110,7 @@ class AppServer {
     this.child = spawn(isScript ? process.execPath : serverPath, isScript ? [serverPath] : [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      detached: process.platform !== 'win32',
     });
-    this.groupPid = process.platform !== 'win32' ? this.child.pid : 0;
     activeServers.add(this);
     this.done = new Promise((resolve) => {
       const finish = (reason) => {
@@ -213,18 +195,7 @@ class AppServer {
     return this;
   }
 
-  killGroup() {
-    if (process.platform === 'win32') {
-      if (!this.exited) killTree(this.child, 0);
-      return;
-    }
-    if (!this.groupPid) return;
-    const pid = this.groupPid;
-    this.groupPid = 0;
-    killTree(this.child, pid);
-  }
-
-  /** Closing stdin ends the server; its process tree is killed if that takes too long or left descendants. */
+  /** Closing stdin ends the server; the child is killed if that takes too long. */
   async close() {
     if (!this.exited) {
       try {
@@ -241,7 +212,7 @@ class AppServer {
       ]);
       clearTimeout(timer);
       if (timedOut && !this.exited) {
-        this.killGroup();
+        killChild(this.child);
         let killTimer;
         await Promise.race([
           this.done,
@@ -252,13 +223,12 @@ class AppServer {
         clearTimeout(killTimer);
       }
     }
-    this.killGroup();
   }
 
-  /** Immediately kills the server and all descendants without waiting for graceful exit. */
+  /** Immediately kills the server without waiting for graceful exit. */
   async forceClose() {
     if (!this.exited) {
-      this.killGroup();
+      killChild(this.child);
       try {
         this.child.stdin.end();
       } catch {
@@ -273,7 +243,6 @@ class AppServer {
       ]);
       clearTimeout(timer);
     }
-    this.killGroup();
   }
 }
 
@@ -613,7 +582,7 @@ class VibeSession {
       // Without its server the session is lost. Exit, so that ApexCode sees it and can resume the session.
       if (!closing && this.opened && sessions.get(this.id) === this) {
         process.stderr.write('vibe-app-server exited unexpectedly\n');
-        setTimeout(() => process.exit(1), 50);
+        process.exit(1);
       }
     };
   }
