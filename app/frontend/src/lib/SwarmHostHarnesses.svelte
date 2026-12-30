@@ -25,6 +25,7 @@
   let watch: HostHarnessWatch | undefined;
   let busy = $state(false);
   let error = $state('');
+  let providerLogoutSkipped = $state(false);
   let adding = $state('');
   let label = $state('');
   let wasOffline = false;
@@ -92,6 +93,15 @@
     <button type="button" disabled={view.loading} onclick={() => { error = ''; void watch?.reload(); }}>Check Again</button>
   </div>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if providerLogoutSkipped}
+    <div class="row">
+      <p class="grow" role="alert">
+        Account removed from this host. You were not signed out at the provider because the Claude installation is incomplete.
+        Sign out with Claude directly.
+      </p>
+      <button type="button" onclick={() => (providerLogoutSkipped = false)}>Dismiss</button>
+    </div>
+  {/if}
   {#if view.error}<p class="error" role="alert">Could not refresh harnesses. {view.error} Retrying automatically…</p>{/if}
   {#if !view.loaded}
     {#if view.loading}<p class="muted" role="status">Checking harness accounts…</p>{/if}
@@ -149,7 +159,8 @@
             onActivate={() => void run('Could not change the default account.',
               () => client.setActiveHostHarnessAccount(host.id, harness.id, account.id))}
             onRemove={() => void run('Could not remove the account.', async () => {
-              await client.removeHostHarnessAccount(host.id, harness.id, account.id);
+              const result = await client.removeHostHarnessAccount(host.id, harness.id, account.id);
+              if (result.providerLogoutSkipped) providerLogoutSkipped = true;
               await watch?.reload();
             })} />
           {#if refused}

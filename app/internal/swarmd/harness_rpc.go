@@ -28,7 +28,7 @@ type HarnessHost interface {
 	SessionAccount(harness, accountID string) (string, error)
 	AddAccount(harness, label string) (swarm.HostHarnessAccount, error)
 	SetActiveAccount(harness, accountID string) error
-	RemoveAccount(harness, accountID string) error
+	RemoveAccountWithResult(harness, accountID string) (swarm.HostHarnessAccountRemoval, error)
 
 	Logins() []swarm.HarnessLogin
 	Login(loginID string) (swarm.HarnessLogin, error)
@@ -116,7 +116,7 @@ func (d *Daemon) harnessRPC(method string, raw json.RawMessage) (any, *daemonRPC
 		var release func()
 		if release, err = d.accounts.reserve(p.Harness, p.AccountID); err == nil {
 			if err = d.harnessAccountFree(p.Harness, p.AccountID); err == nil {
-				err = host.RemoveAccount(p.Harness, p.AccountID)
+				res, err = host.RemoveAccountWithResult(p.Harness, p.AccountID)
 			}
 			release()
 		}

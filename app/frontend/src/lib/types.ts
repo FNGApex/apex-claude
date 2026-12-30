@@ -2241,6 +2241,10 @@ export interface SwarmHostStatus {
   error?: string;
 }
 
+export interface HostHarnessAccountRemoval {
+  providerLogoutSkipped: boolean;
+}
+
 export interface HostHarnessAccount {
   id: string;
   label: string;

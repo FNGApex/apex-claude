@@ -129,10 +129,11 @@ If the daemon refuses the file, the account shows a permissions warning. Use a r
 daemon user (on Unix, prefer mode `0600`). Avoid links and restrict write access to the file and its parent
 directories before retrying.
 
-**Desktop account removal.** When the desktop shares the host's harness data, a daemon install
+**Claude account removal.** When the desktop shares the host's harness data, a daemon install
 marker blocks sign-in for the affected harness. While `harnesses/bin/.claude-installing` exists, you can still
-remove a Claude account. ApexCode skips logout and warns that it did not sign you out at the provider.
-Revoke the session with the provider if needed.
+remove a Claude account on the desktop or a paired host. ApexCode warns that it skipped provider logout.
+Sign out with Claude directly. On paired hosts, `harness.account.remove` reports success with
+`providerLogoutSkipped: true` in this case. Older daemons omit the flag.
 
 ### Events
 

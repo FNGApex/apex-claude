@@ -1313,19 +1313,28 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 
 // RemoveAccount deletes an account profile and its isolated config directory.
 func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
+	skipped, err := m.removeAccount(harnessID, accountID)
+	if skipped {
+		return errors.Join(errors.New("the account was removed locally, but you were not signed out at the provider because the installation is incomplete. Sign out with Claude directly"), err)
+	}
+	return err
+}
+
+// removeAccount reports skipped provider logout separately from removal failures.
+func (m *HarnessManager) removeAccount(harnessID, accountID string) (providerLogoutSkipped bool, err error) {
 	spec, ok := specByID(harnessID)
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
+		return false, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
 	fl, err := m.lockAccount(spec.id, accountID, registryLockTimeout)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer fl.Release()
 	accDir := m.accountDir(spec.id, accountID)
 	if accDir != "" {
 		if _, err := m.privateDir("accounts", spec.id); err != nil {
-			return fmt.Errorf("account directory: %w", err)
+			return false, fmt.Errorf("account directory: %w", err)
 		}
 	}
 	err = m.change(func() error {
@@ -1351,26 +1360,25 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	var logoutWarning error
 	if accDir != "" {
 		// The registry transaction may have waited for another writer. Recheck before logout and deletion.
 		if m.daemon && m.checkHostAccount(spec.id, accountID) != nil {
 			m.emitChanged()
-			return ErrAccountFilesLeft
+			return false, ErrAccountFilesLeft
 		}
 		// A link in place of the directory is only deleted itself.
 		if fi, err := os.Lstat(accDir); spec.id == "claude" && err == nil && fi.IsDir() {
-			if !m.daemon && m.installIncomplete(spec.id) {
-				logoutWarning = errors.New("the account was removed locally, but you were not signed out at the provider because the installation is incomplete. Sign out with Claude directly")
+			if m.installIncomplete(spec.id) {
+				providerLogoutSkipped = true
 			} else if !m.daemon {
 				harnessTools{}.logoutClaudeAccount(m.installDir("claude"), accDir)
 			} else if h, _ := m.harnessInstall("claude"); h.Installed {
 				m.hostTools().logoutClaudeAccount(m.installDir("claude"), accDir)
 				if m.checkHostAccount(spec.id, accountID) != nil {
 					m.emitChanged()
-					return ErrAccountFilesLeft
+					return false, ErrAccountFilesLeft
 				}
 			}
 		}
@@ -1379,7 +1387,7 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		}
 	}
 	m.emitChanged()
-	return errors.Join(logoutWarning, err)
+	return providerLogoutSkipped, err
 }
 
 // SetAccountAPIKey saves (or clears when value is empty) an account-scoped API key in <accountDir>/env.json (0600).

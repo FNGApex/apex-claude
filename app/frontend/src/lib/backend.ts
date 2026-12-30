@@ -91,6 +91,7 @@ import type {
   HelperMode,
   HostHarness,
   HostHarnessAccount,
+  HostHarnessAccountRemoval,
   HostHarnessLogin,
   HostHarnessLoginState,
   HostKeyPolicy,
@@ -940,7 +941,7 @@ export interface BackendClient {
   listHostHarnesses(hostId: string): Promise<SwarmHostHarnesses>;
   installHostHarness(hostId: string, harness: string): Promise<void>;
   addHostHarnessAccount(hostId: string, harness: string, label: string): Promise<HostHarnessAccount>;
-  removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
+  removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<HostHarnessAccountRemoval>;
   setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
   startHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin>;
   hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]>;
@@ -6617,8 +6618,9 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
         await adapter.callByName(SWARM_METHODS.addHostHarnessAccount, hostId, harness, label));
     },
 
-    async removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void> {
-      await adapter.callByName(SWARM_METHODS.removeHostHarnessAccount, hostId, harness, accountId);
+    async removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<HostHarnessAccountRemoval> {
+      const result = await adapter.callByName(SWARM_METHODS.removeHostHarnessAccount, hostId, harness, accountId);
+      return { providerLogoutSkipped: harness === 'claude' && isRecord(result) && result.providerLogoutSkipped === true };
     },
 
     async setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void> {

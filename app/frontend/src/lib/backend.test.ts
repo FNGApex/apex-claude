@@ -430,6 +430,22 @@ describe('SwarmService host and attachment contract', () => {
     await expect(client.startHostHarnessLogin('h1', 'codex', 'acc-1')).rejects.toThrow(/invalid sign-in/i);
   });
 
+  it('accepts only a boolean skipped-logout flag on successful Claude removal', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const remove = (harness = 'claude') => client.removeHostHarnessAccount('h1', harness, 'acc-1');
+    callByName.mockResolvedValueOnce({ ok: true, providerLogoutSkipped: true, warning: '/private/token' });
+    await expect(remove()).resolves.toEqual({ providerLogoutSkipped: true });
+    for (const result of [{ ok: true }, undefined, { providerLogoutSkipped: 'true' }]) {
+      callByName.mockResolvedValueOnce(result);
+      await expect(remove()).resolves.toEqual({ providerLogoutSkipped: false });
+    }
+    callByName.mockResolvedValueOnce({ ok: true, providerLogoutSkipped: true });
+    await expect(remove('codex')).resolves.toEqual({ providerLogoutSkipped: false });
+    callByName.mockRejectedValueOnce(new Error('account busy'));
+    await expect(remove()).rejects.toThrow('account busy');
+  });
+
   it('dispatches only exact install IDs and never sends an install source', async () => {
     const { adapter, callByName } = makeMockAdapter();
     const client = createWailsBackend(adapter);

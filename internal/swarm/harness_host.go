@@ -46,6 +46,13 @@ type HostHarnessAccount struct {
 	CreatedAt string `json:"createdAt,omitempty"`
 }
 
+// HostHarnessAccountRemoval is the successful result of harness.account.remove.
+// Older daemons return only ok.
+type HostHarnessAccountRemoval struct {
+	OK                    bool `json:"ok"`
+	ProviderLogoutSkipped bool `json:"providerLogoutSkipped,omitempty"`
+}
+
 // HostHarnessList is the result of harness.list.
 type HostHarnessList struct {
 	InstallSupported bool           `json:"installSupported,omitempty"`

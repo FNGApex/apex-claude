@@ -209,6 +209,39 @@ func TestHarnessInstallDesktopRetainedAccount(t *testing.T) {
 	}
 }
 
+func TestHarnessInstallPairedRetainedAccount(t *testing.T) {
+	host, svc, em, id := newHarnessHost(t)
+	waitHarnessEvent(t, em, "resync after connecting", func(ev SwarmHostHarnessEvent) bool { return ev.HostID == id && ev.Resync })
+	m := host.cfg.HarnessHost.(*HarnessLogins).m
+	acc, err := svc.AddHostHarnessAccount(id, "claude", "Retained")
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := svc.StartHostHarnessLogin(id, "claude", acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitHarnessEvent(t, em, "mock sign-in", func(ev SwarmHostHarnessEvent) bool {
+		return ev.Login != nil && ev.Login.LoginID == login.LoginID && ev.Login.Prompt != nil
+	})
+	if err := os.WriteFile(m.installMarker("claude"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.RemoveHostHarnessAccount(id, "claude", acc.ID)
+	if err != nil || !result.OK || !result.ProviderLogoutSkipped {
+		t.Fatalf("expected successful removal with skipped logout: %+v %v", result, err)
+	}
+	waitHarnessEvent(t, em, "account removed", func(ev SwarmHostHarnessEvent) bool {
+		return ev.Harness != nil && ev.Harness.ID == "claude" && !ev.Harness.Installed && len(ev.Harness.Accounts) == 0
+	})
+	if logins, err := svc.HostHarnessLogins(id); err != nil || len(logins) != 0 {
+		t.Fatalf("sign-in not retired: %+v %v", logins, err)
+	}
+	if _, err := os.Stat(m.accountDir("claude", acc.ID)); !errors.Is(err, os.ErrNotExist) || m.ActiveAccountID("claude") != "" || !m.installIncomplete("claude") {
+		t.Fatal("removal did not clear the account and preserve the marker")
+	}
+}
+
 func TestHarnessInstallLateOptionalCLI(t *testing.T) {
 	for _, name := range []string{"claude", "codex", "codex.js"} {
 		t.Run(name, func(t *testing.T) {

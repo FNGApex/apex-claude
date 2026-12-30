@@ -72,8 +72,10 @@ func (f *fakeHarnessHost) AddAccount(h, label string) (swarm.HostHarnessAccount,
 	return swarm.HostHarnessAccount{ID: "acc-1", Label: label}, f.call("add", h, label)
 }
 func (f *fakeHarnessHost) SetActiveAccount(h, a string) error { return f.call("activate", h, a) }
-func (f *fakeHarnessHost) RemoveAccount(h, a string) error    { return f.call("remove", h, a) }
-func (f *fakeHarnessHost) Logins() []swarm.HarnessLogin       { return []swarm.HarnessLogin{fakeLogin} }
+func (f *fakeHarnessHost) RemoveAccountWithResult(h, a string) (swarm.HostHarnessAccountRemoval, error) {
+	return swarm.HostHarnessAccountRemoval{OK: true}, f.call("remove", h, a)
+}
+func (f *fakeHarnessHost) Logins() []swarm.HarnessLogin { return []swarm.HarnessLogin{fakeLogin} }
 func (f *fakeHarnessHost) Login(id string) (swarm.HarnessLogin, error) {
 	return fakeLogin, f.call("login", id)
 }

@@ -93,8 +93,8 @@ func TestHostHarnessSignIn(t *testing.T) {
 	if err := svc.SetActiveHostHarnessAccount(id, "claude", second.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.RemoveHostHarnessAccount(id, "claude", acc.ID); err != nil {
-		t.Fatal(err)
+	if result, err := svc.RemoveHostHarnessAccount(id, "claude", acc.ID); err != nil || !result.OK || result.ProviderLogoutSkipped {
+		t.Fatalf("remove: %+v %v", result, err)
 	}
 	if st, err = svc.StartHostHarnessLogin(id, "claude", second.ID); err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestHostHarnessSignIn(t *testing.T) {
 		t.Fatalf("cancel: %+v %v", st, err)
 	}
 
-	if err := svc.RemoveHostHarnessAccount(id, "claude", acc.ID); err == nil || err.Error() != "this account no longer exists on the host" {
+	if _, err := svc.RemoveHostHarnessAccount(id, "claude", acc.ID); err == nil || err.Error() != "this account no longer exists on the host" {
 		t.Errorf("remove twice: %v", err)
 	}
 	if _, err := svc.StartHostHarnessLogin(localSwarmHostID, "claude", second.ID); err == nil {

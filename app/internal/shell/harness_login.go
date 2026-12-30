@@ -338,9 +338,15 @@ func (l *HarnessLogins) SetActiveAccount(harnessID, accountID string) error {
 
 // RemoveAccount cancels the account's sign-in, if one runs, and deletes the account with its credentials.
 func (l *HarnessLogins) RemoveAccount(harnessID, accountID string) error {
+	_, err := l.RemoveAccountWithResult(harnessID, accountID)
+	return err
+}
+
+// RemoveAccountWithResult also reports skipped provider logout to the paired client.
+func (l *HarnessLogins) RemoveAccountWithResult(harnessID, accountID string) (swarm.HostHarnessAccountRemoval, error) {
 	// Refuse an unsafe account before cancelling its sign-in or changing any saved state.
 	if _, err := l.m.currentAccountDir(harnessID, accountID); err != nil {
-		return harnessRequestError(err)
+		return swarm.HostHarnessAccountRemoval{}, harnessRequestError(err)
 	}
 	key := loginKey{harnessID, accountID}
 	l.mu.Lock()
@@ -358,16 +364,16 @@ func (l *HarnessLogins) RemoveAccount(harnessID, accountID string) error {
 	if lg != nil {
 		<-lg.done
 	}
-	err := l.m.RemoveAccount(harnessID, accountID)
+	skipped, err := l.m.removeAccount(harnessID, accountID)
 	if err != nil && !errors.Is(err, ErrAccountFilesLeft) {
-		return harnessRequestError(err)
+		return swarm.HostHarnessAccountRemoval{}, harnessRequestError(err)
 	}
 	l.mu.Lock()
 	l.retireLocked(key)
 	l.saveLocked()
 	l.mu.Unlock()
 	l.publishHarness(harnessID)
-	return harnessRequestError(err)
+	return swarm.HostHarnessAccountRemoval{OK: err == nil, ProviderLogoutSkipped: skipped}, harnessRequestError(err)
 }
 
 // --- Sign-ins ---

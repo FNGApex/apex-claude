@@ -224,8 +224,10 @@ func (s *SwarmService) AddHostHarnessAccount(hostID, harness, label string) (swa
 }
 
 // RemoveHostHarnessAccount deletes an account and its login from a paired host.
-func (s *SwarmService) RemoveHostHarnessAccount(hostID, harness, accountID string) error {
-	return s.callHostHarness(hostID, "harness.account.remove", map[string]any{"harness": harness, "accountId": accountID}, nil)
+func (s *SwarmService) RemoveHostHarnessAccount(hostID, harness, accountID string) (swarm.HostHarnessAccountRemoval, error) {
+	var out swarm.HostHarnessAccountRemoval
+	err := s.callHostHarness(hostID, "harness.account.remove", map[string]any{"harness": harness, "accountId": accountID}, &out)
+	return out, err
 }
 
 // SetActiveHostHarnessAccount makes an account the default for new sessions on a paired host.
