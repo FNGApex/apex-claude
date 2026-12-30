@@ -42,7 +42,7 @@ var errRunnerClosed = errors.New("swarm runner is shut down")
 const resumeNote = "Your previous session ended before the work below was finished. Check your worktree and the board for what is already done, then resume your interrupted work."
 
 // MemberLogEntry is one ring-buffered activity entry for a swarm member.
-// Field names match AgySwarmLogEntry / SwarmPane display expectations.
+// shell.SwarmLogEntry normalizes these for SwarmPane display.
 type MemberLogEntry struct {
 	Seq      int    `json:"seq"`
 	Kind     string `json:"kind"`

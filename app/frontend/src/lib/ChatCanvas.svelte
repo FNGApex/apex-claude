@@ -7,7 +7,6 @@
   import CollapsibleBlock from './CollapsibleBlock.svelte';
   import {
     HELP_TEXT,
-    parseSlashCommand,
     pickQueuedPromptForUpArrow,
     resolveComposerUpArrowAction,
     resolvePermissionKey,
@@ -81,22 +80,24 @@
   } from './tuiNav';
   import {
     applyLiveSwarmLock,
-    buildAgySwarmCommand,
     fetchLiveSwarm,
     hasOpenModal,
     hostedCommandNotice,
     hostModeLabel,
-    isCrossAcpSwarmIntent,
-    isSwarmBoardCommand,
     nonHealthyQuotaAccounts,
     swarmLockKey,
     swarmPowerLabel,
     visibleVaultRequests,
     worstQuotaStatus,
   } from './swarm';
+  import {
+    parseComposerCommand,
+    parseSwarmCommand,
+    skillsAfterSwarm,
+    startPersistentSwarm,
+  } from './swarmLaunch';
   import type {
     AgentInfo,
-    AgySwarmSnapshot,
     ApexSwarmSnapshot,
     EnvironmentStatus,
     FileMatch,
@@ -135,7 +136,6 @@
     client: BackendClient;
     threadId: string;
     thread: ThreadRecord;
-    agySwarm?: AgySwarmSnapshot | null;
     apexSwarm?: ApexSwarmSnapshot | null;
     usageSnapshot?: UsageSnapshot | null;
     envStatus?: EnvironmentStatus | null;
@@ -172,7 +172,6 @@
     client,
     threadId,
     thread,
-    agySwarm = null,
     apexSwarm = null,
     usageSnapshot,
     envStatus = null,
@@ -456,7 +455,7 @@
     { cmd: '/mode', usage: '/mode <id>', description: 'Switch ACP permission/operation mode', source: 'builtin' },
     { cmd: '/model', usage: '/model <id>', description: 'Switch active ACP model', source: 'builtin' },
     { cmd: '/effort', usage: '/effort <level>', description: 'Switch reasoning/thinking effort level', source: 'builtin' },
-    { cmd: '/swarm', usage: '/swarm [task | --apex task | board]', description: 'Start persistent cross-ACP or AGY swarm, or open board', source: 'builtin' },
+    { cmd: '/swarm', usage: '/swarm [task | --apex task | board]', description: 'Start a persistent cross-ACP swarm, or open its board', source: 'builtin' },
     { cmd: '/improve', usage: '/improve [filter]', description: 'Run sign-off reflection Improvement Cycle', source: 'builtin' },
     { cmd: '/rename', usage: '/rename <title>', description: 'Rename thread & window title', source: 'builtin' },
     { cmd: '/resume', description: 'Resume ACP session preserving scrollback', source: 'builtin', submitImmediately: true },
@@ -1072,9 +1071,7 @@
   let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(effectiveUsageSnapshot));
   let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
 
-  let activeDisplaySwarm = $derived<ApexSwarmSnapshot | AgySwarmSnapshot | null>(
-    effectiveApexSwarm ?? (threadHarness === 'agy' && agySwarm?.exists ? agySwarm : null),
-  );
+  let activeDisplaySwarm = $derived<ApexSwarmSnapshot | null>(effectiveApexSwarm);
   let swarmActiveCount = $derived(activeDisplaySwarm ? activeDisplaySwarm.workingCount : 0);
 
   // Explicit user collapse/expand overrides for condensed tool_group blocks (`true` = collapsed).
@@ -2042,9 +2039,9 @@
 
     if (!trimmed && skillsToSend.length === 0) return;
 
-    const cmd = skillsToSend.length === 0 ? parseSlashCommand(trimmed) : null;
+    const cmd = parseComposerCommand(trimmed, skillsToSend);
     // These run on this machine, so a hosted thread keeps the composer as it is.
-    if (cmd?.kind === 'improve' || (cmd?.kind === 'swarm' && !isSwarmBoardCommand(cmd.goal))) {
+    if (cmd?.kind === 'improve' || (cmd?.kind === 'swarm' && !['toggle', 'board'].includes(parseSwarmCommand(cmd.goal).action))) {
       const blocked = hostedCommandNotice(isHosted, cmd.kind);
       if (blocked) {
         localNotice = blocked;
@@ -2142,11 +2139,10 @@
         }
         case 'swarm': {
           const liveApexSwarm = effectiveApexSwarm?.live ? effectiveApexSwarm : null;
-          const liveAgySwarm = targetHarness === 'agy' && agySwarm?.exists && agySwarm.live ? agySwarm : null;
+          const swarm = parseSwarmCommand(cmd.goal);
 
-          if (isSwarmBoardCommand(cmd.goal)) {
-            // A hosted thread's swarm is on its host, so a local Antigravity swarm does not count.
-            if (liveApexSwarm || (!isHosted && liveAgySwarm)) {
+          if (swarm.action === 'toggle' || swarm.action === 'board') {
+            if (liveApexSwarm) {
               onOpenSwarm?.(targetThreadId);
               return;
             }
@@ -2156,86 +2152,41 @@
             return;
           }
 
-          const intent = isCrossAcpSwarmIntent(
-            cmd.goal,
-            targetHarness,
-            Boolean(liveApexSwarm),
-          );
-
-          // Enforce 1-swarm-per-TUI across native AGY and persistent cross-ACP swarms.
-          if (intent.useApex && liveAgySwarm && !liveApexSwarm) {
-            localError =
-              'This thread already has a live Antigravity swarm (1 swarm per TUI). Conclude it before starting a cross-ACP swarm.';
-            return;
-          }
-          if (!intent.useApex && liveApexSwarm) {
-            localError =
-              'This thread already has a live persistent swarm (1 swarm per TUI). Submit to it or conclude it first.';
+          if (swarm.action === 'off') {
+            localNotice = 'A persistent swarm keeps running until it is concluded from the Swarm Board.';
             return;
           }
 
-          if (!intent.useApex) {
-            if (session.runState !== 'idle' && session.runState !== 'stopped' && session.runState !== 'error') {
-              localError = `Thread is ${session.runState}. Press Esc or Ctrl+C to cancel.`;
-              return;
-            }
-            const swarmPrompt = buildAgySwarmCommand(intent.cleanGoal);
-            const filesToSend = [...attachedFiles];
-            attachedFiles = [];
-            fileMenuItems = [];
-            fileMenuDismissed = false;
-            localError = null;
-            pinnedToBottom = true;
-            try {
-              await client.submitPrompt(targetThreadId, swarmPrompt, filesToSend, 'soft');
-              if (threadId === targetThreadId) localNotice = 'Antigravity /swarm started';
-            } catch (err) {
-              restoreFailedSend(raw, raw, filesToSend);
-              if (threadId === targetThreadId) localError = formatError(err);
-            }
-            return;
-          }
-
-          if (!intent.cleanGoal) {
-            if (liveApexSwarm) {
-              onOpenSwarm?.(targetThreadId);
-            } else {
-              localError = 'Usage: /swarm [--apex] <task>';
-            }
+          if (swarm.action === 'on' && liveApexSwarm) {
+            onOpenSwarm?.(targetThreadId);
             return;
           }
 
           localError = null;
           try {
-            const daemonSt = await client.ensureSwarmDaemon();
-            swarmQuotaCtx?.onDaemonStatus(daemonSt);
-            let targetSwarm = liveApexSwarm;
-            if (!targetSwarm) {
-              targetSwarm = await client.createApexSwarm({
-                title: intent.cleanGoal.slice(0, 64),
+            const { swarm: targetSwarm, task } = await startPersistentSwarm(
+              client,
+              {
                 rootThreadId: targetThreadId,
-                repoPaths: targetCwd ? [targetCwd] : [],
-                preferredHarness: targetHarness,
-              });
-              swarmQuotaCtx?.onApexSwarmSnapshot(targetSwarm);
-            }
-            const task = await client.submitSwarmRequest({
-              swarmId: targetSwarm.swarmId,
-              prompt: intent.cleanGoal,
-              title: intent.cleanGoal.slice(0, 64),
-              repoPath: targetCwd || targetSwarm.repoPaths[0] || '',
-              preferredHarness: targetHarness,
-            });
-            void client
-              .getApexSwarm(targetSwarm.swarmId)
-              .then((updated) => swarmQuotaCtx?.onApexSwarmSnapshot(updated))
-              .catch(() => {});
+                repoPath: targetCwd,
+                harness: targetHarness,
+                goal: swarm.action === 'task' ? swarm.task : '',
+                existing: liveApexSwarm,
+              },
+              {
+                onDaemonStatus: swarmQuotaCtx?.onDaemonStatus,
+                onSnapshot: swarmQuotaCtx?.onApexSwarmSnapshot,
+              },
+            );
             if (threadId === targetThreadId) {
+              selectedSkills = skillsAfterSwarm(selectedSkills, skillsToSend, task !== null);
               onOpenSwarm?.(targetSwarm.rootThreadId || targetSwarm.swarmId);
-              localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId}) — queued feature ${task.id}`;
+              localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId})${task ? ` — queued feature ${task.id}` : ''}`;
             }
           } catch (err) {
-            restoreFailedSend(raw, raw);
+            // A draft keeps no chips, so there they have to be part of the command text.
+            const draft = skillsToSend.length > 0 && swarm.action === 'task' ? `/swarm ${cmd.goal}` : raw;
+            if (restoreFailedSend(raw, draft)) selectedSkills = skillsToSend;
             if (threadId === targetThreadId) localError = formatError(err);
           }
           return;
@@ -3029,7 +2980,7 @@
             type="button"
             class="swarm-head-btn"
             class:has-active={swarmActiveCount > 0 || Boolean(activeDisplaySwarm)}
-            title={effectiveApexSwarm ? 'Open Persistent Swarm Board' : 'Open Antigravity Swarm Board'}
+            title="Open Persistent Swarm Board"
             onclick={() => onOpenSwarm(threadId)}
           >
             <span>Swarm</span>

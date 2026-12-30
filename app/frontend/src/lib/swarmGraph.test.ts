@@ -9,7 +9,6 @@ import {
   type PositionedRadialNode,
 } from './swarmGraph';
 import type {
-  AgySwarmSnapshot,
   ApexSwarmSnapshot,
   SwarmHardwareSnapshot,
   SwarmHardwareToolRequest,
@@ -87,51 +86,6 @@ function makeApexSnapshot(overrides: Partial<ApexSwarmSnapshot> = {}): ApexSwarm
   };
 }
 
-function makeAgySnapshot(overrides: Partial<AgySwarmSnapshot> = {}): AgySwarmSnapshot {
-  return {
-    threadId: 't-agy-1',
-    sessionId: 'sess-agy-1',
-    swarmId: 'sw-agy-1',
-    exists: true,
-    title: 'Native AGY Swarm',
-    backend: 'agy',
-    live: true,
-    workingCount: 1,
-    waitingCount: 2,
-    stoppedCount: 0,
-    killedCount: 0,
-    postCount: 0,
-    members: [
-      {
-        name: 'coordinator',
-        conversationId: 'c-coord',
-        role: 'coordinator',
-        state: 'waiting',
-        model: 'gemini-pro',
-        killed: false,
-      },
-      {
-        name: 'ui-worker',
-        conversationId: 'c-ui',
-        role: 'worker',
-        state: 'working',
-        model: 'gemini-helium',
-        killed: false,
-      },
-      {
-        name: 'api-worker',
-        conversationId: 'c-api',
-        role: 'worker',
-        state: 'waiting',
-        model: 'gemini-pro',
-        killed: false,
-      },
-    ],
-    posts: [],
-    ...overrides,
-  };
-}
-
 function minPairwiseDistance(nodes: PositionedRadialNode[]): number {
   let min = Infinity;
   for (let i = 0; i < nodes.length; i += 1) {
@@ -146,31 +100,22 @@ function minPairwiseDistance(nodes: PositionedRadialNode[]): number {
 const edgeKey = (from: string, to: string) => `${from}\u0000${to}`;
 
 describe('detectCoreRole and normalizeGraphActorName', () => {
-  it('classifies apex core roles and normalizes HITL aliases', () => {
-    expect(detectCoreRole('hitl', undefined, 'apex')).toBe('hitl');
-    expect(detectCoreRole('operator', undefined, 'apex')).toBe('hitl');
-    expect(detectCoreRole('User', undefined, 'apex')).toBe('hitl');
-    expect(detectCoreRole('human', undefined, 'apex')).toBe('hitl');
-    expect(detectCoreRole('swarm-orch', undefined, 'apex')).toBe('swarm-orchestrator');
-    expect(detectCoreRole('custom-lead', 'swarm-orchestrator', 'apex')).toBe('swarm-orchestrator');
-    expect(detectCoreRole('hw-watchdog', undefined, 'apex')).toBe('hardware-watchdog');
-    expect(detectCoreRole('merge-repo-a', undefined, 'apex')).toBe('merge-resolver');
-    expect(detectCoreRole('merge_core', undefined, 'apex')).toBe('merge-resolver');
-    expect(detectCoreRole('fo-feat-001', 'feature-orchestrator', 'apex')).toBeUndefined();
-    expect(detectCoreRole('w-radial-graph', 'swarm-worker', 'apex')).toBeUndefined();
+  it('classifies core roles and normalizes HITL aliases', () => {
+    expect(detectCoreRole('hitl', undefined)).toBe('hitl');
+    expect(detectCoreRole('operator', undefined)).toBe('hitl');
+    expect(detectCoreRole('User', undefined)).toBe('hitl');
+    expect(detectCoreRole('human', undefined)).toBe('hitl');
+    expect(detectCoreRole('swarm-orch', undefined)).toBe('swarm-orchestrator');
+    expect(detectCoreRole('custom-lead', 'swarm-orchestrator')).toBe('swarm-orchestrator');
+    expect(detectCoreRole('hw-watchdog', undefined)).toBe('hardware-watchdog');
+    expect(detectCoreRole('merge-repo-a', undefined)).toBe('merge-resolver');
+    expect(detectCoreRole('merge_core', undefined)).toBe('merge-resolver');
+    expect(detectCoreRole('fo-feat-001', 'feature-orchestrator')).toBeUndefined();
+    expect(detectCoreRole('w-radial-graph', 'swarm-worker')).toBeUndefined();
 
-    expect(normalizeGraphActorName('@operator', 'apex')).toBe('hitl');
-    expect(normalizeGraphActorName('  @Human ', 'apex')).toBe('hitl');
-    expect(normalizeGraphActorName('@fo-feat-001', 'apex')).toBe('fo-feat-001');
-  });
-
-  it('classifies only coordinator as core in agy mode', () => {
-    expect(detectCoreRole('coordinator', undefined, 'agy')).toBe('coordinator');
-    expect(detectCoreRole('lead', 'coordinator', 'agy')).toBe('coordinator');
-    expect(detectCoreRole('hitl', undefined, 'agy')).toBeUndefined();
-    expect(detectCoreRole('hw-watchdog', undefined, 'agy')).toBeUndefined();
-    expect(detectCoreRole('merge-app', undefined, 'agy')).toBeUndefined();
-    expect(normalizeGraphActorName('@operator', 'agy')).toBe('operator');
+    expect(normalizeGraphActorName('@operator')).toBe('hitl');
+    expect(normalizeGraphActorName('  @Human ')).toBe('hitl');
+    expect(normalizeGraphActorName('@fo-feat-001')).toBe('fo-feat-001');
   });
 });
 
@@ -1163,92 +1108,6 @@ describe('buildSwarmRadialGraph — auto-removal of finished features', () => {
     expect(replayShown.hiddenKilledCount).toBe(0);
     expect(replayShown.nodes.find((n) => n.name === 'fo-1')).toBeDefined();
     expect(replayShown.nodes.find((n) => n.name === 'w-f10-retired')).toBeDefined();
-  });
-});
-
-describe('native AGY swarm fallback', () => {
-  it('places coordinator at (0, 0) with no synthetic apex hub nodes and webs workers outward', () => {
-    const snap = makeAgySnapshot({
-      posts: [
-        { seq: 1, agent: 'coordinator', text: 'Start UI', mentions: ['ui-worker'] },
-        { seq: 2, agent: 'ui-worker', text: 'Need API schema', mentions: ['api-worker'] },
-      ],
-    });
-    const graph = buildSwarmRadialGraph(snap);
-    expect(graph.kind).toBe('agy');
-    expect(graph.hubNames).toEqual(['coordinator']);
-    expect(graph.nodes.find((n) => n.name === 'hitl')).toBeUndefined();
-    expect(graph.nodes.find((n) => n.name === 'hw-watchdog')).toBeUndefined();
-    expect(graph.nodes.find((n) => n.name === 'merge-app')).toBeUndefined();
-
-    const layout = layoutSwarmRadialGraph(graph);
-    expect(layout.nodeMap.coordinator).toMatchObject({
-      isCore: true,
-      coreRole: 'coordinator',
-      depth: 0,
-      x: 0,
-      y: 0,
-    });
-    expect(layout.nodeMap['ui-worker']).toMatchObject({ depth: 1, parentName: 'coordinator' });
-    expect(layout.nodeMap['api-worker']).toMatchObject({ depth: 2, parentName: 'ui-worker' });
-    expect(layout.rings[0].label).toBe('Coordinator');
-    expect(layout.rings[1].label).toBe('Workers');
-  });
-
-  it('hides killed non-coordinator workers by default in Live mode unless showFinished is true', () => {
-    const snap = makeAgySnapshot({
-      members: [
-        {
-          name: 'coordinator',
-          conversationId: 'c-coord',
-          role: 'coordinator',
-          state: 'waiting',
-          model: 'gemini-pro',
-          killed: true,
-        },
-        {
-          name: 'ui-worker',
-          conversationId: 'c-ui',
-          role: 'worker',
-          state: 'working',
-          model: 'gemini-helium',
-          killed: false,
-        },
-        {
-          name: 'done-worker',
-          conversationId: 'c-done',
-          role: 'worker',
-          state: 'killed',
-          model: 'gemini-pro',
-          killed: true,
-        },
-      ],
-      posts: [
-        { seq: 1, agent: 'coordinator', text: 'Start UI', mentions: ['ui-worker'] },
-        { seq: 2, agent: 'coordinator', text: 'Start done', mentions: ['done-worker'] },
-      ],
-    });
-
-    const liveDefault = buildSwarmRadialGraph(snap);
-    expect(liveDefault.hiddenFinishedFeatureCount).toBe(0);
-    expect(liveDefault.hiddenKilledCount).toBe(1);
-    expect(liveDefault.hubNames).toEqual(['coordinator']);
-    expect(liveDefault.nodes.find((n) => n.name === 'coordinator')).toBeDefined();
-    expect(liveDefault.nodes.find((n) => n.name === 'ui-worker')).toBeDefined();
-    expect(liveDefault.nodes.find((n) => n.name === 'done-worker')).toBeUndefined();
-    expect(liveDefault.edges.find((e) => e.to === 'done-worker')).toBeUndefined();
-
-    const liveShowFinished = buildSwarmRadialGraph(snap, { showFinished: true });
-    expect(liveShowFinished.hiddenKilledCount).toBe(0);
-    expect(liveShowFinished.nodes.find((n) => n.name === 'done-worker')).toBeDefined();
-
-    const replayDefault = buildSwarmRadialGraph(snap, { maxSeq: 2 });
-    expect(replayDefault.hiddenKilledCount).toBe(0);
-    expect(replayDefault.nodes.find((n) => n.name === 'done-worker')).toBeDefined();
-
-    const replayHideKilled = buildSwarmRadialGraph(snap, { maxSeq: 2, hideKilled: true });
-    expect(replayHideKilled.hiddenKilledCount).toBe(1);
-    expect(replayHideKilled.nodes.find((n) => n.name === 'done-worker')).toBeUndefined();
   });
 });
 
