@@ -89,14 +89,86 @@ func TestGitBundleStorage(t *testing.T) {
 	}
 }
 
+func TestFleetGitApproval(t *testing.T) {
+	// A detached HEAD lets us test each storage path independently.
+	fixture := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte(strings.Repeat("a", 40)+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckFleetGitApproval(t.Context(), dir, dir); err != nil {
+			t.Fatalf("absent loose refs: %v", err)
+		}
+		return dir
+	}
+	for _, name := range []string{
+		"refs", "refs/heads", "refs/heads/topic/nested", "refs/apex-fleet", "refs/apex-fleet/paired/topic",
+		"logs", "logs/refs", "logs/refs/heads/topic", "logs/refs/apex-fleet", "logs/refs/apex-fleet/paired/topic",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := fixture(t)
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := createTestDirLink(t, t.TempDir(), path); err != nil {
+				t.Skipf("link unavailable: %v", err)
+			}
+			if err := CheckFleetGitApproval(t.Context(), dir, dir); !errors.Is(err, ErrGitRepoInvalid) {
+				t.Fatalf("redirected %s: %v", name, err)
+			}
+		})
+	}
+	for _, name := range []string{"HEAD", "private/HEAD", "worktrees/other/HEAD", "refs/heads/master", "objects/pack"} {
+		t.Run(name, func(t *testing.T) {
+			dir := fixture(t)
+			gitDir := dir
+			if name == "private/HEAD" {
+				gitDir = filepath.Join(dir, "private")
+			}
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("ref: refs/apex-fleet/paired/topic\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckFleetGitApproval(t.Context(), gitDir, dir); !errors.Is(err, ErrGitRepoInvalid) {
+				t.Fatalf("invalid %s: %v", name, err)
+			}
+		})
+	}
+	t.Run("branch-specific alias", func(t *testing.T) {
+		dir := fixture(t)
+		heads := filepath.Join(dir, "refs", "heads")
+		if err := os.MkdirAll(heads, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(heads, "alias"), []byte("ref: refs/heads/topic\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckFleetGitApproval(t.Context(), dir, dir); err != nil {
+			t.Fatalf("unrelated alias: %v", err)
+		}
+	})
+}
+
 func TestGitBundleStorageBounds(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "info", "commit-graphs"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, budget := range []objectScanBudget{{dirs: 2, entries: 10}, {dirs: 10, entries: 1}} {
-		if err := budget.scan(t.Context(), root, 0); !errors.Is(err, ErrGitRepoInvalid) {
+	for _, budget := range []gitScanBudget{{dirs: 2, entries: 10}, {dirs: 10, entries: 1}} {
+		if err := budget.scan(t.Context(), root, 4); !errors.Is(err, ErrGitRepoInvalid) {
 			t.Fatalf("incomplete scan accepted: %v", err)
 		}
+	}
+	budget := gitScanBudget{dirs: 10, entries: 10}
+	if err := budget.scan(t.Context(), root, 1); !errors.Is(err, ErrGitRepoInvalid) {
+		t.Fatalf("excess depth accepted: %v", err)
 	}
 }

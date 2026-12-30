@@ -83,7 +83,7 @@ func approveRepo(path string) (repoApproval, bool) {
 			return repoApproval{}, false
 		}
 	}
-	if err := swarm.CheckFleetGitStorage(ctx, commonDir); err != nil {
+	if err := swarm.CheckFleetGitApproval(ctx, gitDir, commonDir); err != nil {
 		return repoApproval{}, false
 	}
 	return repoApproval{root, gitDir, commonDir}, true

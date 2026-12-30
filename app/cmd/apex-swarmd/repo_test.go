@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -130,15 +131,48 @@ func requireRepoRefusal(t *testing.T, c *swarm.Client, path string) {
 }
 
 func TestRepoFlagsInvalidStorageRequiresRestart(t *testing.T) {
+	t.Run("alternates", func(t *testing.T) {
+		checkStorageRestart(t, func(first string) func() error {
+			path := filepath.Join(first, ".git", "objects", "info", "alternates")
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			return func() error { return os.Remove(path) }
+		})
+	})
+	t.Run("redirected heads", func(t *testing.T) {
+		checkStorageRestart(t, func(first string) func() error {
+			heads := filepath.Join(first, ".git", "refs", "heads")
+			external := filepath.Join(t.TempDir(), "heads")
+			if err := os.Rename(heads, external); err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS == "windows" {
+				if out, err := exec.Command("cmd", "/c", "mklink", "/J", heads, external).CombinedOutput(); err != nil {
+					t.Fatalf("junction: %v: %s", err, out)
+				}
+			} else if err := os.Symlink(external, heads); err != nil {
+				t.Fatal(err)
+			}
+			repoGit(t, first, "rev-parse", "--verify", "HEAD")
+			return func() error {
+				if err := os.Remove(heads); err != nil {
+					return err
+				}
+				return os.Rename(external, heads)
+			}
+		})
+	})
+}
+
+func checkStorageRestart(t *testing.T, invalidate func(string) func() error) {
+	t.Helper()
 	first, second := t.TempDir(), t.TempDir()
 	for _, repo := range []string{first, second} {
 		repoGit(t, repo, "init", "-b", "master")
 		repoGit(t, repo, "commit", "--allow-empty", "-m", filepath.Base(repo))
 	}
-	alternates := filepath.Join(first, ".git", "objects", "info", "alternates")
-	if err := os.WriteFile(alternates, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	repair := invalidate(first)
 	args := []string{"--repo", first, "--repo", second}
 	var warnings strings.Builder
 	previous := log.Writer()
@@ -149,7 +183,7 @@ func TestRepoFlagsInvalidStorageRequiresRestart(t *testing.T) {
 	if !strings.Contains(warnings.String(), "warning: ignoring invalid or unavailable --repo "+strconv.Quote(first)+" until restart") {
 		t.Errorf("missing storage warning: %s", warnings.String())
 	}
-	if err := os.Remove(alternates); err != nil {
+	if err := repair(); err != nil {
 		t.Fatal(err)
 	}
 	requireRepoRefusal(t, c, "")

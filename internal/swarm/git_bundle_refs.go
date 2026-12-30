@@ -86,6 +86,10 @@ func (dirs fleetGitDirs) checkPublication(ref string) error {
 			return err
 		}
 	}
+	return dirs.checkProtectedRefs()
+}
+
+func (dirs fleetGitDirs) checkProtectedRefs() error {
 	if err := checkProtectedGitRef(dirs.common, dirs.common, "refs/heads/master"); err != nil {
 		return err
 	}
