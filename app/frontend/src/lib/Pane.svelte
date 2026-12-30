@@ -55,7 +55,6 @@
   import type {
     AddWorkspaceRequest,
     AgentInfo,
-    AgySwarmSnapshot,
     ApexChangedEvent,
     ApexSwarmSnapshot,
     BrowserHostContext,
@@ -84,9 +83,7 @@
     canSwap: boolean;
     canZoom: boolean;
     threads: ThreadsState;
-    agySwarms?: Record<string, AgySwarmSnapshot>;
     apexSwarms?: Record<string, ApexSwarmSnapshot>;
-    onSwarmSnapshot?: (snap: AgySwarmSnapshot) => void;
     workspaces: Workspace[];
     activeWorkspaceId: string;
     envStatusByWorkspace?: Record<string, EnvironmentStatus>;
@@ -167,9 +164,7 @@
     canSwap,
     canZoom,
     threads,
-    agySwarms = {},
     apexSwarms,
-    onSwarmSnapshot,
     workspaces,
     activeWorkspaceId,
     envStatusByWorkspace = {},
@@ -267,22 +262,16 @@
   );
   let activeNativeSubagentCount = $derived(
     activeThread
-      ? extractNativeSubagents(activeThread, agySwarms[activeThread.info.threadId]).length
+      ? extractNativeSubagents(activeThread).length
       : 0,
   );
   let activeTotalSubagentCount = $derived(activeChildCount + activeNativeSubagentCount);
   let swarmActiveCount = $derived(
-    resolveSwarmTabWorkingCount(undefined, effectiveApexSwarms, agySwarms),
-  );
-  let activeThreadHarness = $derived(
-    activeThread ? (activeThread.session.harness || activeThread.info.harness || 'agy') : undefined,
+    resolveSwarmTabWorkingCount(undefined, effectiveApexSwarms),
   );
   let activeSwarm = $derived(
     activeThread
-      ? resolveThreadSwarm(activeThread.info.threadId, effectiveApexSwarms, agySwarms, {
-          harness: activeThreadHarness,
-          liveOnlyAgy: true,
-        })
+      ? resolveThreadSwarm(activeThread.info.threadId, effectiveApexSwarms)
       : null,
   );
   let activeSwarmWorking = $derived(isSwarmWorking(activeSwarm));
@@ -950,7 +939,7 @@
           {:else if tab.kind === 'swarm'}
             {@const swarmLabel = tab.label ?? 'Swarm'}
             {@const tabWorkingCount = tab.rootThreadId
-              ? resolveSwarmTabWorkingCount(tab.rootThreadId, effectiveApexSwarms, agySwarms)
+              ? resolveSwarmTabWorkingCount(tab.rootThreadId, effectiveApexSwarms)
               : swarmActiveCount}
             {@const swarmTabTooltip =
               tabWorkingCount > 0 ? `${swarmLabel} · ${tabWorkingCount} working` : swarmLabel}
@@ -996,10 +985,7 @@
             </div>
           {:else if tab.kind === 'subagent'}
             {@const parentRec = threads.byId[tab.parentThreadId] ?? null}
-            {@const nativeItem = extractNativeSubagents(
-              parentRec,
-              agySwarms[tab.parentThreadId],
-            ).find((s) => s.id === tab.subagentId)}
+            {@const nativeItem = extractNativeSubagents(parentRec).find((s) => s.id === tab.subagentId)}
             {@const subTitle = nativeItem?.title ?? tab.label ?? 'Subagent'}
             <div
               class="tab tab-inspector"
@@ -1236,7 +1222,6 @@
         {client}
         threadId={activeTab.threadId}
         thread={activeThread}
-        agySwarm={agySwarms[activeTab.threadId] ?? null}
         envStatus={threadEnvStatus}
         workspaceEnvTarget={threadWs?.envTarget ?? ''}
         workspaceEnvSummary={threadWs?.envSummary ?? ''}
@@ -1343,8 +1328,6 @@
         paneId={pane.id}
         {client}
         {threads}
-        {agySwarms}
-        {onSwarmSnapshot}
         rootThreadId={activeTab.rootThreadId ?? ''}
         {onOpenThreadInPane}
       />
@@ -1354,9 +1337,7 @@
         parentThread={threads.byId[activeTab.parentThreadId] ?? null}
         parentThreadId={activeTab.parentThreadId}
         subagentId={activeTab.subagentId}
-        agySwarm={agySwarms[activeTab.parentThreadId] ?? null}
         onFocusParent={onFocusThread}
-        onOpenSwarm={onOpenSwarm ? (tid) => onOpenSwarm(pane.id, tid) : undefined}
       />
     {:else if screenOwner}
       <WindowPicker
@@ -1365,7 +1346,6 @@
         {screenTabs}
         focused={isActive && hotkeysEnabled}
         {threads}
-        {agySwarms}
         {workspaces}
         {activeWorkspaceId}
         {agents}

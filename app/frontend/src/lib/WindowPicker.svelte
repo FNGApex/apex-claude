@@ -7,7 +7,6 @@
   import { resolveWorkerRepoRoot, type ThreadsState } from './threads';
   import type {
     AgentInfo,
-    AgySwarmSnapshot,
     SwarmQuotaHostContext,
     Workspace,
   } from './types';
@@ -18,7 +17,6 @@
     screenTabs: Array<{ paneId: string; tab: PaneTab }>;
     focused?: boolean;
     threads: ThreadsState;
-    agySwarms?: Record<string, AgySwarmSnapshot>;
     workspaces: Workspace[];
     activeWorkspaceId: string;
     agents: AgentInfo[];
@@ -69,7 +67,6 @@
     screenTabs,
     focused = false,
     threads,
-    agySwarms = {},
     workspaces,
     activeWorkspaceId,
     agents,
@@ -114,7 +111,6 @@
     return `…/${parts.slice(-2).join('/')}`;
   }
 
-  let agySwarmSnap = $derived(agySwarms[ownerThreadId] ?? null);
   let apexSwarmSnap = $derived.by(() => {
     const all = Object.values(swarmQuotaCtx?.apexSwarms ?? {});
     const matching = all.filter((s) => s.rootThreadId === ownerThreadId);
@@ -127,13 +123,6 @@
         live: true,
         workingCount: apexSwarmSnap.workingCount,
         memberCount: apexSwarmSnap.members.length,
-      };
-    }
-    if (agySwarmSnap?.exists && agySwarmSnap.live) {
-      return {
-        live: true,
-        workingCount: agySwarmSnap.workingCount,
-        memberCount: agySwarmSnap.members.length,
       };
     }
     return null;
@@ -158,7 +147,7 @@
   });
 
   let nativeSubagents = $derived(
-    screenOwner.kind === 'thread' ? extractNativeSubagents(ownerThread, agySwarmSnap) : [],
+    screenOwner.kind === 'thread' ? extractNativeSubagents(ownerThread) : [],
   );
 
   let movableSiblingTabs = $derived.by(() => {

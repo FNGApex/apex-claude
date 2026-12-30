@@ -18,7 +18,6 @@
   import type {
     AddWorkspaceRequest,
     AgentInfo,
-    AgySwarmSnapshot,
     ApexChangedEvent,
     BrowserTabInfo,
     EnvironmentStatus,
@@ -40,8 +39,6 @@
     zoomedPaneId: string | null;
     totalLeafCount?: number;
     threads: ThreadsState;
-    agySwarms?: Record<string, AgySwarmSnapshot>;
-    onSwarmSnapshot?: (snap: AgySwarmSnapshot) => void;
     workspaces: Workspace[];
     activeWorkspaceId: string;
     envStatusByWorkspace?: Record<string, EnvironmentStatus>;
@@ -119,8 +116,6 @@
     zoomedPaneId,
     totalLeafCount,
     threads,
-    agySwarms = {},
-    onSwarmSnapshot,
     workspaces,
     activeWorkspaceId,
     envStatusByWorkspace = {},
@@ -261,8 +256,6 @@
     canSwap={leafCount > 1}
     canZoom={true}
     {threads}
-    {agySwarms}
-    {onSwarmSnapshot}
     {workspaces}
     {activeWorkspaceId}
     {envStatusByWorkspace}
@@ -331,8 +324,6 @@
     canSwap={leafCount > 1}
     canZoom={leafCount > 1}
     {threads}
-    {agySwarms}
-    {onSwarmSnapshot}
     {workspaces}
     {activeWorkspaceId}
     {envStatusByWorkspace}
@@ -409,8 +400,6 @@
         zoomedPaneId={null}
         totalLeafCount={leafCount}
         {threads}
-        {agySwarms}
-        {onSwarmSnapshot}
         {workspaces}
         {activeWorkspaceId}
         {envStatusByWorkspace}
@@ -500,8 +489,6 @@
         zoomedPaneId={null}
         totalLeafCount={leafCount}
         {threads}
-        {agySwarms}
-        {onSwarmSnapshot}
         {workspaces}
         {activeWorkspaceId}
         {envStatusByWorkspace}
