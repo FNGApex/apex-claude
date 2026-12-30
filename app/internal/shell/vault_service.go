@@ -170,7 +170,14 @@ func NewVaultManagerWithStore(stateDir string, store *vault.Store, emitter Emitt
 		pendingReqs:    make(map[string]*pendingVaultReq),
 		requestTimeout: defaultVaultRequestTimeout,
 	}
-	m.loadConfigLocked()
+	if err := m.loadConfigLocked(); err != nil {
+		// Leave server nil so updates and token rotation are also disabled.
+		// The store remains available for local UI operations.
+		m.cfg = VaultMCPConfig{}
+		m.extErr = "apexcode: vault MCP disabled because its configuration could not be read"
+		log.Print(m.extErr)
+		return m, nil
+	}
 
 	srv, err := vaultmcp.Start(store, vaultmcp.Options{
 		InternalEnabled:    m.cfg.InternalEnabled,
@@ -281,32 +288,27 @@ func (m *VaultManager) configPath() string {
 	return filepath.Join(m.stateDir, vaultMCPConfigFileName)
 }
 
-func (m *VaultManager) loadConfigLocked() {
+func (m *VaultManager) loadConfigLocked() error {
 	path := m.configPath()
 	if path == "" {
-		return
+		return nil
 	}
-	f, err := readVersionedJSON[vaultMCPFile](path, maxVaultMCPFileSize, func(v vaultMCPFile) int { return v.Version })
+	f, err := readPrivateJSON(path, maxVaultMCPFileSize, func(v vaultMCPFile) int { return v.Version })
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return
+		return nil
 	case err != nil:
-		// Never log file contents or tokens.
-		log.Printf("apexcode: ignoring corrupt vault MCP config %s: %v", path, err)
-		return
+		return err
 	}
-	cfg, normErr := normalizeVaultMCPConfig(f.Config)
-	if normErr != nil {
-		log.Printf("apexcode: invalid port in vault MCP config %s, using defaults: %v", path, normErr)
-		cfg = DefaultVaultMCPConfig()
-		cfg.InternalEnabled = f.Config.InternalEnabled
-		cfg.BrowserInternalEnabled = f.Config.BrowserInternalEnabled
-		cfg.BrowserExternalEnabled = f.Config.BrowserExternalEnabled
+	cfg, err := normalizeVaultMCPConfig(f.Config)
+	if err != nil {
+		return err
 	}
 	m.cfg = cfg
 	if tok := strings.TrimSpace(f.ExternalToken); vaultmcp.IsValidToken(tok) {
 		m.extTok = tok
 	}
+	return nil
 }
 
 func (m *VaultManager) persistConfigLocked() error {

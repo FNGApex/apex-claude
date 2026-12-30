@@ -154,7 +154,7 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 		emitter:  emitter,
 		cfg:      DefaultBrowserMCPConfig(),
 	}
-	m.loadConfigLocked(vaultMgr)
+	configErr := m.loadConfigLocked(vaultMgr)
 
 	var vp browser.VaultProvider
 	if vaultMgr != nil {
@@ -174,6 +174,14 @@ func newBrowserManager(stateDir string, vaultMgr *VaultManager, driver browser.E
 		OnEvent:              m.handleBrowserEvent,
 	})
 
+	if configErr != nil {
+		// Keep the browser usable, but leave server nil so no listener,
+		// configuration update or token rotation can replace unread state.
+		m.cfg = BrowserMCPConfig{}
+		m.extErr = "apexcode: browser MCP disabled because its configuration could not be read"
+		log.Print(m.extErr)
+		return m, nil
+	}
 	srv, err := browsermcp.Start(m.browser, browsermcp.Options{
 		InternalEnabled: m.cfg.InternalEnabled,
 	})
@@ -222,7 +230,7 @@ func (m *BrowserManager) configPath() string {
 	return filepath.Join(m.stateDir, browserMCPConfigFileName)
 }
 
-func (m *BrowserManager) loadConfigLocked(vaultMgr *VaultManager) {
+func (m *BrowserManager) loadConfigLocked(vaultMgr *VaultManager) error {
 	seedFromVault := func() {
 		if vaultMgr == nil {
 			return
@@ -235,29 +243,25 @@ func (m *BrowserManager) loadConfigLocked(vaultMgr *VaultManager) {
 	path := m.configPath()
 	if path == "" {
 		seedFromVault()
-		return
+		return nil
 	}
-	f, err := readVersionedJSON[browserMCPFile](path, maxBrowserMCPFileSize, func(v browserMCPFile) int { return v.Version })
+	f, err := readPrivateJSON(path, maxBrowserMCPFileSize, func(v browserMCPFile) int { return v.Version })
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		seedFromVault()
-		return
+		return nil
 	case err != nil:
-		// Never log file contents or tokens.
-		log.Printf("apexcode: ignoring corrupt browser MCP config %s: %v", path, err)
-		seedFromVault()
-		return
+		return err
 	}
-	cfg, normErr := normalizeBrowserMCPConfig(f.Config)
-	if normErr != nil {
-		log.Printf("apexcode: invalid browser MCP config %s, using defaults: %v", path, normErr)
-		cfg = DefaultBrowserMCPConfig()
-		cfg.InternalEnabled = f.Config.InternalEnabled
+	cfg, err := normalizeBrowserMCPConfig(f.Config)
+	if err != nil {
+		return err
 	}
 	m.cfg = cfg
 	if tok := strings.TrimSpace(f.ExternalToken); browsermcp.IsValidToken(tok) {
 		m.extTok = tok
 	}
+	return nil
 }
 
 func (m *BrowserManager) persistConfig(cfg BrowserMCPConfig, extTok string) error {

@@ -47,6 +47,7 @@ type mcpServersFile struct {
 // MCPStore persists global MCP server definitions atomically under <stateDir>/mcp_servers.json.
 type MCPStore struct {
 	dir     string
+	loadErr error // immutable after construction, prevents replacing unavailable state
 	writeMu sync.Mutex
 	mu      sync.Mutex
 	nextID  int
@@ -71,12 +72,13 @@ func (s *MCPStore) filePath() string {
 
 func (s *MCPStore) load() {
 	path := s.filePath()
-	f, err := readVersionedJSON[mcpServersFile](path, maxMCPServersFileSize, func(v mcpServersFile) int { return v.Version })
+	f, err := readPrivateJSON(path, maxMCPServersFileSize, func(v mcpServersFile) int { return v.Version })
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return
 	case err != nil:
-		log.Printf("apexcode: ignoring corrupt MCP servers file %s: %v", path, err)
+		s.loadErr = errors.New("apexcode: global MCP servers disabled because their configuration could not be read")
+		log.Print(s.loadErr)
 		return
 	}
 	s.nextID = f.NextID
@@ -230,6 +232,9 @@ func (s *MCPStore) Save(in GlobalMCPServer) ([]GlobalMCPServer, error) {
 	if s == nil {
 		return []GlobalMCPServer{}, nil
 	}
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
 	clean, err := normalizeGlobalMCPServer(in)
 	if err != nil {
 		return nil, err
@@ -275,6 +280,9 @@ func (s *MCPStore) SetEnabled(id string, enabled bool) ([]GlobalMCPServer, error
 	if s == nil {
 		return []GlobalMCPServer{}, nil
 	}
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
 	found := false
@@ -303,6 +311,9 @@ func (s *MCPStore) SetEnabled(id string, enabled bool) ([]GlobalMCPServer, error
 func (s *MCPStore) Delete(id string) ([]GlobalMCPServer, error) {
 	if s == nil {
 		return []GlobalMCPServer{}, nil
+	}
+	if s.loadErr != nil {
+		return nil, s.loadErr
 	}
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
