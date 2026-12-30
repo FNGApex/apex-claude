@@ -597,6 +597,11 @@ func (m *HarnessManager) currentAccountDir(harnessID, accountID string) (string,
 	if m.accountIndexLocked(harnessID, accountID) < 0 {
 		return "", fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 	}
+	if m.daemon {
+		if err := m.checkHostAccount(harnessID, accountID); err != nil {
+			return "", err
+		}
+	}
 	return m.accountDir(harnessID, accountID), nil
 }
 
@@ -689,15 +694,25 @@ func (m *HarnessManager) withRegistryLocked(fn func() error) error {
 
 // change rolls back even if fn panics, before another reader can reuse the cached registry.
 func (m *HarnessManager) change(fn func() error) error {
+	return m.changeWithAccount(func(*ownDir) error { return fn() })
+}
+
+// Roll back a newly allocated account before releasing the registry lock.
+func (m *HarnessManager) changeWithAccount(fn func(created *ownDir) error) error {
 	return m.withRegistryLocked(func() error {
 		nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
 		saved := false
+		var created ownDir
 		defer func() {
 			if !saved {
 				m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
+				if created.info != nil && created.check() == nil {
+					// Never remove a replacement or files added after creation.
+					_ = os.Remove(created.path())
+				}
 			}
 		}()
-		if err := fn(); err != nil {
+		if err := fn(&created); err != nil {
 			return err
 		}
 		if err := m.saveLocked(); err != nil {
@@ -845,10 +860,13 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 		accounts := make([]HarnessAccount, 0, len(specAccounts))
 		for _, a := range specAccounts {
 			accDir := m.accountDir(spec.id, a.ID)
-			hasKey := accountHasAPIKey(accDir)
+			accessible := !m.daemon || m.checkHostAccount(spec.id, a.ID) == nil
+			hasKey := accessible && accountHasAPIKey(accDir)
 			status := "auth-needed"
 			authDetail := ""
-			if hasKey {
+			if !accessible {
+				authDetail = "check the permissions of this account directory on the host"
+			} else if hasKey {
 				status = "ready"
 				authDetail = "api key"
 				if spec.id == "grok" {
@@ -977,7 +995,6 @@ func (m *HarnessManager) AgentInfos() []AgentInfo {
 
 // InstallHarness installs (or updates) one managed harness after explicit user permission.
 func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath string) (ManagedHarnessStatus, error) {
-	hostDir, remote := ctx.Value(hostInstallKey{}).(hostInstall)
 	if err := ctx.Err(); err != nil {
 		return ManagedHarnessStatus{}, err
 	}
@@ -985,10 +1002,21 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 	if !ok {
 		return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, id)
 	}
-	dir := m.installDir(spec.id)
-	if dir == "" {
-		return ManagedHarnessStatus{}, errors.New("harness manager has no state directory")
+	lock, err := m.lockDesktopInstall(spec.id)
+	if err != nil {
+		return ManagedHarnessStatus{}, err
 	}
+	defer lock.Release()
+	return m.installHarnessLocked(ctx, spec, sourcePath)
+}
+
+// The daemon already holds the same lock across directory claim, install and publication or rollback.
+func (m *HarnessManager) installHarnessLocked(ctx context.Context, spec harnessSpec, sourcePath string) (ManagedHarnessStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return ManagedHarnessStatus{}, err
+	}
+	hostDir, remote := ctx.Value(hostInstallKey{}).(hostInstall)
+	dir := m.installDir(spec.id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return ManagedHarnessStatus{}, fmt.Errorf("create harness dir: %w", err)
 	}
@@ -1087,7 +1115,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		}
 	}
 
-	err := m.change(func() error {
+	err := m.changeWithAccount(func(created *ownDir) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1100,7 +1128,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		}
 		// Ensure at least one default account exists so the user can sign in right away.
 		if !slices.ContainsFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }) {
-			rec, err := m.newAccountLocked(spec.id, "Default")
+			rec, err := m.newAccountLocked(spec.id, "Default", created, remote)
 			if err != nil {
 				return err
 			}
@@ -1123,7 +1151,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 			return s, nil
 		}
 	}
-	return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, id)
+	return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, spec.id)
 }
 
 // UninstallHarness removes the managed binary directory for one harness (accounts are preserved).
@@ -1134,6 +1162,11 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 	}
 	dir := m.installDir(spec.id)
 	if dir != "" {
+		lock, err := m.lockDesktopInstall(spec.id)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
 		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("remove harness dir: %w", err)
 		}
@@ -1148,7 +1181,7 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 
 // newAccountLocked appends an account with an empty directory. It never takes a directory that exists: that one can hold
 // the login of an account that is gone, or that the registry has lost.
-func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAccount, error) {
+func (m *HarnessManager) newAccountLocked(harnessID, label string, created *ownDir, host bool) (persistedAccount, error) {
 	rec := persistedAccount{Harness: harnessID, Label: label, CreatedAt: m.now().UTC().Format(time.RFC3339)}
 	for {
 		m.nextAccountID++
@@ -1160,11 +1193,26 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAcc
 		if dir == "" {
 			break
 		}
+		if host {
+			if err := m.checkHostAccount(harnessID, ""); err != nil {
+				return rec, err
+			}
+		}
 		if _, err := m.privateDir("accounts", harnessID); err != nil {
 			return rec, fmt.Errorf("create account dir: %w", err)
 		}
 		err := os.Mkdir(dir, 0o700)
 		if err == nil {
+			owned, err := m.ownDir("accounts", harnessID, rec.ID)
+			if err != nil || !owned.info.IsDir() {
+				return rec, errDirReplaced
+			}
+			*created = owned
+			if host {
+				if err := m.checkHostAccount(harnessID, rec.ID); err != nil {
+					return rec, err
+				}
+			}
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -1188,8 +1236,8 @@ func (m *HarnessManager) AddAccount(harnessID, label string) (HarnessAccount, er
 
 	var rec persistedAccount
 	var active bool
-	err := m.change(func() (err error) {
-		if rec, err = m.newAccountLocked(spec.id, label); err != nil {
+	err := m.changeWithAccount(func(created *ownDir) (err error) {
+		if rec, err = m.newAccountLocked(spec.id, label, created, m.daemon); err != nil {
 			return err
 		}
 		if m.activeAccounts[spec.id] == "" {
@@ -1223,6 +1271,11 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 	err := m.change(func() error {
 		if m.accountIndexLocked(spec.id, accountID) < 0 {
 			return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+		}
+		if m.daemon {
+			if err := m.checkHostAccount(spec.id, accountID); err != nil {
+				return err
+			}
 		}
 		m.activeAccounts[spec.id] = accountID
 		return nil
@@ -1536,7 +1589,9 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 	}
 	m.mu.Unlock()
 	if needAccount && err == nil && accDir != "" {
-		_, err = m.privateDir("accounts", spec.id, accountID)
+		if err = m.checkHostAccount(spec.id, accountID); err == nil {
+			_, err = m.privateDir("accounts", spec.id, accountID)
+		}
 	}
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)

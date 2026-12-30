@@ -72,6 +72,9 @@ func installMessage(ctx context.Context, err error) string {
 	case context.Canceled:
 		return swarm.HarnessInstallCancelled.Error()
 	}
+	if errors.Is(err, errHarnessInstallBusy) {
+		return swarm.HarnessInstallUnavailable.Error()
+	}
 	// Even a wrapped installer error can include arbitrary output.
 	return swarm.SafeInstallError(swarm.SafeHarnessMessage(err, swarm.HarnessInstallFailed.Error()))
 }
@@ -99,19 +102,26 @@ func (m *HarnessManager) installIncomplete(id string) bool {
 }
 
 // The configured state directory is the trust boundary. Check the root itself too: privateDir checks only its children.
-func (m *HarnessManager) checkInstallRoot() error {
-	if !filepath.IsAbs(m.stateDir) {
+func (m *HarnessManager) checkInstallRoot(host bool) error {
+	if m.root == "" || host && !filepath.IsAbs(m.stateDir) {
 		return swarm.HarnessInstallPermissions
 	}
-	for _, dir := range []string{m.stateDir, m.root} {
-		if info, err := os.Lstat(dir); err != nil || !info.IsDir() || !installPathOwner(dir, info) {
+	for _, dir := range []string{filepath.Clean(m.stateDir), m.root} {
+		// Desktop state may be initialized here. The daemon requires an
+		// existing, privately owned state tree before accepting writes.
+		if !host {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return swarm.HarnessInstallPermissions
+			}
+		}
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() || host && !installPathOwner(dir, info) {
 			return swarm.HarnessInstallPermissions
 		}
 	}
 	for _, name := range []string{"registry.json", "registry.lock"} {
 		path := filepath.Join(m.root, name)
 		info, err := os.Lstat(path)
-		if !errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular() || !installPathOwner(path, info)) {
+		if !errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular() || host && !installPathOwner(path, info)) {
 			return swarm.HarnessInstallPermissions
 		}
 	}
@@ -122,16 +132,26 @@ func (m *HarnessManager) checkInstallRoot() error {
 // Claim a new directory exclusively, never reuse an old package.json or links, and keep a sibling marker
 // until both files and registry are ready. A crash or failed cleanup must not expose a partial executable.
 func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
-	if err := m.checkInstallRoot(); err != nil {
+	spec, ok := specByID(id)
+	if !ok || id == "" {
+		return swarm.HarnessInstallUnknown
+	}
+	lock, err := m.lockInstall(id, true)
+	if err != nil {
 		return err
 	}
-	bin, err := m.privateDir("bin")
+	defer lock.Release()
+
+	m.mu.Lock()
+	err = m.reloadLocked()
+	if err == nil {
+		err = m.checkHostAccountsLocked(id)
+	}
+	m.mu.Unlock()
 	if err != nil {
-		return swarm.HarnessInstallPermissions
+		return err
 	}
-	if info, err := os.Lstat(bin); err != nil || !installPathOwner(bin, info) {
-		return swarm.HarnessInstallPermissions
-	}
+
 	marker := m.installMarker(id)
 	f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if errors.Is(err, os.ErrExist) {
@@ -165,7 +185,7 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 		}
 	}()
 	ctx = context.WithValue(ctx, hostInstallKey{}, hostInstall{owned, nonce})
-	if _, err := m.InstallHarness(ctx, id, ""); err != nil {
+	if _, err := m.installHarnessLocked(ctx, spec, ""); err != nil {
 		return err
 	}
 	committed = true
@@ -180,7 +200,7 @@ func (m *HarnessManager) finishHostInstall(id string) error {
 		spec, ok := specByID(id)
 		rec := m.installs[id]
 		if !ok || !rec.Installed || len(rec.Nonce) != 2*installNonceBytes ||
-			m.validateHostInstall(rec.BinPath, spec) != nil {
+			m.validateHostInstall(rec.BinPath, spec) != nil || m.checkHostAccountsLocked(id) != nil {
 			return swarm.HarnessInstallPermissions
 		}
 		marker := m.installMarker(id)
@@ -230,7 +250,7 @@ func (d ownDir) validateInstall(binPath string, spec harnessSpec) error {
 // probes, logins and sessions. A pre-existing installation gets the same checks
 // as a fresh one. Missing optional CLIs disable sign-in, never enable PATH lookup.
 func (m *HarnessManager) validateHostInstall(binPath string, spec harnessSpec) error {
-	if m.checkInstallRoot() != nil {
+	if m.checkInstallRoot(true) != nil {
 		return swarm.HarnessInstallPermissions
 	}
 	dir := m.installDir(spec.id)
