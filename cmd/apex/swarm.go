@@ -35,7 +35,7 @@ func swarmCmd(dir string, args []string, stdout, stderr io.Writer) (int, error) 
 		}
 		secrets = append(secrets, strings.TrimSpace(val))
 	}
-	rc, err := runSwarm(dir, args, stdout, &secrets)
+	rc, err := runSwarm(dir, args, stdout, &secrets, swarm.ReadDaemonInfo)
 	if err == nil {
 		return rc, nil
 	}
@@ -92,7 +92,7 @@ func classifyRPCError(err error) error {
 	return &classedError{msg: strings.Replace(err.Error(), rpcErr.Error(), rpcErr.Message, 1), err: err, class: class}
 }
 
-func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (int, error) {
+func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string, readInfo func(string) (swarm.DaemonInfo, error)) (int, error) {
 	// --host, --token and --json are also accepted ahead of the verb.
 	global := flag.NewFlagSet("swarm", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
@@ -221,13 +221,16 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 		b = swarmBackend{client: client, remote: true}
 	} else {
 		b.root, b.stateDir = resolveSwarmPaths(dir)
-		b.st = swarm.NewStore(b.stateDir)
 		var daemonErr error
-		b.client, daemonErr = tryLiveSwarmClient(b.stateDir)
+		b.client, daemonErr = tryLiveSwarmClient(readInfo(b.stateDir))
 		if b.client != nil {
 			*secrets = append(*secrets, b.client.Info().Token)
 		}
 		if daemonErr != nil {
+			// Denied discovery must not look like an offline daemon, even for reads.
+			if errors.Is(daemonErr, swarm.ErrDaemonInfoPermission) {
+				return 2, daemonErr
+			}
 			mutates := false
 			switch sub {
 			case "start", "request", "archive", "conclude", "sleep", "wake":
@@ -240,6 +243,7 @@ func runSwarm(dir string, args []string, stdout io.Writer, secrets *[]string) (i
 				return 2, fmt.Errorf("cannot verify local apex-swarmd status: %w", daemonErr)
 			}
 		}
+		b.st = swarm.NewStore(b.stateDir)
 	}
 	client, st := b.client, b.st
 
@@ -819,8 +823,10 @@ func resolveSwarmPaths(dir string) (root, stateDir string) {
 }
 
 // tryLiveSwarmClient returns (nil, nil) only when local store writes are safe.
-func tryLiveSwarmClient(stateDir string) (*swarm.Client, error) {
-	info, err := swarm.ReadDaemonInfo(stateDir)
+func tryLiveSwarmClient(info swarm.DaemonInfo, err error) (*swarm.Client, error) {
+	if errors.Is(err, os.ErrPermission) {
+		return nil, swarm.ErrDaemonInfoPermission
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

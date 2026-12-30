@@ -34,9 +34,19 @@ func DaemonInfoPath(stateDir string) string {
 	return filepath.Join(filepath.Clean(stateDir), daemonInfoFile)
 }
 
+// ErrDaemonInfoPermission omits the private state path from discovery failures.
+var ErrDaemonInfoPermission = fmt.Errorf("cannot read swarmd.json: %w", os.ErrPermission)
+
 // ReadDaemonInfo reads daemon discovery metadata from <stateDir>/swarmd.json.
 func ReadDaemonInfo(stateDir string) (DaemonInfo, error) {
-	data, err := os.ReadFile(DaemonInfoPath(stateDir))
+	return readDaemonInfo(stateDir, os.ReadFile)
+}
+
+func readDaemonInfo(stateDir string, readFile func(string) ([]byte, error)) (DaemonInfo, error) {
+	data, err := readFile(DaemonInfoPath(stateDir))
+	if errors.Is(err, os.ErrPermission) {
+		return DaemonInfo{}, ErrDaemonInfoPermission
+	}
 	if err != nil {
 		return DaemonInfo{}, err
 	}
@@ -542,10 +552,17 @@ func (c *Client) StreamEventsSince(ctx context.Context, lastEventID string, onEv
 }
 
 // EnsureDaemon reuses a live apex-swarmd referenced by <stateDir>/swarmd.json if
-// Ping succeeds; otherwise it spawns binaryPath detached in a new session so it
+// Ping succeeds. Denied discovery aborts because a daemon may already own the
+// store. Otherwise it spawns binaryPath detached in a new session so it
 // survives caller exit and waits until Ping succeeds or ctx expires.
 func EnsureDaemon(ctx context.Context, stateDir, binaryPath string) (*Client, DaemonInfo, error) {
-	if info, err := ReadDaemonInfo(stateDir); err == nil {
+	return ensureDaemon(ctx, stateDir, binaryPath, os.ReadFile, (*exec.Cmd).Start)
+}
+
+func ensureDaemon(ctx context.Context, stateDir, binaryPath string, readFile func(string) ([]byte, error), start func(*exec.Cmd) error) (*Client, DaemonInfo, error) {
+	if info, err := readDaemonInfo(stateDir, readFile); errors.Is(err, ErrDaemonInfoPermission) {
+		return nil, DaemonInfo{}, err
+	} else if err == nil {
 		client := NewClient(info)
 		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		pErr := client.Ping(pingCtx)
@@ -568,7 +585,7 @@ func EnsureDaemon(ctx context.Context, stateDir, binaryPath string) (*Client, Da
 		cmd.Stderr = devNull
 		defer devNull.Close()
 	}
-	if err := cmd.Start(); err != nil {
+	if err := start(cmd); err != nil {
 		return nil, DaemonInfo{}, fmt.Errorf("launch apex-swarmd (%s): %w", binaryPath, err)
 	}
 	if cmd.Process != nil {
@@ -585,7 +602,9 @@ func EnsureDaemon(ctx context.Context, stateDir, binaryPath string) (*Client, Da
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if info, err := ReadDaemonInfo(stateDir); err == nil {
+		if info, err := readDaemonInfo(stateDir, readFile); errors.Is(err, ErrDaemonInfoPermission) {
+			return nil, DaemonInfo{}, err
+		} else if err == nil {
 			client := NewClient(info)
 			pingCtx, cancel := context.WithTimeout(waitCtx, 1*time.Second)
 			pErr := client.Ping(pingCtx)
