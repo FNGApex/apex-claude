@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +34,10 @@ var (
 
 // Client is one ACP agent child process.
 type Client struct {
-	cmd    *exec.Cmd
-	conn   *Conn
-	stderr *tailBuffer
+	cmd       *exec.Cmd
+	closeTree func()
+	conn      *Conn
+	stderr    *tailBuffer
 
 	done    chan struct{} // closed once the process has exited and stdout is drained
 	waitErr error         // the process's exit error; read only after done
@@ -72,7 +74,6 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 		extraDirs = append(extraDirs, d)
 	}
 	cmd.Env = LockServiceTierEnv(cfg.ID, append(EnrichedEnviron(extraDirs...), cfg.Env...))
-	setProcAttr(cmd)
 
 	// Own pipes, not cmd.*Pipe: Wait must not close our read ends or wait on copies that a grandchild holding the
 	// pipes open could stall forever.
@@ -91,19 +92,23 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 		return nil, err
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
-	if err := cmd.Start(); err != nil {
+	closeTree, err := startProcess(cmd)
+	if err != nil {
 		closeAll(stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW)
 		return nil, fmt.Errorf("acp: start %s: %w", cfg.Command, err)
 	}
 	closeAll(stdinR, stdoutW, stderrW) // the child's ends
 
-	c := &Client{cmd: cmd, stderr: newTailBuffer(8 << 10), done: make(chan struct{}), closing: make(chan struct{})}
+	c := &Client{cmd: cmd, closeTree: closeTree, stderr: newTailBuffer(8 << 10), done: make(chan struct{}), closing: make(chan struct{})}
 	go func() { _, _ = io.Copy(c.stderr, stderrR); _ = stderrR.Close() }()
 	c.conn = NewConn(stdoutR, stdinW, &rpcAdapter{h: h, c: c})
 
 	started = true
 	go func() {
 		c.waitErr = cmd.Wait()
+		if c.closeTree != nil {
+			c.closeTree()
+		}
 		select {
 		case <-c.conn.Done():
 		case <-time.After(drainTimeout):
@@ -377,13 +382,26 @@ func (c *Client) Close() {
 			return
 		case <-time.After(closeGrace):
 		}
+		if runtime.GOOS == "windows" {
+			// Kill the leader via its handle first so a stubborn agent exits non-zero;
+			// closing the Job Object handle alone terminates processes with exit code 0.
+			_ = kill(c.cmd.Process)
+			if c.closeTree != nil {
+				c.closeTree()
+			}
+			return
+		}
 		_ = terminate(c.cmd.Process)
 		select {
 		case <-c.done:
 			return
 		case <-time.After(termGrace):
 		}
-		_ = kill(c.cmd.Process)
+		if c.closeTree != nil {
+			c.closeTree()
+		} else {
+			_ = kill(c.cmd.Process)
+		}
 	})
 	<-c.done
 }

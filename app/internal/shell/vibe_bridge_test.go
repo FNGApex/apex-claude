@@ -597,6 +597,7 @@ func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
 	const sentinel = "SENTINEL_SECRET_SK_98765_INTERNAL_URL"
 	cases := []struct {
 		name         string
+		sentinel     string
 		env          []string
 		wantAuth     bool
 		wantContains string
@@ -645,10 +646,20 @@ func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
 			},
 			wantContains: "Vibe unknown uses app-server protocol unknown",
 		},
+		{
+			name:     "protocol mismatch sanitizes short token sentinel",
+			sentinel: "secret-state",
+			env: []string{
+				"FAKE_VIBE_VERSION=secret-state",
+				"FAKE_VIBE_PROTOCOL=secret-state",
+			},
+			wantContains: "Vibe unknown uses app-server protocol unknown",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			tcSentinel := firstNonEmpty(tc.sentinel, sentinel)
 			// Use a single token with no spaces so acp.withOverride's strings.Fields keeps it intact (e.g. Program Files).
 			t.Setenv(acp.OverrideEnv("vibe"), filepath.Base(node))
 			stateDir := t.TempDir()
@@ -689,7 +700,7 @@ func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
 			if tc.wantContains != "" && !strings.Contains(probeErr.Error(), tc.wantContains) {
 				t.Errorf("probe error = %q, want substring %q", probeErr.Error(), tc.wantContains)
 			}
-			if strings.Contains(probeErr.Error(), sentinel) {
+			if strings.Contains(probeErr.Error(), tcSentinel) {
 				t.Errorf("returned probe error leaked sentinel: %q", probeErr.Error())
 			}
 
@@ -697,7 +708,7 @@ func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read models.json: %v", err)
 			}
-			if strings.Contains(string(diskBytes), sentinel) {
+			if strings.Contains(string(diskBytes), tcSentinel) {
 				t.Errorf("persisted models.json leaked sentinel: %s", diskBytes)
 			}
 			var repo persistedModelRepo
@@ -708,7 +719,7 @@ func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
 			if cat.ProbeError == "" {
 				t.Errorf("expected persisted ProbeError to be non-empty, got %+v", cat)
 			}
-			if strings.Contains(cat.ProbeError, sentinel) {
+			if strings.Contains(cat.ProbeError, tcSentinel) {
 				t.Errorf("persisted ProbeError leaked sentinel: %q", cat.ProbeError)
 			}
 
@@ -716,11 +727,11 @@ func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
 			if evJSON == "" {
 				t.Fatalf("expected %s event to be emitted", EventModelsChanged)
 			}
-			if strings.Contains(evJSON, sentinel) {
+			if strings.Contains(evJSON, tcSentinel) {
 				t.Errorf("emitted %s event leaked sentinel: %s", EventModelsChanged, evJSON)
 			}
 			snapJSON, _ := json.Marshal(snap)
-			if strings.Contains(string(snapJSON), sentinel) {
+			if strings.Contains(string(snapJSON), tcSentinel) {
 				t.Errorf("returned snapshot leaked sentinel: %s", snapJSON)
 			}
 		})
@@ -757,17 +768,6 @@ func isPIDAlive(pid int) bool {
 	return exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil
 }
 
-func forceKillPID(pid int) {
-	if pid <= 0 {
-		return
-	}
-	if runtime.GOOS == "windows" {
-		_ = exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run()
-		return
-	}
-	_ = exec.Command("kill", "-9", strconv.Itoa(pid)).Run()
-}
-
 func TestVibeBridgeShutdownKillsStalledTree(t *testing.T) {
 	for _, stage := range []string{"initialize", "session/start"} {
 		t.Run("stalled in "+stage, func(t *testing.T) {
@@ -782,10 +782,6 @@ func TestVibeBridgeShutdownKillsStalledTree(t *testing.T) {
 			)
 
 			var serverPID, childPID int
-			t.Cleanup(func() {
-				forceKillPID(childPID)
-				forceKillPID(serverPID)
-			})
 
 			callCtx, cancelCall := context.WithCancel(context.Background())
 			defer cancelCall()
@@ -831,5 +827,67 @@ func TestVibeBridgeShutdownKillsStalledTree(t *testing.T) {
 			t.Fatalf("orphaned process after Close: serverPID=%d alive=%v, childPID=%d alive=%v",
 				serverPID, isPIDAlive(serverPID), childPID, isPIDAlive(childPID))
 		})
+	}
+}
+
+func TestVibeBridgeShutdownKillsOrphanedChild(t *testing.T) {
+	for _, mode := range []string{"eof", "crash"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			serverPIDFile := filepath.Join(dir, "server.pid")
+			childPIDFile := filepath.Join(dir, "child.pid")
+			b := startVibeBridge(t,
+				"FAKE_VIBE_ORPHAN_ON=session/start",
+				"FAKE_VIBE_PID_FILE="+serverPIDFile,
+				"FAKE_VIBE_CHILD_PID_FILE="+childPIDFile,
+			)
+			sess := b.open(t)
+
+			serverPID := readPIDFile(t, serverPIDFile, 10*time.Second)
+			childPID := readPIDFile(t, childPIDFile, 10*time.Second)
+			if !isPIDAlive(serverPID) {
+				t.Fatalf("expected server PID %d to be alive", serverPID)
+			}
+			if !isPIDAlive(childPID) {
+				t.Fatalf("expected child PID %d to be alive", childPID)
+			}
+
+			if mode == "crash" {
+				if _, err := b.prompt(sess.SessionID, "crash"); err == nil {
+					t.Fatal("expected prompt to fail when app server crashes")
+				}
+				select {
+				case <-b.Done():
+				case <-time.After(10 * time.Second):
+					t.Fatal("bridge did not exit after app server crash")
+				}
+			} else {
+				b.Client.Close()
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !isPIDAlive(serverPID) && !isPIDAlive(childPID) {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			t.Fatalf("orphaned process after %s: serverPID=%d alive=%v, childPID=%d alive=%v",
+				mode, serverPID, isPIDAlive(serverPID), childPID, isPIDAlive(childPID))
+		})
+	}
+}
+
+func TestVibeBridgeShutdownSendsSessionStop(t *testing.T) {
+	b := startVibeBridge(t)
+	sess := b.open(t)
+	b.Client.Close()
+
+	stops := b.requests(t, "session/stop")
+	if len(stops) != 1 {
+		t.Fatalf("session/stop count = %d, want 1 (%v)", len(stops), stops)
+	}
+	if stops[0]["sessionId"] != sess.SessionID {
+		t.Errorf("session/stop sessionId = %v, want %q", stops[0]["sessionId"], sess.SessionID)
 	}
 }

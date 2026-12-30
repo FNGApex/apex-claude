@@ -74,65 +74,38 @@ const activeServers = new Set();
 let closing = false;
 
 function safeVersion(value) {
-  return typeof value === 'string' && /^[0-9A-Za-z._-]{1,32}$/.test(value) ? value : 'unknown';
+  return typeof value === 'string' && value.length <= 32 && /^\d+(?:\.\d+){0,3}$/.test(value) ? value : 'unknown';
 }
 
 function safeProtocol(value) {
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return String(value);
-  if (typeof value === 'string' && /^\d{1,10}$/.test(value)) return value;
-  return 'unknown';
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 999999 ? String(value) : 'unknown';
 }
 
-/** Terminates a child process and all of its descendants. */
-function killTree(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-  const pid = child.pid;
-  if (!pid) return Promise.resolve();
+/** Terminates a child process and (on POSIX) its detached process group, even if the leader exited. */
+function killTree(child, groupPid) {
   if (process.platform === 'win32') {
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(done, 2000);
-      timer.unref?.();
+    if (child && child.exitCode === null && child.signalCode === null) {
       try {
-        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        killer.on('error', () => {
-          try {
-            child.kill();
-          } catch {
-            // already exited
-          }
-          done();
-        });
-        killer.on('close', done);
+        child.kill();
       } catch {
-        try {
-          child.kill();
-        } catch {
-          // already exited
-        }
-        done();
+        // already exited
       }
-    });
+    }
+    return;
   }
+  const pid = groupPid || child?.pid;
+  if (!pid) return;
   try {
     process.kill(-pid, 'SIGKILL');
   } catch {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // already exited
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
     }
   }
-  return Promise.resolve();
 }
 
 /** One `vibe-app-server` process. It serves one session. */
@@ -155,6 +128,7 @@ class AppServer {
       windowsHide: true,
       detached: process.platform !== 'win32',
     });
+    this.groupPid = process.platform !== 'win32' ? this.child.pid : 0;
     activeServers.add(this);
     this.done = new Promise((resolve) => {
       const finish = (reason) => {
@@ -239,54 +213,67 @@ class AppServer {
     return this;
   }
 
-  /** Closing stdin ends the server; its process tree is killed if that takes too long. */
-  async close() {
-    if (this.exited) return;
-    try {
-      this.child.stdin.end();
-    } catch {
-      // already closed
+  killGroup() {
+    if (process.platform === 'win32') {
+      if (!this.exited) killTree(this.child, 0);
+      return;
     }
-    let timer;
-    const timedOut = await Promise.race([
-      this.done.then(() => false),
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve(true), SERVER_EXIT_TIMEOUT_MS);
-      }),
-    ]);
-    clearTimeout(timer);
-    if (timedOut && !this.exited) {
-      await killTree(this.child);
-      let killTimer;
-      await Promise.race([
-        this.done,
+    if (!this.groupPid) return;
+    const pid = this.groupPid;
+    this.groupPid = 0;
+    killTree(this.child, pid);
+  }
+
+  /** Closing stdin ends the server; its process tree is killed if that takes too long or left descendants. */
+  async close() {
+    if (!this.exited) {
+      try {
+        this.child.stdin.end();
+      } catch {
+        // already closed
+      }
+      let timer;
+      const timedOut = await Promise.race([
+        this.done.then(() => false),
         new Promise((resolve) => {
-          killTimer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+          timer = setTimeout(() => resolve(true), SERVER_EXIT_TIMEOUT_MS);
         }),
       ]);
-      clearTimeout(killTimer);
+      clearTimeout(timer);
+      if (timedOut && !this.exited) {
+        this.killGroup();
+        let killTimer;
+        await Promise.race([
+          this.done,
+          new Promise((resolve) => {
+            killTimer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+          }),
+        ]);
+        clearTimeout(killTimer);
+      }
     }
+    this.killGroup();
   }
 
   /** Immediately kills the server and all descendants without waiting for graceful exit. */
   async forceClose() {
-    if (this.exited) return;
-    const deadline = Date.now() + SERVER_EXIT_TIMEOUT_MS;
-    await killTree(this.child);
-    try {
-      this.child.stdin.end();
-    } catch {
-      // already closed
+    if (!this.exited) {
+      this.killGroup();
+      try {
+        this.child.stdin.end();
+      } catch {
+        // already closed
+      }
+      let timer;
+      await Promise.race([
+        this.done,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
     }
-    const remaining = Math.max(0, deadline - Date.now());
-    let timer;
-    await Promise.race([
-      this.done,
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, remaining);
-      }),
-    ]);
-    clearTimeout(timer);
+    this.killGroup();
   }
 }
 
@@ -1105,10 +1092,14 @@ class VibeSession {
     this.cancel();
     if (!this.server.exited && this.id) {
       // Saves the session. The process ends in any case.
+      let timer;
       await Promise.race([
         this.server.request('session/stop', { sessionId: this.id }).catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS)),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, SERVER_EXIT_TIMEOUT_MS);
+        }),
       ]);
+      clearTimeout(timer);
     }
     await this.server.close();
   }
@@ -1256,9 +1247,11 @@ async function handleMessage(line) {
 async function shutdown() {
   if (closing) return;
   closing = true;
-  const servers = [...activeServers];
   spareServer = null;
-  await Promise.allSettled(servers.map((s) => s.forceClose()));
+  const opened = [...sessions.values()];
+  const openedServers = new Set(opened.map((s) => s.server));
+  const pending = [...activeServers].filter((s) => !openedServers.has(s));
+  await Promise.allSettled([...opened.map((s) => s.close()), ...pending.map((s) => s.forceClose())]);
   process.exit(0);
 }
 

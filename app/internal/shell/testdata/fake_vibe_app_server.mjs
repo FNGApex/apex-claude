@@ -17,6 +17,7 @@ const {
   FAKE_VIBE_STDERR_AND_EXIT: stderrAndExit,
   FAKE_VIBE_FAIL_IN: failIn,
   FAKE_VIBE_STALL_IN: stallIn,
+  FAKE_VIBE_ORPHAN_ON: orphanOn,
   FAKE_VIBE_PID_FILE: pidFile,
   FAKE_VIBE_CHILD_PID_FILE: childPidFile,
   FAKE_VIBE_IGNORE_EOF: ignoreEof,
@@ -29,23 +30,25 @@ const writeAtomic = (file, data) => {
   writeFileSync(tmp, data);
   renameSync(tmp, file);
 };
-const stallWithChild = () => {
+const spawnIndependentChild = () => {
   if (childPidFile) {
     const script =
       'const fs = require("node:fs");' +
       'const f = process.env.FAKE_VIBE_CHILD_PID_FILE;' +
       'fs.writeFileSync(f + ".tmp", String(process.pid));' +
       'fs.renameSync(f + ".tmp", f);' +
-      'process.stdin.resume();' +
       'setInterval(() => {}, 60000);';
     const child = spawn(process.execPath, ['-e', script], {
-      stdio: ['pipe', 'ignore', 'ignore'],
+      stdio: ['ignore', 'ignore', 'ignore'],
       env: { ...process.env, FAKE_VIBE_CHILD_PID_FILE: childPidFile },
       windowsHide: true,
     });
     child.unref();
   }
   if (pidFile) writeAtomic(pidFile, String(process.pid));
+};
+const stallWithChild = () => {
+  spawnIndependentChild();
   return STALL;
 };
 const SID = '0e12963d-844e-813a-29c1-b979978a8fe1';
@@ -132,6 +135,7 @@ const methods = {
     }
     if (startError) throw JSON.parse(startError);
     if (!key) throw { code: 'unauthorized', message: 'Missing MISTRAL_API_KEY' };
+    if (orphanOn === 'session/start') spawnIndependentChild();
     return { state: { session: { id: SID } } };
   },
   'session/resume': (p) => {
