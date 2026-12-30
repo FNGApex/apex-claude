@@ -113,6 +113,27 @@ On Linux with systemd, run `systemctl show apex-swarmd -p KillMode` and confirm 
 including detached helpers still in that cgroup, when the service stops. Cancelling a single install does not
 trigger this cleanup. This safeguard does not apply on macOS or when the daemon runs outside systemd.
 
+**Account environment.** On paired hosts, `apex-swarmd` now applies only the variables that `SetAccountAPIKey`
+saves for that harness in the account's `env.json`. Other entries no longer take effect. The daemon logs ignored
+names without their values and leaves the file unchanged. Desktop handling of `env.json` is unchanged.
+
+| Harness | Accepted variables |
+|---|---|
+| Antigravity (`agy`) | `ANTIGRAVITY_API_KEY`, `GEMINI_API_KEY` (same key) |
+| Claude | `ANTHROPIC_API_KEY` |
+| Codex | `OPENAI_API_KEY` |
+| Grok | `XAI_API_KEY` |
+| Vibe | `MISTRAL_API_KEY`, `VIBE_AUTH_MECHANISM` (set to `api_key` so the key takes precedence over a Mistral sign-in) |
+
+If the daemon refuses the file, the account shows a permissions warning. Use a regular file owned by the
+daemon user (on Unix, prefer mode `0600`). Avoid links and restrict write access to the file and its parent
+directories before retrying.
+
+**Desktop account removal.** When the desktop shares the host's harness data, a daemon install
+marker blocks sign-in for the affected harness. While `harnesses/bin/.claude-installing` exists, you can still
+remove a Claude account. ApexCode skips logout and warns that it did not sign you out at the provider.
+Revoke the session with the provider if needed.
+
 ### Events
 
 `/events` streams changes as server-sent events. A client that reads too slowly loses messages: after dropping one, the
