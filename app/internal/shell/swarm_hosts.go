@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"apex/internal/privatefs"
 	"apex/internal/store"
 	"apex/internal/swarm"
 )
@@ -320,22 +323,30 @@ func (s *SwarmService) clientIdentity() (string, string, error) {
 // --- Registry ---
 
 func readSwarmHosts(stateDir string) (swarmHostsDocument, error) {
-	doc := swarmHostsDocument{Version: swarmHostsVersion, Fleet: defaultFleetPreferences()}
+	doc := swarmHostsDocument{Fleet: defaultFleetPreferences()}
 	path := filepath.Join(stateDir, swarmHostsFile)
-	data, err := os.ReadFile(path)
+	data, err := privatefs.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		doc.Version = swarmHostsVersion
 		return doc, nil
 	}
-	if err != nil {
-		return doc, err
+	// A concurrent Windows replacement can briefly deny sharing. Only the
+	// initial lookup can authorize creation of a new registry.
+	for retry := 0; runtime.GOOS == "windows" && err != nil && retry < 7; retry++ {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+		data, err = privatefs.ReadFile(path)
 	}
-	// Decode errors are not wrapped: the file holds tokens.
-	if err := json.Unmarshal(data, &doc); err != nil || doc.Version != swarmHostsVersion {
-		return doc, fmt.Errorf("%s is not a readable version %d host registry; fix or remove it", path, swarmHostsVersion)
+	// Never return partial data or decoder errors: the file holds tokens.
+	if err != nil || !utf8.Valid(data) || json.Unmarshal(data, &doc) != nil || doc.Version != swarmHostsVersion {
+		return swarmHostsDocument{}, errors.New("cannot read saved swarm hosts in swarm_hosts.json")
 	}
 	for _, h := range doc.Hosts {
-		if _, err := swarm.ResolveRemoteInfo(h.URL, h.Token); err != nil || h.ID == "" || h.ID == localSwarmHostID {
-			return doc, fmt.Errorf("%s has an invalid host entry; fix or remove it", path)
+		if endpoint, err := swarm.ResolveRemoteInfo(h.URL, h.Token); err != nil || endpoint.Token != h.Token ||
+			strings.TrimSpace(h.ID) == "" || h.ID == localSwarmHostID {
+			return swarmHostsDocument{}, errors.New("invalid host entry in swarm_hosts.json")
 		}
 	}
 	return doc, nil
@@ -344,9 +355,15 @@ func readSwarmHosts(stateDir string) (swarmHostsDocument, error) {
 // updateSwarmHosts applies change to the registry on disk, keeping hosts other processes added. An unreadable registry
 // is left untouched.
 func (s *SwarmService) updateSwarmHosts(change func(*swarmHostsDocument) bool) error {
-	lock, err := lockSwarmState(s.stateDir, "swarm-hosts")
+	// Only privatefs may create Windows parents. The lock lives outside state.
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
+			return errors.New("cannot prepare swarm host registry")
+		}
+	}
+	lock, err := store.Lock(store.LockPath(s.stateDir, "swarm-hosts"), swarmStateLockTimeout)
 	if err != nil {
-		return err
+		return errors.New("cannot lock swarm host registry")
 	}
 	defer lock.Release()
 	doc, err := readSwarmHosts(s.stateDir)
@@ -360,7 +377,7 @@ func (s *SwarmService) updateSwarmHosts(change func(*swarmHostsDocument) bool) e
 	if err != nil {
 		return err
 	}
-	return writePrivateSwarmFile(filepath.Join(s.stateDir, swarmHostsFile), append(data, '\n'))
+	return privatefs.WriteFileAtomic(filepath.Join(s.stateDir, swarmHostsFile), append(data, '\n'))
 }
 
 // loadSwarmHosts starts the saved hosts once. It is retried until the registry can be read.

@@ -6,6 +6,21 @@ On Windows, the harness manager repairs existing directories and files at startu
 
 The repair refuses redirects such as junctions and symlinks, skips unsafe files and continues with siblings. A fixed warning means some entries may still be exposed. An existing login remains available subject to the normal host trust checks. New credential writes fail if ApexCode cannot secure their destination. POSIX account directories and credentials retain their existing creation modes of 0700 and 0600.
 
+## Private state files
+
+On Windows, ApexCode and `apex-swarmd` repair permissions on nine existing files at startup. Each protected file grants full control only to the launching user, SYSTEM and Administrators. The state directory and installed programs keep their existing permissions. New writes use private temporary files before replacing the originals. Startup also restricts recognized older temporary files and leaves them in place because another process may still be using them.
+
+| Files | Purpose |
+| --- | --- |
+| `swarm_hosts.json`, `swarmd.json`, `swarmd.token` | Paired hosts, local daemon discovery and the persistent LAN pairing token |
+| `vault.enc`, `vault.key.dpapi` | Encrypted vault and its Windows-protected key |
+| `vault_mcp.json`, `browser_mcp.json`, `mcp_servers.json` | Vault and browser MCP settings and global MCP servers |
+| `canary-hooks.json` | Canary hook connection details |
+
+A repair warning means some files may still be exposed. Readable regular files remain usable. Windows rejects redirects such as symlinks and junctions. If daemon discovery is unreadable or invalid, automatic startup stops and local swarm commands cannot fall back to writing the store. A sandbox denied access to discovery cannot use it to reach the daemon. Updating the desktop and daemon separately preserves the pairing and discovery formats.
+
+If saved settings cannot be read, fix the affected file or move it aside and restart ApexCode. Keep a backup first. Moving the paired host registry or LAN token aside can require pairing again. Keep the vault and its key together. Losing the key can make the vault inaccessible.
+
 ## Built-in browser and temporary SSH credentials
 
 On Windows, ApexCode repairs permissions on `cef-cache` and its existing contents at startup. A permission error leaves the existing cache in use with a warning. If the cache or its `workspace-profile` is a link or junction, ApexCode leaves the link and target alone. Browser sign-ins start fresh in `cef-cache-private`, which persists between runs. If that folder cannot be secured, ApexCode tries a private temporary cache and removes it on normal exit where possible. If that also fails, workspace tabs use incognito mode and CEF chooses its own root.
