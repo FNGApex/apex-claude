@@ -1544,7 +1544,8 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		return err
 	}
 	defer fl.Release()
-	if _, err := m.credentialDir("accounts", spec.id, accountID); err != nil {
+	b := privatefs.NewRetryBudget(context.Background())
+	if _, err := m.credentialDirWith(b.MkdirAll, "accounts", spec.id, accountID); err != nil {
 		return fmt.Errorf("account directory: %w", err)
 	}
 	envPath := filepath.Join(accDir, "env.json")
@@ -1556,7 +1557,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 		if err != nil {
 			return err
 		}
-		if err := writeCredential(envPath, payload); err != nil {
+		if err := writeCredentialWith(b, envPath, payload, nil); err != nil {
 			return err
 		}
 	}
@@ -1767,15 +1768,20 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 	if !needAccount && m.daemon && accDir != "" {
 		err = m.checkHostAccount(spec.id, accountID)
 	}
+	// Windows repair can remove a delegated write grant from env.json.
+	// Check host trust first and launch with that same checked snapshot.
+	var accEnv map[string]string
+	beforeRepair := runtime.GOOS == "windows" && (needAccount || m.daemon)
+	if err == nil && beforeRepair {
+		accEnv, err = accountEnv(spec, accDir, true)
+	}
 	syncSkills := accDir != ""
 	if err == nil && accDir != "" {
 		syncSkills, err = m.prepareAccountSession(spec.id, accountID, needAccount)
 	}
-	if err != nil {
-		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
+	if err == nil && !beforeRepair {
+		accEnv, err = accountEnv(spec, accDir, needAccount || m.daemon)
 	}
-
-	accEnv, err := accountEnv(spec, accDir, needAccount || m.daemon)
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
 	}
@@ -2161,7 +2167,8 @@ func readAccountEnvFile(accDir string) map[string]string {
 	if accDir == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(accDir, "env.json"))
+	// Guest fallback can reach this read before host account preparation.
+	data, err := privatefs.ReadFile(filepath.Join(accDir, "env.json"))
 	if err != nil {
 		return nil
 	}

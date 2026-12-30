@@ -923,7 +923,7 @@ func (m *SessionManager) resolveAgentForWorkspace(workspaceID, harnessID, accoun
 		cfg.Env = stripHostAccountEnvDirs(cfg.Env)
 		return cfg, nil
 	}
-	if errors.Is(err, acp.ErrUnknownAgent) || errors.Is(err, ErrUnknownHarness) {
+	if errors.Is(err, errCredentialProtection) || errors.Is(err, acp.ErrUnknownAgent) || errors.Is(err, ErrUnknownHarness) {
 		return acp.AgentConfig{}, err
 	}
 	spec, ok := specByID(strings.TrimSpace(harnessID))
