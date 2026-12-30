@@ -24,9 +24,38 @@ func fleetRepoRefused(err error) bool {
 	return errors.As(err, &rpc) && rpc.Code == -32000 && rpc.Message == "repository is not allowed on this host"
 }
 
-func validFleetSyncLaunch(snap swarm.SwarmSnapshot, req CreateSwarmRequest) bool {
-	return req.SwarmID != "" && snap.SwarmID == req.SwarmID &&
-		len(req.RepoPaths) == 1 && slices.Equal(snap.RepoPaths, req.RepoPaths)
+// Recheck the exact pairing at each side effect. Its context also cancels
+// in-flight Git and RPC work without holding hosts.mu across either.
+func (s *SwarmService) fleetPairContext(hostID string, client *swarm.Client) (context.Context, error) {
+	if hostID == localSwarmHostID { // Supported by the internal Git helpers.
+		return s.serviceCtx(), nil
+	}
+	s.hosts.mu.Lock()
+	defer s.hosts.mu.Unlock()
+	h := s.hosts.findLocked(hostID)
+	if s.hosts.closed || h == nil || h.client != client || h.retired || !h.releaseBy.IsZero() || h.ctx.Err() != nil {
+		return nil, errors.New("paired fleet host changed during sync")
+	}
+	return h.ctx, nil
+}
+
+// A matching ID and path confirm the launch, but cannot authenticate arbitrary
+// peer metadata. Build a fresh result before caching, emitting or returning it.
+func (s *SwarmService) projectFleetSyncLaunch(snap swarm.SwarmSnapshot, req CreateSwarmRequest, host SwarmHostProfile, client *swarm.Client) (swarm.SwarmSnapshot, error) {
+	if req.SwarmID == "" || snap.SwarmID != req.SwarmID ||
+		len(req.RepoPaths) != 1 || !slices.Equal(snap.RepoPaths, req.RepoPaths) {
+		return swarm.SwarmSnapshot{}, errFleetSyncCreate
+	}
+	redact := s.currentRedactor()
+	if _, err := s.fleetPairContext(host.ID, client); err != nil || redact(req.SwarmID) != req.SwarmID ||
+		redact(host.ID) != host.ID || redact(req.RepoPaths[0]) != req.RepoPaths[0] {
+		return swarm.SwarmSnapshot{}, errFleetSyncCreate
+	}
+	return swarm.SwarmSnapshot{
+		SwarmID: req.SwarmID, Title: redact(strings.TrimSpace(req.Title)),
+		RepoPaths: slices.Clone(req.RepoPaths), Backend: swarm.BackendApexSwarmd,
+		HostID: host.ID, HostName: redact(host.Name), Live: snap.Live, Elastic: snap.Elastic,
+	}, nil
 }
 
 // Keep placement details service-side. A replacement pairing receives a new
@@ -137,7 +166,11 @@ func (s *SwarmService) SyncFleetBranch(req FleetSyncBranchRequest) (FleetSyncBra
 	if err != nil {
 		return none, errors.New("paired fleet host unavailable")
 	}
-	ctx, cancel := context.WithTimeout(s.serviceCtx(), time.Minute)
+	pairCtx, err := s.fleetPairContext(req.HostID, client)
+	if err != nil {
+		return none, err
+	}
+	ctx, cancel := context.WithTimeout(pairCtx, time.Minute)
 	defer cancel()
 	ctx = bindFleetGitDirs(ctx, req.fleetGitDir, req.fleetCommonDir)
 	local, remote, err := s.fleetSyncRepos(ctx, client, host, req.RepoPath)
@@ -239,13 +272,13 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 				return none, errors.New("cannot confirm the original branch and paired repository")
 			}
 		}
-		imported, err = pushFleetBundle(ctx, client, redact, remote.RepoPath, exp, req.HostID)
+		imported, err = s.pushFleetBundle(ctx, req.HostID, client, redact, remote.RepoPath, exp, true)
 	} else {
 		opts := swarm.GitBundleImportOptions{HostID: req.HostID}
 		if req.Branch == remote.HeadBranch {
 			opts.ExpectedCommit = remote.HeadCommit
 		}
-		imported, err = fetchFleetBundle(ctx, client, redact, remote.RepoPath, local.RepoPath, req.Branch, local.HeadCommit, opts)
+		imported, err = s.fetchFleetBundle(ctx, req.HostID, client, redact, remote.RepoPath, local.RepoPath, req.Branch, local.HeadCommit, opts)
 	}
 	ok := err == nil && imported.QuarantineRef == ref && swarm.ValidateGitCommitSHA(imported.Commit) == nil && redact(imported.Commit) == imported.Commit
 	// The transfer can succeed even when the subsequent launch fails.
@@ -266,7 +299,7 @@ func (s *SwarmService) transferFleetBranch(ctx context.Context, client *swarm.Cl
 
 // pushBeforeCreate uses the same paired client for inspection, transfer and
 // creation. Recheck the selected repository after auto placement's probes.
-func (s *SwarmService) pushBeforeCreate(ctx context.Context, client *swarm.Client, host SwarmHostProfile, req CreateSwarmRequest, selectedLocal, selectedRemote swarm.GitRepoInfo) (*swarm.SwarmPlacementInfo, string, error) {
+func (s *SwarmService) pushBeforeCreate(client *swarm.Client, host SwarmHostProfile, req CreateSwarmRequest, selectedLocal, selectedRemote swarm.GitRepoInfo) (*swarm.SwarmPlacementInfo, string, error) {
 	if len(req.RepoPaths) != 1 {
 		return nil, "", errors.New("syncBranch requires one local repository")
 	}
@@ -276,7 +309,11 @@ func (s *SwarmService) pushBeforeCreate(ctx context.Context, client *swarm.Clien
 	if err := s.reserveFleetSync(time.Now()); err != nil {
 		return nil, "", err
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	pairCtx, err := s.fleetPairContext(host.ID, client)
+	if err != nil {
+		return nil, "", err
+	}
+	ctx, cancel := context.WithTimeout(pairCtx, time.Minute)
 	defer cancel()
 	ctx = bindFleetGitDirs(ctx, req.fleetGitDir, req.fleetCommonDir)
 	local, remote, err := s.fleetSyncRepos(ctx, client, host, req.RepoPaths[0])
