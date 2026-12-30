@@ -54,8 +54,8 @@
     busy = true;
     try {
       await onSubmit(request.id, secret);
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to deliver secret.';
+    } catch {
+      error = 'Failed to deliver secret.';
     } finally {
       busy = false;
     }
@@ -69,8 +69,8 @@
     busy = true;
     try {
       await onDeny(request.id, 'Denied by user');
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to deny request.';
+    } catch {
+      error = 'Failed to deny request.';
     } finally {
       busy = false;
     }
@@ -91,7 +91,7 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="secret-modal-title-{request.id}"
-    aria-describedby="secret-modal-prompt-{request.id}"
+    aria-describedby="secret-modal-prompt-{request.id} secret-modal-note-{request.id}"
     tabindex="-1"
   >
     <header class="secret-head">
@@ -147,8 +147,9 @@
       </label>
 
       <footer class="secret-footer">
-        <span class="blind-note">
-          The agent receives the file path and can use it to access the secret.
+        <span class="blind-note" id="secret-modal-note-{request.id}">
+          The agent receives only the file path. Commands with permission can read the secret.
+          The file expires 15 minutes after creation or sooner if the session ends or ApexCode closes.
         </span>
         <div class="secret-actions">
           <button

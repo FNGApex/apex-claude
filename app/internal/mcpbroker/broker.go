@@ -698,11 +698,10 @@ func (d *SecretDelivery) UnmarshalJSON(raw []byte) error {
 
 // RequestSecretArgs are the arguments to request_secret.
 type RequestSecretArgs struct {
-	Label       string         `json:"label"`
-	Prompt      string         `json:"prompt,omitempty"`
-	Delivery    SecretDelivery `json:"delivery,omitempty"`
-	SaveToVault bool           `json:"saveToVault,omitempty"`
-	TimeoutSec  int            `json:"timeoutSec,omitempty"`
+	Label      string         `json:"label"`
+	Prompt     string         `json:"prompt,omitempty"`
+	Delivery   SecretDelivery `json:"delivery,omitempty"`
+	TimeoutSec int            `json:"timeoutSec,omitempty"`
 }
 
 // ToolsParityBackend is an optional Backend extension; its tools are listed only when implemented.
@@ -2212,13 +2211,15 @@ func parityToolDefinitions() []toolDefinition {
 			"previewId": prop("string", "Id returned by html_preview."),
 		}, "previewId")},
 		{ToolRequestSecret, "Ask the user for a secret. On approval, this tool returns only the path to a temporary file " +
-			"(private mode 0600 on Unix, inherited permissions on Windows), never the secret value. " +
-			"Pass the path to the program. Do not read or print the file contents because that puts the secret in your model context.", objectSchema(map[string]any{
-			"label":       prop("string", "Short label."),
-			"prompt":      prop("string", "Why it is needed."),
-			"delivery":    delivery,
-			"saveToVault": prop("boolean", "Also store it in the vault."),
-			"timeoutSec":  prop("integer", "How long to wait."),
+			"(POSIX mode 0600, protected permissions on Windows), never the secret value. " +
+			"The file expires 15 minutes from creation, or earlier on session end or app shutdown. " +
+			"Pass the path to the program. Never read, print or copy the contents. Do not bypass restrictions or expose the secret in model context. " +
+			"Codex Windows sandbox commands running as separate sandbox accounts cannot read the file. Commands running as the operator may still have access. " +
+			"If access is denied, ask the operator to perform the step or use a separately configured named vault credential through permitted vault tools where available.", objectSchema(map[string]any{
+			"label":      prop("string", "Short label."),
+			"prompt":     prop("string", "Why it is needed."),
+			"delivery":   delivery,
+			"timeoutSec": prop("integer", "Seconds to wait for approval."),
 		}, "label")},
 	}
 }
