@@ -8,7 +8,47 @@ import (
 
 	"apex/app/internal/mcpbroker"
 	"apex/app/internal/swarmd"
+	"apex/internal/swarm"
 )
+
+func TestFleetSyncMCPGitMetadataAuthority(t *testing.T) {
+	root, _ := initFleetTestRepo(t)
+	outside, _ := initFleetTestRepo(t)
+	linked := filepath.Join(root, "linked")
+	runFleetTestGit(t, root, "worktree", "add", "--detach", linked)
+	foreign := filepath.Join(root, "foreign")
+	runFleetTestGit(t, outside, "worktree", "add", "--detach", foreign)
+	separate := filepath.Join(root, "separate")
+	runFleetTestGit(t, root, "init", "--separate-git-dir", filepath.Join(outside, "metadata"), separate)
+	m := &SessionManager{
+		swarmSvc: newRouterTestService(t, nil, nil),
+		threads:  map[string]*thread{"operator": {cwd: root}},
+	}
+	// Ambient metadata inside the authorized directory must not conceal
+	// foreign metadata behind an otherwise authorized checkout.
+	t.Setenv("GIT_DIR", filepath.Join(root, ".git"))
+	t.Setenv("GIT_COMMON_DIR", filepath.Join(root, ".git"))
+	t.Setenv("GIT_WORK_TREE", root)
+	for _, path := range []string{foreign, separate} {
+		if _, err := m.fleetSyncRepo("operator", path); err == nil || strings.Contains(err.Error(), outside) {
+			t.Fatalf("unsafe metadata authorization: %v", err)
+		}
+	}
+	t.Setenv("GIT_DIR", filepath.Join(outside, ".git"))
+	t.Setenv("GIT_COMMON_DIR", filepath.Join(outside, ".git"))
+	t.Setenv("GIT_WORK_TREE", outside)
+	path, gitDir, commonDir, err := m.authorizeFleetSyncRepo(t.Context(), "operator", linked)
+	if err != nil || gitDir == commonDir {
+		t.Fatalf("authorized linked checkout: %v, dirs %q %q", err, gitDir, commonDir)
+	}
+	ctx := bindFleetGitDirs(t.Context(), gitDir, commonDir)
+	if _, err := swarm.InspectGitRepo(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := swarm.InspectGitRepo(ctx, root); err == nil {
+		t.Fatal("worktree approval reused for main checkout")
+	}
+}
 
 func TestFleetSyncMCPAuthority(t *testing.T) {
 	root, _ := initFleetTestRepo(t)

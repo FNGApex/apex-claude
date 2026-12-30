@@ -37,36 +37,48 @@ func (m *SessionManager) fleetSyncCaller(id string) *thread {
 // Both MCP sync paths operate on a local checkout within the caller's
 // workspace (or cwd for projectless sessions). Preserve the specified
 // worktree's HEAD, but also check authority over its shared repository.
-func (m *SessionManager) fleetSyncRepo(id, path string) (string, error) {
+func (m *SessionManager) authorizeFleetSyncRepo(ctx context.Context, id, path string) (root, gitDir, commonDir string, err error) {
 	denied := errors.New("fleet sync requires an authorized local repository root")
 	t := m.fleetSyncCaller(id)
 	if t == nil {
-		return "", errors.New("fleet sync unavailable for this thread")
+		return "", "", "", errors.New("fleet sync unavailable for this thread")
 	}
 	t.mu.Lock()
 	ws, cwd := t.workspaceID, t.cwd
 	t.mu.Unlock()
 	if (ws != "" && m.workspaces == nil) || !filepath.IsAbs(path) || strings.HasPrefix(filepath.ToSlash(path), "//") {
-		return "", denied
+		return "", "", "", denied
 	}
 	dir, err := m.resolveSessionCwd(ws, cwd, path)
 	if err != nil {
-		return "", denied
+		return "", "", "", denied
 	}
-	root, err := swarm.ResolveGitRepoPath(path, []string{dir})
+	root, err = swarm.ResolveGitRepoPath(path, []string{dir})
 	if err != nil {
-		return "", denied
+		return "", "", "", denied
 	}
-	// The common Git directory holds the refs even for linked worktrees
-	// and checkouts initialized with --separate-git-dir.
-	common, err := apexGit(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || !filepath.IsAbs(common) || strings.HasPrefix(filepath.ToSlash(common), "//") {
-		return "", denied
+	gitDir, commonDir, err = swarm.ResolveFleetGitDirs(ctx, root)
+	if err != nil {
+		return "", "", "", denied
 	}
-	if _, err := m.resolveSessionCwd(ws, cwd, common); err != nil {
-		return "", denied
+	for _, metadata := range []string{gitDir, commonDir} {
+		if authorized, err := m.resolveSessionCwd(ws, cwd, metadata); err != nil || authorized != metadata {
+			return "", "", "", denied
+		}
 	}
-	return root, nil
+	return root, gitDir, commonDir, nil
+}
+
+func (m *SessionManager) fleetSyncRepo(id, path string) (string, error) {
+	root, _, _, err := m.authorizeFleetSyncRepo(context.Background(), id, path)
+	return root, err
+}
+
+func bindFleetGitDirs(ctx context.Context, gitDir, commonDir string) context.Context {
+	if gitDir == "" && commonDir == "" {
+		return ctx
+	}
+	return swarm.WithFleetGitDirs(ctx, gitDir, commonDir)
 }
 
 // FleetSyncBranch implements mcpbroker.FleetSyncBackend. Only the UI can
@@ -75,7 +87,7 @@ func (m *SessionManager) FleetSyncBranch(ctx context.Context, id string, args mc
 	if swarm.ValidateGitBranchName(args.Branch) != nil {
 		return nil, errors.New("fleet sync requires a valid explicit branch name")
 	}
-	root, err := m.fleetSyncRepo(id, args.RepoPath)
+	root, gitDir, commonDir, err := m.authorizeFleetSyncRepo(ctx, id, args.RepoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +97,7 @@ func (m *SessionManager) FleetSyncBranch(ctx context.Context, id string, args mc
 	}
 	result, err := svc.SyncFleetBranch(FleetSyncBranchRequest{
 		Direction: args.Direction, HostID: args.HostID, RepoPath: root, Branch: args.Branch,
+		fleetGitDir: gitDir, fleetCommonDir: commonDir,
 	})
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir, root)
