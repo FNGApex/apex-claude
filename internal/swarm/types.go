@@ -488,6 +488,7 @@ type HardwareSnapshot struct {
 	DiskPath        string              `json:"diskPath,omitempty"`
 	DiskFreeGB      float64             `json:"diskFreeGb"`
 	DiskTotalGB     float64             `json:"diskTotalGb"`
+	LeasesUnknown   bool                `json:"leasesUnknown,omitempty"` // Ignore both lease counts when true.
 	ActiveLeases    int                 `json:"activeLeases"`
 	QueuedWaiters   int                 `json:"queuedWaiters"`
 	PausedPools     map[string]string   `json:"pausedPools,omitempty"`

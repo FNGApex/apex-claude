@@ -1,33 +1,42 @@
 package lease
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-func TestTelemetryDuringLeaseLock(t *testing.T) {
+func TestTelemetryMatchesStatus(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APEX_MACHINE_CONFIG", filepath.Join(dir, "machine.json"))
 	t.Setenv("APEX_LEASE_DIR", dir)
 	m := New(dir, nil, nil)
-	if err := m.saveState(&State{Leases: []Lease{{ExpiresAt: 1}}, Waiters: []Waiter{{}}}); err != nil {
+	m.RAMProbe = func() (float64, float64) { return 16, 32 }
+	m.GPUProbe = func() *GPUStats { return nil }
+	future := float64(time.Now().Add(time.Hour).Unix())
+	const deadPID = 2147483647
+	st := State{
+		Leases: []Lease{
+			{PID: os.Getpid(), ExpiresAt: future},
+			{ExpiresAt: 1},
+			{Managed: true, HeartbeatAt: 1, ExpiresAt: future},
+			{PID: deadPID, ExpiresAt: future},
+		},
+		Waiters: []Waiter{{PID: os.Getpid()}, {PID: deadPID}},
+	}
+	if err := m.saveState(&st); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.saveOverrides(Overrides{Paused: map[string]string{"cpu": "maintenance"}}); err != nil {
-		t.Fatal(err)
-	}
-	lock, err := acquireFileLock(m.lockPath(), time.Second)
+	active, waiting, _, err := Telemetry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Release()
-	start := time.Now()
-	active, waiting, paused := Telemetry("")
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("telemetry delayed by lease lock: %v", elapsed)
+	report, err := m.Status()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if active != 1 || waiting != 1 || paused["cpu"] != "maintenance" {
-		t.Fatalf("unexpected telemetry while locked: %d %d %v", active, waiting, paused)
+	if report.ReapedNow != 3 || active != 1 || waiting != 1 || active != len(report.Active) || waiting != len(report.Waiters) {
+		t.Fatalf("telemetry got %d active, %d waiting, Status returned %+v", active, waiting, report)
 	}
 }
