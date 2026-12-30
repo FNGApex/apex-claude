@@ -90,6 +90,7 @@ type storedSwarmHost struct {
 }
 
 type swarmHostsDocument struct {
+	Fleet   FleetPreferences  `json:"fleet"`
 	Version int               `json:"version"`
 	Hosts   []storedSwarmHost `json:"hosts"`
 }
@@ -128,7 +129,8 @@ func (h *remoteSwarmHost) status() SwarmHostStatus {
 }
 
 type swarmHostSet struct {
-	admin sync.Mutex // serializes add, remove and shutdown
+	fleetSeen sync.Map   // host ID to last successful telemetry time
+	admin     sync.Mutex // serializes add, remove and shutdown
 
 	mu      sync.Mutex
 	list    []*remoteSwarmHost
@@ -317,7 +319,7 @@ func (s *SwarmService) clientIdentity() (string, string, error) {
 // --- Registry ---
 
 func readSwarmHosts(stateDir string) (swarmHostsDocument, error) {
-	doc := swarmHostsDocument{Version: swarmHostsVersion}
+	doc := swarmHostsDocument{Version: swarmHostsVersion, Fleet: defaultFleetPreferences()}
 	path := filepath.Join(stateDir, swarmHostsFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -514,6 +516,12 @@ func (s *SwarmService) localHostConnected() bool {
 	return s.hosts.local.connected
 }
 
+func (s *SwarmService) pingHostInfo(ctx context.Context, client *swarm.Client) (swarm.HostInfo, error) {
+	doc, _ := readSwarmHosts(s.stateDir)
+	local, _ := swarm.ReadDaemonInfo(s.stateDir)
+	return s.hostInfoRedactor(doc, client, local).pingInfo(ctx, client)
+}
+
 // refreshLocalHost records the local daemon's connectivity; a nil client means it is not running.
 func (s *SwarmService) refreshLocalHost(client *swarm.Client) {
 	var (
@@ -524,11 +532,11 @@ func (s *SwarmService) refreshLocalHost(client *swarm.Client) {
 	if client != nil {
 		ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostProbeTimeout)
 		var err error
-		info, err = client.PingInfo(ctx)
+		info, err = s.pingHostInfo(ctx, client)
 		cancel()
 		url, lastErr = client.Info().URL, ""
 		if err != nil {
-			lastErr = redactSwarmError(err, client.Info().Token).Error()
+			lastErr = err.Error()
 		}
 	}
 	if s.sseCtx.Err() != nil {
@@ -567,7 +575,7 @@ func (s *SwarmService) setRemoteHostState(h *remoteSwarmHost, info swarm.HostInf
 			h.stored.LastSeenAt = seenAt
 		}
 	} else {
-		h.lastErr = redactSwarmError(err, h.stored.Token).Error()
+		h.lastErr = err.Error()
 	}
 	set.mu.Unlock()
 	if seenAt != "" {
@@ -590,11 +598,11 @@ func (s *SwarmService) setRemoteHostState(h *remoteSwarmHost, info swarm.HostInf
 func (s *SwarmService) probeRemoteHost(ctx context.Context, h *remoteSwarmHost, timeout time.Duration) (swarm.HostInfo, error) {
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	info, err := h.client.PingInfo(pctx)
+	info, err := s.pingHostInfo(pctx, h.client)
 	if ctx.Err() == nil {
 		s.setRemoteHostState(h, info, err)
 	}
-	return info, redactSwarmError(err, h.client.Info().Token)
+	return info, err
 }
 
 // --- Event streams ---
@@ -1476,9 +1484,9 @@ func (s *SwarmService) TestHost(req AddSwarmHostRequest) (SwarmHostStatus, error
 	client := swarm.NewClient(info)
 	ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostConnectTimeout)
 	defer cancel()
-	hostInfo, err := client.PingInfo(ctx)
+	hostInfo, err := s.pingHostInfo(ctx, client)
 	if err != nil {
-		return SwarmHostStatus{}, hostCallError(err, client)
+		return SwarmHostStatus{}, err
 	}
 	var swarms []swarm.SwarmSnapshot
 	if err := client.Call(ctx, "swarm.list", nil, &swarms); err != nil {
@@ -1499,10 +1507,10 @@ func (s *SwarmService) AddHost(req AddSwarmHostRequest) (SwarmHostStatus, error)
 	}
 	client := swarm.NewClient(info)
 	ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostConnectTimeout)
-	hostInfo, err := client.PingInfo(ctx)
+	hostInfo, err := s.pingHostInfo(ctx, client)
 	cancel()
 	if err != nil {
-		return SwarmHostStatus{}, hostCallError(err, client)
+		return SwarmHostStatus{}, err
 	}
 
 	set := &s.hosts
@@ -1599,6 +1607,7 @@ func (s *SwarmService) RemoveHost(hostID string) error {
 	h.cancel()
 	<-h.done
 	err = s.updateSwarmHosts(func(doc *swarmHostsDocument) bool {
+		delete(doc.Fleet.Hosts, hostID)
 		doc.Hosts = slices.DeleteFunc(doc.Hosts, func(stored storedSwarmHost) bool { return stored.ID == hostID })
 		return true
 	})
@@ -1623,8 +1632,7 @@ func (s *SwarmService) GetHostInfo(hostID string) (swarm.HostInfo, error) {
 		}
 		ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostConnectTimeout)
 		defer cancel()
-		info, err := client.PingInfo(ctx)
-		return info, hostCallError(err, client)
+		return s.pingHostInfo(ctx, client)
 	}
 	h, err := s.remoteHost(hostID)
 	if err != nil {

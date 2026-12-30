@@ -471,25 +471,30 @@ func DefaultWatchdogPolicy() WatchdogPolicy {
 
 // HardwareSnapshot reports live host resource telemetry and lease pressure.
 type HardwareSnapshot struct {
-	Timestamp       string            `json:"timestamp"`
-	CPUCount        int               `json:"cpuCount"`
-	Load1           float64           `json:"load1"`
-	Load5           float64           `json:"load5"`
-	Load15          float64           `json:"load15"`
-	LoadPerCPU      float64           `json:"loadPerCpu"`
-	CPUPercent      float64           `json:"cpuPercent"`
-	RAMTotalGB      float64           `json:"ramTotalGb"`
-	RAMFreeGB       float64           `json:"ramFreeGb"`
-	RAMUsedPercent  float64           `json:"ramUsedPercent"`
-	DiskPath        string            `json:"diskPath,omitempty"`
-	DiskFreeGB      float64           `json:"diskFreeGb"`
-	DiskTotalGB     float64           `json:"diskTotalGb"`
-	ActiveLeases    int               `json:"activeLeases"`
-	QueuedWaiters   int               `json:"queuedWaiters"`
-	PausedPools     map[string]string `json:"pausedPools,omitempty"`
-	ActiveCheckouts int               `json:"activeCheckouts"`
-	Throttled       bool              `json:"throttled"`
-	Reasons         []string          `json:"reasons,omitempty"`
+	GPUs            []GPUInfo           `json:"gpus,omitempty"`
+	TopProcesses    []ProcessTelemetry  `json:"topProcesses,omitempty"`
+	Slots           []WorkloadSlotOffer `json:"slots,omitempty"`
+	CPUUnknown      bool                `json:"cpuUnknown,omitempty"`
+	Timestamp       string              `json:"timestamp"`
+	CPUCount        int                 `json:"cpuCount"`
+	Load1           float64             `json:"load1"`
+	Load5           float64             `json:"load5"`
+	Load15          float64             `json:"load15"`
+	LoadPerCPU      float64             `json:"loadPerCpu"`
+	CPUPercent      float64             `json:"cpuPercent"`
+	RAMTotalGB      float64             `json:"ramTotalGb"`
+	RAMFreeGB       float64             `json:"ramFreeGb"`
+	RAMUsedPercent  float64             `json:"ramUsedPercent"`
+	DiskPath        string              `json:"diskPath,omitempty"`
+	DiskFreeGB      float64             `json:"diskFreeGb"`
+	DiskTotalGB     float64             `json:"diskTotalGb"`
+	LeasesUnknown   bool                `json:"leasesUnknown,omitempty"` // Ignore both lease counts when true.
+	ActiveLeases    int                 `json:"activeLeases"`
+	QueuedWaiters   int                 `json:"queuedWaiters"`
+	PausedPools     map[string]string   `json:"pausedPools,omitempty"`
+	ActiveCheckouts int                 `json:"activeCheckouts"`
+	Throttled       bool                `json:"throttled"`
+	Reasons         []string            `json:"reasons,omitempty"`
 }
 
 // WatchdogState is persisted in watchdog.json.
@@ -516,20 +521,21 @@ type DaemonInfo struct {
 
 // HostInfo describes a swarm host. It is the result of the host.info RPC and never carries the bearer token.
 type HostInfo struct {
-	Version         string            `json:"version"`
-	PID             int               `json:"pid"`
-	HostName        string            `json:"hostName,omitempty"`
-	OS              string            `json:"os,omitempty"`
-	Arch            string            `json:"arch,omitempty"`
-	URL             string            `json:"url,omitempty"`
-	AdvertiseURL    string            `json:"advertiseUrl,omitempty"`
-	ListenAddr      string            `json:"listenAddr,omitempty"`
-	NetworkMode     string            `json:"networkMode,omitempty"` // "local" | "lan" | "tunnel"
-	StartedAt       string            `json:"startedAt,omitempty"`
-	Capabilities    []string          `json:"capabilities,omitempty"`
-	DefaultRepoPath string            `json:"defaultRepoPath,omitempty"`
-	SwarmCount      int               `json:"swarmCount"`
-	Watchdog        *HardwareSnapshot `json:"watchdog,omitempty"`
+	Hardware        *HostHardwareProfile `json:"hardware,omitempty"`
+	Version         string               `json:"version"`
+	PID             int                  `json:"pid"`
+	HostName        string               `json:"hostName,omitempty"`
+	OS              string               `json:"os,omitempty"`
+	Arch            string               `json:"arch,omitempty"`
+	URL             string               `json:"url,omitempty"`
+	AdvertiseURL    string               `json:"advertiseUrl,omitempty"`
+	ListenAddr      string               `json:"listenAddr,omitempty"`
+	NetworkMode     string               `json:"networkMode,omitempty"` // "local" | "lan" | "tunnel"
+	StartedAt       string               `json:"startedAt,omitempty"`
+	Capabilities    []string             `json:"capabilities,omitempty"`
+	DefaultRepoPath string               `json:"defaultRepoPath,omitempty"`
+	SwarmCount      int                  `json:"swarmCount"`
+	Watchdog        *HardwareSnapshot    `json:"watchdog,omitempty"`
 }
 
 // HostPermissionOption is one choice offered by a pending ACP permission request.
@@ -631,4 +637,59 @@ type SubmitMergeRequestOpts struct {
 	BaseBranch   string `json:"baseBranch,omitempty"`
 	SubmittedBy  string `json:"submittedBy,omitempty"`
 	ResolverName string `json:"resolverName,omitempty"`
+}
+
+type WorkloadClass string
+
+const (
+	WorkloadLinuxDev WorkloadClass = "linux_dev"
+	WorkloadCPUHeavy WorkloadClass = "cpu_heavy"
+	WorkloadRAMHeavy WorkloadClass = "ram_heavy"
+	WorkloadGPUCUDA  WorkloadClass = "gpu_cuda"
+	WorkloadGeneral  WorkloadClass = "general"
+)
+
+type GPUInfo struct {
+	Index         int      `json:"index"`
+	Name          string   `json:"name"`
+	VRAMTotalMB   int      `json:"vramTotalMb,omitempty"`
+	VRAMFreeMB    *int     `json:"vramFreeMb,omitempty"`
+	UtilPct       *float64 `json:"utilPct,omitempty"`
+	TempC         *float64 `json:"tempC,omitempty"`
+	DriverVersion string   `json:"driverVersion,omitempty"`
+	CUDAVersion   string   `json:"cudaVersion,omitempty"`
+}
+
+type ProcessTelemetry struct {
+	PID      int      `json:"pid"`
+	Name     string   `json:"name"`
+	CPUPct   *float64 `json:"cpuPct,omitempty"`
+	MemMB    int      `json:"memMb,omitempty"`
+	GPUMemMB int      `json:"gpuMemMb,omitempty"`
+	Command  string   `json:"command,omitempty"`
+}
+
+type WorkloadSlotOffer struct {
+	Class     WorkloadClass `json:"class"`
+	Available int           `json:"available"`
+	Max       int           `json:"max"`
+	Score     float64       `json:"score"`
+	Pressure  string        `json:"pressure"`
+	Reason    string        `json:"reason"`
+}
+
+type HostHardwareProfile struct {
+	OS             string    `json:"os"`
+	Arch           string    `json:"arch"`
+	Shell          string    `json:"shell,omitempty"`
+	CPUModel       string    `json:"cpuModel,omitempty"`
+	CPUCores       int       `json:"cpuCores"`
+	CPUScore       float64   `json:"cpuScore,omitempty"`
+	RAMTotalGB     float64   `json:"ramTotalGb"`
+	GPUs           []GPUInfo `json:"gpus,omitempty"`
+	DiskPath       string    `json:"diskPath,omitempty"`
+	DiskFreeGB     float64   `json:"diskFreeGb"`
+	DiskTotalGB    float64   `json:"diskTotalGb"`
+	ReadyHarnesses []string  `json:"readyHarnesses,omitempty"`
+	Tags           []string  `json:"tags,omitempty"`
 }

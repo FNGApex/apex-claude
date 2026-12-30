@@ -160,6 +160,11 @@ import type {
   SwarmBoardPost,
   SwarmDaemonStatus,
   SwarmFeatureTask,
+  FleetPreferences,
+  FleetTelemetrySnapshot,
+  HostHardwarePrefs,
+  HostHardwareProfile,
+  WorkloadSlotOffer,
   SwarmHardwareSnapshot,
   SwarmHardwareToolRequest,
   SwarmHITLMessage,
@@ -244,6 +249,10 @@ export const USAGE_STATS_SERVICE_FQN = 'apex/app/internal/shell.UsageStatsServic
 export const SWARM_METHODS = {
   daemonStatus: `${SWARM_SERVICE_FQN}.DaemonStatus`,
   ensureDaemon: `${SWARM_SERVICE_FQN}.EnsureDaemon`,
+  getFleetTelemetry: `${SWARM_SERVICE_FQN}.GetFleetTelemetry`,
+  getFleetPreferences: `${SWARM_SERVICE_FQN}.GetFleetPreferences`,
+  setFleetPreferences: `${SWARM_SERVICE_FQN}.SetFleetPreferences`,
+  updateSwarmHostHardwarePrefs: `${SWARM_SERVICE_FQN}.UpdateSwarmHostHardwarePrefs`,
   listHosts: `${SWARM_SERVICE_FQN}.ListHosts`,
   addHost: `${SWARM_SERVICE_FQN}.AddHost`,
   removeHost: `${SWARM_SERVICE_FQN}.RemoveHost`,
@@ -921,6 +930,10 @@ export interface BackendClient {
   // SwarmService (Persistent Cross-ACP Swarm Orchestration via apex-swarmd)
   getSwarmDaemonStatus(): Promise<SwarmDaemonStatus>;
   ensureSwarmDaemon(): Promise<SwarmDaemonStatus>;
+  getFleetTelemetry(): Promise<FleetTelemetrySnapshot>;
+  getFleetPreferences(): Promise<FleetPreferences>;
+  setFleetPreferences(prefs: FleetPreferences): Promise<FleetPreferences>;
+  updateSwarmHostHardwarePrefs(hostId: string, prefs: HostHardwarePrefs): Promise<FleetPreferences>;
   listHosts(): Promise<SwarmHostStatus[]>;
   addHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus>;
   removeHost(hostId: string): Promise<void>;
@@ -2667,6 +2680,7 @@ export function normalizeSwarmHostInfo(raw: unknown): SwarmHostInfo {
   }
   if (isSwarmNetworkMode(rec.networkMode)) info.networkMode = rec.networkMode;
   if (Array.isArray(rec.capabilities)) info.capabilities = asStringArray(rec.capabilities);
+  if (isRecord(rec.hardware)) info.hardware = hardwareProfile(rec.hardware);
   if (rec.watchdog === null) info.watchdog = null;
   else if (isRecord(rec.watchdog)) info.watchdog = normalizeSwarmHardwareSnapshot(rec.watchdog);
   return info;
@@ -2876,6 +2890,74 @@ export function normalizeSwarmDaemonStatus(raw: unknown): SwarmDaemonStatus {
   return out;
 }
 
+function reading(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+// The watchdog sends zero totals and free space when a probe fails.
+function capacity(value: unknown): number | undefined {
+  const total = reading(value);
+  return total !== undefined && total > 0 ? total : undefined;
+}
+
+function freeSpace(value: unknown, total: unknown): number | undefined {
+  return capacity(total) === undefined ? undefined : reading(value);
+}
+
+function records(value: unknown) {
+  return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+function gpuList(value: unknown) {
+  return records(value).map(g => ({
+    index: asNumber(g.index), name: asString(g.name),
+    vramTotalMb: capacity(g.vramTotalMb), vramFreeMb: freeSpace(g.vramFreeMb, g.vramTotalMb),
+    utilPct: reading(g.utilPct), tempC: reading(g.tempC),
+    driverVersion: asString(g.driverVersion), cudaVersion: asString(g.cudaVersion),
+  }));
+}
+
+function hardwareProfile(h: Record<string, unknown>): HostHardwareProfile {
+  return {
+    os: asString(h.os), arch: asString(h.arch), shell: asString(h.shell),
+    cpuModel: asString(h.cpuModel), cpuCores: reading(h.cpuCores), cpuScore: reading(h.cpuScore),
+    ramTotalGb: capacity(h.ramTotalGb), gpus: gpuList(h.gpus),
+    diskPath: asString(h.diskPath), diskFreeGb: freeSpace(h.diskFreeGb, h.diskTotalGb), diskTotalGb: capacity(h.diskTotalGb),
+    readyHarnesses: asStringArray(h.readyHarnesses), tags: asStringArray(h.tags),
+  };
+}
+
+function fleetPreferences(raw: unknown): FleetPreferences {
+  if (!isRecord(raw)) throw new Error('Invalid fleet preferences');
+  const hosts = Object.entries(isRecord(raw.hosts) ? raw.hosts : {}).flatMap(([id, h]) =>
+    isRecord(h) ? [[id, {
+      tags: asStringArray(h.tags), cpuWeight: reading(h.cpuWeight),
+      maxCpuHeavySlots: reading(h.maxCpuHeavySlots), maxAgentSlots: reading(h.maxAgentSlots),
+      autoRouteDisabled: h.autoRouteDisabled === true,
+    }]] : []);
+  return { preferLinux: raw.preferLinux !== false, hosts: Object.fromEntries(hosts) };
+}
+
+function fleetTelemetry(raw: unknown): FleetTelemetrySnapshot {
+  if (!isRecord(raw)) throw new Error('Invalid fleet telemetry');
+  return { hosts: records(raw.hosts).filter(h => asString(h.hostId)).map(h => {
+    const w = isRecord(h.watchdog) ? h.watchdog : undefined;
+    return {
+      hostId: asString(h.hostId), name: asString(h.name), reachable: h.reachable === true,
+      lastSeenAt: asString(h.lastSeenAt),
+      hardware: isRecord(h.hardware) ? hardwareProfile(h.hardware) : undefined,
+      // Legacy watchdog consumers expect numeric defaults. Preserve absent readings here.
+      watchdog: w && {
+        ...normalizeSwarmHardwareSnapshot(w),
+        cpuPercent: w.cpuUnknown === true ? undefined : reading(w.cpuPercent), cpuCount: reading(w.cpuCount),
+        ramFreeGb: freeSpace(w.ramFreeGb, w.ramTotalGb), ramTotalGb: capacity(w.ramTotalGb),
+        ramUsedPercent: capacity(w.ramTotalGb) ? reading(w.ramUsedPercent) : undefined,
+        diskFreeGb: freeSpace(w.diskFreeGb, w.diskTotalGb), diskTotalGb: capacity(w.diskTotalGb),
+      },
+    };
+  }) };
+}
+
 export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnapshot {
   const src = unwrapEventData(raw);
   const rec = isRecord(src) ? src : {};
@@ -2897,6 +2979,25 @@ export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnaps
     activeCheckouts: Math.max(0, Math.floor(asNumber(rec.activeCheckouts, 0))),
     throttled: Boolean(rec.throttled),
   };
+  if (rec.cpuUnknown === true) out.cpuUnknown = true;
+  if (rec.leasesUnknown === true) out.leasesUnknown = true;
+  if (Array.isArray(rec.gpus)) out.gpus = gpuList(rec.gpus);
+  if (Array.isArray(rec.topProcesses)) out.topProcesses = records(rec.topProcesses).map(p => ({
+    pid: asNumber(p.pid), name: asString(p.name), command: asString(p.command),
+    cpuPct: reading(p.cpuPct), memMb: reading(p.memMb), gpuMemMb: reading(p.gpuMemMb),
+  }));
+  if (Array.isArray(rec.slots)) out.slots = records(rec.slots).flatMap(s => {
+    const kind = s.class;
+    if (kind !== 'general' && kind !== 'linux_dev' && kind !== 'cpu_heavy' &&
+        kind !== 'ram_heavy' && kind !== 'gpu_cuda') return [];
+    const pressure = s.pressure;
+    return [{
+      class: kind, available: reading(s.available), max: reading(s.max), score: reading(s.score),
+      pressure: pressure === 'idle' || pressure === 'available' || pressure === 'busy' ||
+        pressure === 'throttled' || pressure === 'unavailable' ? pressure : undefined,
+      reason: asString(s.reason),
+    } satisfies WorkloadSlotOffer];
+  });
   if (typeof rec.diskPath === 'string' && rec.diskPath) {
     out.diskPath = rec.diskPath;
   }
@@ -6519,6 +6620,22 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeSwarmDaemonStatus(result);
     },
 
+    async getFleetTelemetry() {
+      return fleetTelemetry(await adapter.callByName(SWARM_METHODS.getFleetTelemetry));
+    },
+
+    async getFleetPreferences() {
+      return fleetPreferences(await adapter.callByName(SWARM_METHODS.getFleetPreferences));
+    },
+
+    async setFleetPreferences(prefs) {
+      return fleetPreferences(await adapter.callByName(SWARM_METHODS.setFleetPreferences, prefs));
+    },
+
+    async updateSwarmHostHardwarePrefs(hostId, prefs) {
+      return fleetPreferences(await adapter.callByName(SWARM_METHODS.updateSwarmHostHardwarePrefs, hostId, prefs));
+    },
+
     async listHosts(): Promise<SwarmHostStatus[]> {
       const result = await adapter.callByName(SWARM_METHODS.listHosts);
       return normalizeSwarmHostStatusList(result);
@@ -6898,6 +7015,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
     return { profile, connected: true, hostInfo, swarmCount };
   }
 
+  let fleet: FleetPreferences = { preferLinux: true, hosts: {} };
   const listHosts = () => [...hosts.values()].map(hostStatus);
 
   const hostHarnesses = new Map<string, SwarmHostHarnesses>();
@@ -7242,6 +7360,18 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             running: true, networkMode: local.mode, url: local.url, hostName: local.name,
             token: 'mock-pairing-token', commandHint: 'apex-swarmd --lan',
           } satisfies LocalPairingInfo;
+        case SWARM_METHODS.getFleetTelemetry:
+          return { hosts: listHosts().map(({ profile, connected }) => ({
+            hostId: profile.id, name: profile.name, reachable: connected,
+          })) };
+        case SWARM_METHODS.getFleetPreferences:
+          return fleet;
+        case SWARM_METHODS.setFleetPreferences:
+          fleet = fleetPreferences(args[0]);
+          return fleet;
+        case SWARM_METHODS.updateSwarmHostHardwarePrefs:
+          fleet.hosts[getHost(String(args[0])).id] = args[1] as HostHardwarePrefs;
+          return fleet;
         case SWARM_METHODS.listHosts:
           return listHosts();
         case SWARM_METHODS.testHost:

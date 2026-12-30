@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { formatSafeError, type BackendClient } from './backend';
+  import SwarmHostHardwareCard from './SwarmHostHardwareCard.svelte';
   import SwarmHostHarnesses from './SwarmHostHarnesses.svelte';
   import {
+    pollFleetTelemetry,
     hostModeLabel,
     mergeApexSwarmSnapshot,
     refreshListedSwarms,
@@ -13,6 +15,9 @@
     validateSwarmHostInput,
   } from './swarm';
   import type {
+    FleetPreferences,
+    FleetTelemetrySnapshot,
+    HostHardwarePrefs,
     AddSwarmHostRequest,
     ApexSwarmSnapshot,
     LocalPairingInfo,
@@ -54,6 +59,53 @@
     ...hosts.filter((h) => h.profile.id !== 'local'),
   ]);
 
+  let telemetry = $state.raw<FleetTelemetrySnapshot>();
+  let stale = $state(false);
+  let revision = $state(0);
+  let preferences = $state.raw<FleetPreferences>();
+  let prefError = $state('');
+  let saving = $state(false);
+
+  $effect(() => {
+    if (section !== 'Connected Hosts') return;
+    // Refresh and successful writes invalidate any pending read.
+    void revision;
+    return pollFleetTelemetry(client, snapshot => {
+      telemetry = snapshot;
+      stale = false;
+    }, () => { stale = true; });
+  });
+
+  async function loadPreferences() {
+    prefError = '';
+    try {
+      const result = await client.getFleetPreferences();
+      if (alive) preferences = result;
+    } catch {
+      if (alive) prefError = 'Could not load fleet preferences.';
+    }
+  }
+
+  async function savePreferences(change: boolean | { id: string; prefs: HostHardwarePrefs }) {
+    if (!preferences || saving) return;
+    saving = true;
+    prefError = '';
+    try {
+      // The global setter replaces the map. Include the latest host overrides.
+      const result = typeof change === 'boolean'
+        ? await client.setFleetPreferences({ ...await client.getFleetPreferences(), preferLinux: change })
+        : await client.updateSwarmHostHardwarePrefs(change.id, change.prefs);
+      if (alive) {
+        preferences = result;
+        revision++;
+      }
+    } catch {
+      if (alive) prefError = 'Could not save fleet preferences. Try again.';
+    } finally {
+      saving = false;
+    }
+  }
+
   let expanded = $state('');
   let swarms = $state<ApexSwarmSnapshot[]>([]);
   let creating = $state(false);
@@ -80,6 +132,7 @@
     const modal = dialog;
     alive = true;
     modal.showModal();
+    void loadPreferences();
     void run('Refreshing hosts…', 'Could not refresh hosts.', onRefresh);
     // Problems with this machine stay on the Local row; other hosts remain usable.
     if (!hosts.some((h) => h.profile.id === 'local')) {
@@ -198,6 +251,8 @@
   }
 
   function refresh() {
+    revision++;
+    if (!preferences && prefError) void loadPreferences();
     takeover = null;
     void run('Refreshing hosts…', 'Could not refresh hosts or swarms.', async () => {
       await onRefresh();
@@ -221,6 +276,7 @@
     if (hostId === 'local' || removing !== hostId) return;
     void run('Removing host…', 'Could not remove the host or refresh the list.', async () => {
       await client.removeHost(hostId);
+      revision++;
       if (expanded === hostId) expanded = '';
       removing = '';
       await onRefresh();
@@ -346,14 +402,14 @@
   }
 </script>
 
-{#snippet machine(info: SwarmHostInfo | null | undefined, count: number)}
+{#snippet machine(info: SwarmHostInfo | null | undefined, count: number, previewOnly = false)}
   <div class="details">
     {#if info}
       <span>{[info.hostName, info.os, info.arch].filter(Boolean).join(' · ')}</span>
       {#if info.version}<span>{info.version}</span>{/if}
-      {#if info.watchdog}
+      {#if previewOnly && info.watchdog}
         {@const hw = info.watchdog}
-        <span>CPU {Math.round(hw.cpuPercent)}% · RAM {Math.round(hw.ramUsedPercent)}% of {hw.ramTotalGb.toFixed(1)} GB</span>
+        <span>CPU {hw.cpuUnknown ? '—' : Math.round(hw.cpuPercent) + '%'} · RAM {hw.ramTotalGb > 0 ? Math.round(hw.ramUsedPercent) + '% of ' + hw.ramTotalGb.toFixed(1) + ' GB' : '—'}</span>
       {/if}
     {/if}
     <span>{count} {count === 1 ? 'swarm' : 'swarms'}</span>
@@ -388,6 +444,18 @@
         <span class="muted grow">Choose a host to browse swarms. On paired hosts you can also install harnesses and manage accounts.</span>
         <button type="button" disabled={!!pending} onclick={refresh}>Refresh</button>
       </div>
+      <label class="row fleet">
+        <input type="checkbox" checked={preferences?.preferLinux ?? false}
+          disabled={!preferences || saving || !!pending}
+          onchange={(event) => {
+            const next = event.currentTarget.checked;
+            event.currentTarget.checked = !next;
+            void savePreferences(next);
+          }} />
+        Prefer Linux hosts for dev &amp; agent work
+      </label>
+      {#if prefError}<p class="error" role="alert">{prefError}</p>{/if}
+      {#if stale}<p class="error" role="status">Fleet refresh failed. Displayed readings may be stale.</p>{/if}
       {#each allHosts as host (host.profile.id)}
         {@const profile = host.profile}
         {@const id = profile.id}
@@ -412,6 +480,14 @@
             {/if}
           </div>
           {@render machine(host.hostInfo, host.swarmCount)}
+          <SwarmHostHardwareCard
+            name={profile.name}
+            host={telemetry?.hosts.find(h => h.hostId === id)}
+            loading={!telemetry && !stale}
+            prefs={preferences?.hosts[id]}
+            disabled={!preferences || saving || !!pending}
+            save={(prefs) => savePreferences({ id, prefs })}
+          />
           {#if host.error}<p class="error">{formatSafeError(host.error)}</p>{/if}
           {#if id === 'local'}
             {#if localInfoError}<p class="error">{localInfoError}</p>{/if}
@@ -499,7 +575,7 @@
         <label>Default Repo Path<input placeholder="Optional" bind:value={draft.defaultRepoPath} disabled={!!pending} /></label>
         {#if preview?.connected}
           <strong class="online">Connection successful</strong>
-          {@render machine(preview.hostInfo, preview.swarmCount)}
+          {@render machine(preview.hostInfo, preview.swarmCount, true)}
         {/if}
         <div class="row">
           <button type="submit" class="primary" disabled={!!pending}>{preview?.connected ? 'Save Host' : 'Test Connection'}</button>
@@ -562,6 +638,7 @@
     flex-wrap: wrap;
   }
 
+  .fleet input { width: auto; }
   .grow { flex: 1 1 150px; min-width: 0; }
   nav { padding: 0 12px; border-bottom: 1px solid var(--border); gap: 2px; }
   nav button, .host {

@@ -2230,6 +2230,7 @@ export interface SwarmHostInfo {
   capabilities?: string[];
   defaultRepoPath?: string;
   swarmCount: number;
+  hardware?: HostHardwareProfile;
   watchdog?: SwarmHardwareSnapshot | null;
 }
 
@@ -2517,7 +2518,82 @@ export interface SwarmHITLMessage {
   delivered: boolean;
 }
 
+export interface GPUInfo {
+  index: number;
+  name: string;
+  vramTotalMb?: number;
+  vramFreeMb?: number;
+  utilPct?: number;
+  tempC?: number;
+  driverVersion?: string;
+  cudaVersion?: string;
+}
+
+export interface ProcessTelemetry {
+  pid: number;
+  name: string;
+  cpuPct?: number;
+  memMb?: number;
+  gpuMemMb?: number;
+  command?: string;
+}
+
+export interface WorkloadSlotOffer {
+  class: 'linux_dev' | 'cpu_heavy' | 'ram_heavy' | 'gpu_cuda' | 'general';
+  available?: number;
+  max?: number;
+  score?: number;
+  pressure?: 'idle' | 'available' | 'busy' | 'throttled' | 'unavailable';
+  reason?: string;
+}
+
+export interface HostHardwareProfile {
+  os?: string;
+  arch?: string;
+  shell?: string;
+  cpuModel?: string;
+  cpuCores?: number;
+  cpuScore?: number;
+  ramTotalGb?: number;
+  gpus?: GPUInfo[];
+  diskPath?: string;
+  diskFreeGb?: number;
+  diskTotalGb?: number;
+  readyHarnesses?: string[];
+  tags?: string[];
+}
+
+export interface HostHardwarePrefs {
+  tags?: string[];
+  cpuWeight?: number;
+  maxCpuHeavySlots?: number;
+  maxAgentSlots?: number;
+  autoRouteDisabled?: boolean;
+}
+
+export interface FleetPreferences {
+  preferLinux: boolean;
+  hosts: Record<string, HostHardwarePrefs>;
+}
+
+export interface FleetHostTelemetry {
+  hostId: string;
+  name: string;
+  reachable: boolean;
+  lastSeenAt?: string;
+  hardware?: HostHardwareProfile;
+  watchdog?: Partial<SwarmHardwareSnapshot>;
+}
+
+export interface FleetTelemetrySnapshot {
+  hosts: FleetHostTelemetry[];
+}
+
 export interface SwarmHardwareSnapshot {
+  cpuUnknown?: boolean;
+  gpus?: GPUInfo[];
+  topProcesses?: ProcessTelemetry[];
+  slots?: WorkloadSlotOffer[];
   timestamp: string;
   cpuCount: number;
   load1: number;
@@ -2533,6 +2609,7 @@ export interface SwarmHardwareSnapshot {
   diskTotalGb: number;
   activeLeases: number;
   queuedWaiters: number;
+  leasesUnknown?: boolean;
   pausedPools?: Record<string, string>;
   activeCheckouts: number;
   throttled: boolean;

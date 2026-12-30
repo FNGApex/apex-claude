@@ -91,6 +91,7 @@ const (
 	ToolSwarmPost        = "swarm_post"
 	ToolSwarmRead        = "swarm_read"
 	ToolSwarmConclude    = "swarm_conclude"
+	ToolFleetTelemetry   = "fleet_telemetry"
 	ToolQuotaStatus      = "quota_status"
 	ToolQuotaSelect      = "quota_select"
 	ToolReflectionList   = "reflection_list"
@@ -384,6 +385,11 @@ type ReflectionFilterArgs struct {
 	RepoPath string `json:"repoPath,omitempty"`
 	Status   string `json:"status,omitempty"`
 	SwarmID  string `json:"swarmId,omitempty"`
+}
+
+type FleetBackend interface {
+	FleetTelemetryEnabled(threadID string) bool
+	FleetTelemetry(context.Context, string) (any, error)
 }
 
 // SwarmQuotaBackend is an optional interface implemented by Backend to expose persistent
@@ -1152,6 +1158,9 @@ func (b *Broker) dispatch(ctx context.Context, callerID, method string, params j
 		if qb, ok := b.backend.(QuestionBackend); ok && qb.CanAskQuestion(callerID) {
 			tools = append(tools, questionToolDefinitions()...)
 		}
+		if fleet, ok := b.backend.(FleetBackend); ok && fleet.FleetTelemetryEnabled(callerID) {
+			tools = append(tools, toolDefinition{Name: ToolFleetTelemetry, Description: "Read-only. Inspect local and paired host hardware and shared workload capacity. Does not reserve slots or route work.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}})
+		}
 		if sq, ok := b.backend.(SwarmQuotaBackend); ok && sq.SwarmQuotaEnabled() {
 			tools = append(tools, swarmQuotaToolDefinitions()...)
 		}
@@ -1298,6 +1307,16 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		res, err := b.backend.OpenFile(ctx, callerID, args)
 		return toolOutcome(res, err), nil
 
+	case ToolFleetTelemetry:
+		fleet, ok := b.backend.(FleetBackend)
+		if !ok || !fleet.FleetTelemetryEnabled(callerID) {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_telemetry unavailable"}
+		}
+		if decodeOptionalStrict(rawArgs, &struct{}{}) != nil {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "fleet_telemetry takes no arguments"}
+		}
+		res, err := fleet.FleetTelemetry(ctx, callerID)
+		return toolOutcome(res, err), nil
 	case ToolSwarmStart, ToolSwarmRequest, ToolSwarmStatus, ToolSwarmPost, ToolSwarmRead, ToolSwarmConclude,
 		ToolQuotaStatus, ToolQuotaSelect, ToolReflectionList, ToolReflectionDigest:
 		sq, ok := b.backend.(SwarmQuotaBackend)

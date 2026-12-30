@@ -1320,7 +1320,8 @@ type swarmHostAdder interface {
 func TestHostedThreadEndToEnd(t *testing.T) {
 	factory := &e2eHostSessions{}
 	d, err := swarmd.New(swarmd.Config{
-		StateDir: t.TempDir(), ListenAddr: "127.0.0.1:0", SessionFactory: e2eMembers{}, HostSessionFactory: factory,
+		WatchdogOptions: fleetTestProbes(),
+		StateDir:        t.TempDir(), ListenAddr: "127.0.0.1:0", SessionFactory: e2eMembers{}, HostSessionFactory: factory,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -20,6 +20,7 @@ import (
 // enforces admission control for worktree checkouts/spawns, and manages the
 // persisted HardwareToolRequest queue.
 type Watchdog struct {
+	hardware        hardwareCache
 	mu              sync.Mutex
 	store           *Store
 	swarmID         string
@@ -31,7 +32,7 @@ type Watchdog struct {
 	probeLoad  func() (load1, load5, load15 float64)
 	probeRAM   func() (freeGB, totalGB float64)
 	probeDisk  func(path string) (freeGB, totalGB float64)
-	probeLease func(repoPath string) (active, waiters int, paused map[string]string)
+	probeLease leaseProbe
 	now        func() time.Time
 }
 
@@ -54,7 +55,8 @@ func WithStatePath(path string) WatchdogOption {
 	}
 }
 
-// WithProbes overrides host telemetry probes (useful for deterministic unit tests).
+// WithProbes overrides baseline readings and suppresses real fleet probes.
+// Supply WithHardwareProbes in either order for additional simulated data.
 func WithProbes(
 	loadFn func() (float64, float64, float64),
 	ramFn func() (freeGB, totalGB float64),
@@ -62,6 +64,7 @@ func WithProbes(
 	leaseFn func(repoPath string) (active, waiters int, paused map[string]string),
 ) WatchdogOption {
 	return func(w *Watchdog) {
+		w.hardware.injected = true
 		if loadFn != nil {
 			w.probeLoad = loadFn
 		}
@@ -111,13 +114,12 @@ func NewWatchdog(policy WatchdogPolicy, opts ...WatchdogOption) *Watchdog {
 		policy.MaxConcurrentCheckouts = def.MaxConcurrentCheckouts
 	}
 	w := &Watchdog{
-		policy:     policy,
-		probeCPU:   runtime.NumCPU,
-		probeLoad:  probeLoadAvg,
-		probeRAM:   probeRAM,
-		probeDisk:  probeDisk,
-		probeLease: defaultLeaseProbe,
-		now:        time.Now,
+		policy:    policy,
+		probeCPU:  runtime.NumCPU,
+		probeLoad: safeLoad,
+		probeRAM:  safeRAM,
+		probeDisk: probeDisk,
+		now:       time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -152,6 +154,12 @@ func (w *Watchdog) ReleaseCheckout() {
 
 // Snapshot collects live host CPU, RAM, disk, and lease telemetry.
 func (w *Watchdog) Snapshot(repoPath string) HardwareSnapshot {
+	return w.snapshot(repoPath, defaultLeaseProbe)
+}
+
+type leaseProbe func(repoPath string) (active, waiters int, paused map[string]string)
+
+func (w *Watchdog) snapshot(repoPath string, probeLease leaseProbe) HardwareSnapshot {
 	w.mu.Lock()
 	policy := w.policy
 	checkouts := w.activeCheckouts
@@ -159,7 +167,9 @@ func (w *Watchdog) Snapshot(repoPath string) HardwareSnapshot {
 	probeLoad := w.probeLoad
 	probeRAM := w.probeRAM
 	probeDisk := w.probeDisk
-	probeLease := w.probeLease
+	if w.probeLease != nil {
+		probeLease = w.probeLease
+	}
 	now := w.now
 	if repoPath == "" && w.store != nil {
 		repoPath = w.store.StateDir()
@@ -172,6 +182,10 @@ func (w *Watchdog) Snapshot(repoPath string) HardwareSnapshot {
 		cpus = 1
 	}
 	load1, load5, load15 := probeLoad()
+	unknown := load1 < 0
+	if unknown {
+		load1 = 0
+	}
 	freeRAM, totalRAM := probeRAM()
 	freeDisk, totalDisk := probeDisk(diskPath)
 	activeLeases, waiters, paused := probeLease(repoPath)
@@ -184,6 +198,7 @@ func (w *Watchdog) Snapshot(repoPath string) HardwareSnapshot {
 	}
 
 	snap := HardwareSnapshot{
+		CPUUnknown:      unknown,
 		Timestamp:       now().UTC().Format(time.RFC3339Nano),
 		CPUCount:        cpus,
 		Load1:           round2(load1),
