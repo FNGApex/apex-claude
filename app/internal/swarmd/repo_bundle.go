@@ -124,7 +124,9 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 			return nil, &daemonRPCError{Code: -32000, Message: "bundle exceeds size limit"}
 		}
 		res, err := swarm.ImportBranchBundleBase64(ctx, resolved, p.Branch, p.BundleBase64, swarm.GitBundleImportOptions{
-			MaxBytes: maxBytes, HostID: p.HostID, ExpectedCommit: p.ExpectedCommit,
+			MaxBytes:       maxBytes,
+			HostID:         p.HostID,
+			ExpectedCommit: p.ExpectedCommit,
 		})
 		if err != nil {
 			return nil, mapRepoRPCError(method, err)
@@ -158,8 +160,9 @@ func (d *Daemon) repoRPC(ctx context.Context, method string, raw json.RawMessage
 			maxBytes = swarm.DefaultMaxGitBundleBytes
 		}
 		exp, err := swarm.ExportBranchBundle(ctx, resolved, p.Branch, swarm.GitBundleExportOptions{
-			BaseCommit: p.BaseCommit, PreferIncremental: p.PreferIncremental,
-			MaxBytes: maxBytes,
+			BaseCommit:        p.BaseCommit,
+			PreferIncremental: p.PreferIncremental,
+			MaxBytes:          maxBytes,
 		})
 		if err != nil {
 			return nil, mapRepoRPCError(method, err)

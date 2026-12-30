@@ -835,3 +835,48 @@ func TestLocateBundlePackOffsetAndValidateIndexPackOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestGitBundleHostQuarantine(t *testing.T) {
+	for _, host := range []string{"", "local", "auto", "incoming", "INCOMING", ".", "..", "a/b", "a\\b", "-bad", "a.lock", "a\n"} {
+		if _, err := FleetQuarantineRef(host, "master"); err == nil {
+			t.Errorf("accepted host %q", host)
+		}
+	}
+	ctx := context.Background()
+	src, root := initTestRepoWithCommit(t)
+	dst := cloneLocalTestRepo(t, src)
+	runTestGit(t, src, "commit", "--allow-empty", "-m", "next")
+	tip := runTestGit(t, src, "rev-parse", "HEAD")
+	runTestGit(t, src, "symbolic-ref", "refs/heads/alias", "refs/heads/master")
+	if _, err := ExportBranchBundle(ctx, src, "alias", GitBundleExportOptions{}); !errors.Is(err, ErrGitBranchInvalid) {
+		t.Fatalf("symbolic source: %v", err)
+	}
+	exp, err := ExportBranchBundle(ctx, src, "master", GitBundleExportOptions{BaseCommit: tip, PreferIncremental: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/apex-fleet/paired/master"
+	opts := GitBundleImportOptions{HostID: "paired", ExpectedCommit: tip}
+	for _, target := range []string{"refs/heads/master", "refs/heads/missing"} {
+		runTestGit(t, dst, "symbolic-ref", ref, target)
+		if _, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, opts); !errors.Is(err, ErrGitQuarantineCollision) {
+			t.Fatalf("symbolic quarantine %s: %v", target, err)
+		}
+		if runTestGit(t, dst, "symbolic-ref", ref) != target {
+			t.Fatal("symbolic ref changed")
+		}
+		runTestGit(t, dst, "symbolic-ref", "--delete", ref)
+	}
+	runTestGit(t, dst, "update-ref", ref, root)
+	if _, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, opts); !errors.Is(err, ErrGitQuarantineCollision) {
+		t.Fatalf("direct collision: %v", err)
+	}
+	if runTestGit(t, dst, "rev-parse", ref) != root || runTestGit(t, dst, "rev-parse", "HEAD") != root {
+		t.Fatal("existing ref or HEAD changed")
+	}
+	opts.HostID = "second"
+	imp, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, opts)
+	if err != nil || imp.QuarantineRef != "refs/apex-fleet/second/master" || imp.Commit != tip {
+		t.Fatalf("second host import: %+v %v", imp, err)
+	}
+}
