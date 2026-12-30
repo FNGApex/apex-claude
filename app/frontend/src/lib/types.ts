@@ -490,6 +490,7 @@ export interface CreateThreadRequest {
   effort?: string;
   title?: string;
   cwd?: string;
+  role?: ThreadRole;
 }
 
 export interface QuickLaunchOptions {
@@ -2585,8 +2586,30 @@ export interface FleetHostTelemetry {
   watchdog?: Partial<SwarmHardwareSnapshot>;
 }
 
+export type FleetAdvisorySeverity = 'info' | 'warn' | 'critical';
+
+export interface FleetAdvisory {
+  key: string;
+  condition: string;
+  severity: FleetAdvisorySeverity;
+  hostId: string;
+  hostName: string;
+  targetHostId?: string;
+  targetHostName?: string;
+  summary: string;
+  recommendation: string;
+  evidence?: string[];
+}
+
+export interface FleetWatcherSkillStatus {
+  installed: boolean;
+  skillName: string;
+  installHint: string;
+}
+
 export interface FleetTelemetrySnapshot {
   hosts: FleetHostTelemetry[];
+  advisories?: FleetAdvisory[];
 }
 
 export interface SwarmHardwareSnapshot {

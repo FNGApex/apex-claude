@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -569,10 +570,22 @@ func TestRealRepoConsistency(t *testing.T) {
 			if !name.MatchString(s) {
 				t.Errorf("%s: bad skill name %q", integ, s)
 			}
-			if !exists(filepath.Join(dir, "..", "skills", s, "SKILL.md")) {
+			skillPath := filepath.Join(dir, "..", "skills", s, "SKILL.md")
+			b, err := os.ReadFile(skillPath)
+			if err != nil {
 				t.Errorf("%s lists skills/%s/SKILL.md, which does not exist", integ, s)
+				continue
+			}
+			if strings.Contains(string(b), "\r") {
+				t.Errorf("skills/%s/SKILL.md has CR line endings", s)
 			}
 		}
+	}
+	if !slices.Contains(conf["apexcode"], "fleet-hardware-agent") {
+		t.Errorf("workflows.conf apexcode missing fleet-hardware-agent: %v", conf["apexcode"])
+	}
+	if slices.Contains(conf["t3"], "fleet-hardware-agent") {
+		t.Errorf("workflows.conf t3 must not include ApexCode-only skill fleet-hardware-agent: %v", conf["t3"])
 	}
 	for _, n := range []string{
 		"workflows.conf",

@@ -160,8 +160,11 @@ import type {
   SwarmBoardPost,
   SwarmDaemonStatus,
   SwarmFeatureTask,
+  FleetAdvisory,
+  FleetAdvisorySeverity,
   FleetPreferences,
   FleetTelemetrySnapshot,
+  FleetWatcherSkillStatus,
   HostHardwarePrefs,
   HostHardwareProfile,
   WorkloadSlotOffer,
@@ -250,6 +253,7 @@ export const SWARM_METHODS = {
   daemonStatus: `${SWARM_SERVICE_FQN}.DaemonStatus`,
   ensureDaemon: `${SWARM_SERVICE_FQN}.EnsureDaemon`,
   getFleetTelemetry: `${SWARM_SERVICE_FQN}.GetFleetTelemetry`,
+  checkFleetWatcherSkill: `${SWARM_SERVICE_FQN}.CheckFleetWatcherSkill`,
   getFleetPreferences: `${SWARM_SERVICE_FQN}.GetFleetPreferences`,
   setFleetPreferences: `${SWARM_SERVICE_FQN}.SetFleetPreferences`,
   updateSwarmHostHardwarePrefs: `${SWARM_SERVICE_FQN}.UpdateSwarmHostHardwarePrefs`,
@@ -931,6 +935,7 @@ export interface BackendClient {
   getSwarmDaemonStatus(): Promise<SwarmDaemonStatus>;
   ensureSwarmDaemon(): Promise<SwarmDaemonStatus>;
   getFleetTelemetry(): Promise<FleetTelemetrySnapshot>;
+  checkFleetWatcherSkill(): Promise<FleetWatcherSkillStatus>;
   getFleetPreferences(): Promise<FleetPreferences>;
   setFleetPreferences(prefs: FleetPreferences): Promise<FleetPreferences>;
   updateSwarmHostHardwarePrefs(hostId: string, prefs: HostHardwarePrefs): Promise<FleetPreferences>;
@@ -2938,9 +2943,50 @@ function fleetPreferences(raw: unknown): FleetPreferences {
   return { preferLinux: raw.preferLinux !== false, hosts: Object.fromEntries(hosts) };
 }
 
+function fleetAdvisorySeverity(raw: unknown): FleetAdvisorySeverity {
+  return raw === 'critical' || raw === 'warn' || raw === 'info' ? raw : 'info';
+}
+
+function fleetAdvisories(raw: unknown): FleetAdvisory[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return records(raw).flatMap((a): FleetAdvisory[] => {
+    const key = asString(a.key);
+    const condition = asString(a.condition);
+    const hostId = asString(a.hostId);
+    const summary = asString(a.summary);
+    if (!key && !condition && !summary) return [];
+    const out: FleetAdvisory = {
+      key: key || `${condition}:${hostId}`,
+      condition,
+      severity: fleetAdvisorySeverity(a.severity),
+      hostId,
+      hostName: asString(a.hostName) || hostId,
+      summary,
+      recommendation: asString(a.recommendation),
+    };
+    const targetHostId = asString(a.targetHostId);
+    if (targetHostId) out.targetHostId = targetHostId;
+    const targetHostName = asString(a.targetHostName);
+    if (targetHostName) out.targetHostName = targetHostName;
+    const evidence = asStringArray(a.evidence);
+    if (evidence.length > 0) out.evidence = evidence;
+    return [out];
+  });
+}
+
+function fleetWatcherSkillStatus(raw: unknown): FleetWatcherSkillStatus {
+  const candidate = unwrapEventData(raw);
+  if (!isRecord(candidate)) throw new Error('Invalid fleet watcher skill status');
+  return {
+    installed: candidate.installed === true,
+    skillName: asString(candidate.skillName) || 'fleet-hardware-agent',
+    installHint: asString(candidate.installHint),
+  };
+}
+
 function fleetTelemetry(raw: unknown): FleetTelemetrySnapshot {
   if (!isRecord(raw)) throw new Error('Invalid fleet telemetry');
-  return { hosts: records(raw.hosts).filter(h => asString(h.hostId)).map(h => {
+  const hosts = records(raw.hosts).filter(h => asString(h.hostId)).map(h => {
     const w = isRecord(h.watchdog) ? h.watchdog : undefined;
     return {
       hostId: asString(h.hostId), name: asString(h.name), reachable: h.reachable === true,
@@ -2955,7 +3001,9 @@ function fleetTelemetry(raw: unknown): FleetTelemetrySnapshot {
         diskFreeGb: freeSpace(w.diskFreeGb, w.diskTotalGb), diskTotalGb: capacity(w.diskTotalGb),
       },
     };
-  }) };
+  });
+  const advisories = fleetAdvisories(raw.advisories);
+  return advisories ? { hosts, advisories } : { hosts };
 }
 
 export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnapshot {
@@ -6624,6 +6672,10 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return fleetTelemetry(await adapter.callByName(SWARM_METHODS.getFleetTelemetry));
     },
 
+    async checkFleetWatcherSkill() {
+      return fleetWatcherSkillStatus(await adapter.callByName(SWARM_METHODS.checkFleetWatcherSkill));
+    },
+
     async getFleetPreferences() {
       return fleetPreferences(await adapter.callByName(SWARM_METHODS.getFleetPreferences));
     },
@@ -7364,6 +7416,12 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
           return { hosts: listHosts().map(({ profile, connected }) => ({
             hostId: profile.id, name: profile.name, reachable: connected,
           })) };
+        case SWARM_METHODS.checkFleetWatcherSkill:
+          return {
+            installed: true,
+            skillName: 'fleet-hardware-agent',
+            installHint: 'Run scripts/install.ps1 -Integration apexcode (Windows) or scripts/install.sh --integration apexcode (macOS/Linux), then refresh.',
+          } satisfies FleetWatcherSkillStatus;
         case SWARM_METHODS.getFleetPreferences:
           return fleet;
         case SWARM_METHODS.setFleetPreferences:

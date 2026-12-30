@@ -1153,6 +1153,12 @@ func (m *SessionManager) Agents() []AgentInfo {
 // CreateThread validates the harness, workspace (or scratch dir) and cwd, adds a thread to the roster and starts it in
 // the background. It returns at once with the thread starting; a failed start ends in the error state.
 func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, error) {
+	role := strings.TrimSpace(req.Role)
+	switch role {
+	case "", RoleOrchestrator, RoleFleetHardwareAgent:
+	default:
+		return ThreadInfo{}, fmt.Errorf("invalid thread role %q", role)
+	}
 	wsID := strings.TrimSpace(req.WorkspaceID)
 	var cwd string
 	if !req.Scratch {
@@ -1252,6 +1258,7 @@ func (m *SessionManager) CreateThread(req CreateThreadRequest) (ThreadInfo, erro
 	}
 	t := m.newThread("t"+n, wsID, title)
 	t.scratch = req.Scratch
+	t.role = role
 	t.titleSource = titleSource
 	t.userRenamed = (titleSource == TitleSourceUser)
 	t.setAccountID(accountID)
