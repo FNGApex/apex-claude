@@ -67,6 +67,7 @@ func makeHost(
 func TestValidWorkloadClass(t *testing.T) {
 	valid := []WorkloadClass{
 		WorkloadLinuxDev,
+		WorkloadLinuxOnly,
 		WorkloadCPUHeavy,
 		WorkloadRAMHeavy,
 		WorkloadGPUCUDA,
@@ -441,21 +442,52 @@ func TestSelectFleetHost_WindowsOnlyAndExplicitLinuxDev(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_linux_dev_strictly_rejects_windows_and_refuses_windows_fallback", func(t *testing.T) {
+	t.Run("linux_only_uses_linux_dev_slots", func(t *testing.T) {
+		for _, class := range []WorkloadClass{WorkloadLinuxDev, WorkloadLinuxOnly} {
+			dec := SelectFleetHost([]FleetHostCandidate{winHost, linuxHost}, FleetSchedulerPreferences{}, PlacementRequest{WorkloadClass: class})
+			if dec.SelectedHostID != linuxHost.HostID || dec.FallbackUsed || dec.WorkloadClass != class {
+				t.Fatalf("expected Linux for %s, got %+v", class, dec)
+			}
+		}
+	})
+
+	t.Run("linux_dev_local_windows_fallback", func(t *testing.T) {
 		offlineLinux := linuxHost
 		offlineLinux.Reachable = false
-
-		dec := SelectFleetHost(
-			[]FleetHostCandidate{offlineLinux, winHost},
-			FleetSchedulerPreferences{PreferLinux: true},
-			PlacementRequest{WorkloadClass: WorkloadLinuxDev}, // AllowLocalFallback nil -> true, must STILL refuse Windows!
-		)
-		if dec.SelectedHostID != "" || dec.FallbackUsed || dec.WorkloadClass != WorkloadLinuxDev {
-			t.Fatalf("expected no fallback to Windows for explicit linux_dev, got %+v", dec)
+		hosts := []FleetHostCandidate{offlineLinux, winHost}
+		for _, allow := range []*bool{nil, boolPtr(true)} {
+			dec := SelectFleetHost(hosts, FleetSchedulerPreferences{}, PlacementRequest{WorkloadClass: WorkloadLinuxDev, AllowLocalFallback: allow})
+			if dec.SelectedHostID != "local" || !dec.FallbackUsed || dec.WorkloadClass != WorkloadLinuxDev ||
+				dec.Reason != "no eligible Linux host available; falling back to local Windows" {
+				t.Fatalf("unexpected Windows fallback: %+v", dec)
+			}
 		}
-		for _, c := range dec.Candidates {
-			if c.HostID == "local" && c.RejectReason != "requires linux host" {
-				t.Fatalf("expected 'requires linux host' on local, got %+v", c)
+		for _, req := range []PlacementRequest{
+			{WorkloadClass: WorkloadLinuxOnly, AllowLocalFallback: boolPtr(true)},
+			{WorkloadClass: WorkloadLinuxDev, AllowLocalFallback: boolPtr(false)},
+			{WorkloadClass: WorkloadLinuxDev, RequiredHarness: "codex"},
+			{WorkloadClass: WorkloadLinuxDev, RequiredTags: []string{"fast"}},
+			{WorkloadClass: WorkloadLinuxDev, MinRAMFreeGB: 48},
+			{WorkloadClass: WorkloadLinuxDev, MinVRAMFreeMB: 4096},
+			{WorkloadClass: WorkloadLinuxDev, ExcludeHostIDs: []string{"local"}},
+		} {
+			dec := SelectFleetHost(hosts, FleetSchedulerPreferences{}, req)
+			if dec.SelectedHostID != "" || dec.FallbackUsed {
+				t.Fatalf("unexpected fallback for %+v: %+v", req, dec)
+			}
+		}
+		for _, change := range []func(*FleetHostCandidate){
+			func(c *FleetHostCandidate) { c.HostID, c.IsLocal = "remote", false },
+			func(c *FleetHostCandidate) { c.Reachable = false },
+			func(c *FleetHostCandidate) { c.PreRejectReason = "repo mismatch" },
+			func(c *FleetHostCandidate) { c.Watchdog = nil },
+			func(c *FleetHostCandidate) { c.Hardware = &HostHardwareProfile{OS: "darwin"} },
+		} {
+			c := winHost
+			change(&c)
+			dec := SelectFleetHost([]FleetHostCandidate{c}, FleetSchedulerPreferences{}, PlacementRequest{WorkloadClass: WorkloadLinuxDev})
+			if dec.SelectedHostID != "" || dec.FallbackUsed {
+				t.Fatalf("unexpected fallback for %+v: %+v", c, dec)
 			}
 		}
 	})
