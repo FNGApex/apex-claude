@@ -319,6 +319,7 @@ type persistedHarnessInstall struct {
 	BinPath     string `json:"binPath,omitempty"`
 	Version     string `json:"version,omitempty"`
 	InstalledAt string `json:"installedAt,omitempty"`
+	Nonce       string `json:"installNonce,omitempty"`
 }
 
 type harnessRegistryFile struct {
@@ -362,7 +363,8 @@ type HarnessManager struct {
 	probeAuth     func(harnessID, accDir string) (bool, string)
 	probeModels   func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error)
 	trustToolPath func(string) bool // test override for host tool discovery
-	daemon        bool              // set when serving HarnessLogins
+	unlinkMarker  func(string) error
+	daemon        bool // set when serving HarnessLogins
 
 	mu              sync.Mutex
 	hostOS          string // runtime.GOOS; tests set another
@@ -388,6 +390,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 		emitter:        emitter,
 		now:            time.Now,
 		runCmd:         defaultRunCmd,
+		unlinkMarker:   os.Remove,
 		openGUI:        defaultLaunchTerminal,
 		installs:       map[string]persistedHarnessInstall{},
 		activeAccounts: map[string]string{},
@@ -399,8 +402,8 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 }
 
 func defaultRunCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
-	if dir, ok := ctx.Value(hostInstallKey{}).(ownDir); ok {
-		return nil, runHostInstaller(ctx, dir, name, args...)
+	if install, ok := ctx.Value(hostInstallKey{}).(hostInstall); ok {
+		return nil, runHostInstaller(ctx, install.ownDir, name, args...)
 	}
 	path, err := acp.Resolve(name, acp.FallbackDirs())
 	if err != nil {
@@ -663,9 +666,8 @@ var (
 	ErrAccountBusy         = errors.New("a sign-in or another change of this account is running; try again when it has ended")
 )
 
-// change makes one change of the registry. No other process changes it meanwhile, fn sees what they wrote, and nothing
-// changes unless the result is on disk. fn runs under m.mu.
-func (m *HarnessManager) change(fn func() error) error {
+// withRegistryLocked runs fn with a current registry under both the process lock and m.mu.
+func (m *HarnessManager) withRegistryLocked(fn func() error) error {
 	if m.root != "" {
 		if err := os.MkdirAll(m.root, 0o700); err != nil { // the lock would make it readable for others
 			return err
@@ -682,17 +684,28 @@ func (m *HarnessManager) change(fn func() error) error {
 	if err := m.reloadLocked(); err != nil {
 		return err
 	}
-	nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
-	err := fn()
-	if err == nil {
-		if err = m.saveLocked(); err != nil {
-			err = fmt.Errorf("save the harness registry: %w", err)
+	return fn()
+}
+
+// change rolls back even if fn panics, before another reader can reuse the cached registry.
+func (m *HarnessManager) change(fn func() error) error {
+	return m.withRegistryLocked(func() error {
+		nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
+		saved := false
+		defer func() {
+			if !saved {
+				m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
+			}
+		}()
+		if err := fn(); err != nil {
+			return err
 		}
-	}
-	if err != nil {
-		m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
-	}
-	return err
+		if err := m.saveLocked(); err != nil {
+			return fmt.Errorf("save the harness registry: %w", err)
+		}
+		saved = true
+		return nil
+	})
 }
 
 // lockAccount keeps other processes from signing in, changing or removing an account until the lock is released.
@@ -964,7 +977,7 @@ func (m *HarnessManager) AgentInfos() []AgentInfo {
 
 // InstallHarness installs (or updates) one managed harness after explicit user permission.
 func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath string) (ManagedHarnessStatus, error) {
-	hostDir, remote := ctx.Value(hostInstallKey{}).(ownDir)
+	hostDir, remote := ctx.Value(hostInstallKey{}).(hostInstall)
 	if err := ctx.Err(); err != nil {
 		return ManagedHarnessStatus{}, err
 	}
@@ -1083,6 +1096,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 			BinPath:     binPath,
 			Version:     ver,
 			InstalledAt: m.now().UTC().Format(time.RFC3339),
+			Nonce:       hostDir.nonce,
 		}
 		// Ensure at least one default account exists so the user can sign in right away.
 		if !slices.ContainsFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }) {

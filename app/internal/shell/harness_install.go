@@ -2,7 +2,10 @@ package shell
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,6 +79,13 @@ func installMessage(ctx context.Context, err error) string {
 // hostInstallKey identifies the fresh directory of a daemon installation to the managed installer and command runner.
 type hostInstallKey struct{}
 
+type hostInstall struct {
+	ownDir
+	nonce string
+}
+
+const installNonceBytes = 16
+
 func (m *HarnessManager) installMarker(id string) string {
 	return filepath.Join(m.root, "bin", "."+id+"-installing")
 }
@@ -124,10 +134,21 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 	}
 	marker := m.installMarker(id)
 	f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		// A previous attempt may have committed before losing the final unlink.
+		return m.finishHostInstall(id)
+	}
 	if err != nil {
 		return swarm.HarnessInstallPermissions
 	}
-	_ = f.Close()
+	var random [installNonceBytes]byte
+	rand.Read(random[:])
+	nonce := hex.EncodeToString(random[:])
+	_, err = f.WriteString(nonce)
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		_ = os.Remove(marker)
+		return swarm.HarnessInstallPermissions
+	}
 	dir := m.installDir(id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		_ = os.Remove(marker)
@@ -143,15 +164,59 @@ func (m *HarnessManager) installOnHost(ctx context.Context, id string) error {
 			_ = os.Remove(marker)
 		}
 	}()
-	ctx = context.WithValue(ctx, hostInstallKey{}, owned)
+	ctx = context.WithValue(ctx, hostInstallKey{}, hostInstall{owned, nonce})
 	if _, err := m.InstallHarness(ctx, id, ""); err != nil {
 		return err
 	}
 	committed = true
-	if err := os.Remove(marker); err != nil {
+	return m.finishHostInstall(id)
+}
+
+// Only the registry transaction that saved the install and its accounts can
+// authorize publication. Serialize retries with other registry writers, and
+// recheck the files even when recovering after a restart.
+func (m *HarnessManager) finishHostInstall(id string) error {
+	err := m.withRegistryLocked(func() error {
+		spec, ok := specByID(id)
+		rec := m.installs[id]
+		if !ok || !rec.Installed || len(rec.Nonce) != 2*installNonceBytes ||
+			m.validateHostInstall(rec.BinPath, spec) != nil {
+			return swarm.HarnessInstallPermissions
+		}
+		marker := m.installMarker(id)
+		if !matchesInstallMarker(marker, rec.Nonce) {
+			return swarm.HarnessInstallPermissions
+		}
+		return m.unlinkMarker(marker)
+	})
+	if err != nil {
 		return swarm.HarnessInstallPermissions
 	}
 	return nil
+}
+
+func matchesInstallMarker(path, nonce string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(nonce)) || !installPathOwner(path, info) {
+		return false
+	}
+	if !os.SameFile(info, info) { // Pin the identity before opening on Windows.
+		return false
+	}
+	f, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(nonce)+1)))
+	if err != nil || string(data) != nonce {
+		return false
+	}
+	current, err := os.Lstat(path)
+	return err == nil && current.Mode().IsRegular() && os.SameFile(info, current)
 }
 
 func (d ownDir) validateInstall(binPath string, spec harnessSpec) error {
