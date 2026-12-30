@@ -1,10 +1,15 @@
 import { parseMessageSegments } from './markdown';
+import { formatDisplayPath, type PathFormatContext } from './paths';
+import { extractSkillRead, type SkillReadInfo } from './skillRead';
 import {
   computeLineDiff,
   isCollapsibleBlock,
   toolDisplayTitle,
+  type DiffBlock,
+  type DiffLine,
   type DisplayBlock,
   type StreamBlock,
+  type ToolCallBlock,
 } from './stream';
 
 export interface HighlightSpan {
@@ -120,7 +125,7 @@ export function formatToolJsonForSearch(value: unknown): string {
  * Extracts searchable text fragments from a stream block in the exact order they render.
  * Assistant blocks use `parseMessageSegments` so offsets match rendered prose + code segments.
  */
-export function getBlockSearchTexts(block: StreamBlock): string[] {
+export function getBlockSearchTexts(block: StreamBlock, pathCtx?: PathFormatContext): string[] {
   switch (block.kind) {
     case 'user':
       return [block.text];
@@ -131,7 +136,17 @@ export function getBlockSearchTexts(block: StreamBlock): string[] {
     case 'thought':
       return [block.text];
     case 'tool_call': {
-      const parts: string[] = [toolDisplayTitle(block)];
+      const skill = extractSkillRead(block, pathCtx);
+      if (skill) {
+        const parts = [skill.name, skill.displayPath];
+        if (skill.description) parts.push(skill.description);
+        if (skill.body) parts.push(skill.body);
+        for (const raw of [block.rawInput, block.rawOutput]) {
+          if (raw !== undefined && raw !== null) parts.push(formatToolJsonForSearch(raw));
+        }
+        return parts;
+      }
+      const parts: string[] = [toolDisplayTitle(block, pathCtx)];
       if (block.rawInput !== undefined && block.rawInput !== null) {
         parts.push(formatToolJsonForSearch(block.rawInput));
       }
@@ -147,7 +162,7 @@ export function getBlockSearchTexts(block: StreamBlock): string[] {
     }
     case 'diff': {
       const diff = computeLineDiff(block.oldText, block.newText);
-      return [block.path, ...diff.lines.map((line) => line.text)];
+      return [formatDisplayPath(block.path, pathCtx), ...diff.lines.map((line) => line.text)];
     }
     case 'a2a_message':
       return [block.summary, block.body];
@@ -166,6 +181,7 @@ export function getBlockSearchTexts(block: StreamBlock): string[] {
 export function searchStreamBlocks(
   blocks: readonly DisplayBlock[],
   query: string,
+  pathCtx?: PathFormatContext,
 ): ScrollbackSearchResult {
   const trimmed = query.trim();
   if (!trimmed) {
@@ -185,7 +201,7 @@ export function searchStreamBlocks(
     const startOffset = matches.length;
     let blockCount = 0;
     const collapsible = isCollapsibleBlock(block);
-    for (const fragment of getBlockSearchTexts(block)) {
+    for (const fragment of getBlockSearchTexts(block, pathCtx)) {
       const count = countMatchesInText(fragment, trimmed);
       for (let i = 0; i < count; i++) {
         const entry: ScrollbackMatch = {
@@ -230,6 +246,79 @@ export function searchStreamBlocks(
     blockOffsets,
     blockMatchCounts,
   };
+}
+
+/** Returns each fragment's global match offset, walking `fragments` in render order. */
+function fragmentOffsets(fragments: readonly string[], start: number, query: string): number[] {
+  let cursor = start;
+  return fragments.map((fragment) => {
+    const offset = cursor;
+    cursor += countMatchesInText(fragment, query);
+    return offset;
+  });
+}
+
+/** Match offsets for the fields of a normal (non-skill) tool call card. */
+export function computeToolSearchOffsets(
+  block: ToolCallBlock,
+  blockMatchOffset: number,
+  query: string,
+  pathCtx?: PathFormatContext,
+): { title: number; input: number; content: number[]; output: number } {
+  const [title, input, ...rest] = fragmentOffsets(
+    [
+      toolDisplayTitle(block, pathCtx),
+      formatToolJsonForSearch(block.rawInput),
+      // One slot per content item so `content` stays index-aligned with `block.content`.
+      ...block.content.map((item) => (item.type === 'text' ? (item.text ?? '') : '')),
+      '',
+    ],
+    blockMatchOffset,
+    query,
+  );
+  const output = rest.pop() as number;
+  return { title, input, content: rest, output };
+}
+
+/** Match offsets for a skill-read card; `rawMatchCount` counts hits in raw input + output. */
+export function computeSkillSearchOffsets(
+  block: ToolCallBlock,
+  skill: SkillReadInfo,
+  blockMatchOffset: number,
+  query: string,
+): {
+  name: number;
+  path: number;
+  description: number;
+  body: number;
+  input: number;
+  output: number;
+  rawMatchCount: number;
+} {
+  const rawInput = formatToolJsonForSearch(block.rawInput);
+  const rawOutput = formatToolJsonForSearch(block.rawOutput);
+  const [name, path, description, body, input, output] = fragmentOffsets(
+    [skill.name, skill.displayPath, skill.description ?? '', skill.body, rawInput, rawOutput],
+    blockMatchOffset,
+    query,
+  );
+  const rawMatchCount = countMatchesInText(rawInput, query) + countMatchesInText(rawOutput, query);
+  return { name, path, description, body, input, output, rawMatchCount };
+}
+
+export function computeDiffSearchOffsets(
+  block: DiffBlock,
+  diffLines: readonly DiffLine[],
+  blockMatchOffset: number,
+  query: string,
+  pathCtx?: PathFormatContext,
+): { path: number; lines: number[] } {
+  const [path, ...lines] = fragmentOffsets(
+    [formatDisplayPath(block.path, pathCtx), ...diffLines.map((line) => line.text)],
+    blockMatchOffset,
+    query,
+  );
+  return { path, lines };
 }
 
 export function stepMatchIndex(current: number, total: number, delta: 1 | -1): number {

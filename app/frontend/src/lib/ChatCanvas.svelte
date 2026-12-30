@@ -43,6 +43,7 @@
     parseLegacyA2AEnvelope,
     parseSwarmSystemBlock,
   } from './messages';
+  import type { PathFormatContext, WorkspaceRootEntry } from './paths';
   import PermissionPrompt from './PermissionPrompt.svelte';
   import QuestionCard from './QuestionCard.svelte';
   import VaultRequestPrompt, { type VaultRequestApprovePayload } from './VaultRequestPrompt.svelte';
@@ -68,6 +69,7 @@
     nextDisplayBlockFocus,
     prependHistoryPage,
     toggleBlock,
+    toolDisplayTitle,
     type DisplayBlock,
     type SessionState,
   } from './stream';
@@ -139,6 +141,7 @@
     envStatus?: EnvironmentStatus | null;
     workspaceEnvTarget?: string;
     workspaceEnvSummary?: string;
+    workspaceRoots?: readonly (string | WorkspaceRootEntry)[];
     agents: AgentInfo[];
     focused: boolean;
     voiceStatus?: VoiceStatus | null;
@@ -175,6 +178,7 @@
     envStatus = null,
     workspaceEnvTarget = '',
     workspaceEnvSummary = '',
+    workspaceRoots = [],
     agents,
     focused,
     voiceStatus = null,
@@ -986,6 +990,7 @@
 
   let session = $derived(thread.session);
   let effectiveCwd = $derived((session.cwd || thread.info.cwd || '').trim());
+  let pathCtx = $derived<PathFormatContext>({ cwd: effectiveCwd, workspaceRoots });
   let activePermission = $derived(session.pendingPermissions[0] ?? null);
   let activeQuestion = $derived(session.pendingQuestions[0] ?? null);
   let isRecovering = $derived(session.recovering);
@@ -1102,7 +1107,7 @@
   }
 
   let displayBlocks = $derived(
-    groupToolBlocks(filteredBlocks, groupCollapsedOverrides, !autoExpandTools),
+    groupToolBlocks(filteredBlocks, groupCollapsedOverrides, !autoExpandTools, pathCtx),
   );
 
   // Honor per-ACP autoExpandTools pref for newly arriving tool_call blocks without overriding manual collapses.
@@ -1170,7 +1175,7 @@
   let hasCollapsible = $derived(displayBlocks.some(isDisplayCollapsibleBlock));
 
   let activeSearchQuery = $derived(searchOpen ? searchQuery.trim() : '');
-  let searchResult = $derived(searchStreamBlocks(displayBlocks, activeSearchQuery));
+  let searchResult = $derived(searchStreamBlocks(displayBlocks, activeSearchQuery, pathCtx));
   let totalMatches = $derived(searchResult.matches.length);
 
   let layoutMetrics = $derived.by(() => {
@@ -3502,6 +3507,8 @@
                     {block}
                     focused={focused && session.focusedBlockId === block.id}
                     focusedBlockId={focused ? session.focusedBlockId : null}
+                    cwd={effectiveCwd}
+                    {workspaceRoots}
                     searchQuery={activeSearchQuery}
                     blockMatchOffset={blockOffset}
                     blockMatchCount={blockCount}
@@ -3572,6 +3579,8 @@
           request={activePermission}
           queueCount={session.pendingPermissions.length}
           busy={respondingPermissionId === activePermission.requestId}
+          cwd={effectiveCwd}
+          {workspaceRoots}
           onRespond={(resp) => void handleRespondPermission(resp)}
           onCancelTurn={() => void handleCancelTurn()}
         />
@@ -3579,7 +3588,16 @@
 
       {#if activePermission && viewOnly}
         <div class="host-notice" role="status">
-          <span>Permission requested: {activePermission.title}. The lock holder has to answer.</span>
+          <span title={activePermission.title}>
+            Permission requested: {toolDisplayTitle(
+              {
+                title: activePermission.title,
+                rawInput: undefined,
+                toolKind: activePermission.toolKind,
+              },
+              pathCtx,
+            )}. The lock holder has to answer.
+          </span>
         </div>
       {/if}
 

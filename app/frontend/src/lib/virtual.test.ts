@@ -392,3 +392,33 @@ describe('virtualized TUI scrollback', () => {
     expect(estimateBlockHeight(legacyA2AUser)).toBeGreaterThan(estimateBlockHeight(plainUser));
   });
 });
+
+describe('skill-read height estimates', () => {
+  const skill = (id: string, body: string, collapsed: boolean): StreamBlock => ({
+    id: `tool:${id}`,
+    kind: 'tool_call',
+    toolCallId: id,
+    title: 'Read .agents/skills/main/SKILL.md',
+    toolKind: 'read',
+    status: 'completed',
+    rawInput: { path: '.agents/skills/main/SKILL.md' },
+    content: [{ type: 'text', text: `---\nname: main\ndescription: d\n---\n${body}` }],
+    locations: [],
+    collapsed,
+  });
+
+  it('keeps collapsed reads compact and clamps the expanded body', () => {
+    expect(estimateBlockHeight(skill('1', 'x\n'.repeat(200), true))).toBe(34);
+    expect(estimateBlockHeight(skill('1', 'a\nb', false))).toBe(36 + 20 + 2 * 18 + 28 + 6);
+    expect(estimateBlockHeight(skill('1', 'x\n'.repeat(200), false))).toBe(36 + 20 + 20 * 18 + 28 + 6);
+    expect(estimateBlockHeight(skill('1', '', false))).toBe(36 + 20 + 28 + 6);
+  });
+
+  it('sums skill children of an expanded tool_group', () => {
+    const blocks = [skill('1', 'a', false), skill('2', 'b', true)];
+    const [collapsed] = groupToolBlocks(blocks);
+    expect(estimateBlockHeight(collapsed)).toBe(34);
+    const [open] = groupToolBlocks(blocks, { 'tool_group:tool:1': false });
+    expect(estimateBlockHeight(open)).toBe(34 + (36 + 20 + 18 + 28 + 6) + 34);
+  });
+});

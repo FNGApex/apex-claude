@@ -1,17 +1,42 @@
 <script lang="ts">
   import { findRejectOption, permissionOptionHotkey } from './commands';
-  import { computeLineDiff } from './stream';
+  import {
+    formatDisplayPath,
+    formatLocationsDisplay,
+    formatLocationsRaw,
+    type PathFormatContext,
+    type WorkspaceRootEntry,
+  } from './paths';
+  import { computeLineDiff, toolDisplayTitle } from './stream';
   import type { PermissionOption, PermissionRequest, PermissionResponse } from './types';
 
   interface Props {
     request: PermissionRequest;
     queueCount: number;
     busy: boolean;
+    cwd?: string;
+    workspaceRoots?: readonly (string | WorkspaceRootEntry)[];
     onRespond: (response: PermissionResponse) => void;
     onCancelTurn: () => void;
   }
 
-  let { request, queueCount, busy, onRespond, onCancelTurn }: Props = $props();
+  let {
+    request,
+    queueCount,
+    busy,
+    cwd = '',
+    workspaceRoots = [],
+    onRespond,
+    onCancelTurn,
+  }: Props = $props();
+
+  let pathCtx = $derived<PathFormatContext>({ cwd, workspaceRoots });
+  let displayTitle = $derived(
+    toolDisplayTitle(
+      { title: request.title, rawInput: undefined, toolKind: request.toolKind },
+      pathCtx,
+    ),
+  );
 
   let hasRejectOption = $derived(findRejectOption(request.options) !== undefined);
 
@@ -53,7 +78,7 @@
       {#if request.toolKind}
         <span class="perm-kind">{request.toolKind}</span>
       {/if}
-      <span class="perm-title">{request.title}</span>
+      <span class="perm-title" title={request.title}>{displayTitle}</span>
       {#if queueCount > 1}
         <span class="perm-queue tabular-nums">+{queueCount - 1} queued</span>
       {/if}
@@ -64,10 +89,8 @@
   </div>
 
   {#if request.locations && request.locations.length > 0}
-    <div class="perm-detail perm-locations">
-      {request.locations
-        .map((loc) => (loc.line !== undefined ? `${loc.path}:${loc.line}` : loc.path))
-        .join(', ')}
+    <div class="perm-detail perm-locations" title={formatLocationsRaw(request.locations)}>
+      {formatLocationsDisplay(request.locations, pathCtx)}
     </div>
   {/if}
 
@@ -82,7 +105,9 @@
           {@const diff = computeLineDiff(item.oldText ?? '', item.newText ?? '')}
           <div class="perm-diff">
             <div class="perm-diff-head">
-              <span class="perm-diff-path">{item.path || 'diff'}</span>
+              <span class="perm-diff-path" title={item.path || undefined}>
+                {item.path ? formatDisplayPath(item.path, pathCtx) : 'diff'}
+              </span>
               <span class="perm-diff-stats tabular-nums">
                 <span class="add">+{diff.added}</span>
                 <span class="del">-{diff.removed}</span>

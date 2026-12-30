@@ -1,11 +1,22 @@
 import { describe, expect, it } from 'vitest';
+import { extractSkillRead } from './skillRead';
 import {
+  computeDiffSearchOffsets,
+  computeSkillSearchOffsets,
+  computeToolSearchOffsets,
   countMatchesInText,
+  getBlockSearchTexts,
   searchStreamBlocks,
   splitHighlightSegments,
   stepMatchIndex,
 } from './search';
-import { groupToolBlocks, type StreamBlock } from './stream';
+import {
+  computeLineDiff,
+  groupToolBlocks,
+  type DiffBlock,
+  type StreamBlock,
+  type ToolCallBlock,
+} from './stream';
 
 describe('splitHighlightSegments', () => {
   it('returns unhighlighted text when query is empty or absent', () => {
@@ -171,5 +182,83 @@ describe('searchStreamBlocks', () => {
     expect(result.blockMatchCounts['tool_group:tool:1']).toBe(2);
     expect(result.blockOffsets['tool:1']).toBe(0);
     expect(result.blockOffsets['tool:2']).toBe(1);
+  });
+});
+
+describe('search offsets with workspace-relative paths and skill reads', () => {
+  const pathCtx = { cwd: '/home/me/repo' };
+  const skillBlock: ToolCallBlock = {
+    id: 'tool:skill',
+    kind: 'tool_call',
+    toolCallId: 's',
+    title: 'Read /home/me/repo/.agents/skills/needle/SKILL.md',
+    toolKind: 'read',
+    status: 'completed',
+    rawInput: { path: '/home/me/repo/.agents/skills/needle/SKILL.md' },
+    rawOutput: { output: 'needle raw' },
+    content: [
+      { type: 'text', text: '---\nname: needle\ndescription: a needle\n---\nneedle body needle' },
+    ],
+    locations: [],
+    collapsed: true,
+  };
+  const plain: ToolCallBlock = {
+    id: 'tool:plain',
+    kind: 'tool_call',
+    toolCallId: 'p',
+    title: 'Edit /home/me/repo/needle.ts',
+    toolKind: 'edit',
+    status: 'completed',
+    rawInput: { q: 'needle' },
+    rawOutput: 'needle',
+    content: [{ type: 'diff' }, { type: 'text', text: 'needle needle' }],
+    locations: [],
+    collapsed: true,
+  };
+  const diff: DiffBlock = {
+    id: 'diff:p:0',
+    kind: 'diff',
+    toolCallId: 'p',
+    path: '/home/me/repo/needle.ts',
+    oldText: 'needle\n',
+    newText: 'needle needle\n',
+    collapsed: true,
+  };
+
+  it('aligns every offset helper with searchStreamBlocks, inside a tool_group', () => {
+    const grouped = groupToolBlocks([skillBlock, plain, diff], undefined, true, pathCtx);
+    const result = searchStreamBlocks(grouped, 'needle', pathCtx);
+    const start = (id: string) => result.blockOffsets[id];
+    const end = (id: string) => start(id) + result.blockMatchCounts[id];
+
+    const skill = extractSkillRead(skillBlock, pathCtx)!;
+    const s = computeSkillSearchOffsets(skillBlock, skill, start(skillBlock.id), 'needle');
+    // name(1) path(1) description(1) body(2) rawInput(1) rawOutput(1)
+    expect([s.name, s.path, s.description, s.body, s.input, s.output]).toEqual([0, 1, 2, 3, 5, 6]);
+    expect(s.rawMatchCount).toBe(2);
+    expect(end(skillBlock.id)).toBe(s.output + 1);
+
+    const t = computeToolSearchOffsets(plain, start(plain.id), 'needle', pathCtx);
+    expect(t).toEqual({ title: 7, input: 8, content: [9, 9], output: 11 });
+    expect(end(plain.id)).toBe(t.output + 1);
+
+    const lines = computeLineDiff(diff.oldText, diff.newText).lines;
+    const d = computeDiffSearchOffsets(diff, lines, start(diff.id), 'needle', pathCtx);
+    expect(d).toEqual({ path: 12, lines: [13, 14] });
+    expect(end(diff.id)).toBe(16);
+    expect(result.matches).toHaveLength(16);
+    expect(result.blockMatchCounts['tool_group:tool:skill']).toBe(16);
+  });
+
+  it('searches the displayed path, not the absolute one, and leaves prose untouched', () => {
+    expect(searchStreamBlocks([diff], '/home/me', pathCtx).matches).toHaveLength(0);
+    expect(getBlockSearchTexts(diff, pathCtx)[0]).toBe('needle.ts');
+    expect(getBlockSearchTexts(plain, pathCtx)[0]).toBe('Edit needle.ts');
+    for (const kind of ['user', 'thought', 'assistant'] as const) {
+      const text = 'see /home/me/repo/a.ts';
+      expect(
+        getBlockSearchTexts({ id: 'x', kind, text, collapsed: true } as StreamBlock, pathCtx),
+      ).toEqual([text]);
+    }
   });
 });

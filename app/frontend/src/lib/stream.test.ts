@@ -20,6 +20,7 @@ import {
   type A2AMessageBlock,
   type DiffBlock,
   type SessionState,
+  type StreamBlock,
   type ThoughtBlock,
   type ToolCallBlock,
 } from './stream';
@@ -829,6 +830,8 @@ describe('groupToolBlocks and nextDisplayBlockFocus', () => {
       pending: 0,
       thoughts: 1,
       diffs: 1,
+      skills: 0,
+      skillNames: [],
     });
     expect(group.previewTitle).toBe('edit b.ts');
     expect(group.blocks.map((b) => b.id)).toEqual([
@@ -1260,5 +1263,59 @@ describe('groupToolBlocks and nextDisplayBlockFocus', () => {
       kind: 'tool_group',
       previewTitle: 'Check disk partitions',
     });
+  });
+});
+
+describe('workspace-relative titles and skill-read groups', () => {
+  const pathCtx = { cwd: '/home/me/repo' };
+  const call = (
+    id: string,
+    over: Partial<Extract<StreamBlock, { kind: 'tool_call' }>>,
+  ): StreamBlock => ({
+    id: `tool:${id}`,
+    kind: 'tool_call',
+    toolCallId: id,
+    title: 'Read file',
+    toolKind: 'read',
+    status: 'completed',
+    content: [],
+    locations: [],
+    collapsed: true,
+    ...over,
+  });
+  const skill = (id: string, name: string, status: 'completed' | 'failed' = 'completed') =>
+    call(id, {
+      title: `Read /home/me/repo/.agents/skills/${name}/SKILL.md`,
+      status,
+    });
+  const groupOf = (blocks: StreamBlock[]) => {
+    const [group] = groupToolBlocks(blocks, undefined, true, pathCtx);
+    if (group.kind !== 'tool_group') throw new Error('expected a group');
+    return group;
+  };
+
+  it('relativizes titles and summaries but never shell commands or subagent labels', () => {
+    const title = 'Edit /home/me/repo/src/a.ts';
+    expect(toolDisplayTitle({ title, toolKind: 'edit' }, pathCtx)).toBe('Edit src/a.ts');
+    expect(toolDisplayTitle({ title: 'x', rawInput: { summary: title } }, pathCtx)).toBe('Edit src/a.ts');
+    expect(toolDisplayTitle({ title, toolKind: 'edit' })).toBe(title);
+    expect(toolDisplayTitle({ title, toolKind: 'execute' }, pathCtx)).toBe(title);
+    expect(toolDisplayTitle({ title, toolKind: 'terminal' }, pathCtx)).toBe(title);
+    expect(toolDisplayTitle({ title: `[subagent] ${title}` }, pathCtx)).toBe(`[subagent] ${title}`);
+  });
+
+  it('lists deduplicated skill names for a pure skill group', () => {
+    const group = groupOf([skill('1', 'main'), skill('2', 'review'), skill('3', 'main')]);
+    expect(group.counts).toMatchObject({ total: 3, skills: 3, skillNames: ['main', 'review'] });
+    expect(group.previewTitle).toBe('3 skills: main, review');
+  });
+
+  it('prioritizes a failed skill and keeps the latest tool title in mixed groups', () => {
+    expect(groupOf([skill('1', 'main', 'failed'), skill('2', 'review')]).previewTitle).toBe(
+      'Read .agents/skills/main/SKILL.md',
+    );
+    const mixed = groupOf([skill('1', 'main'), call('2', { title: 'Read /home/me/repo/b.ts' })]);
+    expect(mixed.counts).toMatchObject({ total: 2, skills: 1, skillNames: ['main'] });
+    expect(mixed.previewTitle).toBe('Read b.ts');
   });
 });
