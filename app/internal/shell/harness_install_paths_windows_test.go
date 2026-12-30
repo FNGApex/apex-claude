@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -14,6 +15,7 @@ func installTestDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	if checkInstallACLs(dir, dir) {
+		removeSettled(t, dir)
 		return dir
 	}
 	cwd, err := os.Getwd()
@@ -29,15 +31,31 @@ func installTestDir(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Error(err)
-		}
-	})
+	removeSettled(t, dir)
 	if !checkInstallACLs(dir, dir) {
 		t.Fatal("need a private test directory")
 	}
 	return dir
+}
+
+// removeSettled removes dir at the end of the test. Ending the job of a mock CLI does not wait for its processes, and
+// Windows denies the removal of a program until they are gone.
+func removeSettled(t *testing.T, dir string) {
+	t.Helper()
+	t.Cleanup(func() {
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			err := os.RemoveAll(dir)
+			if err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Error(err)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
 }
 
 func installTestSecurity(t *testing.T, descriptor string) *syscall.SecurityAttributes {
