@@ -619,15 +619,14 @@ func TestHostMCPReadBoardWireFormat(t *testing.T) {
 			if status != http.StatusOK || rpcErr != nil || json.Unmarshal(raw, &result) != nil || result.IsError {
 				t.Fatalf("swarm_read: HTTP %d, %v, %s", status, rpcErr, raw)
 			}
-			// RawMessage distinguishes an absent field from an explicit null.
-			if result.StructuredContent != nil || len(result.Content) != 1 || result.Content[0].Type != "text" {
-				t.Fatalf("expected text only: %s", raw)
+			if len(result.Content) != 1 || result.Content[0].Type != "text" || string(result.StructuredContent) != result.Content[0].Text {
+				t.Fatalf("expected matching structured and text content: %s", raw)
 			}
-			var posts []swarm.BoardPost
-			if err := json.Unmarshal([]byte(result.Content[0].Text), &posts); err != nil || posts == nil || len(posts) != len(tc.want) {
-				t.Fatalf("expected JSON array of %d posts: %v, %s", len(tc.want), err, raw)
+			var read swarm.BoardReadResult
+			if err := json.Unmarshal(result.StructuredContent, &read); err != nil || read.Posts == nil || read.Count != len(tc.want) || len(read.Posts) != read.Count {
+				t.Fatalf("expected object with %d posts: %v, %s", len(tc.want), err, raw)
 			}
-			for i, post := range posts {
+			for i, post := range read.Posts {
 				if post.Seq != tc.want[i] {
 					t.Fatalf("post %d: seq %d, want %d", i, post.Seq, tc.want[i])
 				}

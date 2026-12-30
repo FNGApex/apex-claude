@@ -78,6 +78,7 @@ func roleAllowedTools(role string) []string {
 			"swarm_member_add",
 			"swarm_member_retire",
 			"swarm_feature_create",
+			"swarm_merge_hold",
 			"swarm_report_hitl",
 			"swarm_set_plan",
 			"quota_select",
@@ -157,7 +158,7 @@ func allMCPToolDefs() map[string]mcpToolDef {
 		},
 		{
 			Name:        "swarm_read",
-			Description: "Read messages from the swarm board.",
+			Description: "Read messages from the swarm board. Returns {posts, count}.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -170,7 +171,7 @@ func allMCPToolDefs() map[string]mcpToolDef {
 		},
 		{
 			Name:        "swarm_wait",
-			Description: "Park in zero-token waiting state until another member posts to the board after since.",
+			Description: "swarm_wait is non-blocking and returns immediately. End your turn after calling it. apex-swarmd wakes you when a mention or event arrives.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -183,10 +184,15 @@ func allMCPToolDefs() map[string]mcpToolDef {
 		},
 		{
 			Name:        "swarm_status",
-			Description: "Inspect the current swarm snapshot including members, features, merge queue, and watchdog telemetry.",
+			Description: "Inspect members, features, merge queue and pending or recent hardware requests. Compact by default.",
 			InputSchema: map[string]any{
-				"type":                 "object",
-				"properties":           map[string]any{},
+				"type": "object",
+				"properties": map[string]any{
+					"compact":       map[string]any{"type": "boolean", "description": "Summarize active work without prompts (default true). Set false for details and telemetry."},
+					"includePosts":  map[string]any{"type": "boolean", "description": "Include recent board previews (default false). Use swarm_read for complete posts."},
+					"includeKilled": map[string]any{"type": "boolean", "description": "Include killed members (default false)."},
+					"postLimit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Recent posts per swarm when includePosts is true (default 5, maximum 50)."},
+				},
 				"additionalProperties": false,
 			},
 		},
@@ -215,10 +221,12 @@ func allMCPToolDefs() map[string]mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"toolName": map[string]any{"type": "string"},
-					"purpose":  map[string]any{"type": "string"},
-					"command":  map[string]any{"type": "string"},
-					"pool":     map[string]any{"type": "string"},
+					"toolName":  map[string]any{"type": "string"},
+					"purpose":   map[string]any{"type": "string"},
+					"command":   map[string]any{"type": "string"},
+					"pool":      map[string]any{"type": "string"},
+					"commitSha": map[string]any{"type": "string", "description": "Limit approval to this full lowercase Git commit SHA."},
+					"expiresAt": map[string]any{"type": "string", "format": "date-time", "description": "Approval expires at this future RFC3339 timestamp."},
 				},
 				"required":             []string{"toolName", "purpose"},
 				"additionalProperties": false,
@@ -308,12 +316,29 @@ func allMCPToolDefs() map[string]mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"featureId":    map[string]any{"type": "string"},
-					"repoPath":     map[string]any{"type": "string"},
-					"branch":       map[string]any{"type": "string"},
-					"baseBranch":   map[string]any{"type": "string"},
-					"resolverName": map[string]any{"type": "string"},
+					"featureId":         map[string]any{"type": "string"},
+					"repoPath":          map[string]any{"type": "string"},
+					"branch":            map[string]any{"type": "string"},
+					"baseBranch":        map[string]any{"type": "string"},
+					"resolverName":      map[string]any{"type": "string"},
+					"reviewedCommitSha": map[string]any{"type": "string"},
+					"reviewedTreeSha":   map[string]any{"type": "string"},
+					"reviewedBy":        map[string]any{"type": "string"},
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "swarm_merge_hold",
+			Description: "Set hold=true to pause a queued or reviewing merge request, or false to release it in queue order.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mrId":       map[string]any{"type": "string"},
+					"hold":       map[string]any{"type": "boolean"},
+					"holdReason": map[string]any{"type": "string"},
+				},
+				"required":             []string{"mrId", "hold"},
 				"additionalProperties": false,
 			},
 		},
@@ -323,10 +348,13 @@ func allMCPToolDefs() map[string]mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"mrId":        map[string]any{"type": "string"},
-					"status":      map[string]any{"type": "string", "enum": []string{"approved", "rejected"}},
-					"reason":      map[string]any{"type": "string"},
-					"mergeCommit": map[string]any{"type": "string"},
+					"mrId":              map[string]any{"type": "string"},
+					"status":            map[string]any{"type": "string", "enum": []string{"approved", "rejected"}},
+					"reason":            map[string]any{"type": "string"},
+					"mergeCommit":       map[string]any{"type": "string"},
+					"reviewedCommitSha": map[string]any{"type": "string"},
+					"reviewedTreeSha":   map[string]any{"type": "string"},
+					"reviewedBy":        map[string]any{"type": "string"},
 				},
 				"required":             []string{"mrId", "status", "reason"},
 				"additionalProperties": false,
@@ -715,7 +743,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			return mcpToolError(err)
 		}
 		posts, err := d.store.ReadBoard(id.SwarmID, args.Since, args.Limit, args.Seqs)
-		return mcpToolOutcome(posts, err)
+		return mcpToolOutcome(swarm.NewBoardReadResult(posts), err)
 
 	case "swarm_wait":
 		var args struct {
@@ -750,14 +778,18 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		if err == nil {
 			d.emitSwarmUpdated(id.SwarmID)
 		}
-		return mcpToolOutcome(m, err)
+		return mcpToolOutcome(map[string]any{
+			"name": m.Name, "role": m.Role, "state": m.State, "waitSince": m.WaitSince,
+			"mentionsOnly": m.MentionsOnly, "lastReadSeq": m.LastReadSeq,
+		}, err)
 
 	case "swarm_status":
-		if err := decodeOptionalStrictJSON(rawArgs, &struct{}{}); err != nil {
+		var args swarm.StatusOptions
+		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
 			return mcpToolError(err)
 		}
 		snap, err := d.store.LoadSwarm(id.SwarmID)
-		return mcpToolOutcome(d.clientSnapshot(snap), err)
+		return mcpToolOutcome(d.clientSnapshot(snap).Status(args), err)
 
 	case "swarm_reflect":
 		var args struct {
@@ -811,16 +843,11 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		return mcpToolOutcome(entry, err)
 
 	case "swarm_hardware_request":
-		var args struct {
-			ToolName string `json:"toolName"`
-			Purpose  string `json:"purpose"`
-			Command  string `json:"command,omitempty"`
-			Pool     string `json:"pool,omitempty"`
-		}
+		var args hardwareToolArgs
 		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
 			return mcpToolError(err)
 		}
-		req, err := d.requestHardwareTool(id.SwarmID, id.MemberName, args.ToolName, args.Purpose, args.Command, args.Pool)
+		req, err := d.requestHardwareTool(id.SwarmID, id.MemberName, args)
 		return mcpToolOutcome(req, err)
 
 	case "quota_status":
@@ -896,7 +923,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			Worktree:         args.Worktree,
 			Lazy:             targetRole == swarm.RoleHardwareWatchdog && strings.TrimSpace(args.Brief) == "",
 		})
-		return mcpToolOutcome(m, err)
+		return memberOutcome(m, err)
 
 	case "swarm_member_retire":
 		var args struct {
@@ -920,7 +947,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			}
 		}
 		m, err := d.retireMemberWithReflection(id.SwarmID, args.Name, jsonStringOrRaw(args.Reflection))
-		return mcpToolOutcome(m, err)
+		return memberOutcome(m, err)
 
 	case "swarm_feature_create":
 		var args swarm.CreateFeatureOpts
@@ -949,17 +976,26 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		mr, err := d.submitMergeAndWake(id.SwarmID, args)
 		return mcpToolOutcome(mr, err)
 
+	case "swarm_merge_hold":
+		var args mergeHoldArgs
+		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
+			return mcpToolError(err)
+		}
+		mr, err := d.holdMergeAndWake(id.SwarmID, id.MemberName, args)
+		return mcpToolOutcome(mr, err)
+
 	case "swarm_merge_verdict":
 		var args struct {
 			MRID        string `json:"mrId"`
 			Status      string `json:"status"`
 			Reason      string `json:"reason"`
 			MergeCommit string `json:"mergeCommit,omitempty"`
+			swarm.MergeReview
 		}
 		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
 			return mcpToolError(err)
 		}
-		mr, err := d.verdictMergeAndWake(id.SwarmID, args.MRID, id.MemberName, args.Status, args.Reason, args.MergeCommit)
+		mr, err := d.reviewMergeAndWake(id.SwarmID, args.MRID, id.MemberName, args.Status, args.Reason, args.MergeCommit, args.MergeReview)
 		return mcpToolOutcome(mr, err)
 
 	case "swarm_feature_complete":
@@ -1099,6 +1135,11 @@ func jsonStringOrRaw(s string) json.RawMessage {
 	return b
 }
 
+func memberOutcome(m swarm.Member, err error) mcpCallToolResult {
+	m.Task, m.LastPostSnippet = "", ""
+	return mcpToolOutcome(m, err)
+}
+
 func mcpToolError(err error) mcpCallToolResult {
 	return mcpCallToolResult{
 		Content: []mcpTextContent{{Type: "text", Text: err.Error()}},
@@ -1117,8 +1158,7 @@ func mcpToolOutcome(res any, err error) mcpCallToolResult {
 	result := mcpCallToolResult{
 		Content: []mcpTextContent{{Type: "text", Text: string(b)}},
 	}
-	// MCP requires structuredContent to be an object. Keep the original
-	// JSON in text for all tools, including the array returned by swarm_read.
+	// MCP requires structuredContent to be an object.
 	if len(b) > 0 && b[0] == '{' {
 		result.StructuredContent = res
 	}
