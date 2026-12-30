@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -198,6 +199,15 @@ func TestVibeBridgeSessionSettings(t *testing.T) {
 	}
 	if opt := findConfigOption(next, "mode"); opt == nil || opt.CurrentValue != "auto-approve" {
 		t.Errorf("mode option = %+v, want auto-approve", opt)
+	}
+
+	initReqs := b.requests(t, "initialize")
+	if len(initReqs) != 1 {
+		t.Fatalf("initialize = %v", initReqs)
+	}
+	clientInfo, _ := initReqs[0]["clientInfo"].(map[string]any)
+	if clientInfo["entrypoint"] != "acp" {
+		t.Errorf("initialize clientInfo = %v, want entrypoint=acp", clientInfo)
 	}
 
 	start := b.requests(t, "session/start")
@@ -481,6 +491,47 @@ func TestVibeBridgeAccountLimits(t *testing.T) {
 	if w := accounts[0].Windows; w[0].Name != "month" || w[1].Name != "7d" || w[1].Utilization != 0.75 {
 		t.Errorf("windows = %+v", w)
 	}
+
+	t.Run("percent scaling", func(t *testing.T) {
+		for _, tc := range []struct {
+			usedPct     float64
+			wantUtil    float64
+			wantLeftPct float64
+		}{
+			{0.000285, 0.00000285, 100},
+			{1, 0.01, 99},
+			{1.5, 0.015, 99},
+			{100, 1.0, 0},
+		} {
+			t.Run(fmt.Sprintf("%v", tc.usedPct), func(t *testing.T) {
+				raw := fmt.Sprintf(`FAKE_VIBE_ACCOUNT={"status":"ready","budget":{"usagePercentage":%g,"resetAt":"2099-01-01T00:00:00Z","paygEnabled":false,"windows":[]}}`, tc.usedPct)
+				got := limits(t, raw)
+				want := []acp.AccountLimit{{Name: "month", UsedPercent: tc.usedPct, ResetsAt: "2099-01-01T00:00:00Z"}}
+				if !slices.Equal(got, want) {
+					t.Fatalf("limits = %+v, want %+v", got, want)
+				}
+				svc := NewUsageService(t.TempDir(), nil, nil)
+				svc.RecordAccountLimits("vibe", "work", got)
+				accounts := svc.GetUsageSnapshot().Accounts
+				if len(accounts) != 1 || len(accounts[0].Windows) != 1 {
+					t.Fatalf("accounts = %+v, want one month window", accounts)
+				}
+				w := accounts[0].Windows[0]
+				if w.Name != "month" {
+					t.Errorf("window name = %q, want month", w.Name)
+				}
+				if math.Abs(w.Utilization-tc.wantUtil) > 1e-12 {
+					t.Errorf("utilization = %.12g, want %.12g", w.Utilization, tc.wantUtil)
+				}
+				if wantHeadroom := 1 - w.Utilization; math.Abs(accounts[0].Headroom-wantHeadroom) > 1e-12 {
+					t.Errorf("headroom = %.12g, want %.12g", accounts[0].Headroom, wantHeadroom)
+				}
+				if leftPct := math.Round(accounts[0].Headroom * 100); leftPct != tc.wantLeftPct {
+					t.Errorf("remaining pct = %v, want %v", leftPct, tc.wantLeftPct)
+				}
+			})
+		}
+	})
 }
 
 func TestVibeBridgeStartErrors(t *testing.T) {

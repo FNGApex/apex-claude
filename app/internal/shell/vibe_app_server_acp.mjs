@@ -156,7 +156,7 @@ class AppServer {
 
   async handshake() {
     const init = await this.request('initialize', {
-      clientInfo: { name: 'apexcode', version: BRIDGE_VERSION },
+      clientInfo: { name: 'apexcode', version: BRIDGE_VERSION, entrypoint: 'acp' },
       capabilities: { callbackKinds: ['approval'] },
     });
     this.version = String(init.serverInfo?.version ?? '');
