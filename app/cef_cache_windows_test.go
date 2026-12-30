@@ -13,6 +13,7 @@ import (
 
 	"apex/app/internal/envexec"
 	"apex/app/internal/vault"
+	"apex/internal/privatefs"
 )
 
 func requirePrivacy(t *testing.T, err error) {
@@ -218,7 +219,7 @@ func TestCachePrivacyFallbacks(t *testing.T) {
 		checkPrivateTree(t, sibling)
 	}
 	makePrivacyJunction(t, filepath.Join(sibling, "workspace-profile"), target)
-	run, cleanup := prepareWindowsCEFCache(state, temp)
+	run, cleanup := prepareWindowsCEFCache(state, temp, privatefs.NewRepairBudget(t.Context()))
 	if filepath.Dir(run) != temp {
 		t.Fatal("missing temporary cache")
 	}
@@ -232,7 +233,7 @@ func TestCachePrivacyFallbacks(t *testing.T) {
 	if _, err := os.Lstat(run); !os.IsNotExist(err) {
 		t.Fatalf("temporary cache retained: %v", err)
 	}
-	run, cleanup = prepareWindowsCEFCache(state, temp)
+	run, cleanup = prepareWindowsCEFCache(state, temp, privatefs.NewRepairBudget(t.Context()))
 	if filepath.Dir(run) != temp {
 		t.Fatal("missing second temporary cache")
 	}
@@ -243,7 +244,7 @@ func TestCachePrivacyFallbacks(t *testing.T) {
 	}
 	blocked := filepath.Join(temp, "file")
 	requirePrivacy(t, os.WriteFile(blocked, nil, 0600))
-	empty, cleanup := prepareWindowsCEFCache(state, blocked)
+	empty, cleanup := prepareWindowsCEFCache(state, blocked, privatefs.NewRepairBudget(t.Context()))
 	cleanup()
 	if empty != "" || prepareCEFProfile(empty) != "" {
 		t.Fatal("unverified cache accepted")

@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"apex/internal/privatefs"
 )
 
 func TestCachePrivacyReuse(t *testing.T) {
@@ -29,7 +31,7 @@ func TestCachePrivacyReuse(t *testing.T) {
 
 func testCache(t *testing.T, state string) string {
 	t.Helper()
-	path, cleanup := prepareCEFCache(state)
+	path, cleanup := prepareCEFCache(state, privatefs.NewRepairBudget(t.Context()))
 	t.Cleanup(cleanup)
 	return path
 }

@@ -12,24 +12,24 @@ import (
 	"apex/internal/privatefs"
 )
 
-func prepareCEFCache(stateDir string) (string, func()) {
-	return prepareWindowsCEFCache(stateDir, os.TempDir())
+func prepareCEFCache(stateDir string, repairs *privatefs.RetryBudget) (string, func()) {
+	return prepareWindowsCEFCache(stateDir, os.TempDir(), repairs)
 }
 
-func prepareWindowsCEFCache(stateDir, tempDir string) (string, func()) {
+func prepareWindowsCEFCache(stateDir, tempDir string, repairs *privatefs.RetryBudget) (string, func()) {
 	stateDir = cefStateDir(stateDir)
 	root := filepath.Join(stateDir, "cef-cache")
-	if prepareWindowsCache(root, false) {
+	if prepareWindowsCache(root, false, repairs) {
 		return root, func() {}
 	}
 	log.Print("apexcode: linked CEF cache or profile, trying a private browser profile")
 	fallback := filepath.Join(stateDir, "cef-cache-private")
-	if prepareWindowsCache(fallback, true) {
+	if prepareWindowsCache(fallback, true, repairs) {
 		return fallback, func() {}
 	}
 	log.Print("apexcode: private browser profile unavailable, trying a temporary cache")
 	temp := filepath.Join(tempDir, "apex-cef-"+rand.Text())
-	if privatefs.MkdirAll(temp) == nil {
+	if repairs.MkdirAll(temp) == nil {
 		if root, err := os.OpenRoot(temp); err == nil {
 			return temp, func() { removeTemporaryCache(root) }
 		}
@@ -68,12 +68,12 @@ func cefStateDir(path string) string {
 
 // The primary cache can be in use or have an unexpected owner. Keep it
 // available on permission errors, but require a fully private fallback.
-func prepareWindowsCache(path string, fallback bool) bool {
-	err := privatefs.MkdirAll(path)
+func prepareWindowsCache(path string, fallback bool, repairs *privatefs.RetryBudget) bool {
+	err := repairs.MkdirAll(path)
 	if err != nil && cefReparsePoint(path) {
 		return false
 	}
-	walkErr := privatefs.ProtectTree(path, nil)
+	walkErr := repairs.ProtectTree(path, nil)
 	if err != nil || walkErr != nil {
 		log.Print("apexcode: could not fully protect the CEF cache")
 		if fallback {

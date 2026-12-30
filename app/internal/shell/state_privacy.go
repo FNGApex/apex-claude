@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -20,6 +21,11 @@ const stateProtectionWarning = "apexcode: could not protect all private state fi
 // daemon startup. The shared root also contains programs needed by harnesses.
 // Leave owners, the root ACL and files in use alone on failure.
 func ProtectStateFiles(stateDir string) {
+	ProtectStateFilesWithRepairBudget(stateDir, privatefs.NewRepairBudget(context.Background()))
+}
+
+// ProtectStateFilesWithRepairBudget shares startup retry waits with later repairs.
+func ProtectStateFilesWithRepairBudget(stateDir string, repairs *privatefs.RetryBudget) {
 	if runtime.GOOS != "windows" || strings.TrimSpace(stateDir) == "" {
 		return
 	}
@@ -28,11 +34,11 @@ func ProtectStateFiles(stateDir string) {
 		swarmHostsFile, "swarmd.json", "swarmd.token", "vault.enc", "vault.key.dpapi",
 		vaultMCPConfigFileName, browserMCPConfigFileName, CanaryHooksManifestFile, "mcp_servers.json",
 	} {
-		if err := privatefs.ProtectFile(filepath.Join(stateDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := repairs.ProtectFile(filepath.Join(stateDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			failed = true
 		}
 	}
-	if err := privatefs.ProtectMatchingFiles(stateDir, legacyStateTemp); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := repairs.ProtectMatchingFiles(stateDir, legacyStateTemp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		failed = true
 	}
 	if failed {
