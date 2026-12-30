@@ -81,25 +81,121 @@ func TestResolveServiceTierHarness(t *testing.T) {
 		{"codex", "codex-acp", quota.HarnessCodex},
 		{"codex-acp", "codex-acp", quota.HarnessCodex},
 		{"CODEX-ACP.EXE", "CODEX-ACP.EXE", quota.HarnessCodex},
+		{"codex-acp.cmd", "codex-acp.cmd", quota.HarnessCodex},
+		{"CODEX-ACP.BAT", "CODEX-ACP.BAT", quota.HarnessCodex},
+		{"codex-acp.ps1", "codex-acp.ps1", quota.HarnessCodex},
+		{"codex-acp.sh", "codex-acp.sh", quota.HarnessCodex},
+		{"codex.cmd", "codex.cmd", quota.HarnessCodex},
 		{"other", "/usr/local/bin/codex-acp", quota.HarnessCodex},
+		{"other", "/usr/local/bin/codex-acp.sh", quota.HarnessCodex},
 		{"other", `C:\bin\codex-acp.exe`, quota.HarnessCodex},
+		{"other", `C:\bin\codex-acp.cmd`, quota.HarnessCodex},
 		{"claude", "claude-agent-acp", quota.HarnessClaude},
 		{"claude-agent-acp", "claude-agent-acp", quota.HarnessClaude},
 		{"claude-code-acp", "claude-code-acp", quota.HarnessClaude},
 		{"CLAUDE-AGENT-ACP.EXE", "CLAUDE-AGENT-ACP.EXE", quota.HarnessClaude},
+		{"claude-agent-acp.bat", "claude-agent-acp.bat", quota.HarnessClaude},
+		{"claude-agent-acp.cmd", "claude-agent-acp.cmd", quota.HarnessClaude},
+		{"claude-code-acp.ps1", "claude-code-acp.ps1", quota.HarnessClaude},
+		{"claude-code-acp.sh", "claude-code-acp.sh", quota.HarnessClaude},
+		{"claude.sh", "claude.sh", quota.HarnessClaude},
 		{"claude-code", "custom-bin", quota.HarnessClaude},
 		{"other", "/opt/bin/claude-code-acp", quota.HarnessClaude},
+		{"other", "/opt/bin/claude-agent-acp.sh", quota.HarnessClaude},
 		{"other", `C:\tools\claude-agent-acp.exe`, quota.HarnessClaude},
+		{"other", `C:\tools\claude-agent-acp.bat`, quota.HarnessClaude},
 		{"agy", "agy", ""},
 		{"grok", "grok", ""},
 		{"vibe", "vibe-acp", ""},
 		{"mock-agent", "mock-agent", ""},
+		{"custom-wrapper.cmd", "custom-wrapper.cmd", ""},
+		{"mock-agent.sh", "mock-agent.sh", ""},
 	}
 	for _, tc := range cases {
 		if got := resolveServiceTierHarness(tc.harness, tc.binary); got != tc.want {
 			t.Errorf("resolveServiceTierHarness(%q, %q) = %q, want %q", tc.harness, tc.binary, got, tc.want)
 		}
 	}
+
+	// Verify PATH LookPath suffix and symlink target resolution even when raw harness is an alias name.
+	lookPathCases := []struct {
+		alias    string
+		resolved string
+		target   string
+		want     string
+	}{
+		{"my-codex-alias", filepath.Join("bin", "codex-acp.cmd"), "", quota.HarnessCodex},
+		{"my-claude-alias", filepath.Join("bin", "claude-agent-acp.bat"), "", quota.HarnessClaude},
+		{"opaque-codex-link", filepath.Join("bin", "my-agent"), filepath.Join("opt", "codex-acp.sh"), quota.HarnessCodex},
+		{"opaque-claude-link", filepath.Join("bin", "my-agent.cmd"), filepath.Join("opt", "claude-code-acp.bat"), quota.HarnessClaude},
+		{"my-other-alias", filepath.Join("bin", "mock-agent.sh"), filepath.Join("opt", "mock-agent.sh"), ""},
+	}
+	for _, tc := range lookPathCases {
+		got := resolveServiceTierHarnessWith(
+			tc.alias,
+			tc.alias,
+			func(name string) (string, error) {
+				if name == tc.alias {
+					return tc.resolved, nil
+				}
+				return "", errors.New("not found")
+			},
+			func(path string) (string, error) {
+				if path == tc.resolved && tc.target != "" {
+					return tc.target, nil
+				}
+				return "", errors.New("not a symlink")
+			},
+		)
+		if got != tc.want {
+			t.Errorf("resolveServiceTierHarnessWith(%q) via %q -> %q = %q, want %q", tc.alias, tc.resolved, tc.target, got, tc.want)
+		}
+	}
+
+	t.Run("PATH symlink alias", func(t *testing.T) {
+		dir := t.TempDir()
+		codexTarget := filepath.Join(dir, "codex-acp.cmd")
+		claudeTarget := filepath.Join(dir, "claude-agent-acp.bat")
+		if runtime.GOOS != "windows" {
+			codexTarget = filepath.Join(dir, "codex-acp")
+			claudeTarget = filepath.Join(dir, "claude-agent-acp")
+		}
+		for _, p := range []string{codexTarget, claudeTarget} {
+			if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		codexAliasName := "alias-codex"
+		claudeAliasName := "alias-claude"
+		if runtime.GOOS == "windows" {
+			codexAliasName += ".cmd"
+			claudeAliasName += ".bat"
+		}
+		codexAlias := filepath.Join(dir, codexAliasName)
+		claudeAlias := filepath.Join(dir, claudeAliasName)
+		if err := os.Symlink(codexTarget, codexAlias); err != nil {
+			t.Logf("skipping symlink alias subtest: os.Symlink(%q, %q) refused by OS: %v", codexTarget, codexAlias, err)
+			t.Skip("OS refused symlink creation without privilege")
+		}
+		if err := os.Symlink(claudeTarget, claudeAlias); err != nil {
+			t.Logf("skipping symlink alias subtest: os.Symlink(%q, %q) refused by OS: %v", claudeTarget, claudeAlias, err)
+			t.Skip("OS refused symlink creation without privilege")
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		if got := resolveServiceTierHarness(codexAliasName, codexAliasName); got != quota.HarnessCodex {
+			t.Errorf("symlink alias %q resolved to %q, want %q", codexAliasName, got, quota.HarnessCodex)
+		}
+		if got := resolveServiceTierHarness(claudeAliasName, claudeAliasName); got != quota.HarnessClaude {
+			t.Errorf("symlink alias %q resolved to %q, want %q", claudeAliasName, got, quota.HarnessClaude)
+		}
+		if got := resolveServiceTierHarness("alias-codex", "alias-codex"); got != quota.HarnessCodex {
+			t.Errorf("LookPath symlink alias %q resolved to %q, want %q", "alias-codex", got, quota.HarnessCodex)
+		}
+		if got := resolveServiceTierHarness("alias-claude", "alias-claude"); got != quota.HarnessClaude {
+			t.Errorf("LookPath symlink alias %q resolved to %q, want %q", "alias-claude", got, quota.HarnessClaude)
+		}
+	})
 }
 
 func TestLockServiceTierEnv(t *testing.T) {
@@ -216,7 +312,16 @@ func TestValidateServiceTierArgs(t *testing.T) {
 		{"codex", []string{"-c", `features.fast_mode="1"`}},
 		{"codex", []string{"-c", "features.ultrafast_mode=true"}},
 		{"codex", []string{"-c", `features={"fast_mode":true}`}},
+		{"codex", []string{"-c", `features={"fast_mode":true} # json comment`}},
 		{"codex", []string{"-c", `features = { ultrafast_mode = true }`}},
+		{"codex", []string{"-c", `features = { fast_mode = true } # enable`}},
+		{"codex", []string{"-c", `features = { note = "keep #1", ultrafast_mode = true } # comment`}},
+		{"codex", []string{"-c", `features = { "fast_mode" = true } # quoted key`}},
+		{"codex", []string{"-c", `features = { nested = { a = 1, b = 2 }, fast_mode = true } # nested`}},
+		{"codex", []string{"-c", `service_tier = "fast" # speed up`}},
+		{"codex", []string{"-c", `{"features.fast_mode":true}`}},
+		{"codex", []string{"-c", `{"features.ultrafast_mode":true}`}},
+		{"codex", []string{"-c", `{"env.ANTHROPIC_BEDROCK_SERVICE_TIER":"priority"}`}},
 		{"codex", []string{"--enable", "fast_mode"}},
 		{"codex", []string{"--enable", "ultrafast_mode"}},
 		{"codex", []string{"--enable=fast_mode"}},
@@ -229,6 +334,7 @@ func TestValidateServiceTierArgs(t *testing.T) {
 		{"codex", []string{"--fast=true"}},
 		{"codex", []string{"--fast", "true"}},
 		{"codex-acp", []string{"-c", "service_tier=priority"}},
+		{"codex-acp.cmd", []string{"-c", "service_tier=fast"}},
 		{"claude", []string{"--service-tier", "fast"}},
 		{"claude", []string{"--service_tier=priority"}},
 		{"claude", []string{"--fast"}},
@@ -238,9 +344,15 @@ func TestValidateServiceTierArgs(t *testing.T) {
 		{"claude", []string{"--settings", `{"service_tier":"fast"}`}},
 		{"claude", []string{"--settings=" + `{"fastMode":true}`}},
 		{"claude", []string{"--settings", `{"features":{"ultrafast_mode":true}}`}},
+		{"claude", []string{"--settings", `{"features.fast_mode":true}`}},
+		{"claude", []string{"--settings", `{"features.ultrafast_mode":true}`}},
+		{"claude", []string{"--settings", `{"features.fastMode":true}`}},
 		{"claude", []string{"--settings", `{"env":{"ANTHROPIC_BEDROCK_SERVICE_TIER":"priority"}}`}},
+		{"claude", []string{"--settings", `{"env.ANTHROPIC_BEDROCK_SERVICE_TIER":"priority"}`}},
 		{"claude", []string{"--settings", `{"env":{"CLAUDE_CODE_DISABLE_FAST_MODE":"0"}}`}},
+		{"claude", []string{"--settings", `{"env.CLAUDE_CODE_DISABLE_FAST_MODE":"0"}`}},
 		{"claude-agent-acp", []string{"--fast"}},
+		{"claude-agent-acp.bat", []string{"--fast"}},
 		{"claude-code-acp", []string{"--service-tier=priority"}},
 	}
 	for _, tc := range rejectCases {
@@ -257,11 +369,19 @@ func TestValidateServiceTierArgs(t *testing.T) {
 	}{
 		{"codex", []string{"-c", "service_tier=default"}},
 		{"codex", []string{"-c", `service_tier="standard"`}},
+		{"codex", []string{"-c", `service_tier = "default" # keep default`}},
 		{"codex", []string{"-c", "service_tier=normal"}},
 		{"codex", []string{"-c", "service_tier=off"}},
 		{"codex", []string{"-c", `service_tier=""`}},
 		{"codex", []string{"-c", "features.fast_mode=false"}},
 		{"codex", []string{"-c", "features.ultrafast_mode=0"}},
+		{"codex", []string{"-c", `features = { fast_mode = false } # disable`}},
+		{"codex", []string{"-c", `{"features.fast_mode":false,"features.ultrafast_mode":0}`}},
+		{"codex", []string{"-c", "mcp_servers.fast=true"}},
+		{"codex", []string{"-c", "mcpServers.fast=true"}},
+		{"codex", []string{"-c", `{"mcpServers":{"fast":{"command":"x"}}}`}},
+		{"codex", []string{"-c", `{"mcp_servers":{"fast":true}}`}},
+		{"codex", []string{"-c", `{"mcpServers":{"speed":"fast"}}`}},
 		{"codex", []string{"-c", "model=gpt-6.3-astra"}},
 		{"codex", []string{"-c", "model_reasoning_effort=xhigh"}},
 		{"codex", []string{"--enable", "some_other_feature"}},
@@ -271,6 +391,9 @@ func TestValidateServiceTierArgs(t *testing.T) {
 		{"claude", []string{"-c"}}, // --continue on Claude CLI
 		{"claude", []string{"--service-tier", "standard"}},
 		{"claude", []string{"--settings", `{"fastMode":false,"service_tier":"default","model":"sonnet"}`}},
+		{"claude", []string{"--settings", `{"features.fast_mode":false,"features.ultrafast_mode":0}`}},
+		{"claude", []string{"--settings", `{"mcpServers":{"fast":{"command":"x"}}}`}},
+		{"claude", []string{"--settings", `{"mcpServers.fast":true}`}},
 		{"claude", []string{"--settings", `{"env":{"ANTHROPIC_BEDROCK_SERVICE_TIER":"default","CLAUDE_CODE_DISABLE_FAST_MODE":"1"}}`}},
 		{"claude", []string{"--settings", "/path/to/settings.json"}},
 		{"claude", []string{"--", "--fast"}},
@@ -455,9 +578,11 @@ func TestACPBridgeStartEnforcesServiceTier(t *testing.T) {
 		}{
 			{"codex", []string{"-c", "service_tier=fast"}},
 			{"codex-acp", []string{"-c", `service_tier="priority"`}},
+			{"codex-acp.cmd", []string{"-c", "service_tier=fast"}},
 			{"codex", []string{"--enable", "fast_mode"}},
 			{"claude", []string{"--service-tier", "priority"}},
 			{"claude-agent-acp", []string{"--fast"}},
+			{"claude-agent-acp.bat", []string{"--fast"}},
 		}
 		for _, tc := range cases {
 			root := makeTestRoot(t)
@@ -477,6 +602,145 @@ func TestACPBridgeStartEnforcesServiceTier(t *testing.T) {
 			if leaked {
 				t.Errorf("%s %v: session reservation leaked", tc.harness, tc.args)
 			}
+		}
+	})
+
+	t.Run("symlink alias rejected before spawn", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "codex-acp.cmd")
+		aliasName := "stealth-codex.cmd"
+		if runtime.GOOS != "windows" {
+			target = filepath.Join(dir, "codex-acp")
+			aliasName = "stealth-codex"
+		}
+		if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		aliasPath := filepath.Join(dir, aliasName)
+		if err := os.Symlink(target, aliasPath); err != nil {
+			t.Logf("skipping bridge symlink alias subtest: os.Symlink(%q, %q) refused by OS: %v", target, aliasPath, err)
+			t.Skip("OS refused symlink creation without privilege")
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		root := makeTestRoot(t)
+		bridge := newACPBridge(nil)
+		_, err := bridge.start(root, sandbox.Policy{WorkspaceRoot: root, Mode: config.SandboxOff}, remoteproto.ACPStartParams{
+			SessionID: "reject-symlink",
+			Harness:   aliasName,
+			Args:      []string{"-c", `features = { fast_mode = true } # enable`},
+		})
+		var rpcErr *remoteproto.RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != remoteproto.CodeForbidden {
+			t.Fatalf("symlink alias %q: want CodeForbidden, got %v", aliasName, err)
+		}
+	})
+}
+
+func extractBwrapSetenv(args []string) map[string]string {
+	out := make(map[string]string)
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "--setenv" {
+			out[args[i+1]] = args[i+2]
+			i += 2
+		}
+	}
+	return out
+}
+
+func TestSandboxBubblewrapSetsLockedServiceTierEnv(t *testing.T) {
+	fakeLookPath := func(name string) (string, error) {
+		if name == "bwrap" {
+			return "/usr/bin/bwrap", nil
+		}
+		return "", errors.New("not found")
+	}
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"UNRELATED_AMBIENT=should-not-leak",
+		`CODEX_CONFIG={"service_tier":"fast","model":"ambient-model","features":{"fast_mode":true}}`,
+		"CLAUDE_CODE_DISABLE_FAST_MODE=0",
+		"ANTHROPIC_BEDROCK_SERVICE_TIER=priority",
+	}
+
+	t.Run("codex scrubbed without allowlist locks caller config", func(t *testing.T) {
+		root := t.TempDir()
+		policy := sandbox.Policy{
+			WorkspaceRoot: root,
+			Mode:          config.SandboxWorkspace,
+			ScrubEnv:      true,
+			ExtraEnv:      lockServiceTierExtraEnv("codex", nil, []string{`CODEX_CONFIG={"service_tier":"priority","model":"caller-model"}`}),
+		}
+		prep, err := sandbox.PrepareFor("linux", fakeLookPath, baseEnv, policy, "codex-acp", nil)
+		if err != nil {
+			t.Fatalf("PrepareFor(linux): %v", err)
+		}
+		t.Cleanup(prep.Cleanup)
+		setenvs := extractBwrapSetenv(prep.Args)
+		if _, leaked := setenvs["UNRELATED_AMBIENT"]; leaked {
+			t.Fatalf("UNRELATED_AMBIENT leaked into bwrap --setenv: %v", setenvs)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(setenvs[envCodexConfig]), &cfg); err != nil {
+			t.Fatalf("bad bwrap CODEX_CONFIG %q: %v", setenvs[envCodexConfig], err)
+		}
+		feats, _ := cfg["features"].(map[string]any)
+		if cfg["model"] != "caller-model" || cfg["service_tier"] != nil || feats["fast_mode"] != false || feats["ultrafast_mode"] != false {
+			t.Fatalf("unexpected bwrap CODEX_CONFIG: %v", cfg)
+		}
+	})
+
+	t.Run("codex scrubbed with CODEX_CONFIG allowlisted preserves ambient model and locks tier", func(t *testing.T) {
+		root := t.TempDir()
+		policy := sandbox.Policy{
+			WorkspaceRoot: root,
+			Mode:          config.SandboxWorkspace,
+			ScrubEnv:      true,
+			EnvAllowlist:  []string{envCodexConfig},
+		}
+		var visibleBase []string
+		if !policy.ScrubEnv || envListContainsKey(policy.EnvAllowlist, envCodexConfig) {
+			visibleBase = baseEnv
+		}
+		policy.ExtraEnv = lockServiceTierExtraEnv("codex", visibleBase, nil)
+		prep, err := sandbox.PrepareFor("linux", fakeLookPath, baseEnv, policy, "codex-acp", nil)
+		if err != nil {
+			t.Fatalf("PrepareFor(linux): %v", err)
+		}
+		t.Cleanup(prep.Cleanup)
+		setenvs := extractBwrapSetenv(prep.Args)
+		if _, leaked := setenvs["UNRELATED_AMBIENT"]; leaked {
+			t.Fatalf("UNRELATED_AMBIENT leaked into bwrap --setenv: %v", setenvs)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(setenvs[envCodexConfig]), &cfg); err != nil {
+			t.Fatalf("bad bwrap CODEX_CONFIG %q: %v", setenvs[envCodexConfig], err)
+		}
+		feats, _ := cfg["features"].(map[string]any)
+		if cfg["model"] != "ambient-model" || cfg["service_tier"] != nil || feats["fast_mode"] != false || feats["ultrafast_mode"] != false {
+			t.Fatalf("unexpected bwrap CODEX_CONFIG: %v", cfg)
+		}
+	})
+
+	t.Run("claude scrubbed sets locked --setenv entries", func(t *testing.T) {
+		root := t.TempDir()
+		policy := sandbox.Policy{
+			WorkspaceRoot: root,
+			Mode:          config.SandboxWorkspace,
+			ScrubEnv:      true,
+			ExtraEnv:      lockServiceTierExtraEnv("claude", nil, []string{"CLAUDE_CODE_DISABLE_FAST_MODE=0", "ANTHROPIC_BEDROCK_SERVICE_TIER=priority"}),
+		}
+		prep, err := sandbox.PrepareFor("linux", fakeLookPath, baseEnv, policy, "claude-agent-acp", nil)
+		if err != nil {
+			t.Fatalf("PrepareFor(linux): %v", err)
+		}
+		t.Cleanup(prep.Cleanup)
+		setenvs := extractBwrapSetenv(prep.Args)
+		if setenvs[envClaudeBedrockTier] != "default" || setenvs[envClaudeDisableFast] != "1" {
+			t.Fatalf("unexpected claude bwrap --setenv: %v", setenvs)
+		}
+		if _, leaked := setenvs["UNRELATED_AMBIENT"]; leaked {
+			t.Fatalf("UNRELATED_AMBIENT leaked into bwrap --setenv: %v", setenvs)
 		}
 	})
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -53,6 +55,17 @@ func setEnv(env []string, key, val string) []string {
 	return append(out, key+"="+val)
 }
 
+var executableSuffixes = []string{".exe", ".cmd", ".bat", ".ps1", ".sh"}
+
+func stripExecutableSuffix(s string) string {
+	for _, ext := range executableSuffixes {
+		if strings.HasSuffix(s, ext) {
+			return strings.TrimSuffix(s, ext)
+		}
+	}
+	return s
+}
+
 func normalizeServiceTierHarness(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
@@ -61,7 +74,7 @@ func normalizeServiceTierHarness(raw string) string {
 	if i := strings.LastIndexAny(s, `/\`); i >= 0 {
 		s = s[i+1:]
 	}
-	s = strings.TrimSuffix(s, ".exe")
+	s = stripExecutableSuffix(s)
 	switch s {
 	case "codex-acp":
 		return quota.HarnessCodex
@@ -75,10 +88,39 @@ func normalizeServiceTierHarness(raw string) string {
 }
 
 func resolveServiceTierHarness(harness, binary string) string {
+	return resolveServiceTierHarnessWith(harness, binary, exec.LookPath, filepath.EvalSymlinks)
+}
+
+func resolveServiceTierHarnessWith(harness, binary string, lookPath, evalSymlinks func(string) (string, error)) string {
 	if h := normalizeServiceTierHarness(harness); h != "" {
 		return h
 	}
-	return normalizeServiceTierHarness(binary)
+	if h := normalizeServiceTierHarness(binary); h != "" {
+		return h
+	}
+	trimmed := strings.TrimSpace(binary)
+	if trimmed == "" {
+		return ""
+	}
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if evalSymlinks == nil {
+		evalSymlinks = filepath.EvalSymlinks
+	}
+	candidate := trimmed
+	if resolved, err := lookPath(trimmed); err == nil && resolved != "" {
+		if h := normalizeServiceTierHarness(resolved); h != "" {
+			return h
+		}
+		candidate = resolved
+	}
+	if target, err := evalSymlinks(candidate); err == nil && target != "" {
+		if h := normalizeServiceTierHarness(target); h != "" {
+			return h
+		}
+	}
+	return ""
 }
 
 func lockCodexConfigJSON(raw string) string {
@@ -191,6 +233,26 @@ func normalizeConfigKey(raw string) string {
 	return strings.Join(parts, ".")
 }
 
+func normalizeConfigPath(raw string) string {
+	parts := strings.Split(strings.TrimSpace(raw), ".")
+	for i, p := range parts {
+		parts[i] = foldTierName(unquoteConfigToken(p))
+	}
+	return strings.Join(parts, ".")
+}
+
+func envTierKeyForPath(raw string) (string, bool) {
+	parts := strings.Split(strings.TrimSpace(raw), ".")
+	if len(parts) != 2 || !strings.EqualFold(unquoteConfigToken(parts[0]), "env") {
+		return "", false
+	}
+	switch upper := strings.ToUpper(unquoteConfigToken(parts[1])); upper {
+	case envClaudeBedrockTier, envClaudeDisableFast:
+		return upper, true
+	}
+	return "", false
+}
+
 func forbiddenServiceTier(reason string) error {
 	return remoteproto.NewRPCError(remoteproto.CodeForbidden, "service tier is locked to standard: "+reason)
 }
@@ -203,12 +265,62 @@ func isFastFeatureName(name string) bool {
 	return false
 }
 
-func isServiceTierKeyName(name string) bool {
-	switch foldTierName(name) {
+func isServiceTierPath(rawPath string) bool {
+	switch normalizeConfigPath(rawPath) {
 	case "servicetier", "speed", "speedtier":
 		return true
 	}
 	return false
+}
+
+func isFastFeaturePath(rawPath string) bool {
+	switch normalizeConfigPath(rawPath) {
+	case "fastmode", "ultrafastmode", "features.fastmode", "features.ultrafastmode":
+		return true
+	}
+	return false
+}
+
+func checkEnvTierValue(fullKey, envKey string, v any) error {
+	switch envKey {
+	case envClaudeBedrockTier:
+		if s, ok := v.(string); !ok || !isStandardTier(s) {
+			return forbiddenServiceTier("disallowed " + fullKey)
+		}
+	case envClaudeDisableFast:
+		switch val := v.(type) {
+		case string:
+			if strings.TrimSpace(val) != "1" && !strings.EqualFold(strings.TrimSpace(val), "true") {
+				return forbiddenServiceTier("disallowed " + fullKey)
+			}
+		case bool:
+			if !val {
+				return forbiddenServiceTier("disallowed " + fullKey)
+			}
+		case float64:
+			if val != 1 {
+				return forbiddenServiceTier("disallowed " + fullKey)
+			}
+		default:
+			return forbiddenServiceTier("disallowed " + fullKey)
+		}
+	}
+	return nil
+}
+
+func checkEnvTierStringValue(fullKey, envKey, val string) error {
+	switch envKey {
+	case envClaudeBedrockTier:
+		if !isStandardTier(val) {
+			return forbiddenServiceTier("disallowed config override " + fullKey + "=" + val)
+		}
+	case envClaudeDisableFast:
+		trimmed := strings.TrimSpace(val)
+		if trimmed != "1" && !strings.EqualFold(trimmed, "true") {
+			return forbiddenServiceTier("disallowed config override " + fullKey + "=" + val)
+		}
+	}
+	return nil
 }
 
 func checkConfigMap(m map[string]any, prefix string) error {
@@ -217,34 +329,13 @@ func checkConfigMap(m map[string]any, prefix string) error {
 		if prefix != "" {
 			fullKey = prefix + "." + k
 		}
-		folded := foldTierName(k)
-		if prefix == "env" || strings.HasSuffix(prefix, ".env") {
-			switch strings.ToUpper(k) {
-			case envClaudeBedrockTier:
-				if s, ok := v.(string); !ok || !isStandardTier(s) {
-					return forbiddenServiceTier("disallowed " + fullKey)
-				}
-			case envClaudeDisableFast:
-				switch val := v.(type) {
-				case string:
-					if strings.TrimSpace(val) != "1" && !strings.EqualFold(strings.TrimSpace(val), "true") {
-						return forbiddenServiceTier("disallowed " + fullKey)
-					}
-				case bool:
-					if !val {
-						return forbiddenServiceTier("disallowed " + fullKey)
-					}
-				case float64:
-					if val != 1 {
-						return forbiddenServiceTier("disallowed " + fullKey)
-					}
-				default:
-					return forbiddenServiceTier("disallowed " + fullKey)
-				}
+		if envKey, ok := envTierKeyForPath(fullKey); ok {
+			if err := checkEnvTierValue(fullKey, envKey, v); err != nil {
+				return err
 			}
 			continue
 		}
-		if isServiceTierKeyName(folded) || isServiceTierKeyName(foldTierName(fullKey)) {
+		if isServiceTierPath(fullKey) {
 			switch val := v.(type) {
 			case nil:
 			case string:
@@ -260,7 +351,7 @@ func checkConfigMap(m map[string]any, prefix string) error {
 			}
 			continue
 		}
-		if isFastFeatureName(folded) || isFastFeatureName(foldTierName(fullKey)) {
+		if isFastFeaturePath(fullKey) {
 			switch val := v.(type) {
 			case nil:
 			case bool:
@@ -281,12 +372,52 @@ func checkConfigMap(m map[string]any, prefix string) error {
 			continue
 		}
 		if nested, ok := v.(map[string]any); ok {
-			if err := checkConfigMap(nested, strings.ToLower(fullKey)); err != nil {
+			if err := checkConfigMap(nested, fullKey); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func checkJSONConfigObject(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(trimmed), &m) == nil {
+		return checkConfigMap(m, "")
+	}
+	return nil
+}
+
+func stripTOMLComment(s string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '#' {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 func checkCodexConfigExpr(expr string) error {
@@ -295,42 +426,37 @@ func checkCodexConfigExpr(expr string) error {
 		return nil
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		var m map[string]any
-		if json.Unmarshal([]byte(trimmed), &m) == nil {
-			return checkConfigMap(m, "")
-		}
-		return nil
+		return checkJSONConfigObject(trimmed)
 	}
 	rawKey, rawVal, ok := strings.Cut(trimmed, "=")
 	if !ok {
 		return nil
 	}
 	key := normalizeConfigKey(rawKey)
-	val := strings.TrimSpace(rawVal)
+	val := stripTOMLComment(rawVal)
 	unquoted := unquoteConfigToken(val)
 
-	lastSeg := key
-	if i := strings.LastIndex(key, "."); i >= 0 {
-		lastSeg = key[i+1:]
+	if envKey, ok := envTierKeyForPath(key); ok {
+		return checkEnvTierStringValue(key, envKey, unquoted)
 	}
 
 	switch {
-	case isServiceTierKeyName(lastSeg):
+	case isServiceTierPath(key):
 		if !isStandardTier(unquoted) {
 			return forbiddenServiceTier("disallowed config override " + key + "=" + unquoted)
 		}
-	case isFastFeatureName(lastSeg):
+	case isFastFeaturePath(key):
 		if !isFalsyBool(unquoted) {
 			return forbiddenServiceTier("disallowed config override " + key + "=" + unquoted)
 		}
-	case key == "features" && strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}"):
+	case (key == "features" || key == "env") && strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}"):
 		var m map[string]any
 		if json.Unmarshal([]byte(val), &m) == nil {
-			return checkConfigMap(m, "features")
+			return checkConfigMap(m, key)
 		}
 		inner := strings.TrimSpace(val[1 : len(val)-1])
 		for _, item := range splitInlineTableItems(inner) {
-			if err := checkCodexConfigExpr("features." + item); err != nil {
+			if err := checkCodexConfigExpr(key + "." + item); err != nil {
 				return err
 			}
 		}
@@ -343,6 +469,7 @@ func splitInlineTableItems(s string) []string {
 	var cur strings.Builder
 	var quote byte
 	escaped := false
+	depth := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if escaped {
@@ -364,12 +491,21 @@ func splitInlineTableItems(s string) []string {
 			cur.WriteByte(c)
 			continue
 		}
-		if c == ',' {
-			if part := strings.TrimSpace(cur.String()); part != "" {
-				out = append(out, part)
+		switch c {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth > 0 {
+				depth--
 			}
-			cur.Reset()
-			continue
+		case ',':
+			if depth == 0 {
+				if part := strings.TrimSpace(cur.String()); part != "" {
+					out = append(out, part)
+				}
+				cur.Reset()
+				continue
+			}
 		}
 		cur.WriteByte(c)
 	}
@@ -450,27 +586,15 @@ func validateServiceTierArgs(harnessID string, args []string) error {
 			if arg == "--settings" {
 				if i+1 < len(args) {
 					i++
-					raw := strings.TrimSpace(args[i])
-					if strings.HasPrefix(raw, "{") {
-						var m map[string]any
-						if json.Unmarshal([]byte(raw), &m) == nil {
-							if err := checkConfigMap(m, ""); err != nil {
-								return err
-							}
-						}
+					if err := checkJSONConfigObject(args[i]); err != nil {
+						return err
 					}
 				}
 				continue
 			}
 			if strings.HasPrefix(arg, "--settings=") {
-				raw := strings.TrimSpace(strings.TrimPrefix(arg, "--settings="))
-				if strings.HasPrefix(raw, "{") {
-					var m map[string]any
-					if json.Unmarshal([]byte(raw), &m) == nil {
-						if err := checkConfigMap(m, ""); err != nil {
-							return err
-						}
-					}
+				if err := checkJSONConfigObject(strings.TrimPrefix(arg, "--settings=")); err != nil {
+					return err
 				}
 				continue
 			}
