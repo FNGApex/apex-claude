@@ -41,7 +41,12 @@
     UI_THEMES,
     USAGE_HARNESS_IDS,
   } from './prefs';
-  import { isUsageUnavailable, missingUsageText } from './providerUsage';
+  import {
+    isUsageUnavailable,
+    missingUsageText,
+    remainingToneClass,
+    utilizationToRemainingPct,
+  } from './providerUsage';
   import {
     buildSettingsCommandCompletions,
     SETTINGS_TABS,
@@ -3367,21 +3372,27 @@
                             </div>
 
                             {#each limitWindows(acc) as { label, win } (label)}
-                              {@const pct = Math.round(Math.max(0, Math.min(1, win.utilization)) * 100)}
+                              {@const left = utilizationToRemainingPct(win.utilization)}
+                              {@const used = 100 - left}
+                              {@const tone = remainingToneClass(left, acc.status === 'cooldown')}
                               {@const reset = formatWindowReset(win.resetsAt)}
                               <div class="quota-bar-row">
                                 <span class="quota-win-label">{label}</span>
-                                <div class="quota-bar-track" aria-label={`${label} window ${pct}% used`}>
+                                <div
+                                  class="quota-bar-track"
+                                  role="progressbar"
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={left}
+                                  aria-label={`${label} window ${left}% remaining`}
+                                >
                                   <div
-                                    class="quota-bar-fill"
-                                    class:tone-ok={pct < 70}
-                                    class:tone-warn={pct >= 70 && pct < 90}
-                                    class:tone-err={pct >= 90}
-                                    style="width: {pct}%"
+                                    class="quota-bar-fill {tone}"
+                                    style="width: {left}%"
                                   ></div>
                                 </div>
                                 <span class="quota-pct mono-num">
-                                  {pct}% used ({100 - pct}% left){reset ? ` · ${reset}` : ''}
+                                  {left}% left ({used}% used){reset ? ` · ${reset}` : ''}
                                 </span>
                               </div>
                             {/each}
