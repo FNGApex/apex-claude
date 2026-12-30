@@ -27,7 +27,7 @@ const (
 	swarmClientIDFile  = "swarm_client_id"
 	swarmHostsVersion  = 1
 
-	swarmHostProbeTimeout   = 3 * time.Second
+	swarmHostProbeTimeout   = swarm.LiveHardwareProbeTimeout + 2*time.Second
 	swarmHostConnectTimeout = 8 * time.Second
 	swarmHostPowerTimeout   = 30 * time.Second
 	swarmHostReleaseTimeout = 3 * time.Second

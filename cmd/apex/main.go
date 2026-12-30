@@ -73,15 +73,18 @@ usage: apex skill <verb> [args] [--json]
   check [<path|name>]                                   validate frontmatter; default: the repo's skills
 
 usage: apex lease <verb> [args] [--json]
-  run --pool <p> --owner <o> [--ttl s] [--wait s] [--max-runtime s] [--enforce-max-runtime] [--priority p] -- <cmd...>
+  run --pool <p> --owner <o> [--ttl 30m|s] [--wait 2h|s] [--max-runtime 1h|s] [--enforce-max-runtime] [--priority p] -- <cmd...>
                                                         acquire hardware lease, heartbeat-extend TTL, run, auto-release
-  acquire --pool <p> --owner <o> [--ttl s] [--wait s]   acquire lease manually (auto-reaps via PID + TTL)
+  acquire --pool <p> --owner <o> [--ttl 30m|s] [--wait 2h|s]
+                                                        acquire lease manually (auto-reaps via PID + TTL)
   release --id <lease-id>                               release a lease
   status                                                show RAM/GPU, pools, active holders, and FIFO waiters
   reap                                                  reap expired/dead leases, dead waiters, and stale .tmp files
-  set-limit --pool <p> --max <n> [--min-free-vram mb]   dynamically adjust pool slot cap in lease-overrides.json
+  set-limit --pool <p> --max <n> [--min-free-vram mb] [--max-runtime 1h|s]
+                                                        dynamically adjust pool slot cap in lease-overrides.json
   set-priority --level <idle|low|below_normal|normal>   set default child priority class
   pause --pool <p> [--reason msg] | resume --pool <p>   pause or resume new grants on a pool
+  durations are integer seconds (1800) or Go durations (30m, 1h, 2m30s); --ttl and --max-runtime round fractions up
 
 usage: apex precommit [--owned <prefix/glob>...] [--allow-protected] [--run-checks] [--merge-gate] [--json]
   validate staged Git index blobs for CR regressions, --owned scope, protected paths, and optional check routing
