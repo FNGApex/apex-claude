@@ -1,6 +1,7 @@
 import type { BackendClient } from './backend';
 import { isOutgoingSwarmAgent } from './messages';
 import type {
+  FleetTelemetrySnapshot,
   AccountUsage,
   AddSwarmHostRequest,
   ApexSwarmMember,
@@ -20,6 +21,30 @@ import type {
   UsageSnapshot,
   VaultEntryRequest,
 } from './types';
+
+// Schedule from completion so a slow host never builds up a queue of polls.
+export function pollFleetTelemetry(
+  client: Pick<BackendClient, 'getFleetTelemetry'>,
+  receive: (snapshot: FleetTelemetrySnapshot) => void,
+  failed: () => void,
+) {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout>;
+  async function poll() {
+    try {
+      const snapshot = await client.getFleetTelemetry();
+      if (!stopped) receive(snapshot);
+    } catch {
+      if (!stopped) failed();
+    }
+    if (!stopped) timer = setTimeout(poll, 5000);
+  }
+  void poll();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}
 
 export interface SwarmGraphNode {
   name: string;
