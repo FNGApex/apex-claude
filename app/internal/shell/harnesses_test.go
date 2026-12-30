@@ -679,3 +679,39 @@ func TestLiveThinPathAllHarnessesSmoke(t *testing.T) {
 		})
 	}
 }
+
+// A test without a managed install gets neither claude nor codex, even with both on PATH.
+func TestResolveClaudeAndCodexRefuseHostCLIInTests(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"claude", "codex"} {
+		mockTool(t, dir, name)
+	}
+	t.Setenv("PATH", dir)
+	for _, installDir := range []string{"", t.TempDir()} {
+		if got := resolveClaudeCLI(installDir); got != "" {
+			t.Errorf("resolveClaudeCLI(%q) = %q", installDir, got)
+		}
+		if got, args := resolveCodexCLI(installDir); got != "" || args != nil {
+			t.Errorf("resolveCodexCLI(%q) = %q %q", installDir, got, args)
+		}
+	}
+}
+
+func TestResolveClaudeLogoutRefusesHostCLIInTests(t *testing.T) {
+	installDir := t.TempDir()
+	host := filepath.Join(t.TempDir(), "claude")
+	for _, path := range []string{"", host, filepath.Join(installDir, "..", "claude")} {
+		if mayLogout(installDir, path) {
+			t.Errorf("mayLogout(%q) = true", path)
+		}
+	}
+	if mayLogout("", host) || !mayLogout(installDir, filepath.Join(installDir, "claude")) {
+		t.Error("only a managed program may log out")
+	}
+
+	testHostCLI = func(string) (string, error) { return host, nil }
+	t.Cleanup(func() { testHostCLI = nil })
+	if got := resolveClaudeCLI(installDir); got != host || !mayLogout(installDir, got) {
+		t.Errorf("a test's own lookup was not used: %q", got)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 	"unicode/utf16"
 
@@ -100,7 +101,7 @@ func (t harnessTools) resolveClaudeCLI(installDir string) string {
 		}
 		return managed
 	}
-	if p, err := acp.Resolve("claude", acp.FallbackDirs()); err == nil {
+	if p, err := lookupHostCLI("claude"); err == nil {
 		return p
 	}
 	return ""
@@ -138,7 +139,7 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 	if t.trusted != nil {
 		return "", nil
 	}
-	if p, err := acp.Resolve("codex", acp.FallbackDirs()); err == nil {
+	if p, err := lookupHostCLI("codex"); err == nil {
 		return p, nil
 	}
 	return "", nil
@@ -178,6 +179,23 @@ func ensureClaudeSDKBridge(dir string) (string, error) {
 		}
 	}
 	return bridgePath, nil
+}
+
+// testHostCLI stands in for the lookup of claude and codex on this machine. Only a test sets it.
+var testHostCLI func(name string) (string, error)
+
+var errHostCLIInTest = errors.New("a test must not use the claude or codex of this machine")
+
+// lookupHostCLI finds the claude or codex that the operator installed. A test gets none, since it could change their
+// logins: it brings a managed one, or its own lookup.
+func lookupHostCLI(name string) (string, error) {
+	if !testing.Testing() {
+		return acp.Resolve(name, acp.FallbackDirs())
+	}
+	if testHostCLI == nil {
+		return "", errHostCLIInTest
+	}
+	return testHostCLI(name)
 }
 
 // EventHarnessesChanged broadcasts updated managed harness & multi-account state across windows.
@@ -1813,7 +1831,7 @@ func accountEnvPairs(harnessID, accDir string) []string {
 // entries keyed by CLAUDE_CONFIG_DIR are cleaned up when an account is removed.
 func (t harnessTools) logoutClaudeAccount(installDir, accDir string) {
 	claudePath := t.resolveClaudeCLI(installDir)
-	if claudePath == "" {
+	if claudePath == "" || !mayLogout(installDir, claudePath) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1822,6 +1840,15 @@ func (t harnessTools) logoutClaudeAccount(installDir, accDir string) {
 	hideWindow(cmd)
 	cmd.Env = append(t.environ(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
 	_ = cmd.Run()
+}
+
+// mayLogout refuses, in a test, to log out with anything but a managed program or the one that testHostCLI names.
+func mayLogout(installDir, path string) bool {
+	if !testing.Testing() || testHostCLI != nil {
+		return true
+	}
+	rel, err := filepath.Rel(installDir, path)
+	return installDir != "" && err == nil && filepath.IsLocal(rel)
 }
 
 func accountArgs(harnessID, accDir string) []string {
