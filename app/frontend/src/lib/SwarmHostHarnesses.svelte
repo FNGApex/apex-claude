@@ -1,16 +1,19 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { untrack } from 'svelte';
   import { formatSafeError, validInstallHarness, type BackendClient } from './backend';
   import HostHarnessAccountRow from './HostHarnessAccountRow.svelte';
+  import HostSetup from './HostSetup.svelte';
+  import { createHostSetup, pendingSetupCancellation, setupHarnesses, setupReady, type SetupState } from './hostSetup';
   import {
     emptyHostHarnessView,
     hostAccountLogin,
     hostInstallNote,
+    hostLoginRunning,
     isUnencryptedHost,
     watchHostHarnesses,
     type HostHarnessWatch,
   } from './hostHarnesses';
-  import type { HostHarnessLogin, SwarmHostProfile } from './types';
+  import type { HostHarness, HostHarnessLogin, SwarmHostProfile } from './types';
 
   interface Props {
     client: BackendClient;
@@ -19,59 +22,98 @@
   }
 
   let { client, host, connected }: Props = $props();
+  // Status updates replace the profile object even when this panel still owns the same host.
+  let hostId = $derived(host.id);
 
   const accountPermissionsDetail = 'check the permissions of this account directory on the host';
   let view = $state.raw(emptyHostHarnessView());
   let watch: HostHarnessWatch | undefined;
+  let controller = $state.raw<ReturnType<typeof createHostSetup>>();
+  let setup = $state.raw<SetupState>({ running: false, steps: [] });
+  let core = $derived(setupHarnesses(view));
+  // The host only reports per-harness login support after installation.
+  let canSetup = $derived(view.loaded && view.supported && view.installSupported &&
+    core.some((h) => !h.installed || h.loginSupported));
+  // A cancellation can outlive the modal. Its prompt must not resurface as a manual sign-in.
+  let cancelling = $derived.by(() => {
+    void setup; // The controller also notifies us when pending cancellations change.
+    return new Set(view.logins.filter((l) => pendingSetupCancellation(client, host.id, l.loginId))
+      .map((l) => l.loginId));
+  });
+  const experimental = (h: HostHarness) => h.id === 'vibe' || h.id === 'grok';
+  let extras = $derived(view.harnesses.filter(experimental));
   let busy = $state(false);
   let error = $state('');
   let providerLogoutSkipped = $state(false);
   let adding = $state('');
   let label = $state('');
-  let wasOffline = false;
 
-  $effect(() => {
-    if (connected && wasOffline) void watch?.reload();
-    wasOffline = !connected;
-  });
-
-  onMount(() => {
-    const started = watchHostHarnesses(client, host.id, (next) => (view = next));
+  $effect.pre(() => {
+    const id = hostId;
+    const backend = client;
+    let online = untrack(() => connected);
+    let flow: ReturnType<typeof createHostSetup> | undefined;
+    setup = { running: false, steps: [] };
+    error = adding = label = '';
+    busy = providerLogoutSkipped = false;
+    const started = watchHostHarnesses(backend, id, (next) => {
+      view = next;
+      flow?.update(next, untrack(() => connected));
+    });
     watch = started;
-    return () => started.stop();
+    flow = createHostSetup(backend, id, started, (state) => {
+      if (watch === started) setup = state;
+    });
+    controller = flow;
+    $effect(() => {
+      const current = connected;
+      untrack(() => {
+        flow?.update(view, current);
+        if (current && !online) void started.reload();
+        online = current;
+      });
+    });
+    return () => {
+      watch = undefined;
+      flow?.stop();
+      started.stop();
+    };
   });
 
   // A pasted code never appears in an error.
   async function run(failure: string, action: () => Promise<HostHarnessLogin | void>, secret = '') {
-    if (busy) return;
+    if (busy || setup.running || !watch) return;
+    const current = watch;
     busy = true;
     error = '';
     try {
       const login = await action();
-      if (login) watch?.received(login);
+      if (login && watch === current) current.received(login);
     } catch (err) {
-      error = `${failure} ${formatSafeError(err, [secret])}`;
+      if (watch === current) error = `${failure} ${formatSafeError(err, [secret])}`;
     } finally {
-      busy = false;
+      if (watch === current) busy = false;
     }
   }
 
   // Not blocked by other actions: a sign-in can be cancelled at any time.
   async function cancel(loginId: string) {
+    const current = watch;
     error = '';
     try {
-      watch?.received(await client.cancelHostHarnessLogin(host.id, loginId));
+      current?.received(await client.cancelHostHarnessLogin(host.id, loginId));
     } catch (err) {
-      error = `Could not cancel the sign-in. ${formatSafeError(err)}`;
+      if (watch === current) error = `Could not cancel the sign-in. ${formatSafeError(err)}`;
     }
   }
 
   async function open(harness: string, page: string) {
+    const current = watch;
     error = '';
     try {
       await client.openHostHarnessLogin(harness, page);
-    } catch (err) {
-      error = `Could not open the sign-in page. ${formatSafeError(err)}`;
+    } catch {
+      if (watch === current) error = 'Could not open the sign-in page.';
     }
   }
 
@@ -79,8 +121,10 @@
     event.preventDefault();
     const name = label.trim();
     if (!name) return;
+    const current = watch;
     void run('Could not add the account.', async () => {
       await client.addHostHarnessAccount(host.id, harness, name);
+      if (current !== watch) return;
       adding = label = '';
       await watch?.reload();
     });
@@ -88,6 +132,18 @@
 </script>
 
 <div class="harnesses">
+  {#if canSetup || setup.running || setup.steps.length || setup.error}
+    {#key hostId}
+      <HostSetup {client} {controller} {setup} {connected} unencrypted={isUnencryptedHost(host.url)}
+        choices={core.map((h) => ({ id: h.id, installed: h.installed, ready: setupReady(h) }))}
+        busy={busy || view.loading || !!view.error || !canSetup || cancelling.size > 0}
+        signingIn={view.logins.some((l) => hostLoginRunning(l) && !cancelling.has(l.loginId))} />
+    {/key}
+  {/if}
+  {#if !setup.running}{@render manual()}{/if}
+</div>
+
+{#snippet manual()}
   <div class="row">
     <h3 class="grow">Harnesses &amp; Accounts</h3>
     <button type="button" disabled={view.loading} onclick={() => { error = ''; void watch?.reload(); }}>Check Again</button>
@@ -113,7 +169,7 @@
     {:else if view.harnesses.some((h) => !h.installed)}
       <p class="muted">Install a managed harness on {host.name}, then add an account and sign in.</p>
     {/if}
-    {#each view.harnesses as harness (harness.id)}
+    {#snippet row(harness: HostHarness)}
       {@const canInstall = view.installSupported && validInstallHarness(harness.id)}
       {@const installing = canInstall && harness.installing}
       <div class="harness" data-harness={harness.id}>
@@ -146,8 +202,10 @@
         {/if}
         {#each harness.accounts as account (account.id)}
           {@const refused = account.authStatus !== 'ready' && account.authDetail === accountPermissionsDetail}
-          <HostHarnessAccountRow {harness} {account} busy={busy || refused}
-            login={hostAccountLogin(view, harness.id, account.id)}
+          {@const login = hostAccountLogin(view, harness.id, account.id)}
+          {@const pending = login && cancelling.has(login.loginId)}
+          <HostHarnessAccountRow {harness} {account} busy={busy || refused || !!pending || !connected}
+            login={connected && !pending ? login : undefined}
             hostName={host.name}
             unencrypted={isUnencryptedHost(host.url)}
             onSignIn={() => void run('Could not start the sign-in.',
@@ -159,7 +217,9 @@
             onActivate={() => void run('Could not change the default account.',
               () => client.setActiveHostHarnessAccount(host.id, harness.id, account.id))}
             onRemove={() => void run('Could not remove the account.', async () => {
+              const current = watch;
               const result = await client.removeHostHarnessAccount(host.id, harness.id, account.id);
+              if (current !== watch) return;
               if (result.providerLogoutSkipped) providerLogoutSkipped = true;
               await watch?.reload();
             })} />
@@ -170,13 +230,27 @@
           {/if}
         {/each}
       </div>
+    {/snippet}
+    {#each view.harnesses.filter((h) => !experimental(h)) as harness (harness.id)}
+      {@render row(harness)}
     {/each}
+    {#if extras.length}
+      <details>
+        <summary>Experimental / Untested Harnesses <span class="badge">{extras.length}</span></summary>
+        {#each extras as harness (harness.id)}
+          {@render row(harness)}
+        {/each}
+      </details>
+    {/if}
   {/if}
-</div>
+{/snippet}
 
 <style>
-  .harnesses, .harness { display: grid; gap: 10px; width: 100%; }
+  .harnesses, .harness { display: grid; gap: 10px; width: 100%; min-width: 0; }
   .harness { padding-top: 10px; border-top: 1px solid var(--border); }
+  summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+  .badge { padding: 2px 8px; border-radius: 999px; background: var(--bg-active); font-size: 11px; }
+  details .harness { margin-top: 10px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .row:has(label) { align-items: flex-end; }
   .grow { flex: 1 1 120px; min-width: 0; }
