@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { formatSafeError, type BackendClient } from './backend';
+  import { formatSafeError, validInstallHarness, type BackendClient } from './backend';
   import HostHarnessAccountRow from './HostHarnessAccountRow.svelte';
   import {
     emptyHostHarnessView,
     hostAccountLogin,
+    hostInstallNote,
     isUnencryptedHost,
     watchHostHarnesses,
     type HostHarnessWatch,
@@ -14,9 +15,10 @@
   interface Props {
     client: BackendClient;
     host: SwarmHostProfile;
+    connected: boolean;
   }
 
-  let { client, host }: Props = $props();
+  let { client, host, connected }: Props = $props();
 
   let view = $state.raw(emptyHostHarnessView());
   let watch: HostHarnessWatch | undefined;
@@ -24,6 +26,12 @@
   let error = $state('');
   let adding = $state('');
   let label = $state('');
+  let wasOffline = false;
+
+  $effect(() => {
+    if (connected && wasOffline) void watch?.reload();
+    wasOffline = !connected;
+  });
 
   onMount(() => {
     const started = watchHostHarnesses(client, host.id, (next) => (view = next));
@@ -79,27 +87,46 @@
 
 <div class="harnesses">
   <div class="row">
-    <h3 class="grow">Harness Accounts</h3>
+    <h3 class="grow">Harnesses &amp; Accounts</h3>
     <button type="button" disabled={view.loading} onclick={() => { error = ''; void watch?.reload(); }}>Check Again</button>
   </div>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if view.error}<p class="error" role="alert">Could not read the harness accounts. {view.error}</p>{/if}
+  {#if view.error}<p class="error" role="alert">Could not refresh harnesses. {view.error} Retrying automatically…</p>{/if}
   {#if !view.loaded}
     {#if view.loading}<p class="muted" role="status">Checking harness accounts…</p>{/if}
   {:else if !view.supported}
-    <p>This host runs an older apex-swarmd. Update it on the host to manage and sign in harness accounts from here.</p>
+    <p>Update apex-swarmd on this host to install harnesses and manage accounts.</p>
   {:else}
+    {#if !view.installSupported}
+      <p>Update apex-swarmd on this host to install harnesses. You can still manage existing accounts.</p>
+    {:else if view.harnesses.some((h) => !h.installed)}
+      <p class="muted">Install a managed harness on {host.name}, then add an account and sign in.</p>
+    {/if}
     {#each view.harnesses as harness (harness.id)}
+      {@const canInstall = view.installSupported && validInstallHarness(harness.id)}
+      {@const installing = canInstall && harness.installing}
       <div class="harness" data-harness={harness.id}>
         <div class="row">
           <strong>{harness.name}</strong>
-          <span class="muted grow" title={harness.binPath}>{harness.installed ? (harness.version ?? 'Installed') : ''}</span>
-          {#if harness.installed && adding !== harness.id}
+          <span class="muted grow" title={harness.binPath}>
+            {harness.installed ? (harness.version ?? 'Installed') : hostInstallNote(harness)}
+          </span>
+          {#if installing}
+            <span class="progress" role="status">Installing…</span>
+          {:else if !harness.installed && canInstall}
+            <button type="button" class="primary" onclick={() => void watch?.install(harness.id)}
+              aria-label={`${harness.installError ? 'Retry installing' : 'Install'} ${harness.name} on ${host.name}`}>
+              {harness.installError ? 'Retry' : 'Install'}
+            </button>
+          {:else if harness.installed && adding !== harness.id}
             <button type="button" disabled={busy} onclick={() => { adding = harness.id; label = ''; }}>Add Account</button>
           {/if}
         </div>
-        {#if harness.loginNote}<p class="muted">{harness.loginNote}</p>{/if}
-        {#if adding === harness.id}
+        {#if canInstall && !harness.installed && !installing && harness.installError}
+          <p class="error install-error" role="alert">{harness.installError}.</p>
+        {/if}
+        {#if harness.installed && harness.loginNote}<p class="muted">{harness.loginNote}</p>{/if}
+        {#if harness.installed && !installing && adding === harness.id}
           <form class="row" onsubmit={(event) => add(event, harness.id)}>
             <label class="grow">Account Name<input required maxlength="100" bind:value={label} disabled={busy} /></label>
             <button type="submit" class="primary" disabled={busy || !label.trim()}>Add</button>
@@ -139,7 +166,21 @@
   h3 { font-size: 13px; }
   .muted { color: var(--fg-muted); font-size: 12px; }
   .error { color: var(--err); }
+  .install-error::first-letter { text-transform: uppercase; }
   .primary { color: var(--accent); background: var(--accent-soft); }
+  .progress { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); }
+  .progress::before {
+    content: '';
+    width: 12px;
+    height: 12px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .progress::before { animation: spin 0.8s linear infinite; }
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
   label { display: grid; gap: 4px; color: var(--fg-muted); font-size: 12px; }
   input { color: var(--fg); min-width: 0; width: 100%; font-size: 13px; }
 </style>

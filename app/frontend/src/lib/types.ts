@@ -2336,7 +2336,11 @@ export interface HostHarness {
   id: string;
   name: string;
   badge?: string;
+  /** Only a managed install can be used for accounts. */
   installed: boolean;
+  onPath?: boolean;
+  installing?: boolean;
+  installError?: string;
   binPath?: string;
   version?: string;
   loginSupported: boolean;
@@ -2372,6 +2376,8 @@ export interface SwarmHostHarnesses {
   hostId: string;
   /** False if the host's apex-swarmd is too old. */
   supported: boolean;
+  /** Older hosts may support accounts alone. */
+  installSupported?: boolean;
   harnesses: HostHarness[];
   logins: HostHarnessLogin[];
 }
