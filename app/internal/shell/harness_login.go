@@ -663,16 +663,22 @@ func (l *HarnessLogins) attempt(lg *harnessLogin, t loginTarget) (swarm.HarnessL
 	if !seen {
 		return swarm.HarnessLoginFailed, loginNotSeen
 	}
-	if _, err := l.m.currentAccountDir(t.harness, lg.st.AccountID); errors.Is(err, ErrUnknownAccount) {
+	return l.saveLogin(t, lg.st.AccountID, staged)
+}
+
+// saveLogin promotes a verified staged login under the account lock. Keep earlier
+// backups until the replacement has also passed the account's own probe.
+func (l *HarnessLogins) saveLogin(t loginTarget, accountID string, staged ownDir) (swarm.HarnessLoginState, string) {
+	if _, err := l.m.currentAccountDir(t.harness, accountID); errors.Is(err, ErrUnknownAccount) {
 		return swarm.HarnessLoginCancelled, loginRemoved // by a program that does not know the account's lock
 	} else if err != nil {
 		return swarm.HarnessLoginFailed, loginNotSaved
 	}
-	_, err = os.Stat(filepath.Join(t.accDir, t.spec.files[0]))
+	_, err := os.Stat(filepath.Join(t.accDir, t.spec.files[0]))
 	replaced := err == nil
-	backups := l.m.loginBackups(t.harness, lg.st.AccountID) // of earlier sign-ins that could not be undone
-	p := loginPromotion{m: l.m, t: t, account: lg.st.AccountID}
-	msg = ""
+	backups := l.m.loginBackups(t.harness, accountID) // of earlier sign-ins that could not be undone
+	p := loginPromotion{m: l.m, t: t, account: accountID}
+	msg := ""
 	if err := p.promote(staged); err != nil {
 		msg = loginNotSaved
 	} else if !l.probeLogin(t.harness, p.account, t.accDir, nil) || !savedLogin(t.harness, t.accDir) {
