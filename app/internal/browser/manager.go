@@ -66,6 +66,7 @@ type Manager struct {
 	driverOwn   bool // true if Manager created driver and should replace it on Configure
 	eventCancel context.CancelFunc
 	eventDone   chan struct{}
+	eventSync   chan chan struct{} // see syncEvents
 	pumpWG      sync.WaitGroup
 	tabs        map[string]*managedTab
 	tabOrder    []string
@@ -367,6 +368,8 @@ func (m *Manager) startEventPump(drv EngineDriver) {
 	done := make(chan struct{})
 	m.eventCancel = cancel
 	m.eventDone = done
+	flush := make(chan chan struct{})
+	m.eventSync = flush
 	ch := drv.Events()
 	m.pumpWG.Add(1)
 	go func() {
@@ -376,6 +379,15 @@ func (m *Manager) startEventPump(drv EngineDriver) {
 			select {
 			case <-ctx.Done():
 				return
+			case ack := <-flush:
+				for n := len(ch); n > 0 && !m.closed.Load(); n-- {
+					ev, ok := <-ch
+					if !ok {
+						return
+					}
+					m.handleEngineEvent(ev)
+				}
+				close(ack)
 			case ev, ok := <-ch:
 				if !ok {
 					return
@@ -582,6 +594,10 @@ func (m *Manager) handleEngineEvent(ev EngineEvent) {
 	case "navigation", "navigated":
 		var urlChanged, titleChanged bool
 		mt.mu.Lock()
+		if mt.info.State == StateCrashed || mt.info.State == StateClosed {
+			mt.mu.Unlock()
+			return
+		}
 		if ev.URL != "" && ev.URL != mt.info.CommittedURL {
 			mt.info.CommittedURL = ev.URL
 			orig := ev.Origin
@@ -854,6 +870,35 @@ func (m *Manager) Open(ctx context.Context, opts OpenTabOptions) (retInfo TabInf
 	return info, nil
 }
 
+// syncEvents waits until the engine events that are queued now are handled. It gives up after a second, so that an
+// OnEvent callback that navigates from inside the event pump cannot hang it.
+func (m *Manager) syncEvents(ctx context.Context) {
+	m.mu.RLock()
+	flush, done := m.eventSync, m.eventDone
+	m.mu.RUnlock()
+	if done == nil {
+		return
+	}
+	limit := time.NewTimer(time.Second)
+	defer limit.Stop()
+	ack := make(chan struct{})
+	select {
+	case flush <- ack:
+	case <-done:
+		return
+	case <-limit.C:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-ack:
+	case <-done:
+	case <-limit.C:
+	case <-ctx.Done():
+	}
+}
+
 // CloseTab closes a tab and cleans up its in-memory state.
 func (m *Manager) CloseTab(ctx context.Context, tabID string) (retErr error) {
 	start := time.Now()
@@ -921,11 +966,15 @@ func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (retRes Na
 
 	// Automatic crash recovery on reload.
 	mt.mu.RLock()
-	crashed := mt.info.State == StateCrashed
+	state := mt.info.State
+	crashed := state == StateCrashed
 	prevURL := mt.info.CommittedURL
 	w, h := mt.info.Width, mt.info.Height
 	profile := mt.info.Profile
 	mt.mu.RUnlock()
+	if state == StateClosed {
+		return NavigateResult{}, fmt.Errorf("%w: tab closed", ErrTabNotFound)
+	}
 
 	drv, err := m.ensureDriver()
 	if err != nil {
@@ -965,7 +1014,31 @@ func (m *Manager) Navigate(ctx context.Context, opts NavigateOptions) (retRes Na
 		orig, _ = ExtractOrigin(nav.URL)
 	}
 
+	// An event of an earlier navigation that is handled after this commit would take the tab back to that page and drop
+	// the refs of the next snapshot.
+	m.syncEvents(ctx)
+
+	m.mu.RLock()
+	mgrClosed := m.closed.Load()
+	stillOpen := m.tabs[opts.TabID] == mt
 	mt.mu.Lock()
+	m.mu.RUnlock()
+	if mgrClosed {
+		mt.mu.Unlock()
+		return NavigateResult{}, ErrEngineUnavailable
+	}
+	if !stillOpen {
+		mt.mu.Unlock()
+		return NavigateResult{}, ErrTabNotFound
+	}
+	switch mt.info.State {
+	case StateCrashed:
+		mt.mu.Unlock()
+		return NavigateResult{}, fmt.Errorf("%w: renderer crashed; call browser_navigate(reload)", ErrEngineUnavailable)
+	case StateClosed:
+		mt.mu.Unlock()
+		return NavigateResult{}, fmt.Errorf("%w: tab closed", ErrTabNotFound)
+	}
 	mt.info.CommittedURL = nav.URL
 	mt.info.Origin = orig
 	mt.info.Title = nav.Title
@@ -2041,6 +2114,10 @@ func (m *Manager) markHumanRequired(mt *managedTab, reason string) {
 		reason = "captcha_or_sso_gate"
 	}
 	mt.mu.Lock()
+	if mt.info.State == StateCrashed || mt.info.State == StateClosed {
+		mt.mu.Unlock()
+		return
+	}
 	already := mt.info.State == StateAwaitingHuman && mt.info.HumanReason == reason
 	mt.info.State = StateAwaitingHuman
 	mt.info.HumanReason = reason

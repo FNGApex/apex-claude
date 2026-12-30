@@ -15,6 +15,14 @@ import (
 	"time"
 )
 
+// LiveHardwareProbeTimeout bounds one GPU and process sample. A cold nvidia-smi
+// without persistence mode can take over 1.5s. Callers that time out a remote
+// hardware read must allow more than this.
+const LiveHardwareProbeTimeout = 4 * time.Second
+
+// nvidiaProbePath lets tests substitute a fake nvidia-smi.
+var nvidiaProbePath = nvidiaPath
+
 // Hide bytes.Buffer.ReadFrom so exec cannot bypass the limit.
 type boundedWriter struct{ buf bytes.Buffer }
 
@@ -42,12 +50,12 @@ func probeCommand(ctx context.Context, path string, args ...string) string {
 }
 
 func liveHardware() ([]GPUInfo, []ProcessTelemetry) {
-	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), LiveHardwareProbeTimeout)
 	defer cancel()
 	var processes []ProcessTelemetry
 	done := make(chan struct{})
 	go func() { defer close(done); processes = hostProcesses(ctx) }()
-	path := nvidiaPath()
+	path := nvidiaProbePath()
 	gpus := parseGPUs(probeCommand(ctx, path, "--query-gpu=index,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version", "--format=csv,noheader,nounits"))
 	var apps string
 	if len(gpus) > 0 {
