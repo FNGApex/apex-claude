@@ -49,6 +49,24 @@ func (t *thread) syncFromConfigOptionsLocked() {
 	}
 }
 
+// syncLiveConfigLocked is syncFromConfigOptionsLocked for a change within a running session: an effort belongs to the
+// model it was reported for, so another model without an effort option leaves the effort unknown.
+func (t *thread) syncLiveConfigLocked() {
+	model := t.model
+	t.syncFromConfigOptionsLocked()
+	if model == "" || strings.EqualFold(model, t.model) {
+		return
+	}
+	for _, o := range t.configOptions {
+		for _, key := range []string{o.Category, o.ID} {
+			if strings.EqualFold(key, "thought_level") || strings.EqualFold(key, "effort") {
+				return
+			}
+		}
+	}
+	t.effort = ""
+}
+
 func convertSessionModes(ms *acp.SessionModeState) []SessionMode {
 	if ms == nil || len(ms.AvailableModes) == 0 {
 		return nil
@@ -375,7 +393,7 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 				}
 			}
 		}
-		t.syncFromConfigOptionsLocked()
+		t.syncLiveConfigLocked()
 		cat := strings.ToLower(configID)
 		for _, o := range t.configOptions {
 			if o.ID == configID && o.Category != "" {
@@ -461,6 +479,15 @@ func (t *thread) SetModel(ctx context.Context, modelID string) error {
 	t.update(func() []SessionEvent {
 		if t.gen != gen {
 			return nil
+		}
+		if !strings.EqualFold(t.model, modelID) {
+			// session/set_model reports no effort for the new model.
+			t.effort = ""
+			for i, o := range t.configOptions {
+				if strings.EqualFold(o.Category, "thought_level") || strings.EqualFold(o.ID, "thought_level") || strings.EqualFold(o.ID, "effort") {
+					t.configOptions[i].CurrentValue = ""
+				}
+			}
 		}
 		t.model = modelID
 		t.requestedModel = modelID
