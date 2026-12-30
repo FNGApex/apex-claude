@@ -56,6 +56,8 @@ const (
 	maxRunTimeout      = 300 * time.Second
 	defaultHTTPTimeout = 30 * time.Second
 	maxHTTPTimeout     = 120 * time.Second
+
+	listenerShutdownTimeout = 2 * time.Second
 )
 
 var supportedProtocolVersions = []string{
@@ -177,6 +179,9 @@ type listenerInstance struct {
 	ln   net.Listener
 	srv  *http.Server
 	port int
+
+	shutdownOnce sync.Once
+	shutdownErr  error
 }
 
 func (l *listenerInstance) addr() string {
@@ -187,15 +192,35 @@ func (l *listenerInstance) url() string {
 	return "http://" + l.addr() + "/mcp"
 }
 
+// shutdown stops the listener, allowing in-flight requests listenerShutdownTimeout to finish.
 func (l *listenerInstance) shutdown() error {
-	_ = l.ln.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), listenerShutdownTimeout)
 	defer cancel()
-	err := l.srv.Shutdown(ctx)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
-		return err
+	return l.shutdownContext(ctx)
+}
+
+// shutdownContext tears the listener down once; repeated and concurrent calls
+// wait for that teardown and return its result. Connections still open when ctx
+// ends are force-closed and the context error is returned.
+func (l *listenerInstance) shutdownContext(ctx context.Context) error {
+	l.shutdownOnce.Do(func() {
+		// http.Server closes the listeners it serves, so it has to go first.
+		err := ignoreClosed(l.srv.Shutdown(ctx))
+		if err != nil {
+			err = errors.Join(err, ignoreClosed(l.srv.Close()))
+		}
+		// Shutdown does not know about ln if Serve has not registered it yet.
+		l.shutdownErr = errors.Join(err, ignoreClosed(l.ln.Close()))
+	})
+	return l.shutdownErr
+}
+
+// ignoreClosed drops the error from closing an already closed listener or connection.
+func ignoreClosed(err error) error {
+	if errors.Is(err, net.ErrClosed) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 // Server hosts ApexCode's internal and external Streamable HTTP Vault MCP listeners.
@@ -205,7 +230,7 @@ type Server struct {
 	runPolicy          func(callerID, cwd string) (bool, *sandbox.Policy, string)
 	requestEntryBroker func(ctx context.Context, req VaultEntryRequest) (VaultEntryRequestResult, error)
 	baseCtx            context.Context
-	baseCancel        context.CancelFunc
+	baseCancel         context.CancelFunc
 
 	mu            sync.RWMutex
 	closed        bool
