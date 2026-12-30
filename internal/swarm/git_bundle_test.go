@@ -953,7 +953,8 @@ func TestGitBundleQuarantineRejectsStaleUpdate(t *testing.T) {
 		}
 		return runHardenedGitOutput(context.Background(), gitPath, repo, hooksDir, args...)
 	}
-	if err := storeQuarantineTip(git, ref, tip, true); !errors.Is(err, ErrGitQuarantineCollision) {
+	dir := filepath.Join(repo, ".git")
+	if err := storeQuarantineTip(git, fleetGitDirs{dir, dir}, ref, tip, true); !errors.Is(err, ErrGitQuarantineCollision) {
 		t.Fatalf("stale update: %v", err)
 	}
 	if got := runTestGit(t, repo, "rev-parse", ref); got != winner {
