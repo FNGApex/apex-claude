@@ -1530,7 +1530,12 @@
   function readScroll(el: HTMLElement): void {
     // Also check before a pending frame writes, since native scrollbar drags
     // can change scrollTop before Chromium delivers the scroll event.
-    const follow = followsScroll(pinnedToBottom, hasScrollBaseline ? scrollTop : undefined, el);
+    const follow = followsScroll(
+      pinnedToBottom,
+      hasScrollBaseline ? scrollTop : undefined,
+      el,
+      el.matches(':active'),
+    );
     hasScrollBaseline = true;
     if (follow !== pinnedToBottom) {
       viewportSync.cancel();
@@ -1787,9 +1792,9 @@
       touchY = next;
     };
     const keydown = (event: KeyboardEvent) => {
-      if (event.altKey || event.metaKey || event.ctrlKey || isEditableTarget(event.target)) return;
+      if (event.altKey || isEditableTarget(event.target)) return;
       if (event.key === ' ' && event.target instanceof Element && event.target.closest('button')) return;
-      intent(event, scrollKeyDirection(event.key, event.shiftKey));
+      intent(event, scrollKeyDirection(event.key, event.shiftKey, event.ctrlKey || event.metaKey));
     };
     const pointerDown = (event: PointerEvent) => {
       if (event.button !== 0 || event.target !== el || bottomOffset(el) <= 0) return;
@@ -1809,9 +1814,17 @@
   function handleStreamScroll(): void {
     const el = streamEl;
     if (!el?.clientHeight || document.hidden) return;
-    if (!pinnedToBottom && scrollTop > bottomOffset(el)) syncViewport(el);
-    else readScroll(el);
-    if (pinnedToBottom && bottomOffset(el) - scrollTop > 2) void viewportSync.schedule();
+    const bottom = bottomOffset(el);
+    if (pinnedToBottom && bottom - el.scrollTop > 2) {
+      // A clamp followed by regrowth can leave the tail mounted and an empty
+      // spacer in view. Restore it before paint, then verify after rendering.
+      syncViewport(el);
+      if (pinnedToBottom) void viewportSync.schedule();
+    } else if (!pinnedToBottom && scrollTop > bottom) {
+      syncViewport(el);
+    } else {
+      readScroll(el);
+    }
     if (scrollTop <= 24 && !pinnedToBottom && session.hasEarlierHistory && !loadingHistory) {
       void handleLoadEarlierHistory(false);
     }
