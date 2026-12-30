@@ -2244,12 +2244,13 @@ func (m *SessionManager) newThread(id, workspaceID, title string) *thread {
 			st.MarkThreadsDirty()
 		}
 	}
-	t.mcpServer = m.issueMCPServer
+	t.brokerMCP = func(gen uint64, issue bool) (*acp.McpServer, error) {
+		return m.changeMCPToken(t.id, t, gen, issue)
+	}
 	t.vaultMCP = m.issueVaultMCPServer
 	t.browserMCP = m.issueBrowserMCPServer
 	t.apexMCP = m.issueApexMCPServer
 	t.globalMCP = m.globalMCPServers
-	t.revokeMCP = m.revokeMCPToken
 	t.revokeVaultMCP = m.revokeVaultMCPToken
 	t.revokeBrowserMCP = m.revokeBrowserMCPToken
 	t.onTurnDone = m.onThreadTurnDone

@@ -74,25 +74,49 @@ func (m *SessionManager) MCPBrokerURL() string {
 }
 
 func (m *SessionManager) issueMCPServer(threadID string) (*acp.McpServer, error) {
+	return m.changeMCPToken(threadID, nil, 0, true)
+}
+
+func (m *SessionManager) revokeMCPToken(threadID string) {
+	_, _ = m.changeMCPToken(threadID, nil, 0, false)
+}
+
+// changeMCPToken checks the generation inside endSecrets so a stale operation
+// skips both the broker mutation and cleanup. Hold t.mu only for the broker
+// call, never during file removal or synchronous event callbacks.
+func (m *SessionManager) changeMCPToken(threadID string, t *thread, gen uint64, issue bool) (*acp.McpServer, error) {
 	m.regMu.RLock()
-	b := m.broker
+	b, p := m.broker, m.parity
 	m.regMu.RUnlock()
-	if b == nil {
+	if issue && b == nil {
 		return nil, nil
 	}
 	var tok string
-	issue := func() error {
+	change := func() error {
+		if t != nil {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if t.gen != gen {
+				return ErrStartAborted
+			}
+		}
+		if !issue {
+			if b != nil {
+				b.RevokeThread(threadID)
+			}
+			return nil
+		}
 		var err error
 		tok, err = b.IssueToken(threadID)
 		return err
 	}
 	var err error
-	if p, _ := m.parityService(); p != nil {
-		err = p.endSecrets(threadID, false, issue)
+	if p != nil {
+		err = p.endSecrets(threadID, false, change)
 	} else {
-		err = issue()
+		err = change()
 	}
-	if err != nil {
+	if err != nil || !issue {
 		return nil, err
 	}
 	return &acp.McpServer{
@@ -105,20 +129,36 @@ func (m *SessionManager) issueMCPServer(threadID string) (*acp.McpServer, error)
 	}, nil
 }
 
-func (m *SessionManager) revokeMCPToken(threadID string) {
-	m.regMu.RLock()
-	b := m.broker
-	m.regMu.RUnlock()
-	revoke := func() error {
-		if b != nil {
-			b.RevokeThread(threadID)
-		}
-		return nil
+func (t *thread) currentMCPGeneration(gen uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.gen == gen
+}
+
+func (t *thread) configureBroker(gen uint64, issue bool) (*acp.McpServer, error) {
+	var srv *acp.McpServer
+	var err error
+	if t.brokerMCP != nil {
+		srv, err = t.brokerMCP(gen, issue)
+	} else if issue && t.mcpServer != nil {
+		srv, err = t.mcpServer(t.id)
 	}
-	if p, _ := m.parityService(); p != nil {
-		p.endSecrets(threadID, false, revoke)
-	} else {
-		revoke()
+	// A synchronous secret notification can itself stop or restart the thread.
+	if !t.currentMCPGeneration(gen) {
+		return nil, ErrStartAborted
+	}
+	return srv, err
+}
+
+func (t *thread) revokeAllMCP(gen uint64) {
+	if _, err := t.configureBroker(gen, false); err != nil {
+		return
+	}
+	if t.revokeVaultMCP != nil {
+		t.revokeVaultMCP(t.id)
+	}
+	if t.revokeBrowserMCP != nil && t.currentMCPGeneration(gen) {
+		t.revokeBrowserMCP(t.id)
 	}
 }
 
