@@ -2,17 +2,60 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"apex/internal/swarm"
 )
+
+func TestFleetHostInfoOptionalReadings(t *testing.T) {
+	for _, tc := range []struct {
+		name, cpu, ram, disk           string
+		unknown, knownSpace, available bool
+	}{
+		{"idle", `"cpuPercent":0,`, `"ramFreeGb":24,`, `"diskFreeGb":50,`, false, true, true},
+		{"absent", "", "", "", true, false, false},
+		{"null", `"cpuPercent":null,`, `"ramFreeGb":null,`, `"diskFreeGb":null,`, true, false, false},
+		{"no CPU", "", `"ramFreeGb":24,`, `"diskFreeGb":50,`, true, true, false},
+		{"null CPU", `"cpuPercent":null,`, `"ramFreeGb":24,`, `"diskFreeGb":50,`, true, true, false},
+		{"no free space data", `"cpuPercent":0,`, "", "", false, false, false},
+		{"full", `"cpuPercent":5,`, `"ramFreeGb":0,`, `"diskFreeGb":0,`, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"result":{"hardware":{%s"cpuCores":8,"diskTotalGb":80},
+					"watchdog":{%s%s%s"ramTotalGb":32,"diskTotalGb":80}}}`, tc.disk, tc.cpu, tc.ram, tc.disk)
+			}))
+			defer srv.Close()
+			s := &SwarmService{stateDir: t.TempDir(), sseCtx: t.Context(), client: swarm.NewClient(swarm.DaemonInfo{URL: srv.URL})}
+			snapshot := s.GetFleetTelemetry()
+			h := snapshot.Hosts[0]
+			w := h.Watchdog
+			if !h.Reachable || h.Hardware == nil || w == nil || w.CPUUnknown != tc.unknown {
+				t.Fatalf("unexpected host: %+v watchdog: %+v", h, w)
+			}
+			if slices.ContainsFunc(w.Slots, func(o swarm.WorkloadSlotOffer) bool { return o.Available > 0 }) != tc.available {
+				t.Fatalf("unexpected capacity: %+v", w.Slots)
+			}
+			data, err := json.Marshal(fleetForMCP(snapshot))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (w.RAMTotalGB > 0) != tc.knownSpace || (w.DiskTotalGB > 0) != tc.knownSpace || (h.Hardware.DiskTotalGB > 0) != tc.knownSpace ||
+				strings.Contains(string(data), "cpuPercent") == tc.unknown || strings.Contains(string(data), "ramFreeGb") != tc.knownSpace || strings.Contains(string(data), "diskFreeGb") != tc.knownSpace {
+				t.Fatalf("unexpected readings: %s", data)
+			}
+		})
+	}
+}
 
 func fleetTestProbes() []swarm.WatchdogOption {
 	return []swarm.WatchdogOption{
