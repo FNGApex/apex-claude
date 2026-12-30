@@ -41,6 +41,8 @@ type codexAuthFile struct {
 
 type codexUsageResponse struct {
 	RateLimit *struct {
+		Allowed         *bool            `json:"allowed"`
+		LimitReached    *bool            `json:"limit_reached"`
 		PrimaryWindow   *codexRateWindow `json:"primary_window"`
 		SecondaryWindow *codexRateWindow `json:"secondary_window"`
 	} `json:"rate_limit"`
@@ -129,7 +131,7 @@ func (p *CodexUsageProbe) Probe(ctx context.Context, store *Store, accountID str
 		return nil, fmt.Errorf("quota: decode codex usage response: %w", err)
 	}
 
-	windows := parseCodexUsageWindows(parsed)
+	windows := parseCodexUsageWindows(parsed, now)
 	if store != nil && len(windows) > 0 {
 		store.UpdateWindows(HarnessCodex, accountID, WildcardFamily, windows)
 	}
@@ -168,7 +170,7 @@ func readCodexAccessToken(codexHome string) (string, string, error) {
 	return strings.TrimSpace(auth.Tokens.AccessToken), strings.TrimSpace(auth.Tokens.AccountID), nil
 }
 
-func parseCodexUsageWindows(r codexUsageResponse) []UsageWindow {
+func parseCodexUsageWindows(r codexUsageResponse, now time.Time) []UsageWindow {
 	if r.RateLimit == nil {
 		return nil
 	}
@@ -204,6 +206,23 @@ func parseCodexUsageWindows(r codexUsageResponse) []UsageWindow {
 			ResetsAt:    resets,
 			Source:      "codex-oauth",
 		})
+	}
+	exhausted := (r.RateLimit.Allowed != nil && !*r.RateLimit.Allowed) ||
+		(r.RateLimit.LimitReached != nil && *r.RateLimit.LimitReached)
+	if exhausted {
+		bestIdx := -1
+		for i, w := range out {
+			// Require a future ResetsAt so exhaustion flags never create an unexpirable block.
+			if w.ResetsAt.IsZero() || !w.ResetsAt.After(now) {
+				continue
+			}
+			if bestIdx < 0 || w.Utilization > out[bestIdx].Utilization {
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			out[bestIdx].Utilization = 1.0
+		}
 	}
 	return out
 }
