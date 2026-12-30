@@ -318,3 +318,146 @@ func TestOperatorStartedCodexReportsSettingsInUse(t *testing.T) {
 		t.Errorf("runs on %s/%s with notices %q", s.Model, s.Effort, notices(s))
 	}
 }
+
+// openCodexStore returns a function that opens the same persisted state again, as a restarted app does.
+func openCodexStore(t *testing.T, env *atomic.Pointer[[]string]) func() *SessionManager {
+	dir, root := filepath.Join(t.TempDir(), "state"), t.TempDir()
+	return func() *SessionManager {
+		store := newStateStore(dir, t.Logf)
+		reg := NewWorkspaceRegistry(&recorder{})
+		reg.AttachStore(store)
+		if len(reg.List()) == 0 {
+			if _, err := reg.Add(AddWorkspaceRequest{Name: "ws", Roots: []string{root}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := NewSessionManager(&recorder{}, reg)
+		m.lookup = codexLookup(env)
+		m.AttachStore(store)
+		t.Cleanup(m.Shutdown)
+		return m
+	}
+}
+
+// resumeAndRequested resumes a thread and returns it with the effort its agent was launched to request.
+func resumeAndRequested(t *testing.T, m *SessionManager, id string) (SessionSnapshot, string) {
+	t.Helper()
+	if _, err := m.ResumeThread(id); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitThreadState(t, m, id, StateIdle)
+	before := len(collectAgentText(snap.Events))
+	if err := m.SendPrompt(id, acptest.PrefixEnv+"CODEX_REASONING_EFFORT"); err != nil {
+		t.Fatal(err)
+	}
+	var requested string
+	waitUntil(t, "the requested effort", func() bool {
+		s, _ := m.Snapshot(id)
+		requested = collectAgentText(s.Events)[before:]
+		return s.State == StateIdle && requested != ""
+	})
+	return snap, requested
+}
+
+func TestEffortChangeIsPersistedOnlyWhenItApplies(t *testing.T) {
+	const account = acptest.EnvCodexOptions + "=gpt-6.3-astra,high,off"
+	for _, tc := range []struct {
+		name, pick, want string
+		env              []string
+	}{
+		{"rejected", "persistent", "high", []string{account, acptest.EnvRejectOption + "=reasoning_effort"}},
+		{"applied", "xhigh", "xhigh", []string{account}},
+	} {
+		var env atomic.Pointer[[]string]
+		env.Store(&tc.env)
+		open := openCodexStore(t, &env)
+		m := open()
+		id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: "high"}).ThreadID
+		waitThreadState(t, m, id, StateIdle)
+		th, _ := m.get(id)
+		if err := th.SetConfigOption(t.Context(), "reasoning_effort", tc.pick); (err == nil) != (tc.pick == tc.want) {
+			t.Fatalf("%s: SetConfigOption = %v", tc.name, err)
+		}
+		if got := th.persistedMeta().Effort; got != tc.want {
+			t.Errorf("%s: persisted %q", tc.name, got)
+		}
+		for _, o := range th.Snapshot().ConfigOptions {
+			if o.ID == "reasoning_effort" && o.CurrentValue != tc.want {
+				t.Errorf("%s: option shows %q", tc.name, o.CurrentValue)
+			}
+		}
+		m.Shutdown()
+
+		env.Store(&[]string{acptest.EnvCodexOptions + "=gpt-6.3-astra,medium,off"})
+		snap, requested := resumeAndRequested(t, open(), id)
+		if snap.Effort != tc.want || requested != tc.want {
+			t.Errorf("%s: resumed on %q, requesting %q", tc.name, snap.Effort, requested)
+		}
+	}
+}
+
+func TestEffortRejectedAtStartIsNotPersisted(t *testing.T) {
+	for _, tc := range []struct {
+		name, want, again string
+		env               []string
+	}{
+		{"fallback reported", "medium", "medium", []string{codexAccount, acptest.EnvRejectOption + "=reasoning_effort"}},
+		{"no effort option", "", "high", []string{acptest.EnvCodexOptions + "=gpt-6.3-astra,,off"}},
+		{"no options", "", "high", nil},
+	} {
+		var env atomic.Pointer[[]string]
+		env.Store(&tc.env)
+		open := openCodexStore(t, &env)
+		m := open()
+		id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: "persistent"}).ThreadID
+		if s := waitThreadState(t, m, id, StateIdle); s.Effort != tc.want {
+			t.Errorf("%s: runs at %q", tc.name, s.Effort)
+		}
+		th, _ := m.get(id)
+		if got := th.persistedMeta().Effort; got != tc.want {
+			t.Errorf("%s: persisted %q", tc.name, got)
+		}
+		m.Shutdown()
+		if _, requested := resumeAndRequested(t, open(), id); requested != tc.again {
+			t.Errorf("%s: resume requested %q, want %q", tc.name, requested, tc.again)
+		}
+	}
+}
+
+// A resume that cannot confirm the effort leaves the one that last worked.
+func TestEffortSurvivesResumeWithoutEffortOption(t *testing.T) {
+	var env atomic.Pointer[[]string]
+	env.Store(&[]string{acptest.EnvCodexOptions + "=gpt-6.3-astra,xhigh,off"})
+	open := openCodexStore(t, &env)
+	m := open()
+	id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: "xhigh"}).ThreadID
+	waitThreadState(t, m, id, StateIdle)
+	m.Shutdown()
+
+	env.Store(&[]string{})
+	m = open()
+	if snap, _ := resumeAndRequested(t, m, id); snap.Effort != "xhigh" {
+		t.Fatalf("resumed thread records %q", snap.Effort)
+	}
+}
+
+func TestEffortUnconfirmed(t *testing.T) {
+	option := []acp.ConfigOption{effortOption("medium", "medium")}
+	for _, tc := range []struct {
+		harness, requested, applied string
+		opts                        []acp.ConfigOption
+		want                        bool
+	}{
+		{"claude", "high", "", nil, false}, // taken from the environment
+		{"agy", "persistent", "", nil, true},
+		{"codex", "high", "", nil, true},
+		{"codex", "high", "high", option, false},
+		{"codex", "high", "", option, false}, // the reported effort replaces it
+		{"claude", "high", "", []acp.ConfigOption{effortOption("")}, true},
+		{"codex", "", "", nil, false},
+	} {
+		if got := unconfirmedEffort(tc.harness, tc.opts, tc.requested, tc.applied); got != tc.want {
+			t.Errorf("unconfirmedEffort(%q, %v, %q, %q) = %v", tc.harness, tc.opts, tc.requested, tc.applied, got)
+		}
+	}
+}

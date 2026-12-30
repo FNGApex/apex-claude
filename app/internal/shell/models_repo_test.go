@@ -3,12 +3,15 @@ package shell
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"apex/app/internal/acp"
+	"apex/app/internal/acp/acptest"
 )
 
 func TestModelRepositoryPerAccountDiscoveryEffortFilteringAndEnableToggle(t *testing.T) {
@@ -118,5 +121,166 @@ func TestModelRepositoryPerAccountDiscoveryEffortFilteringAndEnableToggle(t *tes
 				t.Fatalf("expected acc2 catalog with enabled gemini-4-carbon, got %+v", p)
 			}
 		}
+	}
+}
+
+func effortOption(current string, values ...string) acp.ConfigOption {
+	o := acp.ConfigOption{ID: "reasoning_effort", Category: "thought_level", CurrentValue: current}
+	for _, v := range values {
+		o.Options = append(o.Options, acp.ConfigOptionValue{Value: v, Name: v})
+	}
+	return o
+}
+
+func modelOption(current string, values ...string) acp.ConfigOption {
+	o := acp.ConfigOption{ID: "model", Category: "model", CurrentValue: current}
+	for _, v := range values {
+		o.Options = append(o.Options, acp.ConfigOptionValue{Value: v, Name: v})
+	}
+	return o
+}
+
+func scannedEfforts(state *acp.SessionModelState) map[string][]string {
+	models, _ := scanACPModels(state, "")
+	out := map[string][]string{}
+	for _, m := range models {
+		out[m.ID] = m.Efforts
+	}
+	return out
+}
+
+func wantEfforts(t *testing.T, got, want map[string][]string) {
+	t.Helper()
+	if !maps.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("efforts = %v, want %v", got, want)
+	}
+}
+
+func TestMergeConfigOptionModelsKeepsEffortsOnCurrentModel(t *testing.T) {
+	opts := []acp.ConfigOption{modelOption("a", "a", "b", "c"), effortOption("high", "high", "persistent")}
+	wantEfforts(t, scannedEfforts(mergeConfigOptionModels(nil, opts)),
+		map[string][]string{"a": {"high", "persistent"}, "b": nil, "c": nil})
+
+	// The current model is already listed, and another one reports its own efforts.
+	legacy := &acp.SessionModelState{CurrentModelID: "a", AvailableModels: []acp.ModelInfo{
+		{ModelID: "a", Name: "a"}, {ModelID: "b", Name: "b", Efforts: []string{"low"}},
+	}}
+	wantEfforts(t, scannedEfforts(mergeConfigOptionModels(legacy, opts)),
+		map[string][]string{"a": {"high", "persistent"}, "b": {"low"}, "c": nil})
+}
+
+// scriptedModels answers a model selection with the configOptions scripted for it, or an error without any.
+type scriptedModels struct {
+	replies  map[string][]acp.ConfigOption
+	selected []string
+}
+
+func (s *scriptedModels) SetConfigOption(_ context.Context, _, _, value string) ([]acp.ConfigOption, error) {
+	s.selected = append(s.selected, value)
+	if r, ok := s.replies[value]; ok {
+		return r, nil
+	}
+	return nil, errors.New("rejected")
+}
+
+func TestProbeModelEffortsRecordsEachModelsOwn(t *testing.T) {
+	names := []string{"a", "b", "rejected", "stuck", "bare"}
+	opts := []acp.ConfigOption{modelOption("a", names...), effortOption("high", "high", "persistent")}
+	client := &scriptedModels{replies: map[string][]acp.ConfigOption{
+		"b":     {modelOption("b", names...), effortOption("low", "low", "medium")},
+		"stuck": {modelOption("a", names...), effortOption("high", "high", "persistent")},
+		"bare":  {modelOption("bare", names...)},
+	}}
+	state := mergeConfigOptionModels(nil, opts)
+	probeModelEfforts(context.Background(), client, "s", opts, state)
+	wantEfforts(t, scannedEfforts(state), map[string][]string{
+		"a": {"high", "persistent"}, "b": {"low", "medium"}, "rejected": nil, "stuck": nil, "bare": nil,
+	})
+	if want := []string{"b", "rejected", "stuck", "bare", "a"}; !slices.Equal(client.selected, want) {
+		t.Errorf("selected %v, want %v", client.selected, want)
+	}
+
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	client.selected = nil
+	probeModelEfforts(done, client, "s", opts, mergeConfigOptionModels(nil, opts))
+	if len(client.selected) != 0 {
+		t.Errorf("selected %v after the context ended", client.selected)
+	}
+}
+
+func TestProbeProviderModelsSelectsEachModel(t *testing.T) {
+	all := []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+	for _, tc := range []struct {
+		env   string
+		other []string
+	}{
+		{"", all},
+		{acptest.EnvRejectOption + "=model", nil},
+		{acptest.EnvStuckOption + "=model", nil},
+	} {
+		env := []string{acptest.EnvCodexOptions + "=gpt-6.3-astra,high,off"}
+		if tc.env != "" {
+			env = append(env, tc.env)
+		}
+		state, err := defaultProbeProviderModels(t.Context(),
+			acp.AgentConfig{ID: "codex", Command: acptest.Command(), Args: acptest.Args(), Env: acptest.Env(env...)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := scannedEfforts(state)
+		if !slices.Equal(got["gpt-6.3-astra"], all) || !slices.Equal(got["gpt-6.2-astra"], tc.other) {
+			t.Errorf("%q: efforts = %v", tc.env, got)
+		}
+	}
+}
+
+func TestModelRepositoryDropsCopiedEffortsOfOlderCatalogs(t *testing.T) {
+	dir := t.TempDir()
+	const stale = `{"version":2,"accounts":{
+		"codex:":{"harnessId":"codex","currentModelId":"gpt-6.3-astra","models":[
+			{"id":"gpt-6.3-astra","name":"a","source":"acp","enabled":true,"efforts":["high","persistent"]},
+			{"id":"gpt-6.2-astra","name":"b","source":"acp","enabled":false,"efforts":["high","persistent"]},
+			{"id":"mine","name":"mine","source":"custom","enabled":true,"efforts":["persistent"]}]},
+		"claude:":{"harnessId":"claude","currentModelId":"opus","models":[
+			{"id":"opus","name":"opus","source":"acp","enabled":true,"efforts":["high","max"]},
+			{"id":"sonnet","name":"sonnet","source":"acp","enabled":true,"efforts":["high","max"]}]}}}`
+	path := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(path, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hm := NewHarnessManager(dir, nil)
+	check := func(snap ModelRepositorySnapshot) {
+		t.Helper()
+		if snap.Version != 3 {
+			t.Errorf("snapshot version %d", snap.Version)
+		}
+		want := map[string]map[string][]string{
+			"codex":  {"gpt-6.3-astra": {"high"}, "gpt-6.2-astra": nil, "mine": {"persistent"}},
+			"claude": {"opus": {"high", "max"}, "sonnet": nil},
+		}
+		for _, p := range snap.Providers {
+			if w, ok := want[p.HarnessID]; ok {
+				got := map[string][]string{}
+				for _, m := range p.Models {
+					got[m.ID] = m.Efforts
+				}
+				wantEfforts(t, got, w)
+			}
+		}
+	}
+	hm.mu.Lock()
+	hm.accounts, hm.activeAccounts = nil, map[string]string{}
+	hm.mu.Unlock()
+	check(hm.ListModels())
+
+	snap, err := hm.SetModelEnabled("codex", "", "gpt-6.2-astra", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(snap)
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), `"version": 3`) {
+		t.Fatalf("saved %s, %v", data, err)
 	}
 }

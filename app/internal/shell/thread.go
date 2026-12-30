@@ -1312,6 +1312,11 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		}
 		if appliedEffort != "" {
 			t.effort = appliedEffort
+		} else if unconfirmedEffort(harness, sessConfig, reqEffort, appliedEffort) &&
+			(!p.resume || NormalizeEffort(reqEffort) == quota.EffortPersistent) {
+			// A resumed thread keeps the effort that last worked; a new one has none. A reported effort replaces
+			// either below.
+			t.effort = ""
 		}
 		if appliedMode != "" {
 			t.mode = appliedMode
