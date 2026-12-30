@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -153,6 +154,49 @@ func (r *loginRig) harness(id string) swarm.HostHarness {
 	}
 	r.t.Fatalf("no harness %s", id)
 	return swarm.HostHarness{}
+}
+
+func TestHarnessListDuringInstall(t *testing.T) {
+	r, events := newInstallRig(t)
+	if err := mockInstallFile(r.m, "vibe"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.AddAccount("vibe", "Existing"); err != nil {
+		t.Fatal(err)
+	}
+	checking, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var blocked atomic.Bool
+	r.m.probeAuth = func(id, _ string) (bool, string) {
+		if id == "vibe" && blocked.CompareAndSwap(false, true) {
+			close(checking)
+			<-resume
+		}
+		return false, ""
+	}
+	r.m.runCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, mockInstallFile(r.m, "grok")
+	}
+	result := make(chan swarm.HostHarnessList, 1)
+	go func() { result <- r.l.List() }()
+	select {
+	case <-checking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("list never reached the Vibe account")
+	}
+	if err := r.l.InstallHarness("grok"); err != nil {
+		t.Fatal(err)
+	}
+	installEvent(t, events, "grok", true)
+	installEvent(t, events, "grok", false)
+	unblock()
+	for _, h := range (<-result).Harnesses {
+		if h.ID == "grok" && h.Installed && !h.Installing && len(h.Accounts) == 1 {
+			return
+		}
+	}
+	t.Fatal("list returned stale registry data after install")
 }
 
 func (r *loginRig) status(harness, account string) string {
