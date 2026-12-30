@@ -7,16 +7,14 @@
     type NativeSubagentItem,
   } from './subagents';
   import type { ThreadRecord } from './threads';
-  import type { AgySwarmLogEntry, AgySwarmSnapshot } from './types';
+  import type { SwarmLogEntry } from './types';
 
   interface Props {
     client: BackendClient;
     parentThread: ThreadRecord | null;
     parentThreadId: string;
     subagentId: string;
-    agySwarm?: AgySwarmSnapshot | null;
     onFocusParent: (threadId: string) => void;
-    onOpenSwarm?: (threadId: string) => void;
   }
 
   let {
@@ -24,16 +22,14 @@
     parentThread,
     parentThreadId,
     subagentId,
-    agySwarm = null,
     onFocusParent,
-    onOpenSwarm,
   }: Props = $props();
 
   let subagent = $derived<NativeSubagentItem | null>(
-    extractNativeSubagents(parentThread, agySwarm).find((s) => s.id === subagentId) ?? null,
+    extractNativeSubagents(parentThread).find((s) => s.id === subagentId) ?? null,
   );
 
-  let agySteps = $state<AgySwarmLogEntry[]>([]);
+  let agySteps = $state<SwarmLogEntry[]>([]);
   let logLoading = $state(false);
   let logError = $state<string | null>(null);
   let promptCollapsed = $state(false);
@@ -42,18 +38,14 @@
   async function refreshTranscript(): Promise<void> {
     const current = subagent;
     if (!current) return;
-    if (!current.conversationId && !current.swarmMemberName) {
+    if (!current.conversationId) {
       agySteps = [];
       return;
     }
     logLoading = true;
     logError = null;
     try {
-      if (current.swarmMemberName) {
-        agySteps = await client.getAgySwarmMemberLog(parentThreadId, current.swarmMemberName);
-      } else if (current.conversationId) {
-        agySteps = await client.getAgyConversationLog(parentThreadId, current.conversationId);
-      }
+      agySteps = await client.getAgyConversationLog(parentThreadId, current.conversationId);
     } catch (err) {
       logError = formatError(err);
     } finally {
@@ -63,11 +55,10 @@
 
   $effect(() => {
     const cid = subagent?.conversationId;
-    const member = subagent?.swarmMemberName;
     const isRunning = subagent?.status === 'running';
     void parentThreadId;
     void subagentId;
-    if (!cid && !member) {
+    if (!cid) {
       agySteps = [];
       logError = null;
       return;
@@ -90,7 +81,7 @@
       if (copiedKey === key) copiedKey = null;
     }, 1500);
   }
-  function stepHasTools(step: AgySwarmLogEntry): boolean {
+  function stepHasTools(step: SwarmLogEntry): boolean {
     return Boolean(step.toolNames && step.toolNames.length > 0);
   }
 </script>
@@ -124,17 +115,7 @@
       {/if}
     </div>
     <div class="sa-head-actions">
-      {#if subagent?.source === 'agy-swarm' && onOpenSwarm}
-        <button
-          type="button"
-          class="ghost-btn"
-          onclick={() => onOpenSwarm(parentThreadId)}
-          title="Open Antigravity Swarm Board"
-        >
-          Board
-        </button>
-      {/if}
-      {#if subagent?.conversationId || subagent?.swarmMemberName}
+      {#if subagent?.conversationId}
         <button
           type="button"
           class="ghost-btn"
@@ -442,11 +423,6 @@
     color: var(--accent);
     flex-shrink: 0;
     letter-spacing: 0.01em;
-  }
-
-  .sa-badge.source-agy-swarm {
-    color: var(--warn);
-    background: var(--warn-soft, color-mix(in srgb, var(--warn) 12%, transparent));
   }
 
   .sa-title {

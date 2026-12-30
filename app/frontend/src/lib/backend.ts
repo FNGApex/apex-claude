@@ -12,14 +12,6 @@ import type {
   AddWorkspaceRequest,
   AgentInfo,
   AgentLedger,
-  AgySwarmLogEntry,
-  AgySwarmMember,
-  AgySwarmMemberState,
-  AgySwarmPlan,
-  AgySwarmPlanThread,
-  AgySwarmPost,
-  AgySwarmScreenshot,
-  AgySwarmSnapshot,
   ApexChangedEvent,
   ApexChangedScope,
   ApexErrorCode,
@@ -226,6 +218,11 @@ import type {
   WorkspaceKind,
   WorkspaceRepoInfo,
   WSLDistroInfo,
+  SwarmLogEntry,
+  SwarmMemberState,
+  SwarmPlan,
+  SwarmPlanThread,
+  SwarmScreenshot,
 } from './types';
 import { normalizeUIPrefsValue } from './prefs';
 import { normalizeQuestionRequest } from './questions';
@@ -450,9 +447,6 @@ export const SESSION_METHODS = {
   clearEvents: `${SESSION_SERVICE_FQN}.ClearEvents`,
   getThreadSnapshot: `${SESSION_SERVICE_FQN}.GetThreadSnapshot`,
   loadThreadHistory: `${SESSION_SERVICE_FQN}.LoadThreadHistory`,
-  getAgySwarm: `${SESSION_SERVICE_FQN}.GetAgySwarm`,
-  listAgySwarms: `${SESSION_SERVICE_FQN}.ListAgySwarms`,
-  getAgySwarmMemberLog: `${SESSION_SERVICE_FQN}.GetAgySwarmMemberLog`,
   getAgyConversationLog: `${SESSION_SERVICE_FQN}.GetAgyConversationLog`,
 } as const;
 
@@ -529,7 +523,6 @@ export const EVENT_PARITY_SCHEDULES_CHANGED = 'parity:schedules-changed';
 export const EVENT_PARITY_PREVIEW_CHANGED = 'parity:preview-changed';
 export const EVENT_PARITY_SECRET_REQUEST = 'parity:secret-request';
 
-export const EVENT_AGY_SWARM_CHANGED = 'swarm:changed';
 export const EVENT_SWARM_CHANGED = 'swarm:changed';
 export const EVENT_SWARM_HOSTS_CHANGED = 'swarm:hosts-changed';
 export const EVENT_SWARM_HOST_HARNESS = 'swarm:host-harness';
@@ -563,7 +556,7 @@ export const EVENTS = {
   harnessesChanged: 'harnesses:changed',
   modelsChanged: 'models:changed',
   mcpServersChanged: 'mcp:servers-changed',
-  swarmChanged: EVENT_AGY_SWARM_CHANGED,
+  swarmChanged: EVENT_SWARM_CHANGED,
   swarmHostsChanged: EVENT_SWARM_HOSTS_CHANGED,
   swarmHostHarness: EVENT_SWARM_HOST_HARNESS,
   swarmWatchdog: EVENT_SWARM_WATCHDOG,
@@ -759,11 +752,7 @@ export interface BackendClient {
     beforeSeq?: number,
     limit?: number,
   ): Promise<ThreadHistoryPage>;
-  getAgySwarm(threadId: string): Promise<AgySwarmSnapshot>;
-  listAgySwarms(): Promise<AgySwarmSnapshot[]>;
-  getAgySwarmMemberLog(threadId: string, memberName: string): Promise<AgySwarmLogEntry[]>;
-  getAgyConversationLog(threadId: string, conversationId: string): Promise<AgySwarmLogEntry[]>;
-  onAgySwarmChanged(handler: (snap: AgySwarmSnapshot) => void): () => void;
+  getAgyConversationLog(threadId: string, conversationId: string): Promise<SwarmLogEntry[]>;
   onSessionEvent(handler: (event: SessionEvent) => void): () => void;
   onThreadsChanged(handler: (roster: ThreadRoster) => void): () => void;
 
@@ -971,7 +960,7 @@ export interface BackendClient {
     text: string,
     channel?: string,
   ): Promise<SwarmPostResult>;
-  getSwarmMemberLog(swarmId: string, memberName: string): Promise<AgySwarmLogEntry[]>;
+  getSwarmMemberLog(swarmId: string, memberName: string): Promise<SwarmLogEntry[]>;
   listSwarmHITL(swarmId: string, includeDelivered?: boolean): Promise<SwarmHITLMessage[]>;
   ackSwarmHITL(swarmId: string, upToSeq: number): Promise<void>;
   getWatchdogStatus(repoPath?: string): Promise<SwarmHardwareSnapshot>;
@@ -2525,47 +2514,13 @@ export function normalizeHarnessHealthList(raw: unknown): HarnessHealth[] {
     .filter((item): item is HarnessHealth => item !== null);
 }
 
-function isAgySwarmMemberState(value: unknown): value is AgySwarmMemberState {
+function isSwarmMemberState(value: unknown): value is SwarmMemberState {
   return value === 'working' || value === 'waiting' || value === 'stopped' || value === 'killed';
 }
 
-function normalizeAgySwarmMember(raw: unknown): AgySwarmMember | null {
-  if (!isRecord(raw)) return null;
-  const name = asString(raw.name);
-  if (!name) return null;
-  const killed = Boolean(raw.killed);
-  const rawState = raw.state;
-  const state: AgySwarmMemberState = isAgySwarmMemberState(rawState)
-    ? rawState
-    : killed
-      ? 'killed'
-      : 'stopped';
-  const member: AgySwarmMember = {
-    name,
-    conversationId: asString(raw.conversationId),
-    role: asString(raw.role),
-    state,
-    killed,
-  };
-  if (typeof raw.desiredState === 'string' && raw.desiredState) member.desiredState = raw.desiredState;
-  if (typeof raw.phase === 'string' && raw.phase) member.phase = raw.phase;
-  if (typeof raw.wakeMode === 'string' && raw.wakeMode) member.wakeMode = raw.wakeMode;
-  if (typeof raw.model === 'string' && raw.model) member.model = raw.model;
-  if (typeof raw.appliedModel === 'string' && raw.appliedModel) member.appliedModel = raw.appliedModel;
-  if (typeof raw.desiredModel === 'string' && raw.desiredModel) member.desiredModel = raw.desiredModel;
-  if (typeof raw.workspaceMode === 'string' && raw.workspaceMode) member.workspaceMode = raw.workspaceMode;
-  if (typeof raw.waitSince === 'number' && Number.isFinite(raw.waitSince)) member.waitSince = raw.waitSince;
-  if (typeof raw.lastReadSeq === 'number' && Number.isFinite(raw.lastReadSeq)) member.lastReadSeq = raw.lastReadSeq;
-  if (typeof raw.lastPostSeq === 'number' && Number.isFinite(raw.lastPostSeq)) member.lastPostSeq = raw.lastPostSeq;
-  if (typeof raw.lastPostTime === 'string' && raw.lastPostTime) member.lastPostTime = raw.lastPostTime;
-  if (typeof raw.lastPostSnippet === 'string' && raw.lastPostSnippet) member.lastPostSnippet = raw.lastPostSnippet;
-  if (typeof raw.task === 'string' && raw.task) member.task = raw.task;
-  return member;
-}
-
-function normalizeAgySwarmPlan(raw: unknown): AgySwarmPlan | undefined {
+function normalizeSwarmPlan(raw: unknown): SwarmPlan | undefined {
   if (!isRecord(raw)) return undefined;
-  const plan: AgySwarmPlan = {};
+  const plan: SwarmPlan = {};
   if (isRecord(raw.goal)) {
     plan.goal = {
       title: asString(raw.goal.title),
@@ -2580,7 +2535,7 @@ function normalizeAgySwarmPlan(raw: unknown): AgySwarmPlan | undefined {
     plan.tasks = tasks;
   }
   if (Array.isArray(raw.threads)) {
-    const threads: AgySwarmPlanThread[] = [];
+    const threads: SwarmPlanThread[] = [];
     for (const item of raw.threads) {
       if (!isRecord(item)) continue;
       threads.push({
@@ -2595,11 +2550,11 @@ function normalizeAgySwarmPlan(raw: unknown): AgySwarmPlan | undefined {
   return plan;
 }
 
-function normalizeAgySwarmPost(raw: unknown): AgySwarmPost | null {
+function normalizeSwarmBoardPost(raw: unknown): SwarmBoardPost | null {
   if (!isRecord(raw)) return null;
   const seq = asNumber(raw.seq, -1);
   if (seq < 0) return null;
-  const post: AgySwarmPost = {
+  const post: SwarmBoardPost = {
     seq,
     agent: asString(raw.agent),
     text: asString(raw.text),
@@ -2614,12 +2569,12 @@ function normalizeAgySwarmPost(raw: unknown): AgySwarmPost | null {
   return post;
 }
 
-function normalizeAgySwarmScreenshot(raw: unknown): AgySwarmScreenshot | null {
+function normalizeSwarmScreenshot(raw: unknown): SwarmScreenshot | null {
   if (!isRecord(raw)) return null;
   const path = asString(raw.path);
   const dataUrl = asString(raw.dataUrl);
   if (!path && !dataUrl) return null;
-  const shot: AgySwarmScreenshot = {
+  const shot: SwarmScreenshot = {
     seq: asNumber(raw.seq, 0),
     agent: asString(raw.agent),
     path,
@@ -2630,52 +2585,9 @@ function normalizeAgySwarmScreenshot(raw: unknown): AgySwarmScreenshot | null {
   return shot;
 }
 
-export function normalizeAgySwarmSnapshot(raw: unknown): AgySwarmSnapshot {
-  const src = unwrapEventData(raw);
-  const rec = isRecord(src) ? src : {};
-  const members = Array.isArray(rec.members)
-    ? rec.members.map(normalizeAgySwarmMember).filter((m): m is AgySwarmMember => m !== null)
-    : [];
-  const posts = Array.isArray(rec.posts)
-    ? rec.posts.map(normalizeAgySwarmPost).filter((p): p is AgySwarmPost => p !== null)
-    : [];
-  const screenshots = Array.isArray(rec.screenshots)
-    ? rec.screenshots
-        .map(normalizeAgySwarmScreenshot)
-        .filter((s): s is AgySwarmScreenshot => s !== null)
-    : [];
-  const snap: AgySwarmSnapshot = {
-    threadId: asString(rec.threadId),
-    sessionId: asString(rec.sessionId),
-    swarmId: asString(rec.swarmId),
-    exists: Boolean(rec.exists),
-    title: asString(rec.title),
-    live: Boolean(rec.live),
-    workingCount: asNumber(rec.workingCount, 0),
-    waitingCount: asNumber(rec.waitingCount, 0),
-    stoppedCount: asNumber(rec.stoppedCount, 0),
-    killedCount: asNumber(rec.killedCount, 0),
-    postCount: asNumber(rec.postCount, posts.length),
-    members,
-    posts,
-  };
-  if (typeof rec.backend === 'string' && rec.backend) snap.backend = rec.backend;
-  if (typeof rec.createdAt === 'string' && rec.createdAt) snap.createdAt = rec.createdAt;
-  const plan = normalizeAgySwarmPlan(rec.plan);
-  if (plan) snap.plan = plan;
-  if (screenshots.length > 0) snap.screenshots = screenshots;
-  return snap;
-}
-
-export function normalizeAgySwarmSnapshotList(raw: unknown): AgySwarmSnapshot[] {
-  if (!Array.isArray(raw)) return [];
-  const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
-  return candidate.map(normalizeAgySwarmSnapshot).filter((s) => s.threadId.length > 0);
-}
-
-export function normalizeAgySwarmLogEntry(raw: unknown): AgySwarmLogEntry | null {
+export function normalizeSwarmLogEntry(raw: unknown): SwarmLogEntry | null {
   if (!isRecord(raw)) return null;
-  const entry: AgySwarmLogEntry = {
+  const entry: SwarmLogEntry = {
     stepIndex: asNumber(raw.stepIndex, 0),
     type: asString(raw.type),
   };
@@ -2689,12 +2601,12 @@ export function normalizeAgySwarmLogEntry(raw: unknown): AgySwarmLogEntry | null
   return entry;
 }
 
-export function normalizeAgySwarmLogEntryList(raw: unknown): AgySwarmLogEntry[] {
+export function normalizeSwarmLogEntryList(raw: unknown): SwarmLogEntry[] {
   if (!Array.isArray(raw)) return [];
   const candidate = raw.length === 1 && Array.isArray(raw[0]) ? raw[0] : raw;
   return candidate
-    .map(normalizeAgySwarmLogEntry)
-    .filter((entry): entry is AgySwarmLogEntry => entry !== null);
+    .map(normalizeSwarmLogEntry)
+    .filter((entry): entry is SwarmLogEntry => entry !== null);
 }
 
 // --- SwarmService & UsageService normalizers ---
@@ -3002,7 +2914,7 @@ function normalizeApexSwarmMember(raw: unknown): ApexSwarmMember | null {
   const name = asString(raw.name);
   if (!name) return null;
   const killed = Boolean(raw.killed);
-  const state: AgySwarmMemberState = isAgySwarmMemberState(raw.state)
+  const state: SwarmMemberState = isSwarmMemberState(raw.state)
     ? raw.state
     : killed
       ? 'killed'
@@ -3136,7 +3048,7 @@ export function normalizeSwarmHITLMessageList(raw: unknown): SwarmHITLMessage[] 
 export function normalizeSwarmPostResult(raw: unknown): SwarmPostResult {
   const src = unwrapEventData(raw);
   const rec = isRecord(src) ? src : {};
-  const post: SwarmBoardPost = normalizeAgySwarmPost(rec.post) ?? {
+  const post: SwarmBoardPost = normalizeSwarmBoardPost(rec.post) ?? {
     seq: 0,
     agent: '',
     text: '',
@@ -3147,8 +3059,8 @@ export function normalizeSwarmPostResult(raw: unknown): SwarmPostResult {
   if (wakeTargets.length > 0) out.wakeTargets = wakeTargets;
   if (Array.isArray(rec.screenshots)) {
     const shots = rec.screenshots
-      .map(normalizeAgySwarmScreenshot)
-      .filter((s): s is AgySwarmScreenshot => s !== null);
+      .map(normalizeSwarmScreenshot)
+      .filter((s): s is SwarmScreenshot => s !== null);
     if (shots.length > 0) out.screenshots = shots;
   }
   return out;
@@ -3202,12 +3114,12 @@ export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
     ? rec.members.map(normalizeApexSwarmMember).filter((m): m is ApexSwarmMember => m !== null)
     : [];
   const posts = Array.isArray(rec.posts)
-    ? rec.posts.map(normalizeAgySwarmPost).filter((p): p is AgySwarmPost => p !== null)
+    ? rec.posts.map(normalizeSwarmBoardPost).filter((p): p is SwarmBoardPost => p !== null)
     : [];
   const screenshots = Array.isArray(rec.screenshots)
     ? rec.screenshots
-        .map(normalizeAgySwarmScreenshot)
-        .filter((s): s is AgySwarmScreenshot => s !== null)
+        .map(normalizeSwarmScreenshot)
+        .filter((s): s is SwarmScreenshot => s !== null)
     : [];
   const features = Array.isArray(rec.features)
     ? rec.features.map(normalizeSwarmFeatureTask).filter((f): f is SwarmFeatureTask => f !== null)
@@ -3269,7 +3181,7 @@ export function normalizeApexSwarmSnapshot(raw: unknown): ApexSwarmSnapshot {
   if (typeof rec.lastArchivedAt === 'string' && rec.lastArchivedAt) {
     snap.lastArchivedAt = rec.lastArchivedAt;
   }
-  const plan = normalizeAgySwarmPlan(rec.plan);
+  const plan = normalizeSwarmPlan(rec.plan);
   if (plan) snap.plan = plan;
   if (screenshots.length > 0) snap.screenshots = screenshots;
   if (isRecord(rec.watchdog)) {
@@ -5635,49 +5547,16 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       };
     },
 
-    async getAgySwarm(threadId: string): Promise<AgySwarmSnapshot> {
-      const result = await adapter.callByName(SESSION_METHODS.getAgySwarm, threadId);
-      return normalizeAgySwarmSnapshot(result);
-    },
-
-    async listAgySwarms(): Promise<AgySwarmSnapshot[]> {
-      const result = await adapter.callByName(SESSION_METHODS.listAgySwarms);
-      return normalizeAgySwarmSnapshotList(result);
-    },
-
-    async getAgySwarmMemberLog(
-      threadId: string,
-      memberName: string,
-    ): Promise<AgySwarmLogEntry[]> {
-      const result = await adapter.callByName(
-        SESSION_METHODS.getAgySwarmMemberLog,
-        threadId,
-        memberName,
-      );
-      return normalizeAgySwarmLogEntryList(result);
-    },
-
     async getAgyConversationLog(
       threadId: string,
       conversationId: string,
-    ): Promise<AgySwarmLogEntry[]> {
+    ): Promise<SwarmLogEntry[]> {
       const result = await adapter.callByName(
         SESSION_METHODS.getAgyConversationLog,
         threadId,
         conversationId,
       );
-      return normalizeAgySwarmLogEntryList(result);
-    },
-
-    onAgySwarmChanged(handler: (snap: AgySwarmSnapshot) => void): () => void {
-      return adapter.onEvent(EVENT_AGY_SWARM_CHANGED, (event) => {
-        const raw = unwrapEventData(event.data);
-        if (isRecord(raw) && raw.backend === 'apex-swarmd') return;
-        const snap = normalizeAgySwarmSnapshot(event.data);
-        if (snap.threadId) {
-          handler(snap);
-        }
-      });
+      return normalizeSwarmLogEntryList(result);
     },
 
     onSessionEvent(handler: (event: SessionEvent) => void): () => void {
@@ -6826,9 +6705,9 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeSwarmPostResult(result);
     },
 
-    async getSwarmMemberLog(swarmId: string, memberName: string): Promise<AgySwarmLogEntry[]> {
+    async getSwarmMemberLog(swarmId: string, memberName: string): Promise<SwarmLogEntry[]> {
       const result = await adapter.callByName(SWARM_METHODS.getMemberLog, swarmId, memberName);
-      return normalizeAgySwarmLogEntryList(result);
+      return normalizeSwarmLogEntryList(result);
     },
 
     async listSwarmHITL(swarmId: string, includeDelivered = false): Promise<SwarmHITLMessage[]> {
@@ -6913,11 +6792,6 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return adapter.onEvent(EVENT_SWARM_CHANGED, (event) => {
         const raw = unwrapEventData(event.data);
         if (!isRecord(raw)) return;
-        const isAgyEvent =
-          typeof raw.threadId === 'string' &&
-          raw.threadId.length > 0 &&
-          raw.backend !== 'apex-swarmd';
-        if (isAgyEvent) return;
         const snap = normalizeApexSwarmSnapshot(raw);
         if (snap.swarmId) {
           handler(snap);
@@ -7582,7 +7456,7 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
             },
           } satisfies SwarmPostResult;
         case SWARM_METHODS.getMemberLog:
-          return [] satisfies AgySwarmLogEntry[];
+          return [] satisfies SwarmLogEntry[];
         case SWARM_METHODS.listHITL:
           return [] satisfies SwarmHITLMessage[];
         case SWARM_METHODS.ackHITL:

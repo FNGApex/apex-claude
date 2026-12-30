@@ -500,6 +500,7 @@ export interface QuickLaunchOptions {
   model?: string;
   effort?: string;
   initialPrompt?: string;
+  swarm?: boolean;
 }
 
 export type ThreadRole = 'orchestrator' | 'worker' | string;
@@ -1399,90 +1400,9 @@ export interface OpenFileEvent {
   lineEnd?: number;
 }
 
-// --- Native Google Antigravity /swarm protocol ---
+// --- Native transcript / swarm member log ---
 
-export type AgySwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
-
-export interface AgySwarmMember {
-  name: string;
-  conversationId: string;
-  role: string;
-  state: AgySwarmMemberState;
-  desiredState?: string;
-  phase?: string;
-  wakeMode?: string;
-  model?: string;
-  appliedModel?: string;
-  desiredModel?: string;
-  workspaceMode?: string;
-  waitSince?: number;
-  lastReadSeq?: number;
-  lastPostSeq?: number;
-  lastPostTime?: string;
-  lastPostSnippet?: string;
-  task?: string;
-  killed: boolean;
-}
-
-export interface AgySwarmGoal {
-  title: string;
-  line: string;
-}
-
-export interface AgySwarmPlanThread {
-  id: string;
-  title: string;
-  goal: string;
-  tasks: string[];
-}
-
-export interface AgySwarmPlan {
-  goal?: AgySwarmGoal;
-  tasks?: Record<string, string>;
-  threads?: AgySwarmPlanThread[];
-}
-
-export interface AgySwarmPost {
-  seq: number;
-  agent: string;
-  text: string;
-  time?: string;
-  kind?: string;
-  channel?: string;
-  requestId?: string;
-  mentions?: string[];
-}
-
-export interface AgySwarmScreenshot {
-  seq: number;
-  agent: string;
-  path: string;
-  caption: string;
-  time?: string;
-  dataUrl?: string;
-}
-
-export interface AgySwarmSnapshot {
-  threadId: string;
-  sessionId: string;
-  swarmId: string;
-  exists: boolean;
-  title: string;
-  backend?: string;
-  createdAt?: string;
-  live: boolean;
-  workingCount: number;
-  waitingCount: number;
-  stoppedCount: number;
-  killedCount: number;
-  postCount: number;
-  members: AgySwarmMember[];
-  plan?: AgySwarmPlan;
-  posts: AgySwarmPost[];
-  screenshots?: AgySwarmScreenshot[];
-}
-
-export interface AgySwarmLogEntry {
+export interface SwarmLogEntry {
   stepIndex: number;
   type: string;
   status?: string;
@@ -2237,7 +2157,7 @@ export type SwarmRole =
 
 export type SwarmAvailability = 'high' | 'medium' | 'ephemeral' | string;
 
-export type SwarmMemberState = AgySwarmMemberState;
+export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
 
 export type SwarmFeatureStatus =
   | 'queued'
