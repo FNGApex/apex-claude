@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getContext } from 'svelte';
-  import { formatLedgerId } from './apex';
+  import { formatLedgerId, resolveSelectedRepoPath } from './apex';
   import { harnessBadge, type BackendClient } from './backend';
   import BrowserPane from './BrowserPane.svelte';
   import ChatCanvas from './ChatCanvas.svelte';
@@ -53,6 +53,7 @@
     type ThreadsState,
   } from './threads';
   import { collectWorkspaceRoots } from './paths';
+  import { createThreadLookupSelector, type ThreadLookup } from './richRefs';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
@@ -148,6 +149,8 @@
       label?: string,
     ) => void;
     onUpdateTabLabel: (tabId: string, label: string) => void;
+    threadLookup?: ThreadLookup;
+    onSelectThread?: (threadId: string) => void;
   }
 
   let {
@@ -218,7 +221,14 @@
     onOpenLedgerItem,
     onOpenWorkerDiff,
     onUpdateTabLabel,
+    threadLookup,
+    onSelectThread,
   }: Props = $props();
+
+  const selectFallbackThreadLookup = createThreadLookupSelector();
+  let effectiveThreadLookup = $derived<ThreadLookup>(
+    threadLookup ?? selectFallbackThreadLookup(threads),
+  );
 
   let paneEl: HTMLElement | undefined = $state();
   let dropZone = $state<DropZone | null>(null);
@@ -1217,6 +1227,7 @@
       {@const threadWs = activeThread.info.workspaceId
         ? workspaces.find((w) => w.id === activeThread.info.workspaceId)
         : undefined}
+      {@const threadRepoPath = resolveSelectedRepoPath(threadWs ?? null, '')}
       {@const threadEnvStatus = activeThread.info.workspaceId
         ? envStatusByWorkspace[activeThread.info.workspaceId] ?? null
         : null}
@@ -1253,6 +1264,10 @@
           ? (filePath, lineStart, lineEnd) => onOpenFileLink(pane.id, filePath, lineStart, lineEnd)
           : undefined}
         onFocusPane={() => onFocus(pane.id)}
+        threadLookup={effectiveThreadLookup}
+        workspaceRepoPath={threadRepoPath}
+        {onOpenLedgerItem}
+        onSelectThread={onSelectThread ?? onFocusThread}
       />
     {:else if activeTab?.kind === 'board'}
       <BoardPane

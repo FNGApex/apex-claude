@@ -13,6 +13,7 @@
   } from './layout';
   import Pane from './Pane.svelte';
   import PaneTree from './PaneTree.svelte';
+  import type { ThreadLookup } from './richRefs';
   import type { SessionState } from './stream';
   import type { ThreadsState } from './threads';
   import type {
@@ -103,6 +104,8 @@
       label?: string,
     ) => void;
     onUpdateTabLabel: (tabId: string, label: string) => void;
+    threadLookup?: ThreadLookup;
+    onSelectThread?: (threadId: string) => void;
   }
 
   let {
@@ -170,6 +173,8 @@
     onOpenLedgerItem,
     onOpenWorkerDiff,
     onUpdateTabLabel,
+    threadLookup,
+    onSelectThread,
   }: Props = $props();
 
   let splitEl: HTMLDivElement | undefined = $state();
@@ -309,6 +314,8 @@
     {onOpenLedgerItem}
     {onOpenWorkerDiff}
     {onUpdateTabLabel}
+    {threadLookup}
+    {onSelectThread}
   />
 {:else if node.kind === 'leaf'}
   <Pane
@@ -377,6 +384,8 @@
     {onOpenLedgerItem}
     {onOpenWorkerDiff}
     {onUpdateTabLabel}
+    {threadLookup}
+    {onSelectThread}
   />
 {:else}
   <div
@@ -454,6 +463,8 @@
         {onOpenLedgerItem}
         {onOpenWorkerDiff}
         {onUpdateTabLabel}
+        {threadLookup}
+        {onSelectThread}
       />
     </div>
 
@@ -543,6 +554,8 @@
         {onOpenLedgerItem}
         {onOpenWorkerDiff}
         {onUpdateTabLabel}
+        {threadLookup}
+        {onSelectThread}
       />
     </div>
   </div>
