@@ -496,6 +496,7 @@ func (d *Daemon) tickWatchdog() {
 // exclude both kinds of mutation, always taking operation first so a queued
 // takeover cannot block the permission reply needed to finish startup.
 type swarmMutations struct {
+	merge     sync.Mutex
 	operation sync.Mutex
 	control   sync.Mutex
 	users     int // guarded by Daemon.mutationsMu
@@ -971,7 +972,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
 		"swarm.conclude", "swarm.archive.checkpoint", "swarm.hitl.ack",
 		"swarm.member.add", "swarm.member.retire", "swarm.feature.complete",
-		"swarm.merge.submit", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
+		"swarm.merge.submit", "swarm.merge.hold", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
 		"host.session.start", "host.session.prompt", "host.session.cancel",
 		"host.session.permission", "host.session.config", "host.session.stop":
 		if err := unmarshalParams(&target); err != nil {
@@ -1482,6 +1483,21 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		return mr, nil
 
+	case "swarm.merge.hold":
+		var p struct {
+			SwarmID          string `json:"swarmId"`
+			OrchestratorName string `json:"orchestratorName"`
+			mergeHoldArgs
+		}
+		if err := unmarshalParams(&p); err != nil {
+			return nil, err
+		}
+		mr, err := d.holdMergeAndWake(p.SwarmID, p.OrchestratorName, p.mergeHoldArgs)
+		if err != nil {
+			return nil, appErr(err)
+		}
+		return mr, nil
+
 	case "swarm.merge.verdict":
 		var p struct {
 			SwarmID      string `json:"swarmId"`
@@ -1490,11 +1506,12 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			Status       string `json:"status"`
 			Reason       string `json:"reason"`
 			MergeCommit  string `json:"mergeCommit,omitempty"`
+			swarm.MergeReview
 		}
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
 		}
-		mr, err := d.verdictMergeAndWake(p.SwarmID, p.MRID, p.ResolverName, p.Status, p.Reason, p.MergeCommit)
+		mr, err := d.reviewMergeAndWake(p.SwarmID, p.MRID, p.ResolverName, p.Status, p.Reason, p.MergeCommit, p.MergeReview)
 		if err != nil {
 			return nil, appErr(err)
 		}
@@ -1902,7 +1919,48 @@ func (d *Daemon) retireMemberWithReflection(swarmID, name string, rawRefl json.R
 	return m, nil
 }
 
+// Serialize queue changes through wake dispatch across both RPC and MCP callers.
+func (d *Daemon) lockMergeQueue(swarmID string) func() {
+	mu, release := d.mutationsFor(swarmID)
+	mu.merge.Lock()
+	return func() {
+		mu.merge.Unlock()
+		release()
+	}
+}
+
+func (d *Daemon) wakeMergeResolver(swarmID string, mr *swarm.MergeRequest) {
+	if mr == nil || mr.Hold || mr.Status != swarm.MergeStatusReviewing || mr.ResolverName == "" {
+		return
+	}
+	prompt := fmt.Sprintf("Merge request %s ready for review (%s -> %s, feature %s, submitted by %s). Recheck swarm_status(compact:false, includePosts:false) for holds and reviewed SHAs immediately before git merge.",
+		mr.ID, mr.Branch, mr.BaseBranch, mr.FeatureID, mr.SubmittedBy)
+	d.runner.WakeAsync(swarmID, mr.ResolverName, prompt)
+}
+
+type mergeHoldArgs struct {
+	MRID       string `json:"mrId"`
+	Hold       *bool  `json:"hold"`
+	HoldReason string `json:"holdReason,omitempty"`
+}
+
+func (d *Daemon) holdMergeAndWake(swarmID, actor string, args mergeHoldArgs) (swarm.MergeRequest, error) {
+	if args.Hold == nil {
+		return swarm.MergeRequest{}, errors.New("hold must be true or false")
+	}
+	defer d.lockMergeQueue(swarmID)()
+	mr, next, err := d.store.SetMergeHold(swarmID, args.MRID, actor, *args.Hold, args.HoldReason)
+	if err != nil {
+		return swarm.MergeRequest{}, err
+	}
+	_ = d.store.TouchSwarmActivity(swarmID)
+	d.emitSwarmUpdated(swarmID)
+	d.wakeMergeResolver(swarmID, next)
+	return mr, nil
+}
+
 func (d *Daemon) submitMergeAndWake(swarmID string, opts swarm.SubmitMergeRequestOpts) (swarm.MergeRequest, error) {
+	defer d.lockMergeQueue(swarmID)()
 	mr, err := d.store.SubmitMergeRequest(swarmID, opts)
 	if err != nil {
 		return swarm.MergeRequest{}, err
@@ -1910,16 +1968,17 @@ func (d *Daemon) submitMergeAndWake(swarmID string, opts swarm.SubmitMergeReques
 	_ = d.store.TouchSwarmActivity(swarmID)
 	d.emitSwarmUpdated(swarmID)
 
-	if mr.Status == swarm.MergeStatusReviewing && mr.ResolverName != "" {
-		prompt := fmt.Sprintf("Merge request %s ready for review (%s -> %s, feature %s, submitted by %s)",
-			mr.ID, mr.Branch, mr.BaseBranch, mr.FeatureID, mr.SubmittedBy)
-		d.runner.WakeAsync(swarmID, mr.ResolverName, prompt)
-	}
+	d.wakeMergeResolver(swarmID, &mr)
 	return mr, nil
 }
 
 func (d *Daemon) verdictMergeAndWake(swarmID, mrID, resolverName, status, reason, mergeCommit string) (swarm.MergeRequest, error) {
-	resolved, next, err := d.store.ResolveMergeRequest(swarmID, mrID, resolverName, status, reason, mergeCommit)
+	return d.reviewMergeAndWake(swarmID, mrID, resolverName, status, reason, mergeCommit, swarm.MergeReview{})
+}
+
+func (d *Daemon) reviewMergeAndWake(swarmID, mrID, resolverName, status, reason, mergeCommit string, review swarm.MergeReview) (swarm.MergeRequest, error) {
+	defer d.lockMergeQueue(swarmID)()
+	resolved, next, err := d.store.ResolveMergeRequestWithReview(swarmID, mrID, resolverName, status, reason, mergeCommit, review)
 	if err != nil {
 		return swarm.MergeRequest{}, err
 	}
@@ -1936,11 +1995,7 @@ func (d *Daemon) verdictMergeAndWake(swarmID, mrID, resolverName, status, reason
 		}
 		d.runner.WakeAsync(swarmID, resolved.SubmittedBy, prompt)
 	}
-	if next != nil && next.ResolverName != "" {
-		prompt := fmt.Sprintf("Next merge request %s ready for review (%s -> %s, feature %s, submitted by %s)",
-			next.ID, next.Branch, next.BaseBranch, next.FeatureID, next.SubmittedBy)
-		d.runner.WakeAsync(swarmID, next.ResolverName, prompt)
-	}
+	d.wakeMergeResolver(swarmID, next)
 	return resolved, nil
 }
 

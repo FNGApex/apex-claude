@@ -78,6 +78,7 @@ func roleAllowedTools(role string) []string {
 			"swarm_member_add",
 			"swarm_member_retire",
 			"swarm_feature_create",
+			"swarm_merge_hold",
 			"swarm_report_hitl",
 			"swarm_set_plan",
 			"quota_select",
@@ -308,12 +309,29 @@ func allMCPToolDefs() map[string]mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"featureId":    map[string]any{"type": "string"},
-					"repoPath":     map[string]any{"type": "string"},
-					"branch":       map[string]any{"type": "string"},
-					"baseBranch":   map[string]any{"type": "string"},
-					"resolverName": map[string]any{"type": "string"},
+					"featureId":         map[string]any{"type": "string"},
+					"repoPath":          map[string]any{"type": "string"},
+					"branch":            map[string]any{"type": "string"},
+					"baseBranch":        map[string]any{"type": "string"},
+					"resolverName":      map[string]any{"type": "string"},
+					"reviewedCommitSha": map[string]any{"type": "string"},
+					"reviewedTreeSha":   map[string]any{"type": "string"},
+					"reviewedBy":        map[string]any{"type": "string"},
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "swarm_merge_hold",
+			Description: "Set hold=true to pause a queued or reviewing merge request, or false to release it in queue order.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mrId":       map[string]any{"type": "string"},
+					"hold":       map[string]any{"type": "boolean"},
+					"holdReason": map[string]any{"type": "string"},
+				},
+				"required":             []string{"mrId", "hold"},
 				"additionalProperties": false,
 			},
 		},
@@ -323,10 +341,13 @@ func allMCPToolDefs() map[string]mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"mrId":        map[string]any{"type": "string"},
-					"status":      map[string]any{"type": "string", "enum": []string{"approved", "rejected"}},
-					"reason":      map[string]any{"type": "string"},
-					"mergeCommit": map[string]any{"type": "string"},
+					"mrId":              map[string]any{"type": "string"},
+					"status":            map[string]any{"type": "string", "enum": []string{"approved", "rejected"}},
+					"reason":            map[string]any{"type": "string"},
+					"mergeCommit":       map[string]any{"type": "string"},
+					"reviewedCommitSha": map[string]any{"type": "string"},
+					"reviewedTreeSha":   map[string]any{"type": "string"},
+					"reviewedBy":        map[string]any{"type": "string"},
 				},
 				"required":             []string{"mrId", "status", "reason"},
 				"additionalProperties": false,
@@ -949,17 +970,26 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		mr, err := d.submitMergeAndWake(id.SwarmID, args)
 		return mcpToolOutcome(mr, err)
 
+	case "swarm_merge_hold":
+		var args mergeHoldArgs
+		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
+			return mcpToolError(err)
+		}
+		mr, err := d.holdMergeAndWake(id.SwarmID, id.MemberName, args)
+		return mcpToolOutcome(mr, err)
+
 	case "swarm_merge_verdict":
 		var args struct {
 			MRID        string `json:"mrId"`
 			Status      string `json:"status"`
 			Reason      string `json:"reason"`
 			MergeCommit string `json:"mergeCommit,omitempty"`
+			swarm.MergeReview
 		}
 		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
 			return mcpToolError(err)
 		}
-		mr, err := d.verdictMergeAndWake(id.SwarmID, args.MRID, id.MemberName, args.Status, args.Reason, args.MergeCommit)
+		mr, err := d.reviewMergeAndWake(id.SwarmID, args.MRID, id.MemberName, args.Status, args.Reason, args.MergeCommit, args.MergeReview)
 		return mcpToolOutcome(mr, err)
 
 	case "swarm_feature_complete":
