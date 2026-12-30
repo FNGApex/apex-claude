@@ -628,8 +628,8 @@ func interceptLifecycleHelper() {
 	case "child":
 		runLifecycleChild(readyPath, stopPath)
 		os.Exit(0)
-	case "agent-exit", "agent-stubborn":
-		runLifecycleAgent(role == "agent-stubborn", readyPath, stopPath)
+	case "agent-exit", "agent-exit-inherit-stdout", "agent-stubborn":
+		runLifecycleAgent(role == "agent-stubborn", role == "agent-exit-inherit-stdout", readyPath, stopPath)
 		os.Exit(0)
 	default:
 		os.Exit(2)
@@ -668,12 +668,15 @@ func runLifecycleChild(readyPath, stopPath string) {
 	}
 }
 
-func runLifecycleAgent(stubborn bool, readyPath, stopPath string) {
+func runLifecycleAgent(stubborn, inheritStdout bool, readyPath, stopPath string) {
 	if stubborn {
 		sigCh := make(chan os.Signal, 2)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	}
 	child := exec.Command(os.Args[0], "-test.run=^$")
+	if inheritStdout {
+		child.Stdout = os.Stdout
+	}
 	child.Env = append(os.Environ(),
 		envLifecycleRole+"=child",
 		envLifecycleReady+"="+readyPath,
@@ -775,6 +778,64 @@ func TestDefaultExitLeavesDetachedChildRunning(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if !lifecycleChildAlive(addr) {
 		t.Fatalf("detached child at %s was killed when default OwnProcessTree=false agent exited normally", addr)
+	}
+}
+
+func TestDefaultExitLeavesChildWithInheritedStdoutRunning(t *testing.T) {
+	// Ensure closeGrace expires before drainTimeout so Close would escalate if it waited on done instead of exited.
+	restore := acp.SetShutdownTimings(150*time.Millisecond, 150*time.Millisecond, 600*time.Millisecond)
+	t.Cleanup(restore)
+
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "ready")
+	stopPath := filepath.Join(dir, "stop")
+
+	var addr string
+	t.Cleanup(func() {
+		_ = os.WriteFile(stopPath, nil, 0o644)
+		if addr != "" {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !lifecycleChildAlive(addr) {
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Errorf("detached child at %s did not exit cleanly after sentinel file was written", addr)
+		}
+	})
+
+	cfg := acp.AgentConfig{
+		ID:             "fake-default-exit-stdout",
+		Name:           "Fake Default Exit Inherited Stdout",
+		Command:        os.Args[0],
+		Args:           []string{"-test.run=^$"},
+		OwnProcessTree: false,
+		Env: []string{
+			envLifecycleRole + "=agent-exit-inherit-stdout",
+			envLifecycleReady + "=" + readyPath,
+			envLifecycleStop + "=" + stopPath,
+			"GORACE=atexit_sleep_ms=0",
+		},
+	}
+	c, err := acp.Start(cfg, dir, &handler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+
+	addr = waitForReadyAddr(t, readyPath)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("child at %s not alive before Close()", addr)
+	}
+
+	c.Close()
+	if err := c.ExitErr(); err != nil {
+		t.Fatalf("exit err = %v, want nil for normal EOF exit", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !lifecycleChildAlive(addr) {
+		t.Fatalf("child holding inherited stdout at %s was killed when default OwnProcessTree=false agent exited normally", addr)
 	}
 }
 

@@ -39,6 +39,7 @@ type Client struct {
 	conn      *Conn
 	stderr    *tailBuffer
 
+	exited  chan struct{} // closed once cmd.Wait returns (before stdout drain)
 	done    chan struct{} // closed once the process has exited and stdout is drained
 	waitErr error         // the process's exit error; read only after done
 
@@ -105,7 +106,7 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 	}
 	closeAll(stdinR, stdoutW, stderrW) // the child's ends
 
-	c := &Client{cmd: cmd, closeTree: closeTree, stderr: newTailBuffer(8 << 10), done: make(chan struct{}), closing: make(chan struct{})}
+	c := &Client{cmd: cmd, closeTree: closeTree, stderr: newTailBuffer(8 << 10), exited: make(chan struct{}), done: make(chan struct{}), closing: make(chan struct{})}
 	go func() { _, _ = io.Copy(c.stderr, stderrR); _ = stderrR.Close() }()
 	c.conn = NewConn(stdoutR, stdinW, &rpcAdapter{h: h, c: c})
 
@@ -115,6 +116,7 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 		if c.closeTree != nil {
 			c.closeTree()
 		}
+		close(c.exited)
 		select {
 		case <-c.conn.Done():
 		case <-time.After(drainTimeout):
@@ -384,9 +386,14 @@ func (c *Client) Close() {
 		close(c.closing)
 		_ = c.conn.Close()
 		select {
-		case <-c.done:
+		case <-c.exited:
 			return
 		case <-time.After(closeGrace):
+		}
+		select {
+		case <-c.exited:
+			return
+		default:
 		}
 		if runtime.GOOS == "windows" && c.closeTree != nil {
 			// Kill the leader via its handle first so a stubborn agent exits non-zero;
@@ -397,9 +404,14 @@ func (c *Client) Close() {
 		}
 		_ = terminate(c.cmd.Process)
 		select {
-		case <-c.done:
+		case <-c.exited:
 			return
 		case <-time.After(termGrace):
+		}
+		select {
+		case <-c.exited:
+			return
+		default:
 		}
 		if c.closeTree != nil {
 			c.closeTree()
