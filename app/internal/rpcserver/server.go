@@ -336,17 +336,17 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.clientsMu.Lock()
 		s.closed = true
-		clients := make([]*wsClient, 0, len(s.clients))
+		var conns []*websocket.Conn
 		for c := range s.clients {
-			clients = append(clients, c)
+			c.signalClose()
+			if c.conn != nil {
+				conns = append(conns, c.conn)
+			}
 		}
 		s.clientsMu.Unlock()
 
-		for _, c := range clients {
-			c.signalClose()
-			if c.conn != nil {
-				_ = c.conn.CloseNow()
-			}
+		for _, conn := range conns {
+			_ = conn.CloseNow()
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -554,24 +554,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.clientsMu.RLock()
-	alreadyClosed := s.closed
-	s.clientsMu.RUnlock()
-	if alreadyClosed {
-		s.writeJSON(w, http.StatusServiceUnavailable, rpcResponse{Error: "server shutting down"})
-		return
-	}
-
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: false,
-	})
-	if err != nil {
-		return
-	}
-	conn.SetReadLimit(maxWSMsgBytes)
-
+	// Register before the handshake is answered: a client may expect every event
+	// from the moment that its dial returns. They queue until conn exists.
 	client := &wsClient{
-		conn: conn,
 		ch:   make(chan []byte, eventBufferSize),
 		done: make(chan struct{}),
 	}
@@ -579,21 +564,38 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	s.clientsMu.Lock()
 	if s.closed {
 		s.clientsMu.Unlock()
-		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		s.writeJSON(w, http.StatusServiceUnavailable, rpcResponse{Error: "server shutting down"})
 		return
 	}
 	s.clients[client] = struct{}{}
+	s.wg.Add(1)
 	s.clientsMu.Unlock()
 
-	s.wg.Add(1)
 	defer func() {
 		s.clientsMu.Lock()
 		delete(s.clients, client)
 		s.clientsMu.Unlock()
 		client.signalClose()
-		_ = conn.CloseNow()
 		s.wg.Done()
 	}()
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: false,
+	})
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.CloseNow() }()
+	conn.SetReadLimit(maxWSMsgBytes)
+
+	s.clientsMu.Lock()
+	client.conn = conn
+	closed := s.closed
+	s.clientsMu.Unlock()
+	if closed {
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 
 	ctx := conn.CloseRead(r.Context())
 	for {
