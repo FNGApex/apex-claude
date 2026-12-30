@@ -193,6 +193,9 @@ func (b *Broker) callAskQuestion(ctx context.Context, callerID string, rawArgs j
 	})
 }
 
+// SecretDeliveryError is safe to return without disclosing the requested mode.
+const SecretDeliveryError = `Plaintext "env" delivery is disabled for security. Use delivery: "file" to receive only a private temporary file path.`
+
 func sanitizeRequestSecretError(err error) error {
 	if err == nil {
 		return nil
@@ -215,8 +218,8 @@ func sanitizeRequestSecretError(err error) error {
 	case "parity: too many pending secret requests":
 		return errors.New("parity: too many pending secret requests")
 	}
-	if strings.HasPrefix(err.Error(), "parity: invalid secret delivery mode ") {
-		return errors.New(`parity: invalid secret delivery mode (must be "env" or "file")`)
+	if err.Error() == SecretDeliveryError || strings.HasPrefix(err.Error(), "parity: invalid secret delivery mode ") {
+		return errors.New(SecretDeliveryError)
 	}
 	return errors.New("secret request failed")
 }
