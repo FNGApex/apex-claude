@@ -870,6 +870,7 @@ func serveEventStream(
 		if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 			return err
 		}
+		_ = rc.SetWriteDeadline(time.Time{})
 		return nil
 	}
 	writeEvent := func(v any) error {
@@ -915,7 +916,6 @@ func serveEventStream(
 				cancel()
 				return
 			}
-			_ = rc.SetWriteDeadline(time.Time{})
 			return
 		case <-callCtx.Done():
 			cancel()
@@ -927,7 +927,6 @@ func serveEventStream(
 					cancel()
 					return
 				}
-				_ = rc.SetWriteDeadline(time.Time{})
 				return
 			case <-callCtx.Done():
 				cancel()

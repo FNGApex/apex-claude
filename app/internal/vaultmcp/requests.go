@@ -306,6 +306,26 @@ func sanitizeRequestEntryError(err error) error {
 	return errors.New("vault entry request failed")
 }
 
+func callRequestEntryBroker(
+	ctx context.Context,
+	broker func(context.Context, VaultEntryRequest) (VaultEntryRequestResult, error),
+	req VaultEntryRequest,
+) (out VaultEntryRequestResult, err error) {
+	panicked := true
+	defer func() {
+		if r := recover(); r != nil || panicked {
+			out = VaultEntryRequestResult{}
+			err = errors.New("vault entry request failed")
+		}
+	}()
+	res, callErr := broker(ctx, req)
+	panicked = false
+	if callErr != nil {
+		return VaultEntryRequestResult{}, sanitizeRequestEntryError(callErr)
+	}
+	return res, nil
+}
+
 func (s *Server) handleRequestEntry(ctx context.Context, callerID string, rawArgs json.RawMessage) (any, *rpcError) {
 	req, err := validateAndBuildEntryRequest(callerID, s.workspaceForCaller(callerID), rawArgs)
 	if err != nil {
@@ -317,9 +337,9 @@ func (s *Server) handleRequestEntry(ctx context.Context, callerID string, rawArg
 		return toolOutcome(nil, ErrRequestBrokerUnavailable), nil
 	}
 
-	res, err := broker(ctx, req)
+	res, err := callRequestEntryBroker(ctx, broker, req)
 	if err != nil {
-		return toolOutcome(nil, sanitizeRequestEntryError(err)), nil
+		return toolOutcome(nil, err), nil
 	}
 
 	if !res.Approved {

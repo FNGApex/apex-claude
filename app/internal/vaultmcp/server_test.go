@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1960,8 +1961,20 @@ func TestVaultRequestEntryBackendErrorSanitizationAndEventStreamHardening(t *tes
 		}
 	})
 
-	t.Run("panic_in_streamed_broker_returns_generic_32603_without_leaking_panic", func(t *testing.T) {
+	t.Run("panic_in_streamed_broker_and_serve_event_stream_never_leaks_panic", func(t *testing.T) {
 		const panicCanary = "vault_panic_S3cr3t_Canary!+/=555"
+
+		// 1. Direct serveEventStream defense-in-depth goroutine panic recovery returns generic -32603.
+		rec := httptest.NewRecorder()
+		serveEventStream(context.Background(), rec, json.RawMessage(`"sse-raw-panic"`), nil, 5*time.Millisecond, func(context.Context) rpcResponse {
+			panic("raw stream callback panic " + panicCanary)
+		})
+		assertNoVaultSecretLeak(t, "vault_raw_sse_panic_recovery", rec.Body.String(), panicCanary)
+		if !strings.Contains(rec.Body.String(), `"code":-32603`) || !strings.Contains(rec.Body.String(), `"message":"internal error"`) {
+			t.Fatalf("unexpected direct serveEventStream panic body: %s", rec.Body.String())
+		}
+
+		// 2. RequestEntryBroker panic over SSE is caught by handleRequestEntry and mapped to safe generic tool error.
 		var (
 			mu          sync.Mutex
 			shouldPanic = true
@@ -2024,19 +2037,9 @@ func TestVaultRequestEntryBackendErrorSanitizationAndEventStreamHardening(t *tes
 				lastData = data
 			}
 		}
-		var rpcResp struct {
-			JSONRPC string          `json:"jsonrpc"`
-			ID      json.RawMessage `json:"id"`
-			Error   *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(lastData), &rpcResp); err != nil {
-			t.Fatalf("unmarshal panic SSE response %q: %v", lastData, err)
-		}
-		if string(rpcResp.ID) != `"vreq-panic-9"` || rpcResp.Error == nil || rpcResp.Error.Code != -32603 || rpcResp.Error.Message != "internal error" {
-			t.Fatalf("unexpected panic JSON-RPC response: %s", lastData)
+		res, rpcErr := decodeCallResult(t, []byte(lastData))
+		if rpcErr != nil || !res.IsError || len(res.Content) == 0 || res.Content[0].Text != "vault entry request failed" {
+			t.Fatalf("unexpected panic SSE tool result: rpcErr=%+v res=%+v raw=%s", rpcErr, res, lastData)
 		}
 
 		// Server remains healthy after panic.
@@ -2062,6 +2065,634 @@ func TestVaultRequestEntryBackendErrorSanitizationAndEventStreamHardening(t *tes
 		}
 		if !strings.Contains(string(okBytes), "cred_recovered_1") {
 			t.Fatalf("server did not recover cleanly after panic: %s", string(okBytes))
+		}
+	})
+}
+
+type vaultDeadlineRecordingSSEWriter struct {
+	mu                     sync.Mutex
+	header                 http.Header
+	status                 int
+	buf                    strings.Builder
+	activeDeadline         time.Time
+	deadlines              []time.Time
+	flushes                int
+	wroteWithoutDeadline   bool
+	flushedWithoutDeadline bool
+	uncleanedBetweenFrames bool
+	frameClearedCh         chan int
+}
+
+func newVaultDeadlineRecordingSSEWriter() *vaultDeadlineRecordingSSEWriter {
+	return &vaultDeadlineRecordingSSEWriter{
+		header:         make(http.Header),
+		frameClearedCh: make(chan int, 32),
+	}
+}
+
+func (w *vaultDeadlineRecordingSSEWriter) Header() http.Header { return w.header }
+
+func (w *vaultDeadlineRecordingSSEWriter) WriteHeader(statusCode int) {
+	w.mu.Lock()
+	w.status = statusCode
+	w.mu.Unlock()
+}
+
+func (w *vaultDeadlineRecordingSSEWriter) SetWriteDeadline(deadline time.Time) error {
+	w.mu.Lock()
+	if !deadline.IsZero() && !w.activeDeadline.IsZero() {
+		w.uncleanedBetweenFrames = true
+	}
+	w.activeDeadline = deadline
+	w.deadlines = append(w.deadlines, deadline)
+	clearedCount := 0
+	if deadline.IsZero() && w.flushes > 0 {
+		clearedCount = w.flushes
+	}
+	w.mu.Unlock()
+
+	if clearedCount > 0 {
+		select {
+		case w.frameClearedCh <- clearedCount:
+		default:
+		}
+	}
+	return nil
+}
+
+func (w *vaultDeadlineRecordingSSEWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeDeadline.IsZero() {
+		w.wroteWithoutDeadline = true
+	}
+	return w.buf.Write(p)
+}
+
+func (w *vaultDeadlineRecordingSSEWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeDeadline.IsZero() {
+		w.flushedWithoutDeadline = true
+	}
+	w.flushes++
+}
+
+func TestVaultServeEventStreamClearsWriteDeadlineAfterEachFrameFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		token json.RawMessage
+	}{
+		{name: "keepalive_comments", token: nil},
+		{name: "progress_notifications", token: json.RawMessage(`"vprog-dl-1"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newVaultDeadlineRecordingSSEWriter()
+			release := make(chan struct{})
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+				serveEventStream(context.Background(), w, json.RawMessage("88"), tc.token, 15*time.Millisecond, func(callCtx context.Context) rpcResponse {
+					select {
+					case <-release:
+					case <-callCtx.Done():
+					}
+					return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("88"), Result: map[string]any{"ok": true}}
+				})
+			}()
+
+			// Wait for initial comment (frame 1) + at least 2 keepalive/progress ticks (frames 2 and 3)
+			// to flush and clear their write deadlines back to time.Time{}.
+			for wantFrame := 1; wantFrame <= 3; wantFrame++ {
+				for {
+					select {
+					case got := <-w.frameClearedCh:
+						if got >= wantFrame {
+							goto nextFrame
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatalf("timed out waiting for frame %d write deadline clear", wantFrame)
+					}
+				}
+			nextFrame:
+			}
+
+			close(release)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveEventStream did not finish")
+			}
+
+			w.mu.Lock()
+			defer w.mu.Unlock()
+
+			if w.wroteWithoutDeadline {
+				t.Fatal("Write occurred while write deadline was zero")
+			}
+			if w.flushedWithoutDeadline {
+				t.Fatal("Flush occurred while write deadline was zero")
+			}
+			if w.uncleanedBetweenFrames {
+				t.Fatalf("write deadline was not cleared to zero between frames: %v", w.deadlines)
+			}
+			if !w.activeDeadline.IsZero() {
+				t.Fatalf("final active write deadline = %v, want zero time.Time{}", w.activeDeadline)
+			}
+			if w.flushes < 4 {
+				t.Fatalf("flushes = %d, want >= 4 (initial comment + >=2 ticks + terminal event)", w.flushes)
+			}
+			if len(w.deadlines) != 2*w.flushes {
+				t.Fatalf("recorded %d SetWriteDeadline calls for %d flushes, want 2 per frame: %v", len(w.deadlines), w.flushes, w.deadlines)
+			}
+			for i := 0; i < w.flushes; i++ {
+				armed, cleared := w.deadlines[2*i], w.deadlines[2*i+1]
+				if armed.IsZero() {
+					t.Fatalf("frame %d armed deadline was zero", i)
+				}
+				if !cleared.IsZero() {
+					t.Fatalf("frame %d post-flush deadline = %v, want zero time.Time{}", i, cleared)
+				}
+			}
+		})
+	}
+}
+
+type vaultLockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *vaultLockedLogBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *vaultLockedLogBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func startVaultServerWithErrorLog(t *testing.T, backend Backend, opts Options) (*Server, *vaultLockedLogBuffer) {
+	t.Helper()
+	opts.InternalEnabled = true
+	srv, err := Start(backend, opts)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	logBuf := &vaultLockedLogBuffer{}
+	srv.mu.RLock()
+	if srv.internal != nil && srv.internal.srv != nil {
+		srv.internal.srv.ErrorLog = log.New(logBuf, "", 0)
+	}
+	srv.mu.RUnlock()
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv, logBuf
+}
+
+func TestVaultRequestEntryTransportsPanicRecoveryAndLogIsolation(t *testing.T) {
+	const canarySecret = "sk_vault_LogIso_Canary_S3cr3t!+/=314159"
+
+	store, err := vault.NewStore("", vault.NewMemoryKeyProvider())
+	if err != nil {
+		t.Fatalf("vault.NewStore: %v", err)
+	}
+
+	t.Run("success_across_sse_json_and_batch_never_leaks_canary_to_wire_or_error_log", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			releaseCh chan struct{}
+		)
+		srv, logBuf := startVaultServerWithErrorLog(t, store, Options{
+			WorkspaceResolver: func(string) string { return "ws-logiso" },
+			RequestEntryBroker: func(ctx context.Context, req VaultEntryRequest) (VaultEntryRequestResult, error) {
+				mu.Lock()
+				rel := releaseCh
+				mu.Unlock()
+				if rel != nil {
+					select {
+					case <-rel:
+					case <-ctx.Done():
+						return VaultEntryRequestResult{}, ctx.Err()
+					}
+				}
+				summary, err := store.Upsert(vault.CredentialInput{
+					Name:   req.Name,
+					Kind:   req.Kind,
+					Scope:  req.Scope,
+					EnvVar: req.EnvVar,
+					Value:  canarySecret,
+				})
+				if err != nil {
+					return VaultEntryRequestResult{}, err
+				}
+				return VaultEntryRequestResult{
+					Approved:   true,
+					Credential: &summary,
+				}, nil
+			},
+		})
+		srv.keepAlive = 5 * time.Millisecond
+
+		endpoint, tok, err := srv.IssueThreadToken("t-logiso-ok")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. SSE with progressToken.
+		rel := make(chan struct{})
+		mu.Lock()
+		releaseCh = rel
+		mu.Unlock()
+
+		sseResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json, text/event-stream", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      501,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": ToolVaultRequestEntry,
+				"arguments": map[string]any{
+					"kind":   "secret",
+					"name":   "Vault SSE Token Key",
+					"reason": "Verify SSE log isolation",
+					"envVar": "VAULT_SSE_TOKEN_KEY",
+				},
+				"_meta": map[string]any{"progressToken": "viso-1"},
+			},
+		})
+		var (
+			sseWire  strings.Builder
+			progress int
+			released bool
+		)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			sseWire.WriteString(line)
+			sseWire.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				assertNoVaultSecretLeak(t, "vault_sse_comment", line, canarySecret)
+				continue
+			}
+			if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"method":"notifications/progress"`) {
+				assertNoVaultSecretLeak(t, "vault_sse_progress", data, canarySecret)
+				progress++
+				if !released && progress >= 2 {
+					released = true
+					close(rel)
+				}
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE: %v", err)
+		}
+		if !strings.Contains(sseWire.String(), `"approved":true`) {
+			t.Fatalf("expected approved SSE response:\n%s", sseWire.String())
+		}
+		assertNoVaultSecretLeak(t, "vault_sse_wire", sseWire.String(), canarySecret)
+
+		// 2. Single JSON transport.
+		mu.Lock()
+		releaseCh = nil
+		mu.Unlock()
+
+		jsonResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      502,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": ToolVaultRequestEntry,
+				"arguments": map[string]any{
+					"kind":   "secret",
+					"name":   "Vault JSON Key",
+					"reason": "Verify JSON log isolation",
+					"envVar": "VAULT_JSON_KEY",
+				},
+			},
+		})
+		jsonBytes, err := io.ReadAll(jsonResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(jsonBytes), `"approved":true`) {
+			t.Fatalf("expected approved JSON response: %s", string(jsonBytes))
+		}
+		assertNoVaultSecretLeak(t, "vault_json_wire", string(jsonBytes), canarySecret)
+
+		// 3. Batch JSON-RPC transport.
+		batchResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json", []any{
+			map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"},
+			map[string]any{
+				"jsonrpc": "2.0",
+				"id":      503,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": ToolVaultRequestEntry,
+					"arguments": map[string]any{
+						"kind":   "secret",
+						"name":   "Vault Batch Key",
+						"reason": "Verify batch log isolation",
+						"envVar": "VAULT_BATCH_KEY",
+					},
+				},
+			},
+		})
+		batchBytes, err := io.ReadAll(batchResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var batchItems []rpcResponse
+		if err := json.Unmarshal(batchBytes, &batchItems); err != nil || len(batchItems) != 2 {
+			t.Fatalf("expected 2 batch responses (%v): %s", err, string(batchBytes))
+		}
+		if !strings.Contains(string(batchBytes), `"approved":true`) {
+			t.Fatalf("expected approved batch response: %s", string(batchBytes))
+		}
+		assertNoVaultSecretLeak(t, "vault_batch_wire", string(batchBytes), canarySecret)
+		assertNoVaultSecretLeak(t, "vault_success_error_log", logBuf.String(), canarySecret)
+	})
+
+	t.Run("broker_error_with_canary_never_leaks_across_sse_json_batch_or_error_log", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			releaseCh chan struct{}
+		)
+		srv, logBuf := startVaultServerWithErrorLog(t, &fakeBackend{}, Options{
+			RequestEntryBroker: func(ctx context.Context, _ VaultEntryRequest) (VaultEntryRequestResult, error) {
+				mu.Lock()
+				rel := releaseCh
+				mu.Unlock()
+				if rel != nil {
+					select {
+					case <-rel:
+					case <-ctx.Done():
+						return VaultEntryRequestResult{}, ctx.Err()
+					}
+				}
+				return VaultEntryRequestResult{}, fmt.Errorf("vault encryption failed while holding %s", canarySecret)
+			},
+		})
+		srv.keepAlive = 5 * time.Millisecond
+
+		endpoint, tok, err := srv.IssueThreadToken("t-logiso-err")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		singleBody := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      510,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": ToolVaultRequestEntry,
+				"arguments": map[string]any{
+					"kind":   "secret",
+					"name":   "Err Key",
+					"reason": "Verify error log isolation",
+				},
+				"_meta": map[string]any{"progressToken": "viso-err-1"},
+			},
+		}
+
+		// 1. SSE with progressToken.
+		rel := make(chan struct{})
+		mu.Lock()
+		releaseCh = rel
+		mu.Unlock()
+
+		sseResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json, text/event-stream", singleBody)
+		var (
+			sseWire  strings.Builder
+			progress int
+			released bool
+		)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			sseWire.WriteString(line)
+			sseWire.WriteByte('\n')
+			if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"method":"notifications/progress"`) {
+				progress++
+				if !released && progress >= 2 {
+					released = true
+					close(rel)
+				}
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE error stream: %v", err)
+		}
+		if !strings.Contains(sseWire.String(), `"isError":true`) || !strings.Contains(sseWire.String(), "vault entry request failed") {
+			t.Fatalf("expected sanitized SSE error, got:\n%s", sseWire.String())
+		}
+		assertNoVaultSecretLeak(t, "vault_err_sse_wire", sseWire.String(), canarySecret)
+
+		// 2. Single JSON transport.
+		mu.Lock()
+		releaseCh = nil
+		mu.Unlock()
+
+		jsonResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json", singleBody)
+		jsonBytes, err := io.ReadAll(jsonResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if jsonResp.StatusCode != http.StatusOK || !strings.Contains(string(jsonBytes), `"isError":true`) || !strings.Contains(string(jsonBytes), "vault entry request failed") {
+			t.Fatalf("expected HTTP 200 sanitized JSON error, status=%d body=%s", jsonResp.StatusCode, string(jsonBytes))
+		}
+		assertNoVaultSecretLeak(t, "vault_err_json_wire", string(jsonBytes), canarySecret)
+
+		// 3. Batch JSON-RPC transport.
+		batchResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json", []any{
+			map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"},
+			singleBody,
+			map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"},
+		})
+		batchBytes, err := io.ReadAll(batchResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var batchItems []rpcResponse
+		if err := json.Unmarshal(batchBytes, &batchItems); err != nil || len(batchItems) != 3 {
+			t.Fatalf("expected 3 batch responses (%v): %s", err, string(batchBytes))
+		}
+		if !strings.Contains(string(batchBytes), `"isError":true`) || !strings.Contains(string(batchBytes), "vault entry request failed") {
+			t.Fatalf("expected sanitized batch error, got: %s", string(batchBytes))
+		}
+		assertNoVaultSecretLeak(t, "vault_err_batch_wire", string(batchBytes), canarySecret)
+		assertNoVaultSecretLeak(t, "vault_err_server_error_log", logBuf.String(), canarySecret)
+		if gotLog := logBuf.String(); gotLog != "" {
+			t.Fatalf("unexpected server ErrorLog output: %s", gotLog)
+		}
+	})
+
+	t.Run("broker_panic_with_canary_caught_across_sse_json_and_batch_with_clean_error_log", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			releaseCh chan struct{}
+			panicMode = "string" // "string" | "error" | "off"
+		)
+		srv, logBuf := startVaultServerWithErrorLog(t, &fakeBackend{}, Options{
+			RequestEntryBroker: func(ctx context.Context, req VaultEntryRequest) (VaultEntryRequestResult, error) {
+				mu.Lock()
+				rel := releaseCh
+				mode := panicMode
+				mu.Unlock()
+				if rel != nil {
+					select {
+					case <-rel:
+					case <-ctx.Done():
+						return VaultEntryRequestResult{}, ctx.Err()
+					}
+				}
+				switch mode {
+				case "string":
+					panic("vault broker crash holding " + canarySecret)
+				case "error":
+					panic(fmt.Errorf("vault broker error panic holding %s", canarySecret))
+				default:
+					return VaultEntryRequestResult{
+						Approved: true,
+						Credential: &vault.CredentialSummary{
+							ID:        "cred_after_all_panics",
+							Name:      req.Name,
+							Kind:      req.Kind,
+							Scope:     req.Scope,
+							HasSecret: true,
+						},
+					}, nil
+				}
+			},
+		})
+		srv.keepAlive = 5 * time.Millisecond
+
+		endpoint, tok, err := srv.IssueThreadToken("t-logiso-panic")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		singleBody := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      520,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": ToolVaultRequestEntry,
+				"arguments": map[string]any{
+					"kind":   "secret",
+					"name":   "Panic Key",
+					"reason": "Verify panic recovery across transports",
+				},
+				"_meta": map[string]any{"progressToken": "viso-panic-1"},
+			},
+		}
+		batchBody := []any{
+			map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"},
+			singleBody,
+			map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"},
+		}
+
+		for _, mode := range []string{"string", "error"} {
+			// 1. SSE transport.
+			rel := make(chan struct{})
+			mu.Lock()
+			panicMode = mode
+			releaseCh = rel
+			mu.Unlock()
+
+			sseResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json, text/event-stream", singleBody)
+			if sseResp.StatusCode != http.StatusOK {
+				t.Fatalf("mode=%s SSE status = %d, want 200", mode, sseResp.StatusCode)
+			}
+			var (
+				sseWire  strings.Builder
+				progress int
+				released bool
+			)
+			sc := bufio.NewScanner(sseResp.Body)
+			for sc.Scan() {
+				line := sc.Text()
+				sseWire.WriteString(line)
+				sseWire.WriteByte('\n')
+				if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"method":"notifications/progress"`) {
+					progress++
+					if !released && progress >= 2 {
+						released = true
+						close(rel)
+					}
+				}
+			}
+			if err := sc.Err(); err != nil {
+				t.Fatalf("mode=%s scan SSE panic stream: %v", mode, err)
+			}
+			if !strings.Contains(sseWire.String(), `"isError":true`) || !strings.Contains(sseWire.String(), "vault entry request failed") {
+				t.Fatalf("mode=%s expected safe generic SSE error, got:\n%s", mode, sseWire.String())
+			}
+			assertNoVaultSecretLeak(t, "vault_panic_sse_"+mode, sseWire.String(), canarySecret)
+
+			// 2. Non-SSE single JSON transport.
+			mu.Lock()
+			releaseCh = nil
+			mu.Unlock()
+
+			jsonResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json", singleBody)
+			if jsonResp.StatusCode != http.StatusOK {
+				t.Fatalf("mode=%s JSON status = %d, want 200", mode, jsonResp.StatusCode)
+			}
+			jsonBytes, err := io.ReadAll(jsonResp.Body)
+			if err != nil {
+				t.Fatalf("mode=%s read JSON body: %v", mode, err)
+			}
+			jsonWire := string(jsonBytes)
+			if !strings.Contains(jsonWire, `"isError":true`) || !strings.Contains(jsonWire, "vault entry request failed") {
+				t.Fatalf("mode=%s expected safe generic JSON error, got: %s", mode, jsonWire)
+			}
+			assertNoVaultSecretLeak(t, "vault_panic_json_"+mode, jsonWire, canarySecret)
+
+			// 3. Batch JSON-RPC transport (both application/json and text/event-stream Accept).
+			for _, accept := range []string{"application/json", "application/json, text/event-stream"} {
+				batchResp := postVaultStreamReq(t, context.Background(), endpoint, tok, accept, batchBody)
+				if batchResp.StatusCode != http.StatusOK {
+					t.Fatalf("mode=%s accept=%q batch status = %d, want 200", mode, accept, batchResp.StatusCode)
+				}
+				batchBytes, err := io.ReadAll(batchResp.Body)
+				if err != nil {
+					t.Fatalf("mode=%s accept=%q read batch body: %v", mode, accept, err)
+				}
+				batchWire := string(batchBytes)
+				var batchItems []rpcResponse
+				if err := json.Unmarshal(batchBytes, &batchItems); err != nil || len(batchItems) != 3 {
+					t.Fatalf("mode=%s accept=%q expected 3 batch responses (%v): %s", mode, accept, err, batchWire)
+				}
+				if batchItems[0].Error != nil || batchItems[2].Error != nil {
+					t.Fatalf("mode=%s accept=%q sibling batch items failed: %+v", mode, accept, batchItems)
+				}
+				if !strings.Contains(batchWire, `"isError":true`) || !strings.Contains(batchWire, "vault entry request failed") {
+					t.Fatalf("mode=%s accept=%q expected safe generic batch error, got: %s", mode, accept, batchWire)
+				}
+				assertNoVaultSecretLeak(t, "vault_panic_batch_"+mode, batchWire, canarySecret)
+			}
+		}
+
+		assertNoVaultSecretLeak(t, "vault_panic_server_error_log", logBuf.String(), canarySecret)
+		if gotLog := logBuf.String(); gotLog != "" {
+			t.Fatalf("expected empty http.Server.ErrorLog (no escaped net/http panic), got:\n%s", gotLog)
+		}
+
+		// Server remains healthy after panics across all transports.
+		mu.Lock()
+		panicMode = "off"
+		releaseCh = nil
+		mu.Unlock()
+		okResp := postVaultStreamReq(t, context.Background(), endpoint, tok, "application/json", singleBody)
+		okBytes, err := io.ReadAll(okResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(okBytes), "cred_after_all_panics") {
+			t.Fatalf("server did not recover cleanly after panics: %s", string(okBytes))
 		}
 	})
 }

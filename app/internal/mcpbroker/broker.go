@@ -1416,10 +1416,18 @@ func (b *Broker) callTool(ctx context.Context, callerID, name string, rawArgs js
 		case ToolHTMLRender:
 			return invoke(ctx, callerID, name, rawArgs, p.HTMLRender)
 		case ToolRequestSecret:
-			return invoke(ctx, callerID, name, rawArgs, func(ctx context.Context, caller string, args RequestSecretArgs) (any, error) {
-				res, err := p.RequestSecret(ctx, caller, args)
-				if err != nil {
-					return nil, sanitizeRequestSecretError(err)
+			return invoke(ctx, callerID, name, rawArgs, func(ctx context.Context, caller string, args RequestSecretArgs) (out any, err error) {
+				panicked := true
+				defer func() {
+					if r := recover(); r != nil || panicked {
+						out = nil
+						err = errors.New("secret request failed")
+					}
+				}()
+				res, callErr := p.RequestSecret(ctx, caller, args)
+				panicked = false
+				if callErr != nil {
+					return nil, sanitizeRequestSecretError(callErr)
 				}
 				return res, nil
 			})

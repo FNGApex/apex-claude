@@ -2,15 +2,19 @@ package mcpbroker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1050,18 +1054,24 @@ func TestEventStreamAcceptQWeightProgressTokenWriteErrorsAndPanicRecovery(t *tes
 
 	t.Run("panic_in_streamed_backend_returns_generic_32603_without_leaking_panic", func(t *testing.T) {
 		const panicCanary = "panic_S3cr3t_Canary!+/=888"
-		shouldPanic := true
-		b := questionBroker(t, secretStreamBackend{
-			requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
-				if shouldPanic {
+		var (
+			mu          sync.Mutex
+			shouldPanic = true
+		)
+		b := questionBroker(t, questionBackend{
+			ask: func(_ context.Context, _ string, _ AskQuestionArgs) (AskQuestionResult, error) {
+				mu.Lock()
+				p := shouldPanic
+				mu.Unlock()
+				if p {
 					panic("fatal backend crash with secret " + panicCanary)
 				}
-				return map[string]any{"approved": true, "delivery": "file", "filePath": "/tmp/recovered"}, nil
+				return AskQuestionResult{Status: QuestionDismissed, RequestID: "r-recovered"}, nil
 			},
 		})
 		b.keepAlive = 5 * time.Millisecond
 
-		call := `{"jsonrpc":"2.0","id":"req-panic-7","method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Key","delivery":"file"}}}`
+		call := `{"jsonrpc":"2.0","id":"req-panic-7","method":"tools/call","params":{"name":"ask_question","arguments":{"questions":[{"question":"Proceed?"}]}}}`
 		resp := postAs(t, context.Background(), b, "top", "text/event-stream", call)
 		rawBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -1092,14 +1102,618 @@ func TestEventStreamAcceptQWeightProgressTokenWriteErrorsAndPanicRecovery(t *tes
 		}
 
 		// Server remains healthy for subsequent calls.
+		mu.Lock()
 		shouldPanic = false
-		okResp := postAs(t, context.Background(), b, "top", "text/event-stream", `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Key","delivery":"file"}}}`)
+		mu.Unlock()
+		okResp := postAs(t, context.Background(), b, "top", "text/event-stream", `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ask_question","arguments":{"questions":[{"question":"Proceed?"}]}}}`)
 		okBytes, err := io.ReadAll(okResp.Body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(okBytes), `"/tmp/recovered"`) {
+		if !strings.Contains(string(okBytes), `"r-recovered"`) {
 			t.Fatalf("broker did not recover cleanly after panic: %s", string(okBytes))
+		}
+	})
+}
+
+type deadlineRecordingSSEWriter struct {
+	mu                     sync.Mutex
+	header                 http.Header
+	status                 int
+	buf                    strings.Builder
+	activeDeadline         time.Time
+	deadlines              []time.Time
+	flushes                int
+	wroteWithoutDeadline   bool
+	flushedWithoutDeadline bool
+	uncleanedBetweenFrames bool
+	frameClearedCh         chan int
+}
+
+func newDeadlineRecordingSSEWriter() *deadlineRecordingSSEWriter {
+	return &deadlineRecordingSSEWriter{
+		header:         make(http.Header),
+		frameClearedCh: make(chan int, 32),
+	}
+}
+
+func (w *deadlineRecordingSSEWriter) Header() http.Header { return w.header }
+
+func (w *deadlineRecordingSSEWriter) WriteHeader(statusCode int) {
+	w.mu.Lock()
+	w.status = statusCode
+	w.mu.Unlock()
+}
+
+func (w *deadlineRecordingSSEWriter) SetWriteDeadline(deadline time.Time) error {
+	w.mu.Lock()
+	if !deadline.IsZero() && !w.activeDeadline.IsZero() {
+		w.uncleanedBetweenFrames = true
+	}
+	w.activeDeadline = deadline
+	w.deadlines = append(w.deadlines, deadline)
+	clearedCount := 0
+	if deadline.IsZero() && w.flushes > 0 {
+		clearedCount = w.flushes
+	}
+	w.mu.Unlock()
+
+	if clearedCount > 0 {
+		select {
+		case w.frameClearedCh <- clearedCount:
+		default:
+		}
+	}
+	return nil
+}
+
+func (w *deadlineRecordingSSEWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeDeadline.IsZero() {
+		w.wroteWithoutDeadline = true
+	}
+	return w.buf.Write(p)
+}
+
+func (w *deadlineRecordingSSEWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeDeadline.IsZero() {
+		w.flushedWithoutDeadline = true
+	}
+	w.flushes++
+}
+
+func TestServeEventStreamClearsWriteDeadlineAfterEachFrameFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		token json.RawMessage
+	}{
+		{name: "keepalive_comments", token: nil},
+		{name: "progress_notifications", token: json.RawMessage(`"prog-dl-1"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newDeadlineRecordingSSEWriter()
+			release := make(chan struct{})
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+				serveEventStream(context.Background(), w, json.RawMessage("55"), tc.token, 15*time.Millisecond, func(callCtx context.Context) rpcResponse {
+					select {
+					case <-release:
+					case <-callCtx.Done():
+					}
+					return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("55"), Result: map[string]any{"ok": true}}
+				})
+			}()
+
+			// Wait for initial comment (frame 1) + at least 2 keepalive/progress ticks (frames 2 and 3)
+			// to flush and clear their write deadlines back to time.Time{}.
+			for wantFrame := 1; wantFrame <= 3; wantFrame++ {
+				for {
+					select {
+					case got := <-w.frameClearedCh:
+						if got >= wantFrame {
+							goto nextFrame
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatalf("timed out waiting for frame %d write deadline clear", wantFrame)
+					}
+				}
+			nextFrame:
+			}
+
+			close(release)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveEventStream did not finish")
+			}
+
+			w.mu.Lock()
+			defer w.mu.Unlock()
+
+			if w.wroteWithoutDeadline {
+				t.Fatal("Write occurred while write deadline was zero")
+			}
+			if w.flushedWithoutDeadline {
+				t.Fatal("Flush occurred while write deadline was zero")
+			}
+			if w.uncleanedBetweenFrames {
+				t.Fatalf("write deadline was not cleared to zero between frames: %v", w.deadlines)
+			}
+			if !w.activeDeadline.IsZero() {
+				t.Fatalf("final active write deadline = %v, want zero time.Time{}", w.activeDeadline)
+			}
+			if w.flushes < 4 {
+				t.Fatalf("flushes = %d, want >= 4 (initial comment + >=2 ticks + terminal event)", w.flushes)
+			}
+			if len(w.deadlines) != 2*w.flushes {
+				t.Fatalf("recorded %d SetWriteDeadline calls for %d flushes, want 2 per frame: %v", len(w.deadlines), w.flushes, w.deadlines)
+			}
+			for i := 0; i < w.flushes; i++ {
+				armed, cleared := w.deadlines[2*i], w.deadlines[2*i+1]
+				if armed.IsZero() {
+					t.Fatalf("frame %d armed deadline was zero", i)
+				}
+				if !cleared.IsZero() {
+					t.Fatalf("frame %d post-flush deadline = %v, want zero time.Time{}", i, cleared)
+				}
+			}
+		})
+	}
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLogBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLogBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func questionBrokerWithErrorLog(t *testing.T, backend Backend) (*Broker, *lockedLogBuffer) {
+	t.Helper()
+	b, err := Start(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logBuf := &lockedLogBuffer{}
+	b.srv.ErrorLog = log.New(logBuf, "", 0)
+	t.Cleanup(func() { _ = b.Close() })
+	return b, logBuf
+}
+
+func TestRequestSecretFileDeliveryTransportsPanicRecoveryAndLogIsolation(t *testing.T) {
+	const canarySecret = "sk_file_Canary_S3cr3t!+/=909090"
+
+	type fileSecretResult struct {
+		ID       string `json:"id"`
+		Label    string `json:"label"`
+		Approved bool   `json:"approved"`
+		Status   string `json:"status"`
+		Delivery string `json:"delivery"`
+		FilePath string `json:"filePath"`
+	}
+
+	t.Run("file_delivery_success_never_leaks_canary_across_sse_json_batch_or_error_log", func(t *testing.T) {
+		secretDir := t.TempDir()
+		var (
+			mu        sync.Mutex
+			releaseCh chan struct{}
+			seq       int
+		)
+		b, logBuf := questionBrokerWithErrorLog(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, caller string, args RequestSecretArgs) (any, error) {
+				if caller != "top" || args.Delivery != "file" {
+					t.Errorf("unexpected caller=%q args=%+v", caller, args)
+				}
+				mu.Lock()
+				rel := releaseCh
+				seq++
+				n := seq
+				mu.Unlock()
+				if rel != nil {
+					select {
+					case <-rel:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				// Write the secret out-of-band to an ephemeral 0600 file and return file metadata only.
+				p := filepath.Join(secretDir, fmt.Sprintf("secret-%d.tmp", n))
+				if err := os.WriteFile(p, []byte(canarySecret), 0o600); err != nil {
+					return nil, err
+				}
+				return fileSecretResult{
+					ID:       fmt.Sprintf("sreq-file-%d", n),
+					Label:    args.Label,
+					Approved: true,
+					Status:   "approved",
+					Delivery: "file",
+					FilePath: p,
+				}, nil
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		// 1. SSE with progressToken: comments, progress frames, terminal response, and ErrorLog must have zero canary.
+		relProg := make(chan struct{})
+		mu.Lock()
+		releaseCh = relProg
+		mu.Unlock()
+
+		const fileCallWithToken = `{"jsonrpc":"2.0","id":401,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"},"_meta":{"progressToken":"file-prog-1"}}}`
+		sseResp := postAs(t, context.Background(), b, "top", "application/json, text/event-stream", fileCallWithToken)
+		if ct := sseResp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Fatalf("SSE Content-Type = %q, want text/event-stream", ct)
+		}
+		var (
+			sseWire  strings.Builder
+			comments int
+			progress int
+			terminal []string
+			released bool
+		)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			sseWire.WriteString(line)
+			sseWire.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				assertNoSecretValueLeak(t, "file_sse_comment", line, canarySecret)
+				comments++
+				continue
+			}
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			if strings.Contains(data, `"method":"notifications/progress"`) {
+				assertNoSecretValueLeak(t, "file_sse_progress", data, canarySecret)
+				progress++
+				if !released && progress >= 2 {
+					released = true
+					close(relProg)
+				}
+			} else {
+				terminal = append(terminal, data)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE: %v", err)
+		}
+		if comments < 1 || progress < 2 || len(terminal) != 1 {
+			t.Fatalf("expected >=1 comment, >=2 progress, 1 terminal; got comments=%d progress=%d terminal=%d", comments, progress, len(terminal))
+		}
+		if !strings.Contains(terminal[0], `"status":"approved"`) || !strings.Contains(terminal[0], `"delivery":"file"`) || !strings.Contains(terminal[0], `"filePath":`) {
+			t.Fatalf("unexpected terminal file response: %s", terminal[0])
+		}
+		assertNoSecretValueLeak(t, "file_sse_full_wire", sseWire.String(), canarySecret)
+
+		// 2. SSE without progressToken (keepalive comments).
+		relComments := make(chan struct{})
+		mu.Lock()
+		releaseCh = relComments
+		mu.Unlock()
+
+		const fileCallNoToken = `{"jsonrpc":"2.0","id":402,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}}`
+		cResp := postAs(t, context.Background(), b, "top", "text/event-stream", fileCallNoToken)
+		var (
+			cWire     strings.Builder
+			cComments int
+			cTerminal []string
+			cReleased bool
+		)
+		cScan := bufio.NewScanner(cResp.Body)
+		for cScan.Scan() {
+			line := cScan.Text()
+			cWire.WriteString(line)
+			cWire.WriteByte('\n')
+			if strings.HasPrefix(line, ":") {
+				assertNoSecretValueLeak(t, "file_keepalive_comment", line, canarySecret)
+				cComments++
+				if !cReleased && cComments >= 3 {
+					cReleased = true
+					close(relComments)
+				}
+				continue
+			}
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				cTerminal = append(cTerminal, data)
+			}
+		}
+		if err := cScan.Err(); err != nil {
+			t.Fatalf("scan comment SSE: %v", err)
+		}
+		if cComments < 3 || len(cTerminal) != 1 || !strings.Contains(cTerminal[0], `"status":"approved"`) {
+			t.Fatalf("unexpected comment SSE outcome: comments=%d terminal=%q", cComments, cTerminal)
+		}
+		assertNoSecretValueLeak(t, "file_comment_sse_wire", cWire.String(), canarySecret)
+
+		// 3. Single JSON request.
+		mu.Lock()
+		releaseCh = nil
+		mu.Unlock()
+
+		jsonResp := postAs(t, context.Background(), b, "top", "application/json", fileCallWithToken)
+		if ct := jsonResp.Header.Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("JSON Content-Type = %q, want application/json", ct)
+		}
+		jsonBytes, err := io.ReadAll(jsonResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsonWire := string(jsonBytes)
+		if !strings.Contains(jsonWire, `"status":"approved"`) || !strings.Contains(jsonWire, `"delivery":"file"`) {
+			t.Fatalf("unexpected JSON file response: %s", jsonWire)
+		}
+		assertNoSecretValueLeak(t, "file_json_wire", jsonWire, canarySecret)
+
+		// 4. Batch JSON-RPC request.
+		const batchFileCall = `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":403,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}}]`
+		batchResp := postAs(t, context.Background(), b, "top", "application/json", batchFileCall)
+		batchBytes, err := io.ReadAll(batchResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchWire := string(batchBytes)
+		var batchItems []rpcResponse
+		if err := json.Unmarshal(batchBytes, &batchItems); err != nil || len(batchItems) != 2 {
+			t.Fatalf("unmarshal batch (%v): %s", err, batchWire)
+		}
+		if !strings.Contains(batchWire, `"status":"approved"`) || !strings.Contains(batchWire, `"delivery":"file"`) {
+			t.Fatalf("unexpected batch file response: %s", batchWire)
+		}
+		assertNoSecretValueLeak(t, "file_batch_wire", batchWire, canarySecret)
+		assertNoSecretValueLeak(t, "file_success_server_error_log", logBuf.String(), canarySecret)
+	})
+
+	t.Run("backend_error_with_canary_never_leaks_across_sse_json_batch_or_error_log", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			releaseCh chan struct{}
+		)
+		b, logBuf := questionBrokerWithErrorLog(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				mu.Lock()
+				rel := releaseCh
+				mu.Unlock()
+				if rel != nil {
+					select {
+					case <-rel:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return nil, fmt.Errorf("ephemeral file write failed for secret=%s", canarySecret)
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		// 1. SSE with progressToken.
+		rel := make(chan struct{})
+		mu.Lock()
+		releaseCh = rel
+		mu.Unlock()
+
+		const singleCall = `{"jsonrpc":"2.0","id":410,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"},"_meta":{"progressToken":"err-prog-1"}}}`
+		sseResp := postAs(t, context.Background(), b, "top", "application/json, text/event-stream", singleCall)
+		var (
+			sseWire  strings.Builder
+			progress int
+			released bool
+		)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			sseWire.WriteString(line)
+			sseWire.WriteByte('\n')
+			if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"method":"notifications/progress"`) {
+				progress++
+				if !released && progress >= 2 {
+					released = true
+					close(rel)
+				}
+			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("scan SSE error stream: %v", err)
+		}
+		if !strings.Contains(sseWire.String(), `"isError":true`) || !strings.Contains(sseWire.String(), "secret request failed") {
+			t.Fatalf("expected sanitized SSE error, got:\n%s", sseWire.String())
+		}
+		assertNoSecretValueLeak(t, "error_sse_wire", sseWire.String(), canarySecret)
+
+		// 2. JSON transport.
+		mu.Lock()
+		releaseCh = nil
+		mu.Unlock()
+
+		jsonResp := postAs(t, context.Background(), b, "top", "application/json", singleCall)
+		jsonBytes, err := io.ReadAll(jsonResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jsonWire := string(jsonBytes)
+		if jsonResp.StatusCode != http.StatusOK || !strings.Contains(jsonWire, `"isError":true`) || !strings.Contains(jsonWire, "secret request failed") {
+			t.Fatalf("expected HTTP 200 sanitized JSON error, status=%d body=%s", jsonResp.StatusCode, jsonWire)
+		}
+		assertNoSecretValueLeak(t, "error_json_wire", jsonWire, canarySecret)
+
+		// 3. Batch transport.
+		const batchCall = `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":411,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}},{"jsonrpc":"2.0","id":2,"method":"ping"}]`
+		batchResp := postAs(t, context.Background(), b, "top", "application/json", batchCall)
+		batchBytes, err := io.ReadAll(batchResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchWire := string(batchBytes)
+		var batchItems []rpcResponse
+		if err := json.Unmarshal(batchBytes, &batchItems); err != nil || len(batchItems) != 3 {
+			t.Fatalf("expected 3 batch responses (%v): %s", err, batchWire)
+		}
+		if !strings.Contains(batchWire, `"isError":true`) || !strings.Contains(batchWire, "secret request failed") {
+			t.Fatalf("expected sanitized batch error, got: %s", batchWire)
+		}
+		assertNoSecretValueLeak(t, "error_batch_wire", batchWire, canarySecret)
+		assertNoSecretValueLeak(t, "error_server_error_log", logBuf.String(), canarySecret)
+		if gotLog := logBuf.String(); gotLog != "" {
+			t.Fatalf("unexpected server ErrorLog output: %s", gotLog)
+		}
+	})
+
+	t.Run("backend_panic_with_canary_caught_across_sse_json_and_batch_with_clean_error_log", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			releaseCh chan struct{}
+			panicMode = "string" // "string" | "error" | "off"
+		)
+		b, logBuf := questionBrokerWithErrorLog(t, secretStreamBackend{
+			requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
+				mu.Lock()
+				rel := releaseCh
+				mode := panicMode
+				mu.Unlock()
+				if rel != nil {
+					select {
+					case <-rel:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				switch mode {
+				case "string":
+					panic("secret backend crash holding " + canarySecret)
+				case "error":
+					panic(fmt.Errorf("secret backend error panic holding %s", canarySecret))
+				default:
+					return fileSecretResult{
+						ID:       "sreq-file-recovered",
+						Label:    "Deploy Token",
+						Approved: true,
+						Status:   "approved",
+						Delivery: "file",
+						FilePath: "/tmp/ephemeral-secrets/recovered.tmp",
+					}, nil
+				}
+			},
+		})
+		b.keepAlive = 5 * time.Millisecond
+
+		const singleCall = `{"jsonrpc":"2.0","id":420,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"},"_meta":{"progressToken":"panic-prog-1"}}}`
+		const batchCall = `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":421,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}},{"jsonrpc":"2.0","id":2,"method":"ping"}]`
+
+		for _, mode := range []string{"string", "error"} {
+			// 1. SSE transport.
+			rel := make(chan struct{})
+			mu.Lock()
+			panicMode = mode
+			releaseCh = rel
+			mu.Unlock()
+
+			sseResp := postAs(t, context.Background(), b, "top", "application/json, text/event-stream", singleCall)
+			if sseResp.StatusCode != http.StatusOK {
+				t.Fatalf("mode=%s SSE status = %d, want 200", mode, sseResp.StatusCode)
+			}
+			var (
+				sseWire  strings.Builder
+				progress int
+				released bool
+			)
+			sc := bufio.NewScanner(sseResp.Body)
+			for sc.Scan() {
+				line := sc.Text()
+				sseWire.WriteString(line)
+				sseWire.WriteByte('\n')
+				if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"method":"notifications/progress"`) {
+					progress++
+					if !released && progress >= 2 {
+						released = true
+						close(rel)
+					}
+				}
+			}
+			if err := sc.Err(); err != nil {
+				t.Fatalf("mode=%s scan SSE panic stream: %v", mode, err)
+			}
+			if !strings.Contains(sseWire.String(), `"isError":true`) || !strings.Contains(sseWire.String(), "secret request failed") {
+				t.Fatalf("mode=%s expected safe generic SSE error, got:\n%s", mode, sseWire.String())
+			}
+			assertNoSecretValueLeak(t, "panic_sse_"+mode, sseWire.String(), canarySecret)
+
+			// 2. Non-SSE single JSON transport.
+			mu.Lock()
+			releaseCh = nil
+			mu.Unlock()
+
+			jsonResp := postAs(t, context.Background(), b, "top", "application/json", singleCall)
+			if jsonResp.StatusCode != http.StatusOK {
+				t.Fatalf("mode=%s JSON status = %d, want 200", mode, jsonResp.StatusCode)
+			}
+			jsonBytes, err := io.ReadAll(jsonResp.Body)
+			if err != nil {
+				t.Fatalf("mode=%s read JSON body: %v", mode, err)
+			}
+			jsonWire := string(jsonBytes)
+			if !strings.Contains(jsonWire, `"isError":true`) || !strings.Contains(jsonWire, "secret request failed") {
+				t.Fatalf("mode=%s expected safe generic JSON error, got: %s", mode, jsonWire)
+			}
+			assertNoSecretValueLeak(t, "panic_json_"+mode, jsonWire, canarySecret)
+
+			// 3. Batch JSON-RPC transport (both with application/json and text/event-stream Accept).
+			for _, accept := range []string{"application/json", "application/json, text/event-stream"} {
+				batchResp := postAs(t, context.Background(), b, "top", accept, batchCall)
+				if batchResp.StatusCode != http.StatusOK {
+					t.Fatalf("mode=%s accept=%q batch status = %d, want 200", mode, accept, batchResp.StatusCode)
+				}
+				batchBytes, err := io.ReadAll(batchResp.Body)
+				if err != nil {
+					t.Fatalf("mode=%s accept=%q read batch body: %v", mode, accept, err)
+				}
+				batchWire := string(batchBytes)
+				var batchItems []rpcResponse
+				if err := json.Unmarshal(batchBytes, &batchItems); err != nil || len(batchItems) != 3 {
+					t.Fatalf("mode=%s accept=%q expected 3 batch responses (%v): %s", mode, accept, err, batchWire)
+				}
+				if batchItems[0].Error != nil || batchItems[2].Error != nil {
+					t.Fatalf("mode=%s accept=%q sibling batch items failed: %+v", mode, accept, batchItems)
+				}
+				if !strings.Contains(batchWire, `"isError":true`) || !strings.Contains(batchWire, "secret request failed") {
+					t.Fatalf("mode=%s accept=%q expected safe generic batch error, got: %s", mode, accept, batchWire)
+				}
+				assertNoSecretValueLeak(t, "panic_batch_"+mode, batchWire, canarySecret)
+			}
+		}
+
+		assertNoSecretValueLeak(t, "panic_server_error_log", logBuf.String(), canarySecret)
+		if gotLog := logBuf.String(); gotLog != "" {
+			t.Fatalf("expected empty http.Server.ErrorLog (no escaped net/http panic), got:\n%s", gotLog)
+		}
+
+		// Broker remains healthy after panics across all transports.
+		mu.Lock()
+		panicMode = "off"
+		releaseCh = nil
+		mu.Unlock()
+		okResp := postAs(t, context.Background(), b, "top", "application/json", singleCall)
+		okBytes, err := io.ReadAll(okResp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(okBytes), `"sreq-file-recovered"`) {
+			t.Fatalf("broker did not recover cleanly after panics: %s", string(okBytes))
 		}
 	})
 }
