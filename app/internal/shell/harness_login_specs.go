@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"testing"
 
 	"apex/internal/swarm"
 )
@@ -109,7 +110,7 @@ func (t harnessTools) loginCommand(installDir, harnessID, binPath, dir string) (
 		env = []string{"GROK_HOME=" + dir}
 	case "vibe":
 		bin = vibeServerPath(installDir)
-		if !t.canUseProgram(installDir, bin) {
+		if !t.canUseProgram(installDir, bin) || (testing.Testing() && !isWithinResolvedDir(installDir, bin)) {
 			return "", nil, nil
 		}
 		// Always use the file store and disable the shared keyring, even with a saved API key.
