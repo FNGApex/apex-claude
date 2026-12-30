@@ -2,7 +2,7 @@ import type { BackendClient } from './backend';
 import type { HostHarnessLogin, HostHarnessLoginPrompt } from './types';
 
 // The desktop filters prompts and rechecks the full page (including query) at open time.
-// Keep automatic actions limited to the three expected provider pages and prompt kinds.
+// Only open known provider pages for the expected prompt kinds.
 export function setupPrompt(login: HostHarnessLogin): HostHarnessLoginPrompt | undefined {
   const p = login.prompt;
   if (login.state !== 'waiting' || !p?.url || !login.loginId || !login.accountId) return;
@@ -21,7 +21,7 @@ export function setupPrompt(login: HostHarnessLogin): HostHarnessLoginPrompt | u
   ].includes(page)) return p;
 }
 
-// Effects and manual retries use the same actions. Never surface browser or clipboard errors.
+// Never surface browser or clipboard errors.
 export async function openSetupPage(client: BackendClient, harness: string, page: string): Promise<string> {
   try {
     await client.openHostHarnessLogin(harness, page);
@@ -31,6 +31,7 @@ export async function openSetupPage(client: BackendClient, harness: string, page
   }
 }
 
+// Only the Copy Code button may request clipboard access.
 export async function copySetupCode(code: string): Promise<string> {
   try {
     await navigator.clipboard.writeText(code);

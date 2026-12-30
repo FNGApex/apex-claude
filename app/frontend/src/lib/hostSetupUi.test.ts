@@ -1,11 +1,16 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { compileFunction } from 'node:vm';
+import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryClient } from './backend';
 import * as hostHarnesses from './hostHarnesses';
 import type { SetupState } from './hostSetup';
 import HostSetup from './HostSetup.svelte';
 import SwarmHostHarnesses from './SwarmHostHarnesses.svelte';
-import { copySetupCode, openSetupPage, setupPrompt } from './hostSetupUi';
+import * as promptUi from './hostSetupUi';
 import type { HostHarness, HostHarnessLogin } from './types';
 
 vi.mock('./hostSetup', () => ({
@@ -117,8 +122,71 @@ describe('Setup Host', () => {
   });
 });
 
+// SSR skips $effect. Compile just the client script for Node and expose the button
+// handler and status to the test in place of the DOM.
+function mountPromptScript(client: ReturnType<typeof createMemoryClient>) {
+  const source = readFileSync(new URL('./HostSetupPrompt.svelte', import.meta.url), 'utf8');
+  const script = source.split('</script>')[0] + `
+    export { copy };
+    export function feedback() { return copied; }
+  </script>`;
+  const { js } = compile(script, { generate: 'client', discloseVersion: false });
+  const { outputText } = transpileModule(js.code, {
+    compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
+  });
+  const load = createRequire(import.meta.url);
+  const runtime = load('svelte/internal/client');
+  const component = compileFunction(outputText + '\nreturn exports.default;', ['require', 'exports'])(
+    (id: string) => id === './hostSetupUi' ? promptUi : load(id), {},
+  );
+  const props = runtime.proxy({ client, login: { ...device, state: 'starting', prompt: undefined } });
+  let prompt!: { copy(): Promise<void>; feedback(): string };
+  const destroy = runtime.effect_root(() => { prompt = component(null, props); });
+  runtime.flush();
+  return {
+    ...prompt, destroy,
+    update(login: HostHarnessLogin) {
+      props.login = login;
+      runtime.flush();
+    },
+  };
+}
+
 describe('setup prompt actions', () => {
+  it('opens the provider on arrival and only accesses the clipboard for Copy Code', async () => {
+    const client = createMemoryClient();
+    const open = vi.spyOn(client, 'openHostHarnessLogin').mockResolvedValue(undefined);
+    const writeText = vi.fn().mockResolvedValueOnce(undefined);
+    const clipboard = vi.fn(() => ({ writeText }));
+    vi.stubGlobal('navigator', { get clipboard() { return clipboard(); } });
+    const prompt = mountPromptScript(client);
+    try {
+      expect(open).not.toHaveBeenCalled();
+      prompt.update(device);
+      expect(open).toHaveBeenCalledWith('codex', device.prompt!.url);
+      prompt.update({ ...device, seq: 3, prompt: { ...device.prompt!, userCode: 'MOCK-5678' } });
+      await Promise.resolve();
+      expect(writeText).not.toHaveBeenCalled();
+      expect(clipboard).not.toHaveBeenCalled();
+      expect(open).toHaveBeenCalledTimes(1);
+
+      await prompt.copy();
+      expect(writeText).toHaveBeenCalledExactlyOnceWith('MOCK-5678');
+      expect(prompt.feedback()).toBe('Code copied.');
+      prompt.update({ ...device, seq: 4 });
+      expect(prompt.feedback()).toBe('');
+      expect(writeText).toHaveBeenCalledTimes(1);
+
+      writeText.mockRejectedValueOnce(new Error(device.prompt!.userCode));
+      await prompt.copy();
+      expect(prompt.feedback()).toBe('Could not copy the code. Select and copy it manually.');
+    } finally {
+      prompt.destroy();
+    }
+  });
+
   it('requires a current prompt of the right kind for the provider', () => {
+    const { setupPrompt } = promptUi;
     for (const login of [device, paste, {
       ...paste, harness: 'agy', prompt: { kind: 'paste-code' as const, url: 'https://accounts.google.com/o/oauth2/v2/auth' },
     }]) expect(setupPrompt(login)).toEqual(login.prompt);
@@ -134,19 +202,13 @@ describe('setup prompt actions', () => {
     }
   });
 
-  it('uses only the client and clipboard and never echoes a failure containing secrets', async () => {
+  it('opens through the client and never echoes a failure containing the URL', async () => {
     const client = createMemoryClient();
     const open = vi.spyOn(client, 'openHostHarnessLogin').mockResolvedValueOnce(undefined);
-    const writeText = vi.fn().mockResolvedValueOnce(undefined);
-    vi.stubGlobal('navigator', { clipboard: { writeText } });
-    const { url, userCode } = device.prompt!;
-    expect(await openSetupPage(client, 'codex', url)).toBe('');
+    const { url } = device.prompt!;
+    expect(await promptUi.openSetupPage(client, 'codex', url)).toBe('');
     expect(open).toHaveBeenCalledWith('codex', url);
-    expect(await copySetupCode(userCode!)).toContain('copied');
-    expect(writeText).toHaveBeenCalledWith(userCode);
     open.mockRejectedValueOnce(new Error(url));
-    writeText.mockRejectedValueOnce(new Error(userCode));
-    expect(await openSetupPage(client, 'codex', url)).not.toContain(url);
-    expect(await copySetupCode(userCode!)).not.toContain(userCode);
+    expect(await promptUi.openSetupPage(client, 'codex', url)).not.toContain(url);
   });
 });

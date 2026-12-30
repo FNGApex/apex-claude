@@ -42,17 +42,23 @@
     if (current === generation) error = message;
   }
 
-  async function copy(text: string) {
+  async function copy() {
+    const text = deviceCode;
+    if (!text) return;
     const current = generation;
     const message = await copySetupCode(text);
-    if (current === generation) copied = message;
+    if (current === generation && deviceCode === text) copied = message;
   }
 
-  // Keyed by login ID. A new snapshot or sequence number alone must not repeat these actions.
+  // A replacement code needs its own click, even if the sign-in page stays the same.
   $effect(() => {
-    code = copied = error = '';
+    if (deviceCode) copied = '';
+  });
+
+  // Keyed by login ID. A new snapshot or sequence number alone must not reopen the page.
+  $effect(() => {
+    code = error = '';
     if (!page) return;
-    if (deviceCode) void copy(deviceCode);
     void open(client, harness, page);
     return () => {
       generation++;
@@ -90,7 +96,7 @@
       <div class="row">
         Enter or confirm this code in your browser
         <code translate="no">{deviceCode}</code>
-        <button type="button" onclick={() => deviceCode && void copy(deviceCode)}>Copy Code</button>
+        <button type="button" onclick={copy}>Copy Code</button>
       </div>
       <p role="status">{copied}</p>
     {:else}
