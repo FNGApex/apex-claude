@@ -1773,19 +1773,18 @@ func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath,
 	r.watchdog.AcquireCheckout()
 	defer r.watchdog.ReleaseCheckout()
 
+	fid := strings.TrimSpace(opts.FeatureID)
+	if fid == "" {
+		fid = opts.SwarmID
+	}
+	memberBranch := "swarm/" + sanitizeBranchPart(fid)
+	if opts.Role != swarm.RoleFeatureOrchestrator {
+		// Use "--" so the feature and worker refs can coexist on disk.
+		memberBranch += "--" + sanitizeBranchPart(opts.Name)
+	}
 	branch = strings.TrimSpace(opts.Branch)
 	if branch == "" {
-		fid := strings.TrimSpace(opts.FeatureID)
-		if fid == "" {
-			fid = opts.SwarmID
-		}
-		if opts.Role == swarm.RoleFeatureOrchestrator {
-			branch = "swarm/" + sanitizeBranchPart(fid)
-		} else {
-			// Use "--" instead of "/" so git's file-based refs allow the Feature Orchestrator
-			// comb (refs/heads/swarm/<featureId>) and worker branches to coexist without a D/F conflict.
-			branch = "swarm/" + sanitizeBranchPart(fid) + "--" + sanitizeBranchPart(opts.Name)
-		}
+		branch = memberBranch
 	}
 
 	wtDir := filepath.Join(r.store.SwarmDir(opts.SwarmID), "worktrees", opts.Name)
@@ -1795,15 +1794,16 @@ func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath,
 
 	baseRef := "HEAD"
 	if opts.Role == swarm.RoleSwarmWorker && strings.TrimSpace(opts.FeatureID) != "" {
-		featBranch := "swarm/" + sanitizeBranchPart(opts.FeatureID)
-		if gitRefExists(repoPath, "refs/heads/"+featBranch) {
+		featBranch := "refs/heads/swarm/" + sanitizeBranchPart(opts.FeatureID)
+		if gitRefExists(repoPath, featBranch) {
 			baseRef = featBranch
 		}
 	}
 
 	var cmd *exec.Cmd
-	if gitRefExists(repoPath, "refs/heads/"+branch) {
-		cmd = exec.Command("git", "-C", repoPath, "worktree", "add", wtDir, branch)
+	existing := gitRefExists(repoPath, "refs/heads/"+branch)
+	if existing {
+		cmd = exec.Command("git", "-C", repoPath, "worktree", "add", "--", wtDir, branch)
 	} else {
 		cmd = exec.Command("git", "-C", repoPath, "worktree", "add", "-b", branch, wtDir, baseRef)
 	}
@@ -1813,7 +1813,57 @@ func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath,
 	if err := cmd.Run(); err != nil {
 		return "", "", false, fmt.Errorf("git worktree add %s (%s): %v: %s", wtDir, branch, err, strings.TrimSpace(stderr.String()))
 	}
+	// Git has enforced exclusive checkout. Never advance an unrelated branch
+	// supplied by the caller, even if it is an ancestor of the feature.
+	if existing && branch == memberBranch && (opts.Role == swarm.RoleFeatureOrchestrator || opts.Role == swarm.RoleSwarmWorker) {
+		if err := fastForwardWorktree(repoPath, wtDir, baseRef); err != nil {
+			// Only remove a clean checkout. Preserve any changes made by hooks.
+			remove := exec.Command("git", "-C", repoPath, "worktree", "remove", wtDir)
+			hideWindow(remove)
+			if out, removeErr := remove.CombinedOutput(); removeErr != nil {
+				return "", "", false, fmt.Errorf("%w; removing %s: %v: %s", err, wtDir, removeErr, out)
+			}
+			return "", "", false, err
+		}
+	}
 	return wtDir, branch, true, nil
+}
+
+func worktreeCommit(dir, ref string) (string, error) {
+	resolve := exec.Command("git", "-C", dir, "rev-parse", "--verify", ref+"^{commit}")
+	hideWindow(resolve)
+	out, err := resolve.Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve %s in %s: %w", ref, dir, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func fastForwardWorktree(repoPath, wtDir, baseRef string) error {
+	// Resolve the base in the source repository and pin it through the merge.
+	target, err := worktreeCommit(repoPath, baseRef)
+	if err != nil {
+		return err
+	}
+	head, err := worktreeCommit(wtDir, "HEAD")
+	if err != nil || head == target {
+		return err
+	}
+	check := exec.Command("git", "-C", wtDir, "merge-base", "--is-ancestor", head, target)
+	hideWindow(check)
+	if out, err := check.CombinedOutput(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil // Branch has independent work. Leave it intact.
+		}
+		return fmt.Errorf("check worktree ancestry: %w: %s", err, out)
+	}
+	merge := exec.Command("git", "-C", wtDir, "merge", "--ff-only", target)
+	hideWindow(merge)
+	if out, err := merge.CombinedOutput(); err != nil {
+		return fmt.Errorf("fast-forward worktree to %s: %w: %s", target, err, out)
+	}
+	return nil
 }
 
 func (r *Runner) cleanupWorktree(repoPath, wtPath string, managed bool) {
@@ -2068,23 +2118,25 @@ func formatRolePreamble(spec MemberSpec) string {
 		fmt.Fprintf(&b, "Feature ID: %s\n", spec.FeatureID)
 	}
 	fmt.Fprintf(&b, "Connected MCP server: apex-swarmd. Allowed tools for your role: %s.\n", strings.Join(roleAllowedTools(spec.Role), ", "))
+	b.WriteString("swarm_wait is non-blocking and returns immediately. End your turn after calling it. apex-swarmd wakes you when a mention or event arrives.\n")
 
 	switch spec.Role {
 	case swarm.RoleSwarmOrchestrator:
 		b.WriteString("Role protocol (High-Availability Swarm Orchestrator):\n")
 		b.WriteString("- Never edit project source files directly. Orchestrate via apex-swarmd MCP tools.\n")
-		b.WriteString("- On a new HITL feature request: inspect swarm_status, spawn a feature-orchestrator via swarm_member_add(name, role:\"feature-orchestrator\", featureId, repoPath, brief) with clear goal, scope, target base branch, and verification criteria, then post a brief status via swarm_post and park with swarm_wait(since, mentionsOnly:true).\n")
+		b.WriteString("- On a new HITL feature request: inspect swarm_status, spawn a feature-orchestrator via swarm_member_add(name, role:\"feature-orchestrator\", featureId, repoPath, brief) with clear goal, scope, target base branch, and verification criteria, then post a brief status via swarm_post and call swarm_wait(since, mentionsOnly:true).\n")
 		b.WriteString("- When a feature completes after merge approval: verify its summary & reflection ID, retire the feature-orchestrator via swarm_member_retire, and report concisely to the operator via swarm_report_hitl(kind, summary, body, featureId). Never auto-conclude the swarm.\n")
 	case swarm.RoleFeatureOrchestrator:
 		b.WriteString("Role protocol (Medium-Availability Feature Orchestrator):\n")
 		b.WriteString("- You own mainline comb branch " + spec.Branch + " in your worktree. Never merge directly into the repository's base branch.\n")
-		b.WriteString("- Inspect the repo read-only, partition work into disjoint file scopes, and spawn 1-3 swarm-worker members via swarm_member_add(name, role:\"swarm-worker\", featureId, repoPath, brief) with exact goal, owned files, and verification commands. Then park with swarm_wait(since, mentionsOnly:true).\n")
+		b.WriteString("- Inspect the repo read-only, partition work into disjoint file scopes, and spawn 1-3 swarm-worker members via swarm_member_add(name, role:\"swarm-worker\", featureId, repoPath, brief) with exact goal, owned files, and verification commands. Then call swarm_wait(since, mentionsOnly:true).\n")
 		b.WriteString("- When workers report completion via @" + spec.Name + ", integrate their commits onto your comb branch (" + spec.Branch + "), run verification checks on the combined branch, retire finished workers via swarm_member_retire, and submit to the repo's Merge Resolver via swarm_merge_submit(featureId, repoPath, branch, baseBranch).\n")
 		b.WriteString("- On reject: dispatch a scoped fix and re-submit. On approve: write a sign-off reflection via swarm_reflect, call swarm_feature_complete(featureId, summary, reflectionId), notify @swarm-orch via swarm_post, and finish.\n")
 	case swarm.RoleMergeResolver:
 		b.WriteString("Role protocol (Sequential DevOps Repo Merge Resolver):\n")
 		b.WriteString("- Act strictly as a DevOps gatekeeper, never as a feature SWE. Process one merge request at a time.\n")
-		b.WriteString("- Verify clean mergeability, scope boundaries, and tests/build (use swarm_spawn_subagent for read-only diagnostics if needed). If clean and verified, perform a --no-ff merge into baseBranch in the main repository, then record your decision via swarm_merge_verdict(mrId, status:\"approved\"|\"rejected\", reason, mergeCommit).\n")
+		b.WriteString("- Verify clean mergeability, scope boundaries, and tests/build (use swarm_spawn_subagent for read-only diagnostics if needed). Check any reviewedCommitSha and reviewedTreeSha against the exact commit and tree verified. Stop and report mismatches.\n")
+		b.WriteString("- Immediately before git merge, recheck swarm_status(compact:false, includePosts:false). Proceed only if the matching mrId is still reviewing, assigned to you, unheld and any supplied reviewed SHAs match. Skip held requests, even after an earlier wake. Merge the verified commit SHA with --no-ff into baseBranch in the main repository, then record swarm_merge_verdict(mrId, status:\"approved\"|\"rejected\", reason, mergeCommit, reviewedCommitSha, reviewedTreeSha, reviewedBy).\n")
 	case swarm.RoleSwarmWorker:
 		b.WriteString("Role protocol (Implementation Swarm Worker):\n")
 		b.WriteString("- Work strictly inside your assigned git worktree on branch " + spec.Branch + ". Never use subagents, never touch .apex/ state, and stay strictly within your assigned file scope.\n")

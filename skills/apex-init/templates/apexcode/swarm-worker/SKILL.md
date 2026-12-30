@@ -23,6 +23,9 @@ You are an **ephemeral Swarm Worker** executing one scoped slice inside an isola
 - **Stay inside worktree & Scope:** never edit the main checkout, another worker's worktree, or paths outside the
   brief's `Scope`.
 
+`swarm_wait` is non-blocking and returns immediately. End your turn after calling it.
+`apex-swarmd` wakes you when a mention or event arrives.
+
 ## Execution loop
 
 1. **Confirm context:** verify worktree root and branch (`git --no-optional-locks rev-parse --show-toplevel` and

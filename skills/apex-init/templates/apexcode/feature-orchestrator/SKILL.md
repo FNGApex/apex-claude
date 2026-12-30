@@ -24,6 +24,9 @@ the repository's **Repo Merge Resolver**.
 - **Quota routing:** call `quota_select` for every worker/subagent dispatch so capability tiers (`fast`, `standard`,
   `deep`, `audit`, `security`) pick the healthiest equivalent account/harness from `<state>/tiers.md`.
 
+`swarm_wait` is non-blocking and returns immediately. End your turn after calling it.
+`apex-swarmd` wakes you when a mention or event arrives.
+
 ## Lifecycle
 
 1. **Plan slices:** inspect the repo read-only (with read-only subagents if helpful) and partition the feature into
