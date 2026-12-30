@@ -1173,3 +1173,123 @@ func TestSendMessageDefaultSoftSteerAndSubagentParentOnlyGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestFleetSelectHostAndSwarmStartMCP(t *testing.T) {
+	const secretToken = "PRIVATE-MCP-SELECT-TOKEN"
+	localRepo, rootSHA := initFleetTestRepo(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "host.info", "ping":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"os":"linux","defaultRepoPath":"/srv/repo","hardware":{"os":"linux","arch":"amd64","shell":"bash","cpuCores":16,"cpuScore":140,"ramTotalGb":64,"diskFreeGb":100,"diskTotalGb":200,"readyHarnesses":["claude"],"tags":["gpu","%s"]},"watchdog":{"cpuPercent":10,"ramFreeGb":48,"ramTotalGb":64,"diskFreeGb":100,"diskTotalGb":200}}}`, req.ID, secretToken)
+		case "repo.info":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"repoPath":"/srv/repo","rootCommits":[%q],"headCommit":%q,"headBranch":"master"}}`, req.ID, rootSHA, rootSHA)
+		case "swarm.create":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":"boom token=%s url=http://%s path=%s"}}`, req.ID, secretToken, r.Host, localRepo)
+		default:
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32601,"message":"not found"}}`, req.ID)
+		}
+	}))
+	defer srv.Close()
+
+	svc := &SwarmService{
+		stateDir:   t.TempDir(),
+		sseCtx:     t.Context(),
+		swarmHosts: make(map[string]string),
+		locks:      newSwarmLockKeeper(),
+	}
+	if err := svc.updateSwarmHosts(func(doc *swarmHostsDocument) bool {
+		doc.Hosts = []storedSwarmHost{{
+			ID:              "host-1",
+			Name:            "linux " + secretToken,
+			URL:             srv.URL,
+			Token:           secretToken,
+			Mode:            "lan",
+			DefaultRepoPath: "/srv/repo",
+		}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { svc.stopSwarmHosts() })
+
+	m := &SessionManager{
+		swarmSvc: svc,
+		threads: map[string]*thread{
+			"root":   {id: "root", cwd: localRepo},
+			"orch":   {id: "orch", cwd: localRepo, role: RoleOrchestrator},
+			"worker": {id: "worker", cwd: localRepo, role: RoleWorker},
+			"sub":    {id: "sub", cwd: localRepo, role: RoleSubagent},
+			"child":  {id: "child", cwd: localRepo, parentThreadID: "root"},
+		},
+	}
+
+	// Visibility: denied for worker, subagent, child, missing.
+	for _, id := range []string{"worker", "sub", "child", "missing"} {
+		if _, err := m.FleetSelectHost(t.Context(), id, mcpbroker.FleetSelectHostArgs{WorkloadClass: "linux_dev"}); err == nil {
+			t.Fatalf("FleetSelectHost unexpectedly allowed %s", id)
+		}
+	}
+
+	// Allowed for root and orch; output must redact secret token and host URL.
+	for _, id := range []string{"root", "orch"} {
+		res, err := m.FleetSelectHost(t.Context(), id, mcpbroker.FleetSelectHostArgs{
+			WorkloadClass:   "linux_dev",
+			RequiredHarness: "claude",
+		})
+		if err != nil {
+			t.Fatalf("FleetSelectHost(%s): %v", id, err)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{secretToken, srv.URL} {
+			if strings.Contains(string(raw), bad) {
+				t.Fatalf("FleetSelectHost(%s) leaked %q in %s", id, bad, raw)
+			}
+		}
+		if !strings.Contains(string(raw), `"selectedHostId":"host-1"`) {
+			t.Fatalf("FleetSelectHost(%s) unexpected result: %s", id, raw)
+		}
+	}
+
+	// Prompt-injection / secret echo in RequiredHarness must be redacted in reject reasons.
+	resInj, err := m.FleetSelectHost(t.Context(), "root", mcpbroker.FleetSelectHostArgs{
+		RequiredHarness: secretToken,
+	})
+	if err != nil {
+		t.Fatalf("FleetSelectHost injection test: %v", err)
+	}
+	rawInj, _ := json.Marshal(resInj)
+	if strings.Contains(string(rawInj), secretToken) || strings.Contains(string(rawInj), srv.URL) {
+		t.Fatalf("FleetSelectHost leaked secret in rejectReason: %s", rawInj)
+	}
+
+	// SwarmStart with hostPolicy/workloadClass redacts tokens, host URLs, and local paths in errors.
+	_, err = m.SwarmStart(t.Context(), "root", mcpbroker.SwarmStartArgs{
+		Title:         "Leaky Remote Error",
+		HostPolicy:    "auto",
+		WorkloadClass: "linux_dev",
+	})
+	if err == nil {
+		t.Fatal("expected SwarmStart error from failing remote swarm.create")
+	}
+	for _, bad := range []string{secretToken, srv.URL, localRepo, svc.stateDir} {
+		if strings.Contains(err.Error(), bad) {
+			t.Fatalf("SwarmStart MCP error leaked %q: %q", bad, err.Error())
+		}
+	}
+
+	// Local path scrubbing unit check on sanitizeSwarmErrorForMCP.
+	pathErr := sanitizeSwarmErrorForMCP(fmt.Errorf("failed reading %s in %s", localRepo, filepath.ToSlash(localRepo)), svc.currentRedactor(), localRepo)
+	if strings.Contains(pathErr.Error(), localRepo) || strings.Contains(pathErr.Error(), filepath.ToSlash(localRepo)) {
+		t.Fatalf("sanitizeSwarmErrorForMCP leaked local path: %q", pathErr.Error())
+	}
+}

@@ -93,3 +93,61 @@ func fleetGPUs(gpus []swarm.GPUInfo) []map[string]any {
 	}
 	return out
 }
+
+func fleetSelectionForMCP(decision swarm.PlacementDecision) map[string]any {
+	candidates := make([]map[string]any, 0, len(decision.Candidates))
+	for _, c := range decision.Candidates {
+		row := map[string]any{
+			"hostId":         c.HostID,
+			"name":           c.Name,
+			"eligible":       c.Eligible,
+			"score":          c.Score,
+			"availableSlots": c.AvailableSlots,
+		}
+		if c.RejectReason != "" {
+			row["rejectReason"] = c.RejectReason
+		}
+		candidates = append(candidates, row)
+	}
+	return map[string]any{
+		"selectedHostId":   decision.SelectedHostID,
+		"selectedHostName": decision.SelectedHostName,
+		"workloadClass":    decision.WorkloadClass,
+		"score":            decision.Score,
+		"reason":           decision.Reason,
+		"fallbackUsed":     decision.FallbackUsed,
+		"candidates":       candidates,
+	}
+}
+
+func sanitizeSwarmErrorForMCP(err error, redact hostInfoRedactor, localPaths ...string) error {
+	return scrubSwarmMCPError(err, redact, localPaths...)
+}
+
+func sanitizeSwarmSnapshotForMCP(snap swarm.SwarmSnapshot, redact hostInfoRedactor) swarm.SwarmSnapshot {
+	if redact == nil {
+		return snap
+	}
+	snap.HostID = redact(snap.HostID)
+	snap.HostName = redact(snap.HostName)
+	snap.Title = redact(snap.Title)
+	if len(snap.RepoPaths) > 0 {
+		paths := make([]string, len(snap.RepoPaths))
+		for i, p := range snap.RepoPaths {
+			paths[i] = redact(p)
+		}
+		snap.RepoPaths = paths
+	}
+	if snap.Placement != nil {
+		p := *snap.Placement
+		p.SelectedHostID = redact(p.SelectedHostID)
+		p.SelectedHostName = redact(p.SelectedHostName)
+		p.Reason = redact(p.Reason)
+		p.RemoteHeadCommit = redact(p.RemoteHeadCommit)
+		p.RemoteBranch = redact(p.RemoteBranch)
+		p.LocalHeadCommit = redact(p.LocalHeadCommit)
+		p.RepoSyncNote = redact(p.RepoSyncNote)
+		snap.Placement = &p
+	}
+	return snap
+}

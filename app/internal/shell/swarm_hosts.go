@@ -386,7 +386,7 @@ func (s *SwarmService) loadSwarmHosts() error {
 }
 
 func (s *SwarmService) startSwarmHost(stored storedSwarmHost, info swarm.DaemonInfo, hostInfo *swarm.HostInfo) *remoteSwarmHost {
-	ctx, cancel := context.WithCancel(s.sseCtx)
+	ctx, cancel := context.WithCancel(s.serviceCtx())
 	h := &remoteSwarmHost{
 		id: stored.ID, client: swarm.NewClient(info), cancel: cancel, done: make(chan struct{}), stored: stored,
 		connected: hostInfo != nil, observed: hostInfo != nil, info: hostInfo,
@@ -696,8 +696,13 @@ func (s *SwarmService) handleHostEvent(hostID string, ev swarm.DaemonEvent) {
 		if json.Unmarshal(ev.Data, &snap) != nil {
 			return
 		}
-		if snap.SwarmID != "" && !snap.Live {
-			s.forgetHostLock(hostID, snap.SwarmID)
+		if snap.SwarmID != "" {
+			if !snap.Live {
+				s.forgetHostLock(hostID, snap.SwarmID)
+				s.forgetSwarmHost(snap.SwarmID)
+			} else if hostID != localSwarmHostID {
+				s.recordSwarmHost(snap.SwarmID, hostID)
+			}
 		}
 		s.tagSnapshot(&snap, hostID)
 		s.emit(EventSwarmChanged, snap)
@@ -756,6 +761,9 @@ func (s *SwarmService) tagSnapshot(snap *swarm.SwarmSnapshot, hostID string) {
 		snap.RootThreadID = ""
 	}
 	if snap.Lock == nil {
+		return
+	}
+	if s.locks == nil {
 		return
 	}
 	if held, ok := s.ownedHostLock(hostID, snap.SwarmID); ok && sameLease(held, *snap.Lock) {
@@ -938,6 +946,9 @@ func (s *SwarmService) drainLockNotice(key swarmLockKey) {
 
 // lockReadMark is taken before reading a host, so observeReadLock can tell that the reply is already outdated.
 func (s *SwarmService) lockReadMark() uint64 {
+	if s.locks == nil {
+		return 0
+	}
 	s.locks.mu.Lock()
 	defer s.locks.mu.Unlock()
 	return s.locks.sequence
@@ -946,6 +957,9 @@ func (s *SwarmService) lockReadMark() uint64 {
 // observeReadLock passes a lock just read from its host to SessionManager. A lease expires without any event, so a
 // read is the only way a thread learns that another client's lock is gone.
 func (s *SwarmService) observeReadLock(hostID, swarmID string, lock *swarm.SwarmLock, mark uint64) {
+	if s.locks == nil {
+		return
+	}
 	key := swarmLockKey{hostID, swarmID}
 	k := s.locks
 	k.mu.Lock()
@@ -1687,6 +1701,9 @@ func (s *SwarmService) ListHostSwarms(hostID string) ([]swarm.SwarmSnapshot, err
 	}
 	for i := range out {
 		s.tagSnapshot(&out[i], hostID)
+		if out[i].Live && out[i].SwarmID != "" {
+			s.recordSwarmHost(out[i].SwarmID, hostID)
+		}
 	}
 	s.observeReadLocks(hostID, out, mark)
 	return out, nil
@@ -1694,8 +1711,14 @@ func (s *SwarmService) ListHostSwarms(hostID string) ([]swarm.SwarmSnapshot, err
 
 // CreateSwarmOnHost creates a swarm on the chosen host.
 func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) (swarm.SwarmSnapshot, error) {
+	if strings.TrimSpace(hostID) == "auto" || strings.TrimSpace(req.HostPolicy) == "auto" {
+		return s.createSwarmAuto(s.serviceCtx(), req)
+	}
 	if hostID == localSwarmHostID {
 		return s.CreateSwarm(req)
+	}
+	if p := strings.TrimSpace(req.HostPolicy); p != "" && p != localSwarmHostID {
+		return swarm.SwarmSnapshot{}, errors.New(`hostPolicy must be "local" or "auto"`)
 	}
 	if strings.TrimSpace(req.Title) == "" {
 		return swarm.SwarmSnapshot{}, errors.New("swarm title is required")
@@ -1705,11 +1728,14 @@ func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) 
 		return swarm.SwarmSnapshot{}, err
 	}
 	req.RootThreadID = "" // a thread of this machine
-	ctx, cancel := context.WithTimeout(s.sseCtx, swarmHostPowerTimeout)
+	ctx, cancel := context.WithTimeout(s.serviceCtx(), swarmHostPowerTimeout)
 	defer cancel()
 	var snap swarm.SwarmSnapshot
 	if err := client.Call(ctx, "swarm.create", createSwarmParams(req), &snap); err != nil {
 		return swarm.SwarmSnapshot{}, hostCallError(err, client)
+	}
+	if snap.SwarmID != "" {
+		s.recordSwarmHost(snap.SwarmID, hostID)
 	}
 	s.tagSnapshot(&snap, hostID)
 	if snap.SwarmID != "" {
