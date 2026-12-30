@@ -51,6 +51,18 @@ func TestPrepareWorktreeMergeBase(t *testing.T) {
 	featureTip := git("rev-parse", "swarm/feature")
 	check(swarm.RoleSwarmWorker, "feature", "worker", featureTip)
 	check(swarm.RoleFeatureOrchestrator, "diverged", "diverged", diverged)
+	for _, branch := range []string{"release", "swarm/another-feature"} {
+		git("branch", branch, seed)
+		dir, _, _, err := d.runner.prepareWorktree(SpawnMemberOpts{
+			SwarmID: id, Role: swarm.RoleSwarmWorker, FeatureID: "feature", Name: filepath.Base(branch), Branch: branch,
+		}, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if git("rev-parse", branch) != seed || runRepoTestGit(t, dir, "rev-parse", "HEAD") != seed {
+			t.Fatalf("advanced caller-supplied branch %q to unreviewed work", branch)
+		}
+	}
 
 	busy := t.TempDir()
 	git("worktree", "add", busy, "swarm/busy")

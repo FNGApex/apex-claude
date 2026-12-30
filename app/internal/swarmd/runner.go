@@ -1773,19 +1773,18 @@ func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath,
 	r.watchdog.AcquireCheckout()
 	defer r.watchdog.ReleaseCheckout()
 
+	fid := strings.TrimSpace(opts.FeatureID)
+	if fid == "" {
+		fid = opts.SwarmID
+	}
+	memberBranch := "swarm/" + sanitizeBranchPart(fid)
+	if opts.Role != swarm.RoleFeatureOrchestrator {
+		// Use "--" so the feature and worker refs can coexist on disk.
+		memberBranch += "--" + sanitizeBranchPart(opts.Name)
+	}
 	branch = strings.TrimSpace(opts.Branch)
 	if branch == "" {
-		fid := strings.TrimSpace(opts.FeatureID)
-		if fid == "" {
-			fid = opts.SwarmID
-		}
-		if opts.Role == swarm.RoleFeatureOrchestrator {
-			branch = "swarm/" + sanitizeBranchPart(fid)
-		} else {
-			// Use "--" instead of "/" so git's file-based refs allow the Feature Orchestrator
-			// comb (refs/heads/swarm/<featureId>) and worker branches to coexist without a D/F conflict.
-			branch = "swarm/" + sanitizeBranchPart(fid) + "--" + sanitizeBranchPart(opts.Name)
-		}
+		branch = memberBranch
 	}
 
 	wtDir := filepath.Join(r.store.SwarmDir(opts.SwarmID), "worktrees", opts.Name)
@@ -1814,8 +1813,9 @@ func (r *Runner) prepareWorktree(opts SpawnMemberOpts, repoPath string) (wtPath,
 	if err := cmd.Run(); err != nil {
 		return "", "", false, fmt.Errorf("git worktree add %s (%s): %v: %s", wtDir, branch, err, strings.TrimSpace(stderr.String()))
 	}
-	// Let Git enforce exclusive checkout before moving an existing branch.
-	if existing && (opts.Role == swarm.RoleFeatureOrchestrator || opts.Role == swarm.RoleSwarmWorker) {
+	// Git has enforced exclusive checkout. Never advance an unrelated branch
+	// supplied by the caller, even if it is an ancestor of the feature.
+	if existing && branch == memberBranch && (opts.Role == swarm.RoleFeatureOrchestrator || opts.Role == swarm.RoleSwarmWorker) {
 		if err := fastForwardWorktree(repoPath, wtDir, baseRef); err != nil {
 			// Only remove a clean checkout. Preserve any changes made by hooks.
 			remove := exec.Command("git", "-C", repoPath, "worktree", "remove", wtDir)

@@ -446,7 +446,7 @@ func TestClientLockFencing(t *testing.T) {
 	for _, method := range []string{
 		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
 		"swarm.hitl.ack", "swarm.member.add", "swarm.member.retire", "swarm.feature.complete",
-		"swarm.merge.submit", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
+		"swarm.merge.submit", "swarm.merge.hold", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
 		"swarm.conclude", "swarm.archive.checkpoint", "host.session.start", "host.session.prompt",
 		"host.session.cancel", "host.session.permission", "host.session.config", "host.session.stop",
 	} {
