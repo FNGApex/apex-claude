@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -292,12 +290,9 @@ func (h *cefShellHost) CreateEmbeddedTab(ctx context.Context, tabID, windowID, p
 	cachePath := ""
 	if profile == "workspace" && h.rootCachePath != "" {
 		// CEF Chrome-runtime requires per-profile cache_path to be a direct child of root_cache_path.
-		cachePath = filepath.Join(h.rootCachePath, "workspace-profile")
-		if err := os.MkdirAll(cachePath, 0700); err != nil {
-			return fmt.Errorf("create workspace cef profile dir: %w", err)
-		}
-		if resolved, err := filepath.EvalSymlinks(cachePath); err == nil && resolved != "" {
-			cachePath = resolved
+		cachePath = prepareCEFProfile(h.rootCachePath)
+		if cachePath == "" {
+			return fmt.Errorf("cannot secure workspace CEF profile")
 		}
 	}
 	return h.cef.CreateEmbeddedTab(tabID, windowID, cachePath, initialURL,

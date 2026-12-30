@@ -6,6 +6,12 @@ On Windows, the harness manager repairs existing directories and files at startu
 
 The repair refuses redirects such as junctions and symlinks, skips unsafe files and continues with siblings. A fixed warning means some entries may still be exposed. An existing login remains available subject to the normal host trust checks. New credential writes fail if ApexCode cannot secure their destination. POSIX account directories and credentials retain their existing creation modes of 0700 and 0600.
 
+## Built-in browser and temporary SSH credentials
+
+On Windows, ApexCode repairs permissions on `cef-cache` and its existing contents at startup. A permission error leaves the existing cache in use with a warning. If the cache or its `workspace-profile` is a link or junction, ApexCode leaves the link and target alone. Browser sign-ins start fresh in `cef-cache-private`, which persists between runs. If that folder cannot be secured, ApexCode tries a private temporary cache and removes it on normal exit where possible. If that also fails, workspace tabs use incognito mode and CEF chooses its own root.
+
+ApexCode also protects `tmp-env` and its contents. Each SSH session uses a private directory for its key, password and askpass helper. Cleanup tries to overwrite and remove those files when released. Startup and shutdown sweeps keep directories whose process is alive or cannot be checked. They clean up after confirmed exits and allow older versions’ unlabelled directories 24 hours before cleanup.
+
 ## Codex tools
 
 Codex manages its own `.sandbox`, `.sandbox-bin` and `.sandbox-secrets` trees directly inside a managed Codex home. ApexCode leaves those permissions alone. See [Codex sandbox provisioning](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs).

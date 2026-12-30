@@ -650,7 +650,8 @@ func (m *Manager) probeViaHelperDaemon(ctx context.Context, spec WorkspaceSpec, 
 	return res, nil
 }
 
-// Shutdown stops all tracked background VM processes and zero-wipes any remaining ephemeral credential files.
+// Shutdown stops tracked VM processes and sweeps stale credentials. Active
+// credentials are released by their individual cleanup callbacks.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	procs := make([]ProcessHandle, 0, len(m.bgProcs))
