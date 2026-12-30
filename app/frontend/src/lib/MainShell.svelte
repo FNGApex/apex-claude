@@ -148,7 +148,7 @@
     resolveSwarmTabWorkingCount,
     worstQuotaStatus,
   } from './swarm';
-  import { harnessInitialPrompt, startPersistentSwarm } from './swarmLaunch';
+  import { quickLaunch } from './swarmLaunch';
   import type {
     AddWorkspaceRequest,
     AgentInfo,
@@ -1858,68 +1858,41 @@
   ): Promise<void> {
     globalError = null;
     try {
-      const info = await client.createThread({
-        workspaceId: opts.workspaceId,
-        scratch: opts.scratch,
-        harness: opts.harness,
-        accountId: opts.accountId,
-        model: opts.model,
-        effort: opts.effort,
+      await quickLaunch(client, opts, {
+        onThread: (info, prompt) => showLaunchedThread(paneId, info, prompt),
+        onDaemonStatus: (status) => (swarmDaemonStatus = status),
+        onSnapshot: (snap) => storeApexSwarm(snap),
+        onSwarmStarted: (rootThreadId) => handleOpenSwarm(paneId, rootThreadId),
+        onSwarmError: (message) => (globalError = message),
       });
-      const prompt = harnessInitialPrompt(opts);
-      if (prompt) {
-        pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: prompt };
-      }
-      threads = upsertThreadInfo(threads, info);
-      if (isScreenEmpty(activeWorkspaceTab)) {
-        tabStrip = {
-          ...tabStrip,
-          tabs: tabStrip.tabs.map((t) =>
-            t.id === activeWorkspaceTab.id
-              ? {
-                  ...t,
-                  ownerThreadId: info.threadId,
-                  layout: openThreadInPane(t.layout, paneId, info.threadId),
-                }
-              : t,
-          ),
-        };
-      } else {
-        tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
-      }
-      void ensureHydrated(info.threadId);
-      if (opts.swarm) void launchThreadSwarm(paneId, info, opts);
     } catch (err) {
       globalError = formatError(err);
       throw err;
     }
   }
 
-  async function launchThreadSwarm(
-    paneId: string,
-    info: ThreadInfo,
-    opts: QuickLaunchOptions,
-  ): Promise<void> {
-    try {
-      const { swarm } = await startPersistentSwarm(
-        client,
-        {
-          rootThreadId: info.threadId,
-          repoPath: info.cwd,
-          harness: opts.harness,
-          goal: opts.initialPrompt,
-        },
-        {
-          onDaemonStatus: (status) => (swarmDaemonStatus = status),
-          onSnapshot: (snap) => storeApexSwarm(snap),
-        },
-      );
-      handleOpenSwarm(paneId, swarm.rootThreadId || info.threadId);
-    } catch (err) {
-      // The launcher is gone by now, so the message has to carry the task for a retry.
-      const retry = opts.initialPrompt ? `/swarm ${opts.initialPrompt}` : '/swarm on';
-      globalError = `Swarm launch failed: ${formatError(err)}. Retry in the thread with: ${retry}`;
+  function showLaunchedThread(paneId: string, info: ThreadInfo, prompt: string | undefined): void {
+    if (prompt) {
+      pendingInitialPrompts = { ...pendingInitialPrompts, [info.threadId]: prompt };
     }
+    threads = upsertThreadInfo(threads, info);
+    if (isScreenEmpty(activeWorkspaceTab)) {
+      tabStrip = {
+        ...tabStrip,
+        tabs: tabStrip.tabs.map((t) =>
+          t.id === activeWorkspaceTab.id
+            ? {
+                ...t,
+                ownerThreadId: info.threadId,
+                layout: openThreadInPane(t.layout, paneId, info.threadId),
+              }
+            : t,
+        ),
+      };
+    } else {
+      tabStrip = focusOrOpenThreadScreen(tabStrip, info.threadId);
+    }
+    void ensureHydrated(info.threadId);
   }
 
   /** True when `threadId` is the active Screen's owner or one of its descendants. */

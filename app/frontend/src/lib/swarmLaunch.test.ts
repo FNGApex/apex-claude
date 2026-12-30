@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BackendClient } from './backend';
 import {
-  harnessInitialPrompt,
   parseSwarmCommand,
   resolveLauncherSwarm,
   startPersistentSwarm,
@@ -48,14 +47,6 @@ describe('resolveLauncherSwarm', () => {
   });
 });
 
-describe('harnessInitialPrompt', () => {
-  it('keeps a swarm task away from the harness', () => {
-    expect(harnessInitialPrompt({ initialPrompt: 'fix auth', swarm: true })).toBeUndefined();
-    expect(harnessInitialPrompt({ initialPrompt: 'fix auth' })).toBe('fix auth');
-    expect(harnessInitialPrompt({ initialPrompt: '' })).toBeUndefined();
-  });
-});
-
 describe.each(HARNESSES)('startPersistentSwarm on %s', (harness) => {
   const options = { rootThreadId: 't-1', repoPath: '/repo', harness };
 
@@ -88,6 +79,7 @@ describe.each(HARNESSES)('startPersistentSwarm on %s', (harness) => {
     const { client, calls } = fakeClient();
     const result = await startPersistentSwarm(client, options);
 
+    expect(calls.ensureSwarmDaemon).toHaveBeenCalledOnce();
     expect(calls.createApexSwarm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Swarm' }));
     expect(calls.submitSwarmRequest).not.toHaveBeenCalled();
     expect(result.task).toBeNull();

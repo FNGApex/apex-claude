@@ -1,6 +1,13 @@
 import type { BackendClient } from './backend';
+import { formatError } from './backend';
 import { cleanSwarmGoal, isSwarmBoardCommand } from './swarm';
-import type { ApexSwarmSnapshot, SwarmDaemonStatus, SwarmFeatureTask } from './types';
+import type {
+  ApexSwarmSnapshot,
+  QuickLaunchOptions,
+  SwarmDaemonStatus,
+  SwarmFeatureTask,
+  ThreadInfo,
+} from './types';
 
 export type SwarmCommand =
   | { action: 'toggle' | 'on' | 'off' | 'board' }
@@ -99,10 +106,49 @@ export function resolveLauncherSwarm(enabled: boolean, arg: string): LauncherSwa
   }
 }
 
-/** The text a quick launch may send to the thread's harness. A swarm task is never one. */
-export function harnessInitialPrompt(opts: {
-  initialPrompt?: string;
-  swarm?: boolean;
-}): string | undefined {
-  return opts.swarm ? undefined : opts.initialPrompt || undefined;
+export interface QuickLaunchHooks extends StartSwarmHooks {
+  /** The thread exists. `initialPrompt` is what its harness should be sent, if anything. */
+  onThread: (info: ThreadInfo, initialPrompt: string | undefined) => void;
+  onSwarmStarted: (rootThreadId: string) => void;
+  onSwarmError: (message: string) => void;
+}
+
+/**
+ * Creates the thread of a launcher launch and, for a swarm launch, starts its persistent swarm.
+ * A swarm task is never sent to the harness. Thread creation errors reject; the swarm step runs
+ * after the thread is shown, so `swarmStarted` reports its errors through `onSwarmError`.
+ */
+export async function quickLaunch(
+  client: BackendClient,
+  opts: QuickLaunchOptions,
+  hooks: QuickLaunchHooks,
+): Promise<{ swarmStarted: Promise<void> }> {
+  const info = await client.createThread({
+    workspaceId: opts.workspaceId,
+    scratch: opts.scratch,
+    harness: opts.harness,
+    accountId: opts.accountId,
+    model: opts.model,
+    effort: opts.effort,
+  });
+  hooks.onThread(info, opts.swarm ? undefined : opts.initialPrompt || undefined);
+  if (!opts.swarm) return { swarmStarted: Promise.resolve() };
+
+  const swarmStarted = startPersistentSwarm(
+    client,
+    {
+      rootThreadId: info.threadId,
+      repoPath: info.cwd,
+      harness: opts.harness,
+      goal: opts.initialPrompt,
+    },
+    hooks,
+  )
+    .then(({ swarm }) => hooks.onSwarmStarted(swarm.rootThreadId || info.threadId))
+    .catch((err) => {
+      // The launcher is gone by now, so the message has to carry the task for a retry.
+      const retry = opts.initialPrompt ? `/swarm ${opts.initialPrompt}` : '/swarm on';
+      hooks.onSwarmError(`Swarm launch failed: ${formatError(err)}. Retry in the thread with: ${retry}`);
+    });
+  return { swarmStarted };
 }
