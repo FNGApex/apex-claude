@@ -105,7 +105,7 @@
           <label>Max CPU-heavy<input type="number" name="cpu" min="0" value={cpuValue} placeholder="Auto" /></label>
           <label>Max agent slots<input type="number" name="agents" min="0" value={agentsValue} placeholder="Auto" /></label>
         </div>
-        <span>Blank or zero uses defaults. CPU-heavy caps cpu_heavy. Agent slots cap general and linux_dev individually.</span>
+        <span>Blank or zero uses defaults. CPU-heavy caps cpu_heavy. Agent slots cap General and Linux Dev individually. Linux Only requires Linux capacity.</span>
         <button type="submit">Save host preferences</button>
       </fieldset>
     </form>

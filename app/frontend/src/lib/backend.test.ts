@@ -4023,6 +4023,54 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(withoutSwarm?.swarmBody).toBeUndefined();
   });
 
+  it('binds Fleet branch transfers to the requested host, direction, branch and quarantine', async () => {
+    const { adapter, callByName } = makeMockAdapter();
+    const client = createWailsBackend(adapter);
+    const req = { hostId: 'node', repoPath: '/local', branch: 'feature/test' };
+    const result = {
+      ok: true, hostId: req.hostId, branch: req.branch, commitSha: 'a'.repeat(40),
+      quarantineRef: 'refs/apex-fleet/node/feature/test', summary: 'Imported into quarantine',
+    };
+    for (const direction of ['push', 'fetch'] as const) {
+      callByName.mockResolvedValueOnce([{ ...result, direction }]);
+      expect(await client.syncFleetBranch({ ...req, direction })).toEqual({ ...result, direction });
+      expect(callByName).toHaveBeenLastCalledWith(`${SWARM_SERVICE_FQN}.SyncFleetBranch`, { ...req, direction });
+    }
+    const push = { ...req, direction: 'push' as const };
+    for (const invalid of [{ ok: 'true' }, { hostId: 'other' }, { branch: 'master' },
+      { direction: 'fetch' }, { quarantineRef: 'refs/heads/master' },
+      { quarantineRef: 'refs/apex-fleet/other/feature/test' }, { commitSha: '' }]) {
+      callByName.mockResolvedValueOnce({ ...result, direction: 'push', ...invalid });
+      await expect(client.syncFleetBranch(push)).rejects.toThrow();
+    }
+    callByName.mockResolvedValueOnce({ ...result, direction: 'push' });
+    await expect(client.syncFleetBranch({
+      hostId: 'node', direction: 'push', repoPath: '/local', expectedCommit: 'b'.repeat(40), expectedSwarmId: 'created',
+    })).rejects.toThrow('Could not confirm');
+    callByName.mockResolvedValueOnce({ ok: false, direction: 'push', hostId: 'node', summary: 'Rejected' });
+    expect(await client.syncFleetBranch(push)).toMatchObject({ ok: false, summary: 'Rejected' });
+  });
+
+  it('simulates transfers only for a known paired host', async () => {
+    const client = createMemoryClient();
+    const { profile } = await client.addHost({ name: 'Test', url: 'http://test', token: 'mock' });
+    const req = { hostId: profile.id, direction: 'fetch' as const, repoPath: '/local', branch: 'feat/test' };
+    expect(await client.syncFleetBranch(req)).toMatchObject({
+      ok: true, direction: 'fetch', quarantineRef: `refs/apex-fleet/${profile.id}/feat/test`,
+    });
+    await expect(client.syncFleetBranch({ ...req, hostId: 'local' })).rejects.toThrow('paired host');
+    await expect(client.syncFleetBranch({ ...req, hostId: 'missing' })).rejects.toThrow('Unknown');
+    await expect(client.syncFleetBranch({ ...req, branch: '' })).rejects.toThrow('branch');
+  });
+
+  it('retains strict Linux decisions and slots as distinct from Linux Dev', () => {
+    for (const workloadClass of ['linux_dev', 'linux_only']) {
+      expect(normalizePlacementDecision({ workloadClass }).workloadClass).toBe(workloadClass);
+      expect(normalizeSwarmHardwareSnapshot({ slots: [{ class: workloadClass }] }).slots?.[0]?.class)
+        .toBe(workloadClass);
+    }
+  });
+
   it('wires SelectFleetHost RPC, normalizers, snapshot placement metadata, and mock defaults', async () => {
     expect(SWARM_METHODS.selectFleetHost).toBe(`${SWARM_SERVICE_FQN}.SelectFleetHost`);
 

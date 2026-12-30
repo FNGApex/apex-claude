@@ -1,11 +1,13 @@
 <script lang="ts">
   import { formatSafeError, type BackendClient } from './backend';
+  import FleetBranchSync from './FleetBranchSync.svelte';
   import {
     FLEET_HARNESS_OPTIONS,
     FLEET_PREVIEW_DISCLAIMER,
     FLEET_WORKLOAD_OPTIONS,
     createAutoFleetSwarm,
     createPlacementPreviewLoader,
+    fleetMismatchPush,
     workloadClassLabel,
   } from './swarmLaunch';
   import type { ApexSwarmSnapshot, PlacementDecision, WorkloadClass } from './types';
@@ -14,6 +16,9 @@
     client: BackendClient;
     revision: number;
     disabled?: boolean;
+    syncing?: boolean;
+    submitting?: boolean;
+    initialRepoPath?: string;
     onCreated: (hostId: string, swarm: ApexSwarmSnapshot) => Promise<void> | void;
     initialDecision?: PlacementDecision | null;
     initialError?: string;
@@ -24,6 +29,9 @@
     client,
     revision,
     disabled = false,
+    syncing = $bindable(false),
+    submitting = $bindable(false),
+    initialRepoPath = '',
     onCreated,
     initialDecision = null,
     initialError = '',
@@ -34,19 +42,28 @@
   let harness = $state('');
   let title = $state('');
   let repoPath = $state('');
+  let syncBranch = $state(false);
 
   let previewLoading = $state(false);
   let previewLoaded = $state(false);
   let liveDecision = $state<PlacementDecision | null>(null);
   let liveError = $state('');
 
-  let submitting = $state(false);
   let createError = $state('');
-  let createdOverride = $state<ApexSwarmSnapshot | null>(null);
+  let createdOverride = $state.raw<{
+    swarm: ApexSwarmSnapshot;
+    repoPath: string;
+    syncBranch: boolean;
+  } | null>(null);
 
   let decision = $derived(previewLoaded ? liveDecision : initialDecision);
   let previewError = $derived(previewLoaded ? liveError : initialError);
-  let createdSwarm = $derived(createdOverride ?? initialCreated);
+  let createdSwarm = $derived(createdOverride?.swarm ?? initialCreated);
+  let mismatch = $derived(createdSwarm
+    ? fleetMismatchPush(createdSwarm, createdOverride ?? { repoPath: initialRepoPath })
+    : null);
+  let canSubmit = $derived(!disabled && !submitting && !syncing && !!title.trim() &&
+    (!syncBranch || !!repoPath.trim()));
 
   function formatScore(value: number): string {
     return Number.isFinite(value) ? String(Math.round(value * 10) / 10) : '0';
@@ -70,17 +87,15 @@
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
-    if (disabled || submitting || !title.trim()) return;
+    if (!canSubmit) return;
     submitting = true;
     createError = '';
     try {
-      const sw = await createAutoFleetSwarm(
-        client,
-        { title, repoPath, workloadClass, harness },
-        onCreated,
-      );
-      createdOverride = sw;
+      const launch = { title, repoPath, workloadClass, harness, syncBranch };
+      const swarm = await createAutoFleetSwarm(client, launch, onCreated);
+      createdOverride = { swarm, repoPath: launch.repoPath, syncBranch: launch.syncBranch };
       title = '';
+      syncBranch = false;
     } catch (err) {
       createError = `Could not create swarm with Auto (Fleet) placement. ${formatSafeError(err)}`;
     } finally {
@@ -187,6 +202,18 @@
       {#if placed?.repoSyncNote}
         <p class="sync-note">{placed.repoSyncNote}</p>
       {/if}
+      {#if mismatch}
+        {#key createdSwarm.swarmId}
+          <FleetBranchSync {client} hostId={mismatch.hostId} {mismatch}
+            disabled={disabled || submitting} bind:syncing />
+        {/key}
+        {@const target = mismatch.hostId}
+        {@const swarm = createdSwarm}
+        <div class="actions">
+          <button type="button" class="primary" disabled={disabled || submitting || syncing}
+            onclick={() => onCreated(target, swarm)}>Attach to Created Swarm</button>
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -202,19 +229,25 @@
         />
       </label>
       <label>
-        Repo Path
+        Local Repo Path
         <input
-          placeholder="Host default (optional)"
+          required={syncBranch}
+          placeholder={syncBranch ? 'Required for sync' : 'Host default (optional)'}
           bind:value={repoPath}
           disabled={disabled || submitting}
         />
       </label>
     </div>
+    <label class="opt-in">
+      <input type="checkbox" bind:checked={syncBranch} disabled={disabled || submitting} />
+      Push the current branch to quarantine before remote launch
+    </label>
+    <p class="disclaimer">Sync requires a local repo path and leaves the host checkout and HEAD unchanged.</p>
     <div class="actions">
       <button
         type="submit"
         class="primary"
-        disabled={disabled || submitting || !title.trim()}
+        disabled={!canSubmit}
       >
         {submitting ? 'Creating…' : 'Create & Attach (Auto Fleet)'}
       </button>
@@ -359,6 +392,14 @@
     display: grid;
     gap: 10px;
   }
+
+  .opt-in {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .opt-in input { width: auto; }
 
   .primary {
     color: var(--accent);

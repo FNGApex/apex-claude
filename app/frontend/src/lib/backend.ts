@@ -163,6 +163,8 @@ import type {
   FleetAdvisory,
   FleetAdvisorySeverity,
   FleetPreferences,
+  FleetSyncBranchRequest,
+  FleetSyncBranchResult,
   FleetTelemetrySnapshot,
   FleetWatcherSkillStatus,
   HostHardwarePrefs,
@@ -263,6 +265,7 @@ export const SWARM_METHODS = {
   setFleetPreferences: `${SWARM_SERVICE_FQN}.SetFleetPreferences`,
   updateSwarmHostHardwarePrefs: `${SWARM_SERVICE_FQN}.UpdateSwarmHostHardwarePrefs`,
   selectFleetHost: `${SWARM_SERVICE_FQN}.SelectFleetHost`,
+  syncFleetBranch: `${SWARM_SERVICE_FQN}.SyncFleetBranch`,
   listHosts: `${SWARM_SERVICE_FQN}.ListHosts`,
   addHost: `${SWARM_SERVICE_FQN}.AddHost`,
   removeHost: `${SWARM_SERVICE_FQN}.RemoveHost`,
@@ -947,6 +950,7 @@ export interface BackendClient {
   setFleetPreferences(prefs: FleetPreferences): Promise<FleetPreferences>;
   updateSwarmHostHardwarePrefs(hostId: string, prefs: HostHardwarePrefs): Promise<FleetPreferences>;
   selectFleetHost(req?: PlacementRequest): Promise<PlacementDecision>;
+  syncFleetBranch(req: FleetSyncBranchRequest): Promise<FleetSyncBranchResult>;
   listHosts(): Promise<SwarmHostStatus[]>;
   addHost(req: AddSwarmHostRequest): Promise<SwarmHostStatus>;
   removeHost(hostId: string): Promise<void>;
@@ -3018,6 +3022,7 @@ function fleetTelemetry(raw: unknown): FleetTelemetrySnapshot {
 
 const WORKLOAD_CLASSES: ReadonlySet<string> = new Set<WorkloadClass>([
   'linux_dev',
+  'linux_only',
   'cpu_heavy',
   'ram_heavy',
   'gpu_cuda',
@@ -6778,6 +6783,27 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return fleetPreferences(await adapter.callByName(SWARM_METHODS.updateSwarmHostHardwarePrefs, hostId, prefs));
     },
 
+    async syncFleetBranch(req) {
+      const result = unwrapEventData(await adapter.callByName(SWARM_METHODS.syncFleetBranch, req));
+      if (!isRecord(result) || typeof result.ok !== 'boolean' ||
+          result.direction !== req.direction || result.hostId !== req.hostId) {
+        throw new Error('Invalid fleet branch sync response');
+      }
+      const branch = asString(result.branch);
+      const commitSha = asString(result.commitSha);
+      const quarantineRef = asString(result.quarantineRef);
+      if (result.ok && (!branch || (req.branch && branch !== req.branch) ||
+          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commitSha) ||
+          (req.expectedCommit && commitSha !== req.expectedCommit) ||
+          quarantineRef !== `refs/apex-fleet/${req.hostId}/${branch}`)) {
+        throw new Error('Could not confirm the quarantined branch');
+      }
+      return {
+        ok: result.ok, direction: req.direction, hostId: req.hostId,
+        branch, commitSha, quarantineRef, summary: asString(result.summary),
+      };
+    },
+
     async selectFleetHost(req?: PlacementRequest): Promise<PlacementDecision> {
       const result = await adapter.callByName(SWARM_METHODS.selectFleetHost, req ?? {});
       return normalizePlacementDecision(result);
@@ -7537,6 +7563,21 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         case SWARM_METHODS.updateSwarmHostHardwarePrefs:
           fleet.hosts[getHost(String(args[0])).id] = args[1] as HostHardwarePrefs;
           return fleet;
+        case SWARM_METHODS.syncFleetBranch: {
+          const req = args[0] as FleetSyncBranchRequest;
+          const host = getHost(req.hostId);
+          if (host.id === local.id || !req.repoPath.trim()) {
+            throw new Error('Choose a paired host and a local repository.');
+          }
+          const branch = req.branch ?? (req.direction === 'push' && req.expectedSwarmId && req.expectedCommit ? 'main' : '');
+          if (!branch.trim()) throw new Error('A branch is required.');
+          return {
+            ok: true, direction: req.direction, hostId: host.id, branch,
+            commitSha: req.expectedCommit ?? 'a'.repeat(40),
+            quarantineRef: `refs/apex-fleet/${host.id}/${branch}`,
+            summary: 'Mock sync only. No commits transferred.',
+          } satisfies FleetSyncBranchResult;
+        }
         case SWARM_METHODS.selectFleetHost: {
           const req = isRecord(args[0]) ? (args[0] as PlacementRequest) : {};
           const workloadClass: WorkloadClass = isWorkloadClass(req.workloadClass)

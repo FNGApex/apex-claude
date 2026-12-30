@@ -651,15 +651,26 @@ func TestCreateSwarmAutoRejectsMissingRepoOrMismatchedRoot(t *testing.T) {
 		t.Fatal("pre-rejected remote hosts must not receive swarm.create")
 	}
 
-	// Hard linux_dev requirement cannot fall back to local Windows host -> "no eligible host: ..." error.
-	_, err = svc.CreateSwarm(CreateSwarmRequest{
-		Title:         "Hard Linux",
+	snap, err = svc.CreateSwarm(CreateSwarmRequest{
+		Title:         "Linux Dev fallback",
 		RepoPaths:     []string{localRepo},
 		HostPolicy:    "auto",
 		WorkloadClass: string(swarm.WorkloadLinuxDev),
 	})
+	if err != nil || snap.HostID != localSwarmHostID || snap.Placement == nil || !snap.Placement.FallbackUsed ||
+		snap.Placement.Reason != "no eligible Linux host available; falling back to local Windows" {
+		t.Fatalf("expected local Linux Dev fallback, got %+v, %v", snap.Placement, err)
+	}
+
+	// linux_only remains strict even when a local Windows host is available.
+	_, err = svc.CreateSwarm(CreateSwarmRequest{
+		Title:         "Hard Linux",
+		RepoPaths:     []string{localRepo},
+		HostPolicy:    "auto",
+		WorkloadClass: string(swarm.WorkloadLinuxOnly),
+	})
 	if err == nil {
-		t.Fatal("expected no eligible host error for linux_dev when all linux hosts fail repo verification")
+		t.Fatal("expected no eligible host error for linux_only when all linux hosts fail repo verification")
 	}
 	if !strings.HasPrefix(err.Error(), "no eligible host: ") {
 		t.Fatalf("expected error prefixed with 'no eligible host: ', got %q", err.Error())
@@ -681,7 +692,7 @@ func TestCreateSwarmAutoRejectsMissingRepoOrMismatchedRoot(t *testing.T) {
 		Title:         "NonGit Hard Linux",
 		RepoPaths:     []string{nonGitDir},
 		HostPolicy:    "auto",
-		WorkloadClass: string(swarm.WorkloadLinuxDev),
+		WorkloadClass: string(swarm.WorkloadLinuxOnly),
 	})
 	if err == nil || !strings.Contains(err.Error(), "cannot verify local repository identity") {
 		t.Fatalf("expected cannot verify local repository identity error, got %v", err)
