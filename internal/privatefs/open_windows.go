@@ -1,6 +1,7 @@
 package privatefs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,10 +53,64 @@ const (
 // in-place changes and renames during validation and repair. Another
 // directory can still acquire a hard link while this handle is open.
 func openAt(parent syscall.Handle, name string, access, disposition, options uint32, d descriptor) (syscall.Handle, bool, error) {
-	return openAtWithRetry(parent, name, access, disposition, options, d, nil)
+	return (*RetryBudget)(nil).openAt(parent, name, access, disposition, options, d)
 }
 
-func openAtWithRetry(parent syscall.Handle, name string, access, disposition, options uint32, d descriptor, retrySharing func() bool) (syscall.Handle, bool, error) {
+const statusSharingViolation = 0xc0000043
+
+// Internal only. Never expose NTSTATUS or the path to callers.
+var errSharing = errors.New("privatefs: sharing violation")
+
+type backoff struct {
+	delay, spent time.Duration
+}
+
+// No shared mutex: the budget belongs to the operation. Charge actual
+// timer time (including scheduling delays), never successful filesystem work.
+func (r *backoff) wait(b *RetryBudget) error {
+	if b == nil || b.remaining <= 0 || r.spent >= b.perEntry {
+		return errProtect
+	}
+	if r.delay == 0 {
+		r.delay = 5 * time.Millisecond
+	} else {
+		r.delay = min(2*r.delay, 100*time.Millisecond)
+	}
+	delay := min(r.delay, b.remaining, b.perEntry-r.spent)
+	var done <-chan struct{}
+	if b.ctx != nil {
+		done = b.ctx.Done()
+	}
+	start := time.Now()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+	elapsed := time.Since(start)
+	b.remaining -= elapsed
+	r.spent += elapsed
+	return b.err()
+}
+
+func (b *RetryBudget) openAt(parent syscall.Handle, name string, access, disposition, options uint32, d descriptor) (syscall.Handle, bool, error) {
+	var retry backoff
+	for {
+		if err := b.err(); err != nil {
+			return 0, false, err
+		}
+		h, dir, err := openAtOnce(parent, name, access, disposition, options, d)
+		if err != errSharing {
+			return h, dir, err
+		}
+		if err := retry.wait(b); err != nil {
+			return 0, false, err
+		}
+	}
+}
+
+func openAtOnce(parent syscall.Handle, name string, access, disposition, options uint32, d descriptor) (syscall.Handle, bool, error) {
 	if parent != 0 && !validName(name) {
 		return 0, false, errProtect
 	}
@@ -75,18 +130,13 @@ func openAtWithRetry(parent syscall.Handle, name string, access, disposition, op
 	// Request read data (list for directories) to actually exclude renames.
 	access |= fileReadData | fileReadAttributes | syscall.SYNCHRONIZE
 	options |= fileOpenReparsePoint | fileSynchronousIONonalert
-	const statusSharingViolation = 0xc0000043
-	var status uintptr
-	for {
-		status, _, _ = ntCreateFile.Call(
-			uintptr(unsafe.Pointer(&h)), uintptr(access), uintptr(unsafe.Pointer(&oa)),
-			uintptr(unsafe.Pointer(&iosb)), 0, 0, syscall.FILE_SHARE_READ,
-			uintptr(disposition), uintptr(options), 0, 0)
-		if uint32(status) != statusSharingViolation || retrySharing == nil || !retrySharing() {
-			break
-		}
-	}
+	status, _, _ := ntCreateFile.Call(
+		uintptr(unsafe.Pointer(&h)), uintptr(access), uintptr(unsafe.Pointer(&oa)),
+		uintptr(unsafe.Pointer(&iosb)), 0, 0, syscall.FILE_SHARE_READ,
+		uintptr(disposition), uintptr(options), 0, 0)
 	switch uint32(status) {
+	case statusSharingViolation:
+		return 0, false, errSharing
 	case 0:
 	case 0xc0000034, 0xc000003a: // STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND
 		return 0, false, os.ErrNotExist
@@ -115,6 +165,13 @@ func validName(name string) bool {
 // withParent retains all ancestor handles until fn finishes. Accept ordinary
 // drive paths only. Reject ambiguous components before Abs can normalize them.
 func withParent(path string, mkdir bool, fn func(syscall.Handle, string) error) error {
+	return shortBudget().withParent(path, mkdir, fn)
+}
+
+func (b *RetryBudget) withParent(path string, mkdir bool, fn func(syscall.Handle, string) error) error {
+	if b == nil {
+		b = shortBudget()
+	}
 	path = filepath.FromSlash(path)
 	if path == "" || strings.HasPrefix(path, "\\\\") {
 		return errProtect
@@ -132,19 +189,7 @@ func withParent(path string, mkdir bool, fn func(syscall.Handle, string) error) 
 	if err != nil || len(filepath.VolumeName(abs)) != 2 || len(abs) <= 3 {
 		return errProtect
 	}
-	// A brief sharing conflict on a common ancestor can interrupt an
-	// otherwise unrelated repair. Share a small budget across the walk,
-	// keeping earlier pins and never retrying individual tree entries.
-	retries := 4
-	retrySharing := func() bool {
-		if retries == 0 {
-			return false
-		}
-		retries--
-		time.Sleep(5 * time.Millisecond)
-		return true
-	}
-	h, _, err := openAtWithRetry(0, "\\??\\"+abs[:3], 0, fileOpen, fileDirectory, nil, retrySharing)
+	h, _, err := b.openAt(0, "\\??\\"+abs[:3], 0, fileOpen, fileDirectory, nil)
 	if err != nil {
 		return err
 	}
@@ -155,7 +200,7 @@ func withParent(path string, mkdir bool, fn func(syscall.Handle, string) error) 
 		disposition = fileOpenIf
 	}
 	for _, part := range parts[:len(parts)-1] {
-		h, _, err = openAtWithRetry(h, part, 0, disposition, fileDirectory, nil, retrySharing)
+		h, _, err = b.openAt(h, part, 0, disposition, fileDirectory, nil)
 		if err != nil {
 			return err
 		}

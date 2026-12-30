@@ -4,21 +4,20 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
 // ProtectFile is like Protect but rejects directories on the same open handle.
-func ProtectFile(path string) error {
-	p, err := newPermissions()
+func (b *RetryBudget) ProtectFile(path string) error {
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
-	return withParent(path, false, p.protectFileAt)
+	return b.withParent(path, false, p.protectFileAt)
 }
 
 func (p *permissions) protectFileAt(parent syscall.Handle, name string) error {
-	h, _, err := openAt(parent, name, repairAccess, fileOpen, fileNonDirectory, nil)
+	h, _, err := p.budget.openAt(parent, name, repairAccess, fileOpen, fileNonDirectory, nil)
 	if err != nil {
 		return err
 	}
@@ -32,13 +31,13 @@ func (p *permissions) protectFileAt(parent syscall.Handle, name string) error {
 
 // ProtectMatchingFiles repairs selected direct children without changing the
 // directory. Keep processing siblings on failure and tolerate vanished entries.
-func ProtectMatchingFiles(dir string, match func(name string) bool) error {
-	p, err := newPermissions()
+func (b *RetryBudget) ProtectMatchingFiles(dir string, match func(name string) bool) error {
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
-	return withParent(dir, false, func(parent syscall.Handle, name string) error {
-		h, _, err := openAt(parent, name, 0, fileOpen, fileDirectory, nil)
+	return b.withParent(dir, false, func(parent syscall.Handle, name string) error {
+		h, _, err := p.budget.openAt(parent, name, 0, fileOpen, fileDirectory, nil)
 		if err != nil {
 			return err
 		}
@@ -47,11 +46,17 @@ func ProtectMatchingFiles(dir string, match func(name string) bool) error {
 		names, err := root.Readdirnames(-1)
 		result := safeError(err)
 		for _, child := range names {
+			if err := b.err(); err != nil {
+				return err
+			}
 			if match(child) {
 				if err := p.protectFileAt(h, child); err != nil && err != os.ErrNotExist {
 					result = errProtect
 				}
 			}
+		}
+		if err := b.err(); err != nil {
+			return err
 		}
 		return result
 	})
@@ -71,24 +76,24 @@ func discardTemp(h syscall.Handle) {
 
 // WriteFileAtomic syncs a private temporary file and replaces path. Ancestors
 // remain pinned from creation through rename and retain their original ACLs.
-func WriteFileAtomic(path string, data []byte) error {
-	p, err := newPermissions()
+func (b *RetryBudget) WriteFileAtomic(path string, data []byte) error {
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
-	return withParent(path, true, func(parent syscall.Handle, name string) error {
+	return b.withParent(path, true, func(parent syscall.Handle, name string) error {
 		return p.writeAtomicAt(parent, filepath.Dir(path), name, data)
 	})
 }
 
 // WritePrivateFileAtomic also protects the existing dedicated parent of path.
 // Never use it for shared application roots.
-func WritePrivateFileAtomic(path string, data []byte) error {
+func (b *RetryBudget) WritePrivateFileAtomic(path string, data []byte) error {
 	dir, name := filepath.Split(path)
 	if !validName(name) {
 		return errProtect
 	}
-	p, err := newPermissions()
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
@@ -135,13 +140,11 @@ func (p *permissions) replaceFile(h, parent syscall.Handle, name string) error {
 	}
 	copy(info.leaf[:], leaf)
 	info.length = uint32(len(leaf)-1) * 2
-	for attempt := 0; attempt <= 20; attempt++ {
-		if attempt > 0 {
-			time.Sleep(15 * time.Millisecond)
-		}
+	var retry backoff
+	for {
 		// Reject existing links, directories and unexpected owners. Readers
 		// may briefly deny sharing, including between validation and rename.
-		dst, _, err := openAt(parent, name, readControl, fileOpen, fileNonDirectory, nil)
+		dst, _, err := p.budget.openAt(parent, name, readControl, fileOpen, fileNonDirectory, nil)
 		if err == nil {
 			sd, err := queryDescriptor(dst)
 			syscall.CloseHandle(dst)
@@ -149,14 +152,36 @@ func (p *permissions) replaceFile(h, parent syscall.Handle, name string) error {
 				return errProtect
 			}
 		} else if err != os.ErrNotExist {
-			continue
+			if cancel := p.budget.err(); cancel != nil {
+				return cancel
+			}
+			return errProtect
+		}
+		if err := p.budget.err(); err != nil {
+			return err
 		}
 		var iosb [2]uintptr
 		status, _, _ := ntSetInformationFile.Call(uintptr(h), uintptr(unsafe.Pointer(&iosb)),
 			uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), fileRenameInformation)
-		if uint32(status) == 0 {
+		switch uint32(status) {
+		case 0:
 			return nil
+		case statusSharingViolation:
+		case 0xc0000022, 0xc0000121: // STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE
+			// A readable destination may still deny delete sharing. Confirm a
+			// real sharing violation before treating either status as transient.
+			probe, _, err := openAtOnce(parent, name, readControl|deleteAccess, fileOpen, fileNonDirectory, nil)
+			if err == nil {
+				syscall.CloseHandle(probe)
+			}
+			if err != errSharing {
+				return errProtect
+			}
+		default:
+			return errProtect
+		}
+		if err := retry.wait(p.budget); err != nil {
+			return err
 		}
 	}
-	return errProtect
 }

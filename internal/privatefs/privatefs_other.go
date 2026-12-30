@@ -10,13 +10,18 @@ import (
 )
 
 // Protect preserves existing permissions outside Windows.
-func Protect(path string) error { return nil }
+func (b *RetryBudget) Protect(path string) error { return b.err() }
 
 // ProtectTree preserves existing permissions outside Windows.
-func ProtectTree(path string, policy func(rel string) Mode) error { return nil }
+func (b *RetryBudget) ProtectTree(path string, policy func(rel string) Mode) error { return b.err() }
 
 // MkdirAll creates missing directories with mode 0700 before umask.
-func MkdirAll(path string) error { return safeError(os.MkdirAll(path, 0700)) }
+func (b *RetryBudget) MkdirAll(path string) error {
+	if err := b.err(); err != nil {
+		return err
+	}
+	return safeError(os.MkdirAll(path, 0700))
+}
 
 // CreateTemp creates a temporary file with mode 0600 before umask.
 func CreateTemp(dir, pattern string) (*os.File, error) {

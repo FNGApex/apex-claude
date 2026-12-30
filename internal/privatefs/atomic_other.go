@@ -10,23 +10,28 @@ import (
 )
 
 // ProtectFile and ProtectMatchingFiles preserve existing permissions outside Windows.
-func ProtectFile(path string) error                                       { return nil }
-func ProtectMatchingFiles(dir string, match func(name string) bool) error { return nil }
+func (b *RetryBudget) ProtectFile(path string) error { return b.err() }
+func (b *RetryBudget) ProtectMatchingFiles(dir string, match func(name string) bool) error {
+	return b.err()
+}
 
 // WriteFileAtomic syncs a 0600 temporary file and replaces path in the same directory.
-func WriteFileAtomic(path string, data []byte) error {
-	return writeAtomic(path, data, false)
+func (b *RetryBudget) WriteFileAtomic(path string, data []byte) error {
+	return b.writeAtomic(path, data, false)
 }
 
 // WritePrivateFileAtomic requires an existing private directory owned by the caller.
-func WritePrivateFileAtomic(path string, data []byte) error {
-	return writeAtomic(path, data, true)
+func (b *RetryBudget) WritePrivateFileAtomic(path string, data []byte) error {
+	return b.writeAtomic(path, data, true)
 }
 
-func writeAtomic(path string, data []byte, private bool) error {
+func (b *RetryBudget) writeAtomic(path string, data []byte, private bool) error {
+	if err := b.err(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if !private {
-		if err := MkdirAll(dir); err != nil {
+		if err := b.MkdirAll(dir); err != nil {
 			return err
 		}
 	}
@@ -73,10 +78,13 @@ func writeAtomic(path string, data []byte, private bool) error {
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err == nil {
+		err = b.err()
+	}
+	if err == nil {
 		err = root.Rename(leaf, name)
 	}
 	if err != nil {
 		_ = root.Remove(leaf)
 	}
-	return safeError(err)
+	return b.safeError(err)
 }

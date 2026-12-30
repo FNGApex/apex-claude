@@ -7,23 +7,23 @@ import (
 )
 
 // Protect replaces the DACL of one existing local file or directory.
-func Protect(path string) error {
-	return protect(path, nil, false)
+func (b *RetryBudget) Protect(path string) error {
+	return b.protect(path, nil, false)
 }
 
 // ProtectTree repairs each existing entry independently, continuing through
 // siblings on error. The policy receives "." for the root and filepath-relative
 // names below it. A nil policy makes everything private.
-func ProtectTree(path string, policy func(rel string) Mode) error {
-	return protect(path, policy, true)
+func (b *RetryBudget) ProtectTree(path string, policy func(rel string) Mode) error {
+	return b.protect(path, policy, true)
 }
 
-func protect(path string, policy func(string) Mode, recurse bool) error {
-	p, err := newPermissions()
+func (b *RetryBudget) protect(path string, policy func(string) Mode, recurse bool) error {
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
-	return withParent(path, false, func(parent syscall.Handle, name string) error {
+	return p.budget.withParent(path, false, func(parent syscall.Handle, name string) error {
 		return p.walk(parent, name, ".", policy, recurse, false)
 	})
 }
@@ -36,7 +36,7 @@ func (p *permissions) walk(parent syscall.Handle, name, rel string, policy func(
 	if mode == SkipTree {
 		return nil
 	}
-	h, dir, err := openAt(parent, name, repairAccess, fileOpen, 0, nil)
+	h, dir, err := p.budget.openAt(parent, name, repairAccess, fileOpen, 0, nil)
 	if err != nil {
 		return err
 	}
@@ -61,18 +61,24 @@ func (p *permissions) walk(parent syscall.Handle, name, rel string, policy func(
 			result = errProtect
 		}
 		for _, child := range names {
+			if err := p.budget.err(); err != nil {
+				return err
+			}
 			if p.walk(h, child, filepath.Join(rel, child), policy, true, read) != nil {
 				result = errProtect
 			}
 		}
+	}
+	if err := p.budget.err(); err != nil {
+		return err
 	}
 	return result
 }
 
 // MkdirAll creates missing directories and protects only the final directory.
 // Existing ancestors keep their permissions.
-func MkdirAll(path string) error {
-	p, err := newPermissions()
+func (b *RetryBudget) MkdirAll(path string) error {
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
@@ -80,8 +86,8 @@ func MkdirAll(path string) error {
 	if err != nil {
 		return err
 	}
-	return withParent(path, true, func(parent syscall.Handle, name string) error {
-		h, _, err := openAt(parent, name, repairAccess, fileOpenIf, fileDirectory, d)
+	return p.budget.withParent(path, true, func(parent syscall.Handle, name string) error {
+		h, _, err := p.budget.openAt(parent, name, repairAccess, fileOpenIf, fileDirectory, d)
 		if err != nil {
 			return err
 		}
@@ -120,12 +126,12 @@ func createTemp(dir, pattern string, private bool) (*os.File, error) {
 }
 
 func (p *permissions) withTempDir(dir string, private bool, fn func(syscall.Handle) error) error {
-	return withParent(dir, false, func(parent syscall.Handle, name string) error {
+	return p.budget.withParent(dir, false, func(parent syscall.Handle, name string) error {
 		var access uint32
 		if private {
 			access = repairAccess
 		}
-		root, _, err := openAt(parent, name, access, fileOpen, fileDirectory, nil)
+		root, _, err := p.budget.openAt(parent, name, access, fileOpen, fileDirectory, nil)
 		if err != nil {
 			return err
 		}
@@ -147,7 +153,7 @@ func (p *permissions) createTempAt(root syscall.Handle, dir, pattern string, ext
 	}
 	for range 100 {
 		leaf := tempName(pattern)
-		h, _, err := openAt(root, leaf, syscall.GENERIC_READ|syscall.GENERIC_WRITE|extraAccess, fileCreate, fileNonDirectory, d)
+		h, _, err := p.budget.openAt(root, leaf, syscall.GENERIC_READ|syscall.GENERIC_WRITE|extraAccess, fileCreate, fileNonDirectory, d)
 		if err == os.ErrExist {
 			continue
 		}
