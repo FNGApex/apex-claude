@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,74 @@ import (
 	"apex/app/internal/acp/acptest"
 	"apex/app/internal/mcpbroker"
 )
+
+func TestFleetTelemetryMCP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/old"):
+			fmt.Fprint(w, `{"result":{"watchdog":{"cpuPercent":0}}}`)
+		case strings.HasPrefix(r.URL.Path, "/down"):
+			http.Error(w, "PRIVATE-error", 500)
+		default:
+			fmt.Fprint(w, `{"result":{"url":"PRIVATE-url","hardware":{"os":"linux","cpuModel":"echo PRIVATE-token","tags":["PRIVATE-token"],"diskPath":"PRIVATE-path","cpuCores":16,"cpuScore":100},"watchdog":{"cpuUnknown":true,"pausedPools":{"test":"PRIVATE-pool"},"reasons":["PRIVATE-reason"],"topProcesses":[{"name":"job PRIVATE-token","pid":123,"command":"PRIVATE-command"}],"gpus":[{"index":0,"utilPct":0}]}}}`)
+		}
+	}))
+	defer srv.Close()
+	s := &SwarmService{stateDir: t.TempDir(), sseCtx: t.Context()}
+	const seen = "2026-01-01T00:00:00Z"
+	err := s.updateSwarmHosts(func(d *swarmHostsDocument) bool {
+		for _, id := range []string{"up", "old", "down"} {
+			d.Hosts = append(d.Hosts, storedSwarmHost{ID: id, Name: id + " PRIVATE-token", URL: srv.URL + "/" + id, Token: "PRIVATE-token", LastSeenAt: seen})
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateSwarmHostHardwarePrefs("up", HostHardwarePrefs{Tags: []string{"fast"}, AutoRouteDisabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	m := &SessionManager{swarmSvc: s, threads: map[string]*thread{
+		"root": {}, "orch": {role: RoleOrchestrator}, "worker": {role: RoleWorker}, "sub": {role: RoleSubagent}, "child": {parentThreadID: "root"}, "legacy": {workerID: "old"},
+	}}
+	for _, id := range []string{"worker", "sub", "child", "legacy", "missing"} {
+		if _, err := m.FleetTelemetry(t.Context(), id); err == nil || m.FleetTelemetryEnabled(id) {
+			t.Fatalf("allowed %s", id)
+		}
+	}
+	rows := s.GetFleetTelemetry().Hosts
+	if len(rows) != 4 || rows[0].HostID != "local" || !rows[1].Reachable || !rows[2].Reachable || rows[2].Hardware != nil || rows[2].Watchdog != nil || rows[3].Reachable || rows[3].LastSeenAt != seen {
+		t.Fatalf("rows %+v", rows)
+	}
+	if rows[1].Watchdog == nil || len(rows[1].Watchdog.Slots) != 5 {
+		t.Fatal("missing effective slots")
+	}
+	for _, slot := range rows[1].Watchdog.Slots {
+		if slot.Available != 0 || slot.Score != 0 {
+			t.Fatal(slot)
+		}
+	}
+	for _, id := range []string{"root", "orch"} {
+		result, err := m.FleetTelemetry(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"PRIVATE", "cpuPercent", "tempC", "vramFreeMb", "command", srv.URL} {
+			if strings.Contains(string(data), bad) {
+				t.Fatalf("unexpected %s in response", bad)
+			}
+		}
+		for _, want := range []string{`"utilPct":0`, `"pid":123`, `"slots"`, `"fast"`} {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("missing %s in %s", want, data)
+			}
+		}
+	}
+}
 
 type cp5Recorder struct {
 	recorder

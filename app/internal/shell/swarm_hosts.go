@@ -90,6 +90,7 @@ type storedSwarmHost struct {
 }
 
 type swarmHostsDocument struct {
+	Fleet   FleetPreferences  `json:"fleet"`
 	Version int               `json:"version"`
 	Hosts   []storedSwarmHost `json:"hosts"`
 }
@@ -128,7 +129,8 @@ func (h *remoteSwarmHost) status() SwarmHostStatus {
 }
 
 type swarmHostSet struct {
-	admin sync.Mutex // serializes add, remove and shutdown
+	fleetSeen sync.Map   // host ID to last successful telemetry time
+	admin     sync.Mutex // serializes add, remove and shutdown
 
 	mu      sync.Mutex
 	list    []*remoteSwarmHost
@@ -317,7 +319,7 @@ func (s *SwarmService) clientIdentity() (string, string, error) {
 // --- Registry ---
 
 func readSwarmHosts(stateDir string) (swarmHostsDocument, error) {
-	doc := swarmHostsDocument{Version: swarmHostsVersion}
+	doc := swarmHostsDocument{Version: swarmHostsVersion, Fleet: defaultFleetPreferences()}
 	path := filepath.Join(stateDir, swarmHostsFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1599,6 +1601,7 @@ func (s *SwarmService) RemoveHost(hostID string) error {
 	h.cancel()
 	<-h.done
 	err = s.updateSwarmHosts(func(doc *swarmHostsDocument) bool {
+		delete(doc.Fleet.Hosts, hostID)
 		doc.Hosts = slices.DeleteFunc(doc.Hosts, func(stored storedSwarmHost) bool { return stored.ID == hostID })
 		return true
 	})
