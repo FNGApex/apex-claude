@@ -142,6 +142,10 @@ func installACLTrusted(path string, inside bool) bool {
 		return false
 	}
 	defer syscall.LocalFree(descriptor)
+	return installACLAllowed(owner, acl, inside)
+}
+
+func installACLAllowed(owner *syscall.SID, acl *installACL, inside bool) bool {
 	if owner == nil || acl == nil { // A null DACL grants everyone full control.
 		return false
 	}

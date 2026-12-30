@@ -8,27 +8,39 @@ import (
 
 // Protect replaces the DACL of one existing local file or directory.
 func (b *RetryBudget) Protect(path string) error {
-	return b.protect(path, nil, false)
+	return b.protect(path, nil, false, nil)
 }
 
 // ProtectTree repairs each existing entry independently, continuing through
 // siblings on error. The policy receives "." for the root and filepath-relative
 // names below it. A nil policy makes everything private.
 func (b *RetryBudget) ProtectTree(path string, policy func(rel string) Mode) error {
-	return b.protect(path, policy, true)
+	return b.protect(path, policy, true, nil)
 }
 
-func (b *RetryBudget) protect(path string, policy func(string) Mode, recurse bool) error {
+// ProtectTreeWithInspection calls inspect before replacing each DACL. The
+// handle is borrowed only for the call, or zero for an inaccessible entry.
+func (b *RetryBudget) ProtectTreeWithInspection(path string, policy func(string) Mode, inspect func(rel string, h syscall.Handle, dir bool)) error {
+	return b.protect(path, policy, true, inspect)
+}
+
+type inspectEntry func(rel string, h syscall.Handle, dir bool)
+
+func (b *RetryBudget) protect(path string, policy func(string) Mode, recurse bool, inspect inspectEntry) error {
 	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
 	return p.budget.withParent(path, false, func(parent syscall.Handle, name string) error {
-		return p.walk(parent, name, ".", policy, recurse, false)
+		return p.walkInspected(parent, name, ".", policy, recurse, false, inspect)
 	})
 }
 
 func (p *permissions) walk(parent syscall.Handle, name, rel string, policy func(string) Mode, recurse, parentRead bool) error {
+	return p.walkInspected(parent, name, rel, policy, recurse, parentRead, nil)
+}
+
+func (p *permissions) walkInspected(parent syscall.Handle, name, rel string, policy func(string) Mode, recurse, parentRead bool, inspect inspectEntry) error {
 	mode := Private
 	if policy != nil {
 		mode = policy(rel)
@@ -38,10 +50,16 @@ func (p *permissions) walk(parent syscall.Handle, name, rel string, policy func(
 	}
 	h, dir, err := p.budget.openAt(parent, name, repairAccess, fileOpen, 0, nil)
 	if err != nil {
+		if inspect != nil && err != os.ErrNotExist {
+			inspect(rel, 0, false)
+		}
 		return err
 	}
 	f := os.NewFile(uintptr(h), name)
 	defer f.Close()
+	if inspect != nil {
+		inspect(rel, h, dir)
+	}
 	read := mode == SandboxRead && (dir || parentRead)
 	d, result := p.descriptor(dir, read)
 	if result != nil {
@@ -64,7 +82,7 @@ func (p *permissions) walk(parent syscall.Handle, name, rel string, policy func(
 			if err := p.budget.err(); err != nil {
 				return err
 			}
-			if p.walk(h, child, filepath.Join(rel, child), policy, true, read) != nil {
+			if p.walkInspected(h, child, filepath.Join(rel, child), policy, true, read, inspect) != nil {
 				result = errProtect
 			}
 		}
