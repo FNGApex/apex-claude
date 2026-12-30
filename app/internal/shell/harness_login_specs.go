@@ -20,7 +20,7 @@ type loginSpec struct {
 	// prints, such as a callback address, is not shown.
 	pages []string
 	// query are the parameters that such a page can have, and back is where it may send the browser afterwards. That is
-	// never this host: the browser runs on the operator's machine.
+	// never the remote host. Only the Desktop Vibe spec allows a loopback redirect.
 	query []string
 	back  string
 	// files are what a sign-in writes to its directory, the credentials first. The others are optional.
@@ -34,6 +34,28 @@ var (
 	deviceQuery    = []string{"user_code"}
 	authorizeQuery = []string{"client_id", "code_challenge", "code_challenge_method", "redirect_uri", "response_type", "scope", "state"}
 )
+
+// Only a local, Desktop browser can send the callback to the right machine.
+// Keep this separate from the device-only spec used for paired hosts.
+var vibeBrowserLoginSpec = loginSpec{
+	pages: []string{"auth.mistral.ai/oauth2/auth"},
+	query: append([]string{"nonce", "audience"}, authorizeQuery...),
+	back:  "http://127.0.0.1:8766/callback",
+}
+
+func vibeBrowserURL(raw string) string {
+	if signInURL(raw, vibeBrowserLoginSpec) == "" {
+		return ""
+	}
+	u, _ := url.Parse(raw)
+	q := u.Query()
+	if q.Get("response_type") != "code" || q.Get("redirect_uri") != vibeBrowserLoginSpec.back ||
+		q.Get("code_challenge_method") != "S256" || strings.TrimSpace(q.Get("code_challenge")) == "" ||
+		strings.TrimSpace(q.Get("state")) == "" {
+		return ""
+	}
+	return raw
+}
 
 var loginSpecs = map[string]loginSpec{
 	"codex": {
@@ -90,7 +112,7 @@ func (t harnessTools) loginCommand(installDir, harnessID, binPath, dir string) (
 		if !t.canUseProgram(installDir, bin) {
 			return "", nil, nil
 		}
-		// The sign-in directory is empty and has no saved API key.
+		// Always use the file store and disable the shared keyring, even with a saved API key.
 		env = vibeAccountEnvWithKey(dir, "")
 	case "agy":
 		bin, args = binPath, append(append([]string{"acp"}, accountArgs("agy", dir)...), "--login")
