@@ -1541,15 +1541,12 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		var p struct {
 			SwarmID     string `json:"swarmId,omitempty"`
 			RequestedBy string `json:"requestedBy"`
-			ToolName    string `json:"toolName"`
-			Purpose     string `json:"purpose"`
-			Command     string `json:"command,omitempty"`
-			Pool        string `json:"pool,omitempty"`
+			hardwareToolArgs
 		}
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
 		}
-		req, err := d.requestHardwareTool(p.SwarmID, p.RequestedBy, p.ToolName, p.Purpose, p.Command, p.Pool)
+		req, err := d.requestHardwareTool(p.SwarmID, p.RequestedBy, p.hardwareToolArgs)
 		if err != nil {
 			return nil, appErr(err)
 		}
@@ -1995,14 +1992,36 @@ func (d *Daemon) archiveWaveCheckpoint(swarmID string, opts swarm.ArchiveCheckpo
 	return cp, true, nil
 }
 
-func (d *Daemon) requestHardwareTool(swarmID, requestedBy, toolName, purpose, command, pool string) (swarm.HardwareToolRequest, error) {
+type hardwareToolArgs struct {
+	ToolName  string `json:"toolName"`
+	Purpose   string `json:"purpose"`
+	Command   string `json:"command,omitempty"`
+	Pool      string `json:"pool,omitempty"`
+	CommitSHA string `json:"commitSha,omitempty"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+}
+
+func hardwareToolScope(req swarm.HardwareToolRequest) string {
+	var scope string
+	if req.CommitSHA != "" {
+		scope += " for commit " + req.CommitSHA
+	}
+	if req.ExpiresAt != "" {
+		scope += " until " + req.ExpiresAt
+	}
+	return scope
+}
+
+func (d *Daemon) requestHardwareTool(swarmID, requestedBy string, args hardwareToolArgs) (swarm.HardwareToolRequest, error) {
 	req, err := d.watchdogFor(swarmID).RequestTool(swarm.HardwareToolRequest{
 		RequestedBy: requestedBy,
 		SwarmID:     swarmID,
-		ToolName:    toolName,
-		Purpose:     purpose,
-		Command:     command,
-		Pool:        pool,
+		ToolName:    args.ToolName,
+		Purpose:     args.Purpose,
+		Command:     args.Command,
+		Pool:        args.Pool,
+		CommitSHA:   args.CommitSHA,
+		ExpiresAt:   args.ExpiresAt,
 	})
 	if err != nil {
 		return swarm.HardwareToolRequest{}, err
@@ -2011,7 +2030,7 @@ func (d *Daemon) requestHardwareTool(swarmID, requestedBy, toolName, purpose, co
 	if swarmID != "" {
 		wdName := d.findRoleMember(swarmID, swarm.RoleHardwareWatchdog, "")
 		if wdName != "" {
-			prompt := fmt.Sprintf("Hardware tool request %s from %s: %s — %s", req.ID, req.RequestedBy, req.ToolName, req.Purpose)
+			prompt := fmt.Sprintf("Hardware tool request %s from %s%s: %s — %s", req.ID, req.RequestedBy, hardwareToolScope(req), req.ToolName, req.Purpose)
 			d.runner.WakeAsync(swarmID, wdName, prompt)
 		}
 	}
@@ -2023,11 +2042,30 @@ func (d *Daemon) decideHardwareTool(swarmID, requestID, actorRole, status, note 
 	if err != nil {
 		return swarm.HardwareToolRequest{}, err
 	}
-	d.broadcast("watchdog.updated", d.watchdog.Snapshot(""))
 	if swarmID != "" {
-		d.emitSwarmUpdated(swarmID)
+		author := d.findRoleMember(swarmID, swarm.RoleHardwareWatchdog, "")
+		if author == "" {
+			author = defaultWatchdogName
+		}
+		message := fmt.Sprintf("Hardware request %s (%s) %s", decided.ID, truncateLog(decided.ToolName, 80), decided.Status)
+		if decided.Status == swarm.ToolRequestApproved {
+			message += hardwareToolScope(decided)
+		}
+		if decided.DecisionNote != "" {
+			message += " — " + truncateLog(decided.DecisionNote, 200)
+		}
+		// Free-form tool names and notes must not trigger extra board mentions.
+		message = strings.ReplaceAll(message, "@", "＠")
+		if requester := strings.TrimSpace(decided.RequestedBy); requester != "" {
+			message = "@" + requester + " " + message
+		}
+		if _, err = d.postAndWake(swarmID, author, message, "hardware"); err != nil {
+			d.emitSwarmUpdated(swarmID)
+			err = fmt.Errorf("hardware request %s saved as %s but board notification failed: %w", decided.ID, decided.Status, err)
+		}
 	}
-	return decided, nil
+	d.broadcast("watchdog.updated", d.watchdog.Snapshot(""))
+	return decided, err
 }
 
 func repoSlug(repoPath string) string {

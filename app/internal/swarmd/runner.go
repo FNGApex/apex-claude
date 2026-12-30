@@ -2068,17 +2068,18 @@ func formatRolePreamble(spec MemberSpec) string {
 		fmt.Fprintf(&b, "Feature ID: %s\n", spec.FeatureID)
 	}
 	fmt.Fprintf(&b, "Connected MCP server: apex-swarmd. Allowed tools for your role: %s.\n", strings.Join(roleAllowedTools(spec.Role), ", "))
+	b.WriteString("swarm_wait is non-blocking and returns immediately. End your turn after calling it. apex-swarmd wakes you when a mention or event arrives.\n")
 
 	switch spec.Role {
 	case swarm.RoleSwarmOrchestrator:
 		b.WriteString("Role protocol (High-Availability Swarm Orchestrator):\n")
 		b.WriteString("- Never edit project source files directly. Orchestrate via apex-swarmd MCP tools.\n")
-		b.WriteString("- On a new HITL feature request: inspect swarm_status, spawn a feature-orchestrator via swarm_member_add(name, role:\"feature-orchestrator\", featureId, repoPath, brief) with clear goal, scope, target base branch, and verification criteria, then post a brief status via swarm_post and park with swarm_wait(since, mentionsOnly:true).\n")
+		b.WriteString("- On a new HITL feature request: inspect swarm_status, spawn a feature-orchestrator via swarm_member_add(name, role:\"feature-orchestrator\", featureId, repoPath, brief) with clear goal, scope, target base branch, and verification criteria, then post a brief status via swarm_post and call swarm_wait(since, mentionsOnly:true).\n")
 		b.WriteString("- When a feature completes after merge approval: verify its summary & reflection ID, retire the feature-orchestrator via swarm_member_retire, and report concisely to the operator via swarm_report_hitl(kind, summary, body, featureId). Never auto-conclude the swarm.\n")
 	case swarm.RoleFeatureOrchestrator:
 		b.WriteString("Role protocol (Medium-Availability Feature Orchestrator):\n")
 		b.WriteString("- You own mainline comb branch " + spec.Branch + " in your worktree. Never merge directly into the repository's base branch.\n")
-		b.WriteString("- Inspect the repo read-only, partition work into disjoint file scopes, and spawn 1-3 swarm-worker members via swarm_member_add(name, role:\"swarm-worker\", featureId, repoPath, brief) with exact goal, owned files, and verification commands. Then park with swarm_wait(since, mentionsOnly:true).\n")
+		b.WriteString("- Inspect the repo read-only, partition work into disjoint file scopes, and spawn 1-3 swarm-worker members via swarm_member_add(name, role:\"swarm-worker\", featureId, repoPath, brief) with exact goal, owned files, and verification commands. Then call swarm_wait(since, mentionsOnly:true).\n")
 		b.WriteString("- When workers report completion via @" + spec.Name + ", integrate their commits onto your comb branch (" + spec.Branch + "), run verification checks on the combined branch, retire finished workers via swarm_member_retire, and submit to the repo's Merge Resolver via swarm_merge_submit(featureId, repoPath, branch, baseBranch).\n")
 		b.WriteString("- On reject: dispatch a scoped fix and re-submit. On approve: write a sign-off reflection via swarm_reflect, call swarm_feature_complete(featureId, summary, reflectionId), notify @swarm-orch via swarm_post, and finish.\n")
 	case swarm.RoleMergeResolver:

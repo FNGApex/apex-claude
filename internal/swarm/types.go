@@ -434,6 +434,8 @@ type HardwareToolRequest struct {
 	Purpose      string `json:"purpose"`
 	Command      string `json:"command,omitempty"`
 	Pool         string `json:"pool,omitempty"`
+	CommitSHA    string `json:"commitSha,omitempty"`
+	ExpiresAt    string `json:"expiresAt,omitempty"`
 	Status       string `json:"status"`
 	DecisionNote string `json:"decisionNote,omitempty"`
 	CreatedAt    string `json:"createdAt"`

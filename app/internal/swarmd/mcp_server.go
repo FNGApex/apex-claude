@@ -170,7 +170,7 @@ func allMCPToolDefs() map[string]mcpToolDef {
 		},
 		{
 			Name:        "swarm_wait",
-			Description: "Park in zero-token waiting state until another member posts to the board after since.",
+			Description: "swarm_wait is non-blocking and returns immediately. End your turn after calling it. apex-swarmd wakes you when a mention or event arrives.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -215,10 +215,12 @@ func allMCPToolDefs() map[string]mcpToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"toolName": map[string]any{"type": "string"},
-					"purpose":  map[string]any{"type": "string"},
-					"command":  map[string]any{"type": "string"},
-					"pool":     map[string]any{"type": "string"},
+					"toolName":  map[string]any{"type": "string"},
+					"purpose":   map[string]any{"type": "string"},
+					"command":   map[string]any{"type": "string"},
+					"pool":      map[string]any{"type": "string"},
+					"commitSha": map[string]any{"type": "string", "description": "Limit approval to this full lowercase Git commit SHA."},
+					"expiresAt": map[string]any{"type": "string", "format": "date-time", "description": "Approval expires at this future RFC3339 timestamp."},
 				},
 				"required":             []string{"toolName", "purpose"},
 				"additionalProperties": false,
@@ -811,16 +813,11 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		return mcpToolOutcome(entry, err)
 
 	case "swarm_hardware_request":
-		var args struct {
-			ToolName string `json:"toolName"`
-			Purpose  string `json:"purpose"`
-			Command  string `json:"command,omitempty"`
-			Pool     string `json:"pool,omitempty"`
-		}
+		var args hardwareToolArgs
 		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
 			return mcpToolError(err)
 		}
-		req, err := d.requestHardwareTool(id.SwarmID, id.MemberName, args.ToolName, args.Purpose, args.Command, args.Pool)
+		req, err := d.requestHardwareTool(id.SwarmID, id.MemberName, args)
 		return mcpToolOutcome(req, err)
 
 	case "quota_status":
