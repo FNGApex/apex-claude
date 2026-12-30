@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { formatSafeError, type BackendClient } from './backend';
+  import { fleetLaunchRepo } from './swarmLaunch';
+  import FleetBranchSync from './FleetBranchSync.svelte';
   import SwarmFleetPlacementPanel from './SwarmFleetPlacementPanel.svelte';
   import SwarmHostHardwareCard from './SwarmHostHardwareCard.svelte';
   import SwarmHostHarnesses from './SwarmHostHarnesses.svelte';
@@ -48,7 +50,10 @@
   let localInfoError = $state('');
   let daemonError = $state('');
   let clientId = $state('');
-  let pending = $state('');
+  let actionPending = $state('');
+  let syncing = $state(false);
+  let autoCreating = $state(false);
+  let pending = $derived(syncing ? 'Syncing branch…' : actionPending);
   let attaching = $state(false);
   let notice = $state('');
   let error = $state('');
@@ -114,6 +119,8 @@
   let creating = $state(false);
   let title = $state('');
   let repoPath = $state('');
+  let syncBranch = $state(false);
+  let localRepoPath = $state('');
   let harness = $state('');
   let removing = $state('');
   // Keyed by lease, so a confirmation survives a re-read of the same lock.
@@ -166,7 +173,7 @@
   // Connection errors can echo credentials, so they only ever pass through formatSafeError.
   async function run(label: string, failure: string, action: () => Promise<void>) {
     if (pending) return;
-    pending = label;
+    actionPending = label;
     actionCount++;
     error = notice = '';
     const before = secrets(); // The action may reset the form.
@@ -175,7 +182,7 @@
     } catch (err) {
       error = `${failure} ${formatSafeError(err, [...before, ...secrets()])}`;
     } finally {
-      pending = '';
+      actionPending = '';
     }
   }
 
@@ -377,10 +384,11 @@
   function create(event: SubmitEvent, hostId: string) {
     event.preventDefault();
     if (!title.trim()) return;
-    void runAttachment('Creating swarm…', 'Could not create the swarm. Check the repository path on this host.', async () => {
+    const sync = hostId !== 'local' && syncBranch;
+    void runAttachment('Creating swarm…', 'Could not create the swarm. Check the repository path.', async () => {
       const sw = await client.createSwarmOnHost(hostId, {
         title: title.trim(),
-        repoPaths: repoPath.trim() ? [repoPath.trim()] : undefined,
+        ...fleetLaunchRepo(sync ? localRepoPath : repoPath, sync),
         preferredHarness: harness || undefined,
       });
       swarms = [sw, ...swarms];
@@ -397,7 +405,9 @@
 
   async function attachCreatedAutoSwarm(hostId: string, sw: ApexSwarmSnapshot) {
     await runAttachment('Attaching…', 'Swarm created. Attachment failed. Refresh and choose Attach to retry.', async () => {
-      if (expanded === hostId) swarms = [sw, ...swarms];
+      if (expanded === hostId && !swarms.some(item => item.swarmId === sw.swarmId)) {
+        swarms = [sw, ...swarms];
+      }
       try {
         await attach(hostId, sw.swarmId);
       } catch (err) {
@@ -456,7 +466,7 @@
   <div class="content">
     {#if section === 'Connected Hosts'}
       <div class="row">
-        <span class="muted grow">Choose a host to browse swarms. On paired hosts you can also install harnesses and manage accounts.</span>
+        <span class="muted grow">Choose a host to browse swarms. On paired hosts you can also sync branches, install harnesses and manage accounts.</span>
         <button type="button" disabled={!!pending} onclick={refresh}>Refresh</button>
       </div>
       <label class="row fleet">
@@ -476,6 +486,8 @@
         {client}
         {revision}
         disabled={!!pending}
+        bind:syncing
+        bind:submitting={autoCreating}
         onCreated={attachCreatedAutoSwarm}
       />
       {#each allHosts as host (host.profile.id)}
@@ -547,7 +559,18 @@
               {#if creating}
                 <form onsubmit={(event) => create(event, id)}>
                   <label>Title<input required bind:value={title} disabled={!!pending} /></label>
-                  <label>Repo Path<input bind:value={repoPath} placeholder="Host default" disabled={!!pending} /></label>
+                  {#if id !== 'local'}
+                    <label class="row fleet">
+                      <input type="checkbox" bind:checked={syncBranch} disabled={!!pending} />
+                      Push the current branch to quarantine before launch
+                    </label>
+                  {/if}
+                  {#if syncBranch}
+                    <label>Local repo path<input required bind:value={localRepoPath} disabled={!!pending} /></label>
+                    <span class="muted">Uses the host default repository. Its checkout and HEAD stay unchanged.</span>
+                  {:else}
+                    <label>Repo Path<input bind:value={repoPath} placeholder="Host default" disabled={!!pending} /></label>
+                  {/if}
                   <label>Preferred Harness
                     <select bind:value={harness} disabled={!!pending}>
                       <option value="">Host default</option>
@@ -559,18 +582,25 @@
                     </select>
                   </label>
                   <div class="row">
-                    <button type="submit" class="primary" disabled={!!pending || !title.trim()}>Create &amp; Attach</button>
+                    <button type="submit" class="primary"
+                      disabled={!!pending || autoCreating || !title.trim() || (syncBranch && !localRepoPath.trim())}>
+                      Create &amp; Attach
+                    </button>
                     <button type="button" disabled={!!pending} onclick={() => (creating = false)}>Cancel</button>
                   </div>
                 </form>
               {:else}
                 <button type="button" disabled={!!pending} onclick={() => {
                   repoPath = profile.defaultRepoPath || host.hostInfo?.defaultRepoPath || '';
-                  title = harness = '';
+                  syncBranch = false;
+                  title = harness = localRepoPath = '';
                   creating = true;
                 }}>New Swarm on Host</button>
               {/if}
-              {#if id !== 'local'}<SwarmHostHarnesses {client} host={profile} connected={host.connected} />{/if}
+              {#if id !== 'local'}
+                <FleetBranchSync {client} hostId={id} disabled={!!pending || autoCreating || !host.connected} bind:syncing />
+                <SwarmHostHarnesses {client} host={profile} connected={host.connected} />
+              {/if}
             </div>
           {/if}
         </section>

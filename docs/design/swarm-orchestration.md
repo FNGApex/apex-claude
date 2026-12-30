@@ -80,6 +80,14 @@ The daemon listens on loopback by default (`local`). Its flags select the other 
 | `--allow-public` | Also accept public peer addresses on `/rpc` and `/events`. The bearer token is still required. |
 | `--auto-sleep <duration>` | Default idle time before a swarm sleeps; `0`, the default, is off. |
 | `--print-pairing` | Print the URL and token for pairing a client. |
+| `--repo <absolute path>` | Approve a Git working tree for bundle push and fetch. Repeat for each repository. The first path is the default. |
+
+Without `--repo`, the daemon refuses all bundle transfers. For example, start it with
+`apex-swarmd --repo /srv/project --repo /srv/tools` to approve both repositories. Git metadata, including the
+common Git directory, must reside inside the approved working tree. At startup the daemon warns and skips missing
+or invalid repositories. If the first path is invalid there is no default. Restart after mounting or fixing the path.
+Live swarms still make their repositories visible to `repo.info` without granting transfer access.
+The daemon admits at most two concurrent transfers and 16 attempts per rolling minute across all approved repositories.
 
 - `/mcp` accepts only loopback connections from agents on the host, each with its member token.
 - `/rpc` and `/events` require a bearer token. Without `--allow-public` they accept only loopback, RFC 1918,
