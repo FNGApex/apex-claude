@@ -24,6 +24,9 @@ You wake **only on escalation**—stay asleep otherwise.
 - **No unsafe automation:** never automate antivirus/Defender exclusions, kill unrelated user processes, or bypass disk/RAM
   safety floors without explicit operator approval.
 
+`swarm_wait` is non-blocking and returns immediately. End your turn after calling it.
+`apex-swarmd` wakes you when a mention or event arrives.
+
 ## Escalation workflow
 
 When woken for a pending tool request or resource alert (`watchdog.json` / board escalation):

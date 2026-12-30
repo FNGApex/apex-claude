@@ -496,6 +496,7 @@ func (d *Daemon) tickWatchdog() {
 // exclude both kinds of mutation, always taking operation first so a queued
 // takeover cannot block the permission reply needed to finish startup.
 type swarmMutations struct {
+	merge     sync.Mutex
 	operation sync.Mutex
 	control   sync.Mutex
 	users     int // guarded by Daemon.mutationsMu
@@ -971,7 +972,7 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
 		"swarm.conclude", "swarm.archive.checkpoint", "swarm.hitl.ack",
 		"swarm.member.add", "swarm.member.retire", "swarm.feature.complete",
-		"swarm.merge.submit", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
+		"swarm.merge.submit", "swarm.merge.hold", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
 		"host.session.start", "host.session.prompt", "host.session.cancel",
 		"host.session.permission", "host.session.config", "host.session.stop":
 		if err := unmarshalParams(&target); err != nil {
@@ -1482,6 +1483,21 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		}
 		return mr, nil
 
+	case "swarm.merge.hold":
+		var p struct {
+			SwarmID          string `json:"swarmId"`
+			OrchestratorName string `json:"orchestratorName"`
+			mergeHoldArgs
+		}
+		if err := unmarshalParams(&p); err != nil {
+			return nil, err
+		}
+		mr, err := d.holdMergeAndWake(p.SwarmID, p.OrchestratorName, p.mergeHoldArgs)
+		if err != nil {
+			return nil, appErr(err)
+		}
+		return mr, nil
+
 	case "swarm.merge.verdict":
 		var p struct {
 			SwarmID      string `json:"swarmId"`
@@ -1490,11 +1506,12 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			Status       string `json:"status"`
 			Reason       string `json:"reason"`
 			MergeCommit  string `json:"mergeCommit,omitempty"`
+			swarm.MergeReview
 		}
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
 		}
-		mr, err := d.verdictMergeAndWake(p.SwarmID, p.MRID, p.ResolverName, p.Status, p.Reason, p.MergeCommit)
+		mr, err := d.reviewMergeAndWake(p.SwarmID, p.MRID, p.ResolverName, p.Status, p.Reason, p.MergeCommit, p.MergeReview)
 		if err != nil {
 			return nil, appErr(err)
 		}
@@ -1541,15 +1558,12 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 		var p struct {
 			SwarmID     string `json:"swarmId,omitempty"`
 			RequestedBy string `json:"requestedBy"`
-			ToolName    string `json:"toolName"`
-			Purpose     string `json:"purpose"`
-			Command     string `json:"command,omitempty"`
-			Pool        string `json:"pool,omitempty"`
+			hardwareToolArgs
 		}
 		if err := unmarshalParams(&p); err != nil {
 			return nil, err
 		}
-		req, err := d.requestHardwareTool(p.SwarmID, p.RequestedBy, p.ToolName, p.Purpose, p.Command, p.Pool)
+		req, err := d.requestHardwareTool(p.SwarmID, p.RequestedBy, p.hardwareToolArgs)
 		if err != nil {
 			return nil, appErr(err)
 		}
@@ -1902,7 +1916,48 @@ func (d *Daemon) retireMemberWithReflection(swarmID, name string, rawRefl json.R
 	return m, nil
 }
 
+// Serialize queue changes through wake dispatch across both RPC and MCP callers.
+func (d *Daemon) lockMergeQueue(swarmID string) func() {
+	mu, release := d.mutationsFor(swarmID)
+	mu.merge.Lock()
+	return func() {
+		mu.merge.Unlock()
+		release()
+	}
+}
+
+func (d *Daemon) wakeMergeResolver(swarmID string, mr *swarm.MergeRequest) {
+	if mr == nil || mr.Hold || mr.Status != swarm.MergeStatusReviewing || mr.ResolverName == "" {
+		return
+	}
+	prompt := fmt.Sprintf("Merge request %s ready for review (%s -> %s, feature %s, submitted by %s). Recheck swarm_status(compact:false, includePosts:false) for holds and reviewed SHAs immediately before git merge.",
+		mr.ID, mr.Branch, mr.BaseBranch, mr.FeatureID, mr.SubmittedBy)
+	d.runner.WakeAsync(swarmID, mr.ResolverName, prompt)
+}
+
+type mergeHoldArgs struct {
+	MRID       string `json:"mrId"`
+	Hold       *bool  `json:"hold"`
+	HoldReason string `json:"holdReason,omitempty"`
+}
+
+func (d *Daemon) holdMergeAndWake(swarmID, actor string, args mergeHoldArgs) (swarm.MergeRequest, error) {
+	if args.Hold == nil {
+		return swarm.MergeRequest{}, errors.New("hold must be true or false")
+	}
+	defer d.lockMergeQueue(swarmID)()
+	mr, next, err := d.store.SetMergeHold(swarmID, args.MRID, actor, *args.Hold, args.HoldReason)
+	if err != nil {
+		return swarm.MergeRequest{}, err
+	}
+	_ = d.store.TouchSwarmActivity(swarmID)
+	d.emitSwarmUpdated(swarmID)
+	d.wakeMergeResolver(swarmID, next)
+	return mr, nil
+}
+
 func (d *Daemon) submitMergeAndWake(swarmID string, opts swarm.SubmitMergeRequestOpts) (swarm.MergeRequest, error) {
+	defer d.lockMergeQueue(swarmID)()
 	mr, err := d.store.SubmitMergeRequest(swarmID, opts)
 	if err != nil {
 		return swarm.MergeRequest{}, err
@@ -1910,16 +1965,17 @@ func (d *Daemon) submitMergeAndWake(swarmID string, opts swarm.SubmitMergeReques
 	_ = d.store.TouchSwarmActivity(swarmID)
 	d.emitSwarmUpdated(swarmID)
 
-	if mr.Status == swarm.MergeStatusReviewing && mr.ResolverName != "" {
-		prompt := fmt.Sprintf("Merge request %s ready for review (%s -> %s, feature %s, submitted by %s)",
-			mr.ID, mr.Branch, mr.BaseBranch, mr.FeatureID, mr.SubmittedBy)
-		d.runner.WakeAsync(swarmID, mr.ResolverName, prompt)
-	}
+	d.wakeMergeResolver(swarmID, &mr)
 	return mr, nil
 }
 
 func (d *Daemon) verdictMergeAndWake(swarmID, mrID, resolverName, status, reason, mergeCommit string) (swarm.MergeRequest, error) {
-	resolved, next, err := d.store.ResolveMergeRequest(swarmID, mrID, resolverName, status, reason, mergeCommit)
+	return d.reviewMergeAndWake(swarmID, mrID, resolverName, status, reason, mergeCommit, swarm.MergeReview{})
+}
+
+func (d *Daemon) reviewMergeAndWake(swarmID, mrID, resolverName, status, reason, mergeCommit string, review swarm.MergeReview) (swarm.MergeRequest, error) {
+	defer d.lockMergeQueue(swarmID)()
+	resolved, next, err := d.store.ResolveMergeRequestWithReview(swarmID, mrID, resolverName, status, reason, mergeCommit, review)
 	if err != nil {
 		return swarm.MergeRequest{}, err
 	}
@@ -1936,11 +1992,7 @@ func (d *Daemon) verdictMergeAndWake(swarmID, mrID, resolverName, status, reason
 		}
 		d.runner.WakeAsync(swarmID, resolved.SubmittedBy, prompt)
 	}
-	if next != nil && next.ResolverName != "" {
-		prompt := fmt.Sprintf("Next merge request %s ready for review (%s -> %s, feature %s, submitted by %s)",
-			next.ID, next.Branch, next.BaseBranch, next.FeatureID, next.SubmittedBy)
-		d.runner.WakeAsync(swarmID, next.ResolverName, prompt)
-	}
+	d.wakeMergeResolver(swarmID, next)
 	return resolved, nil
 }
 
@@ -1995,14 +2047,36 @@ func (d *Daemon) archiveWaveCheckpoint(swarmID string, opts swarm.ArchiveCheckpo
 	return cp, true, nil
 }
 
-func (d *Daemon) requestHardwareTool(swarmID, requestedBy, toolName, purpose, command, pool string) (swarm.HardwareToolRequest, error) {
+type hardwareToolArgs struct {
+	ToolName  string `json:"toolName"`
+	Purpose   string `json:"purpose"`
+	Command   string `json:"command,omitempty"`
+	Pool      string `json:"pool,omitempty"`
+	CommitSHA string `json:"commitSha,omitempty"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+}
+
+func hardwareToolScope(req swarm.HardwareToolRequest) string {
+	var scope string
+	if req.CommitSHA != "" {
+		scope += " for commit " + req.CommitSHA
+	}
+	if req.ExpiresAt != "" {
+		scope += " until " + req.ExpiresAt
+	}
+	return scope
+}
+
+func (d *Daemon) requestHardwareTool(swarmID, requestedBy string, args hardwareToolArgs) (swarm.HardwareToolRequest, error) {
 	req, err := d.watchdogFor(swarmID).RequestTool(swarm.HardwareToolRequest{
 		RequestedBy: requestedBy,
 		SwarmID:     swarmID,
-		ToolName:    toolName,
-		Purpose:     purpose,
-		Command:     command,
-		Pool:        pool,
+		ToolName:    args.ToolName,
+		Purpose:     args.Purpose,
+		Command:     args.Command,
+		Pool:        args.Pool,
+		CommitSHA:   args.CommitSHA,
+		ExpiresAt:   args.ExpiresAt,
 	})
 	if err != nil {
 		return swarm.HardwareToolRequest{}, err
@@ -2011,7 +2085,7 @@ func (d *Daemon) requestHardwareTool(swarmID, requestedBy, toolName, purpose, co
 	if swarmID != "" {
 		wdName := d.findRoleMember(swarmID, swarm.RoleHardwareWatchdog, "")
 		if wdName != "" {
-			prompt := fmt.Sprintf("Hardware tool request %s from %s: %s — %s", req.ID, req.RequestedBy, req.ToolName, req.Purpose)
+			prompt := fmt.Sprintf("Hardware tool request %s from %s%s: %s — %s", req.ID, req.RequestedBy, hardwareToolScope(req), req.ToolName, req.Purpose)
 			d.runner.WakeAsync(swarmID, wdName, prompt)
 		}
 	}
@@ -2023,11 +2097,30 @@ func (d *Daemon) decideHardwareTool(swarmID, requestID, actorRole, status, note 
 	if err != nil {
 		return swarm.HardwareToolRequest{}, err
 	}
-	d.broadcast("watchdog.updated", d.watchdog.Snapshot(""))
 	if swarmID != "" {
-		d.emitSwarmUpdated(swarmID)
+		author := d.findRoleMember(swarmID, swarm.RoleHardwareWatchdog, "")
+		if author == "" {
+			author = defaultWatchdogName
+		}
+		message := fmt.Sprintf("Hardware request %s (%s) %s", decided.ID, truncateLog(decided.ToolName, 80), decided.Status)
+		if decided.Status == swarm.ToolRequestApproved {
+			message += hardwareToolScope(decided)
+		}
+		if decided.DecisionNote != "" {
+			message += " — " + truncateLog(decided.DecisionNote, 200)
+		}
+		// Free-form tool names and notes must not trigger extra board mentions.
+		message = strings.ReplaceAll(message, "@", "＠")
+		if requester := strings.TrimSpace(decided.RequestedBy); requester != "" {
+			message = "@" + requester + " " + message
+		}
+		if _, err = d.postAndWake(swarmID, author, message, "hardware"); err != nil {
+			d.emitSwarmUpdated(swarmID)
+			err = fmt.Errorf("hardware request %s saved as %s but board notification failed: %w", decided.ID, decided.Status, err)
+		}
 	}
-	return decided, nil
+	d.broadcast("watchdog.updated", d.watchdog.Snapshot(""))
+	return decided, err
 }
 
 func repoSlug(repoPath string) string {
