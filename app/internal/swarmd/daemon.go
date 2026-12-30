@@ -68,6 +68,7 @@ type Config struct {
 	AllowPublic             bool
 	DefaultAutoSleep        time.Duration
 	DefaultRepoPath         string
+	ApprovedRepoPaths       []string // host-only bundle approvals, nil uses DefaultRepoPath
 	HarnessesProvider       func() []map[string]any
 	HarnessHost             HarnessHost // serves harness.*; nil if this daemon does not manage harnesses
 	HostSessionFactory      HostSessionFactory
@@ -89,6 +90,7 @@ type sseMessage struct {
 // Daemon is the standalone persistent cross-ACP Swarm host.
 type Daemon struct {
 	cfg          Config
+	transfers    *repoTransfers
 	store        *swarm.Store
 	quota        *quota.Store
 	watchdog     *swarm.Watchdog
@@ -175,8 +177,10 @@ func New(cfg Config) (*Daemon, error) {
 		}
 	}
 
+	transfers := newRepoTransfers(&cfg)
 	d := &Daemon{
 		cfg:        cfg,
+		transfers:  transfers,
 		accounts:   accounts,
 		store:      st,
 		quota:      qs,

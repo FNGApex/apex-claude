@@ -49,8 +49,13 @@ type CreateSwarmRequest struct {
 	RootThreadID     string   `json:"rootThreadId,omitempty"`
 	RepoPaths        []string `json:"repoPaths,omitempty"`
 	PreferredHarness string   `json:"preferredHarness,omitempty"`
+	SyncBranch       bool     `json:"syncBranch,omitempty"`
 	HostPolicy       string   `json:"hostPolicy,omitempty"`    // "" | "local" | "auto"
 	WorkloadClass    string   `json:"workloadClass,omitempty"` // "" | linux_dev | cpu_heavy | ram_heavy | gpu_cuda | general | windows_only
+
+	// Pinned by MCP authorization. Never populated from the wire.
+	fleetGitDir    string
+	fleetCommonDir string
 }
 
 // SwarmFeatureRequest submits a feature request to an existing persistent swarm.
@@ -81,6 +86,9 @@ type SwarmService struct {
 	hostOS        map[string]string           // paired hostID -> normalized OS
 	deliveredHITL map[string]map[int]struct{} // swarmID -> delivered HITL seqs
 	refusedAcks   map[string]int              // swarmID -> highest HITL seq whose ack a lock refused
+
+	fleetSyncAttempts [8]time.Time    // guarded by mu, shared across UI, MCP and placement
+	fleetMismatches   []fleetMismatch // guarded by mu, oldest first
 
 	hosts swarmHostSet
 	locks *swarmLockKeeper

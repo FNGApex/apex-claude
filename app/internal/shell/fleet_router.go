@@ -182,8 +182,10 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	preRejects := make(map[string]string)
 	verifiedRemoteRepo := make(map[string]string)
 	remoteRepoInfos := make(map[string]swarm.GitRepoInfo)
+	probeClients := make(map[string]*swarm.Client)
 
 	if hasLocalRepo {
+		ctx = bindFleetGitDirs(ctx, req.fleetGitDir, req.fleetCommonDir)
 		info, err := s.GetLocalRepoInfo(ctx, localRepo)
 		if err != nil || len(info.RootCommits) == 0 {
 			for _, h := range snap.Hosts {
@@ -193,6 +195,13 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 			}
 		} else {
 			localInfo = info
+			// Sync probes must use the same live pairing as transfer and create,
+			// even when a replacement reuses the URL and token.
+			if req.SyncBranch {
+				if err := s.loadSwarmHosts(); err != nil {
+					return swarm.SwarmSnapshot{}, errors.New("paired fleet host unavailable")
+				}
+			}
 			var (
 				mu sync.Mutex
 				wg sync.WaitGroup
@@ -229,14 +238,20 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 					if remoteRepoPath == "" {
 						mu.Lock()
 						preRejects[hostID] = "no configured repository path on host"
+						if req.SyncBranch {
+							preRejects[hostID] = "Restart apex-swarmd on that host with --repo and the repository's absolute path."
+						}
 						mu.Unlock()
 						return
 					}
 
 					rInfo, rErr := queryHostRepoInfo(probeCtx, client, redact, remoteRepoPath)
-					if rErr != nil {
+					if rErr != nil || (req.SyncBranch && !validFleetSyncRepo(rInfo, remoteRepoPath)) {
 						mu.Lock()
 						preRejects[hostID] = "host cannot verify repository identity"
+						if req.SyncBranch && fleetRepoRefused(rErr) {
+							preRejects[hostID] = errFleetRepoApproval.Error()
+						}
 						mu.Unlock()
 						return
 					}
@@ -253,6 +268,7 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 					mu.Lock()
 					verifiedRemoteRepo[hostID] = resolvedRepo
 					remoteRepoInfos[hostID] = rInfo
+					probeClients[hostID] = client
 					mu.Unlock()
 				})
 			}
@@ -263,6 +279,9 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	placementReq := swarm.PlacementRequest{
 		WorkloadClass:   wl,
 		RequiredHarness: strings.TrimSpace(req.PreferredHarness),
+	}
+	if wl == swarm.WorkloadLinuxOnly {
+		placementReq.AllowLocalFallback = new(false)
 	}
 	candidates := fleetCandidatesFromTelemetry(snap, preRejects)
 	decision := redactPlacementDecision(
@@ -289,9 +308,18 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	}
 
 	hostID := decision.SelectedHostID
-	client, _, err := s.hostClient(hostID)
+	client, host, err := s.hostClient(hostID)
 	if err != nil {
+		if req.SyncBranch {
+			return swarm.SwarmSnapshot{}, errors.New("paired fleet host unavailable")
+		}
 		return swarm.SwarmSnapshot{}, redactFleetGitError(err, redact)
+	}
+	if hasLocalRepo {
+		probe := probeClients[hostID]
+		if probe == nil || (req.SyncBranch && probe != client) || probe.Info().URL != client.Info().URL || probe.Info().Token != client.Info().Token {
+			return swarm.SwarmSnapshot{}, errors.New("paired fleet host changed during placement")
+		}
 	}
 
 	remoteReq := CreateSwarmRequest{
@@ -307,12 +335,31 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 		remoteReq.SwarmID = newAutoSwarmID()
 	}
 
+	var synced *swarm.SwarmPlacementInfo
+	if req.SyncBranch {
+		var remotePath string
+		synced, remotePath, err = s.pushBeforeCreate(client, host, req, localInfo, remoteRepoInfos[hostID])
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+		remoteReq.RepoPaths = []string{remotePath}
+		ctx, err = s.fleetPairContext(hostID, client)
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+	}
+
 	createCtx, createCancel := context.WithTimeout(ctx, fleetRemoteCreateTimeout)
 	var created swarm.SwarmSnapshot
 	createErr := client.Call(createCtx, "swarm.create", createSwarmParams(remoteReq), &created)
 	createCancel()
 	if createErr != nil {
 		if isAmbiguousRemoteCreateError(createErr) {
+			if req.SyncBranch {
+				if _, err := s.fleetPairContext(hostID, client); err != nil {
+					return swarm.SwarmSnapshot{}, errFleetSyncCreate
+				}
+			}
 			probeCtx, probeCancel := context.WithTimeout(ctx, fleetRemoteProbeTimeout)
 			var recovered swarm.SwarmSnapshot
 			probeErr := client.Call(probeCtx, "swarm.get", map[string]any{"swarmId": remoteReq.SwarmID}, &recovered)
@@ -323,20 +370,30 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 				return swarm.SwarmSnapshot{}, errors.New("remote swarm creation timed out or failed ambiguously; refusing local fallback to avoid duplicate swarm")
 			}
 		} else {
+			if req.SyncBranch {
+				return swarm.SwarmSnapshot{}, errFleetSyncCreate
+			}
 			return swarm.SwarmSnapshot{}, redactFleetGitError(hostCallError(createErr, client), redact)
 		}
 	}
 
-	if created.SwarmID == "" || created.SwarmID != remoteReq.SwarmID {
+	if req.SyncBranch {
+		created, err = s.projectFleetSyncLaunch(created, remoteReq, host, client)
+		if err != nil {
+			return swarm.SwarmSnapshot{}, err
+		}
+	} else if created.SwarmID == "" || created.SwarmID != remoteReq.SwarmID {
 		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched swarmId")
+	} else if hasLocalRepo {
+		// Older hosts can include extra paths or omit the list. Only retain
+		// the repository verified by the placement probe and sent to create.
+		if len(created.RepoPaths) > 0 && created.RepoPaths[0] != remoteReq.RepoPaths[0] {
+			return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched repository")
+		}
+		created.RepoPaths = slices.Clone(remoteReq.RepoPaths)
 	}
-
 	s.recordSwarmHost(created.SwarmID, hostID)
-	if len(created.RepoPaths) > 0 {
-		s.recordSwarmRepos(created.SwarmID, created.RepoPaths)
-	} else if hasLocalRepo && verifiedRemoteRepo[hostID] != "" {
-		s.recordSwarmRepos(created.SwarmID, []string{verifiedRemoteRepo[hostID]})
-	}
+	s.recordSwarmRepos(created.SwarmID, created.RepoPaths)
 	if rt := strings.TrimSpace(req.RootThreadID); rt != "" {
 		s.mu.Lock()
 		if s.roots == nil {
@@ -354,12 +411,16 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 	localHead := strings.TrimSpace(localInfo.HeadCommit)
 	var commitsMatch *bool
 	var syncNote string
-	if localHead != "" && remoteHead != "" && remoteHead != "unknown" {
+	if synced != nil {
+		remoteHead, remoteInfo.HeadBranch = synced.RemoteHeadCommit, synced.RemoteBranch
+		localHead, commitsMatch, syncNote = synced.LocalHeadCommit, synced.CommitsMatch, synced.RepoSyncNote
+	} else if localHead != "" && remoteHead != "" && remoteHead != "unknown" {
 		match := strings.EqualFold(localHead, remoteHead)
 		commitsMatch = &match
 		if match {
 			syncNote = "Remote repository HEAD matches local HEAD. Local commits are not pushed or bundled automatically during placement."
 		} else {
+			s.rememberFleetMismatch(created.SwarmID, hostID, client, localInfo, remoteInfo)
 			syncNote = fmt.Sprintf("Remote repository HEAD (%s) differs from local HEAD (%s). Local commits are not pushed or bundled automatically during placement.",
 				shortCommitSHA(remoteHead), shortCommitSHA(localHead))
 		}
@@ -382,7 +443,9 @@ func (s *SwarmService) createSwarmAuto(ctx context.Context, req CreateSwarmReque
 		RepoSyncNote:     redact(syncNote),
 	}
 
-	s.tagSnapshot(&created, hostID)
+	if !req.SyncBranch {
+		s.tagSnapshot(&created, hostID)
+	}
 	if created.SwarmID != "" {
 		s.emit(EventSwarmChanged, created)
 	}
@@ -578,6 +641,7 @@ func (s *SwarmService) forgetSwarmHost(swarmID, hostID string) {
 	if s.swarmHosts[swarmID] == hostID {
 		delete(s.swarmHosts, swarmID)
 		delete(s.swarmRepos, swarmID)
+		s.fleetMismatches = slices.DeleteFunc(s.fleetMismatches, func(m fleetMismatch) bool { return m.swarmID == swarmID })
 	}
 	s.mu.Unlock()
 }

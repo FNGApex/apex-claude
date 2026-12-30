@@ -835,3 +835,129 @@ func TestLocateBundlePackOffsetAndValidateIndexPackOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestGitBundleHostQuarantine(t *testing.T) {
+	for _, host := range []string{"", "local", "auto", "incoming", "INCOMING", ".", "..", "a/b", "a\\b", "-bad", "a.lock", "a\n"} {
+		if _, err := FleetQuarantineRef(host, "master"); err == nil {
+			t.Errorf("accepted host %q", host)
+		}
+	}
+	ctx := context.Background()
+	src, root := initTestRepoWithCommit(t)
+	dst := cloneLocalTestRepo(t, src)
+	runTestGit(t, src, "commit", "--allow-empty", "-m", "next")
+	tip := runTestGit(t, src, "rev-parse", "HEAD")
+	runTestGit(t, src, "symbolic-ref", "refs/heads/alias", "refs/heads/master")
+	if _, err := ExportBranchBundle(ctx, src, "alias", GitBundleExportOptions{}); !errors.Is(err, ErrGitBranchInvalid) {
+		t.Fatalf("symbolic source: %v", err)
+	}
+	exp, err := ExportBranchBundle(ctx, src, "master", GitBundleExportOptions{BaseCommit: tip, PreferIncremental: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/apex-fleet/paired/master"
+	opts := GitBundleImportOptions{HostID: "paired", ExpectedCommit: tip}
+	for _, target := range []string{"refs/heads/master", "refs/heads/missing"} {
+		runTestGit(t, dst, "symbolic-ref", ref, target)
+		if _, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, opts); !errors.Is(err, ErrGitQuarantineCollision) {
+			t.Fatalf("symbolic quarantine %s: %v", target, err)
+		}
+		if runTestGit(t, dst, "symbolic-ref", ref) != target {
+			t.Fatal("symbolic ref changed")
+		}
+		runTestGit(t, dst, "symbolic-ref", "--delete", ref)
+	}
+	runTestGit(t, dst, "update-ref", ref, root)
+	for _, attempt := range []string{"fast-forward", "retry"} {
+		imp, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, opts)
+		if err != nil || imp.QuarantineRef != ref || imp.Commit != tip || runTestGit(t, dst, "rev-parse", ref) != tip {
+			t.Fatalf("%s: %+v %v", attempt, imp, err)
+		}
+	}
+	// Replaying a correct header cannot bypass strict pack verification.
+	corrupt := bytes.Clone(exp.Bundle)
+	corrupt[len(corrupt)-1] ^= 1
+	if _, err := ImportBranchBundle(ctx, dst, "master", corrupt, opts); !errors.Is(err, ErrGitBundleInvalid) {
+		t.Fatalf("corrupt retry: %v", err)
+	}
+	for _, history := range []string{"rewind", "diverged"} {
+		other := root
+		if history == "diverged" {
+			other = runTestGit(t, src, "commit-tree", "HEAD^{tree}", "-p", root, "-m", "side branch")
+		}
+		runTestGit(t, src, "update-ref", "refs/heads/master", other)
+		rejected, err := ExportBranchBundle(ctx, src, "master", GitBundleExportOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ImportBranchBundle(ctx, dst, "master", rejected.Bundle, GitBundleImportOptions{HostID: "paired", ExpectedCommit: other}); !errors.Is(err, ErrGitQuarantineCollision) {
+			t.Fatalf("%s: %v", history, err)
+		}
+		if runTestGit(t, dst, "rev-parse", ref) != tip {
+			t.Fatalf("%s moved quarantine tip", history)
+		}
+	}
+	if runTestGit(t, dst, "symbolic-ref", "HEAD") != "refs/heads/master" || runTestGit(t, dst, "rev-parse", "refs/heads/master") != root ||
+		runTestGit(t, dst, "status", "--porcelain") != "" {
+		t.Fatal("checkout changed")
+	}
+	opts.HostID = "second"
+	imp, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, opts)
+	if err != nil || imp.QuarantineRef != "refs/apex-fleet/second/master" || imp.Commit != tip {
+		t.Fatalf("second host import: %+v %v", imp, err)
+	}
+}
+
+func TestGitBundleRejectsQuarantineAliases(t *testing.T) {
+	ctx := context.Background()
+	src, root := initTestRepoWithCommit(t)
+	runTestGit(t, src, "commit", "--allow-empty", "-m", "next")
+	exp, err := ExportBranchBundle(ctx, src, "master", GitBundleExportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/apex-fleet/paired/master"
+	for _, protected := range []string{"HEAD", "refs/heads/master"} {
+		t.Run(protected, func(t *testing.T) {
+			dst := cloneLocalTestRepo(t, src)
+			runTestGit(t, dst, "update-ref", ref, root)
+			// Isolate the master alias case from the HEAD check.
+			runTestGit(t, dst, "update-ref", "--no-deref", "HEAD", root)
+			runTestGit(t, dst, "symbolic-ref", "refs/heads/alias", ref)
+			runTestGit(t, dst, "symbolic-ref", protected, "refs/heads/alias")
+			if _, err := ImportBranchBundle(ctx, dst, "master", exp.Bundle, GitBundleImportOptions{HostID: "paired"}); !errors.Is(err, ErrGitQuarantineCollision) {
+				t.Fatalf("accepted alias from %s: %v", protected, err)
+			}
+			if runTestGit(t, dst, "symbolic-ref", protected) != ref || runTestGit(t, dst, "rev-parse", ref) != root {
+				t.Fatal("alias or target changed")
+			}
+		})
+	}
+}
+
+func TestGitBundleQuarantineRejectsStaleUpdate(t *testing.T) {
+	repo, root := initTestRepoWithCommit(t)
+	const ref = "refs/apex-fleet/paired/master"
+	runTestGit(t, repo, "update-ref", ref, root)
+	tip := runTestGit(t, repo, "commit-tree", "HEAD^{tree}", "-p", root, "-m", "incoming")
+	winner := runTestGit(t, repo, "commit-tree", "HEAD^{tree}", "-p", root, "-m", "concurrent")
+	gitPath, err := resolveGitBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooksDir := t.TempDir()
+	git := func(args ...string) (string, int, error) {
+		// Install another writer's tip after ancestry verification but before CAS.
+		if args[0] == "update-ref" {
+			runTestGit(t, repo, "update-ref", ref, winner, root)
+		}
+		return runHardenedGitOutput(context.Background(), gitPath, repo, hooksDir, args...)
+	}
+	dir := filepath.Join(repo, ".git")
+	if err := storeQuarantineTip(git, fleetGitDirs{dir, dir}, ref, tip, true); !errors.Is(err, ErrGitQuarantineCollision) {
+		t.Fatalf("stale update: %v", err)
+	}
+	if got := runTestGit(t, repo, "rev-parse", ref); got != winner {
+		t.Fatalf("concurrent tip lost: got %s, want %s", got, winner)
+	}
+}
