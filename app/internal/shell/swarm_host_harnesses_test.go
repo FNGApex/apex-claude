@@ -314,6 +314,63 @@ func answeringHost(t *testing.T, answer func(w http.ResponseWriter, params strin
 	return svc
 }
 
+func TestStartNewHostHarnessLogin(t *testing.T) {
+	login := swarm.HarnessLogin{
+		LoginID: "login-1", Harness: "codex", AccountID: "acc-1", State: swarm.HarnessLoginWaiting,
+		Prompt: &swarm.HarnessLoginPrompt{Kind: swarm.HarnessPromptDeviceCode, URL: mockCodexURL, UserCode: "ABCD-1234"},
+	}
+	fresh := answeringHost(t, func(w http.ResponseWriter, params string) {
+		if params != `{"accountId":"acc-1","harness":"codex"}` {
+			t.Errorf("unexpected params: %s", params)
+		}
+		result := login
+		result.Message, result.AcceptsInput = "untrusted "+testHostToken, true
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": result})
+	})
+	got, err := fresh.StartNewHostHarnessLogin("h1", "codex", "acc-1")
+	if err != nil || got.LoginID != login.LoginID || got.Prompt == nil || *got.Prompt != *login.Prompt || got.Message != "" || got.AcceptsInput {
+		t.Fatalf("fresh sign-in: %+v %v", got, err)
+	}
+	if _, err := fresh.StartNewHostHarnessLogin(localSwarmHostID, "codex", "acc-1"); err == nil {
+		t.Error("accepted local host")
+	}
+
+	const conflict = "a sign-in is already running for this account"
+	const failed = "could not confirm sign-in on this host"
+	refusal := func(code int, data any) any {
+		return map[string]any{"error": map[string]any{
+			"code": code, "message": login.LoginID + mockCodexURL + login.Prompt.UserCode + testHostToken, "data": data,
+		}}
+	}
+	for name, tc := range map[string]struct {
+		reply any
+		want  string
+	}{
+		"active":         {refusal(swarm.RPCHarnessLoginActive, login), conflict},
+		"invalid active": {refusal(swarm.RPCHarnessLoginActive, "invalid"), conflict},
+		"missing active": {refusal(swarm.RPCHarnessLoginActive, nil), conflict},
+		"host error":     {refusal(swarm.RPCHarnessError, login), failed},
+		"wrong harness":  {map[string]any{"result": swarm.HarnessLogin{Harness: "other", AccountID: "acc-1", LoginID: "login-1"}}, failed},
+		"wrong account":  {map[string]any{"result": swarm.HarnessLogin{Harness: "codex", AccountID: "other", LoginID: "login-1"}}, failed},
+		"missing ID":     {map[string]any{"result": swarm.HarnessLogin{Harness: "codex", AccountID: "acc-1"}}, failed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := answeringHost(t, func(w http.ResponseWriter, _ string) {
+				_ = json.NewEncoder(w).Encode(tc.reply)
+			})
+			got, err := svc.StartNewHostHarnessLogin("h1", "codex", "acc-1")
+			if got != (swarm.HarnessLogin{}) || err == nil || err.Error() != tc.want {
+				t.Errorf("expected empty login and %q, got %+v %v", tc.want, got, err)
+			}
+			if name == "active" {
+				if old, err := svc.StartHostHarnessLogin("h1", "codex", "acc-1"); err != nil || old.LoginID != login.LoginID {
+					t.Errorf("existing start did not resume the active sign-in: %+v %v", old, err)
+				}
+			}
+		})
+	}
+}
+
 const echoedCode = "code<&>7Qx"
 
 // Whatever a host answers, the pasted code and the pairing token do not end up in an error.

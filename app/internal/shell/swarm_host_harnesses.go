@@ -240,8 +240,27 @@ func (s *SwarmService) SetActiveHostHarnessAccount(hostID, harness, accountID st
 func (s *SwarmService) StartHostHarnessLogin(hostID, harness, accountID string) (swarm.HarnessLogin, error) {
 	return s.callHostLogin(hostID, "harness.login.start", map[string]any{"harness": harness, "accountId": accountID},
 		func(st swarm.HarnessLogin) bool {
-			return st.Harness == harness && st.AccountID == accountID && st.LoginID != ""
+			return matchesHostLoginStart(st, harness, accountID)
 		})
+}
+
+func matchesHostLoginStart(st swarm.HarnessLogin, harness, accountID string) bool {
+	return st.Harness == harness && st.AccountID == accountID && st.LoginID != ""
+}
+
+// StartNewHostHarnessLogin only returns a sign-in started by this request, so setup can safely cancel it.
+func (s *SwarmService) StartNewHostHarnessLogin(hostID, harness, accountID string) (swarm.HarnessLogin, error) {
+	var out swarm.HarnessLogin
+	err := s.callHostHarness(hostID, "harness.login.start", map[string]any{"harness": harness, "accountId": accountID}, &out)
+	var active *swarm.HarnessLoginActiveError
+	if errors.As(err, &active) {
+		return swarm.HarnessLogin{}, errors.New("a sign-in is already running for this account")
+	}
+	if err != nil || !matchesHostLoginStart(out, harness, accountID) {
+		return swarm.HarnessLogin{}, errors.New("could not confirm sign-in on this host")
+	}
+	cleanHostLogin(&out)
+	return out, nil
 }
 
 // HostHarnessLogins returns the running and last sign-ins of a paired host.
