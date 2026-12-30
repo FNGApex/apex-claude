@@ -187,7 +187,7 @@ func (t harnessTools) resolveClaudeCLI(installDir string) string {
 			if !t.canUseProgram(installDir, managed) {
 				return ""
 			}
-			if testing.Testing() && testHostCLI == nil && !isWithinResolvedDir(installDir, managed) {
+			if testing.Testing() && !isWithinResolvedDir(installDir, managed) {
 				return ""
 			}
 		}
@@ -211,7 +211,7 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 	if installDir != "" {
 		codexJS := codexCLIPath(installDir)
 		if st, err := os.Stat(codexJS); err == nil && !st.IsDir() {
-			if testing.Testing() && testHostCLI == nil && !isWithinResolvedDir(installDir, codexJS) {
+			if testing.Testing() && !isWithinResolvedDir(installDir, codexJS) {
 				return "", nil
 			}
 			if nodePath, nErr := t.node(); nErr == nil {
@@ -228,7 +228,7 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 			if !t.canUseProgram(installDir, managedBin) {
 				return "", nil
 			}
-			if testing.Testing() && testHostCLI == nil && !isWithinResolvedDir(installDir, managedBin) {
+			if testing.Testing() && !isWithinResolvedDir(installDir, managedBin) {
 				return "", nil
 			}
 			return managedBin, nil

@@ -827,6 +827,19 @@ func TestResolveClaudeAndCodexRejectOutsideSymlinksInTests(t *testing.T) {
 		if got, args := resolveCodexCLI(codexDotBinInstall); got != "" || args != nil {
 			t.Fatalf("resolveCodexCLI accepted dir-linked outside .bin/codex: %q %v", got, args)
 		}
+
+		// Managed outside links must still fail closed even when testHostCLI is non-nil (e.g. error-returning).
+		testHostCLI = func(string) (string, error) { return "", errors.New("no host cli") }
+		t.Cleanup(func() { testHostCLI = nil })
+		if got := resolveClaudeCLI(installDir); got != "" {
+			t.Fatalf("resolveClaudeCLI accepted dir-linked outside binary with erroring testHostCLI: %q", got)
+		}
+		if got, args := resolveCodexCLI(codexJSInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted dir-linked outside codex.js with erroring testHostCLI: %q %v", got, args)
+		}
+		if got, args := resolveCodexCLI(codexDotBinInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted dir-linked outside .bin/codex with erroring testHostCLI: %q %v", got, args)
+		}
 	})
 
 	t.Run("file_symlink_outside", func(t *testing.T) {
@@ -883,6 +896,19 @@ func TestResolveClaudeAndCodexRejectOutsideSymlinksInTests(t *testing.T) {
 		}
 		if got, args := resolveCodexCLI(codexBinInstall); got != "" || args != nil {
 			t.Fatalf("resolveCodexCLI accepted outside .bin/codex symlink: %q %v", got, args)
+		}
+
+		// Managed outside symlinks must still fail closed even when testHostCLI is non-nil (e.g. error-returning).
+		testHostCLI = func(string) (string, error) { return "", errors.New("no host cli") }
+		t.Cleanup(func() { testHostCLI = nil })
+		if got := resolveClaudeCLI(installDir); got != "" {
+			t.Fatalf("resolveClaudeCLI accepted outside symlink with erroring testHostCLI: %q", got)
+		}
+		if got, args := resolveCodexCLI(codexJSInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted outside codex.js symlink with erroring testHostCLI: %q %v", got, args)
+		}
+		if got, args := resolveCodexCLI(codexBinInstall); got != "" || args != nil {
+			t.Fatalf("resolveCodexCLI accepted outside .bin/codex symlink with erroring testHostCLI: %q %v", got, args)
 		}
 	})
 }
