@@ -4,6 +4,7 @@
   import SwarmFleetPlacementPanel from './SwarmFleetPlacementPanel.svelte';
   import SwarmHostHardwareCard from './SwarmHostHardwareCard.svelte';
   import SwarmHostHarnesses from './SwarmHostHarnesses.svelte';
+  import FleetWatcherBar from './FleetWatcherBar.svelte';
   import {
     pollFleetTelemetry,
     hostModeLabel,
@@ -33,9 +34,10 @@
     onRefresh: () => Promise<void>;
     onClose: () => void;
     onAttached: (snapshot: SessionSnapshot, dialogOpen: boolean) => void;
+    onFocusThread?: (threadId: string) => void;
   }
 
-  let { client, hosts, onRefresh, onClose, onAttached }: Props = $props();
+  let { client, hosts, onRefresh, onClose, onAttached, onFocusThread }: Props = $props();
 
   const sections = ['Connected Hosts', 'Add Networked Host', 'Host This Machine'] as const;
   type Section = (typeof sections)[number];
@@ -469,6 +471,7 @@
       </label>
       {#if prefError}<p class="error" role="alert">{prefError}</p>{/if}
       {#if stale}<p class="error" role="status">Fleet refresh failed. Displayed readings may be stale.</p>{/if}
+      <FleetWatcherBar {client} {telemetry} onFocusThread={onFocusThread ? (id) => { onFocusThread(id); onClose(); } : undefined} />
       <SwarmFleetPlacementPanel
         {client}
         {revision}

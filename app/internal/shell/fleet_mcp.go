@@ -70,7 +70,31 @@ func fleetForMCP(snapshot FleetTelemetrySnapshot) map[string]any {
 			row["watchdog"] = wd
 		}
 	}
-	return map[string]any{"hosts": hosts}
+	advisories := make([]map[string]any, 0, len(snapshot.Advisories))
+	for _, a := range snapshot.Advisories {
+		adv := map[string]any{
+			"key":            a.Key,
+			"condition":      a.Condition,
+			"severity":       a.Severity,
+			"hostId":         a.HostID,
+			"hostName":       a.HostName,
+			"summary":        a.Summary,
+			"recommendation": a.Recommendation,
+		}
+		if a.TargetHostID != "" {
+			adv["targetHostId"] = a.TargetHostID
+		}
+		if a.TargetHostName != "" {
+			adv["targetHostName"] = a.TargetHostName
+		}
+		if len(a.Evidence) > 0 {
+			ev := make([]string, len(a.Evidence))
+			copy(ev, a.Evidence)
+			adv["evidence"] = ev
+		}
+		advisories = append(advisories, adv)
+	}
+	return map[string]any{"hosts": hosts, "advisories": advisories}
 }
 
 func fleetGPUs(gpus []swarm.GPUInfo) []map[string]any {

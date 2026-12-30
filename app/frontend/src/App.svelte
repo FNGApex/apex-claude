@@ -259,6 +259,13 @@
     openAttachedThread = undefined;
   }
 
+  function handleFocusThread(threadId: string): void {
+    const openThread = openAttachedThread;
+    closeHosts();
+    openThread?.(threadId);
+    void client.listThreads().then((roster) => publishRoster?.(roster)).catch(() => {});
+  }
+
   function handleAttached(snapshot: SessionSnapshot, dialogOpen: boolean): void {
     // An attach can outlive its dialog. Leave focus, and any reopened dialog, alone then.
     const openThread = dialogOpen ? openAttachedThread : undefined;
@@ -288,5 +295,6 @@
     onRefresh={refreshHosts}
     onClose={closeHosts}
     onAttached={handleAttached}
+    onFocusThread={handleFocusThread}
   />
 {/if}

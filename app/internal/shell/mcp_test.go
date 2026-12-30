@@ -55,7 +55,7 @@ func TestFleetTelemetryMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &SessionManager{swarmSvc: s, threads: map[string]*thread{
-		"root": {}, "orch": {role: RoleOrchestrator}, "worker": {role: RoleWorker}, "sub": {role: RoleSubagent}, "child": {parentThreadID: "root"}, "legacy": {workerID: "old"},
+		"root": {}, "orch": {role: RoleOrchestrator}, "watcher": {role: RoleFleetHardwareAgent}, "worker": {role: RoleWorker}, "sub": {role: RoleSubagent}, "child": {parentThreadID: "root"}, "legacy": {workerID: "old"},
 	}}
 	for _, id := range []string{"worker", "sub", "child", "legacy", "missing"} {
 		if _, err := m.FleetTelemetry(t.Context(), id); err == nil || m.FleetTelemetryEnabled(id) {
@@ -86,7 +86,10 @@ func TestFleetTelemetryMCP(t *testing.T) {
 			t.Fatal(slot)
 		}
 	}
-	for _, id := range []string{"root", "orch"} {
+	for _, id := range []string{"root", "orch", "watcher"} {
+		if !m.FleetTelemetryEnabled(id) {
+			t.Fatalf("expected FleetTelemetryEnabled(%q) == true", id)
+		}
 		result, err := m.FleetTelemetry(t.Context(), id)
 		if err != nil {
 			t.Fatal(err)
@@ -100,10 +103,59 @@ func TestFleetTelemetryMCP(t *testing.T) {
 				t.Fatalf("unexpected %s in response", bad)
 			}
 		}
-		for _, want := range []string{`"utilPct":0`, `"pid":123`, `"gpuMemMb":42`, `"name":"compile"`, `"slots"`, `"fast"`} {
+		for _, want := range []string{`"utilPct":0`, `"pid":123`, `"gpuMemMb":42`, `"name":"compile"`, `"slots"`, `"fast"`, `"advisories"`} {
 			if !strings.Contains(string(data), want) {
 				t.Fatalf("missing %s in %s", want, data)
 			}
+		}
+	}
+}
+
+func TestCreateThreadRoleValidationAndFleetTelemetry(t *testing.T) {
+	repoDir := initGitRepo(t, false)
+	m, _, reg, _ := newCP5Env(t, repoDir)
+	wsID := reg.List()[0].ID
+
+	svc := &SwarmService{stateDir: t.TempDir(), sseCtx: t.Context()}
+	m.SetSwarmService(svc)
+
+	// Allowed roles: empty, orchestrator, fleet-hardware-agent (with whitespace trimmed).
+	watcherInfo, err := m.CreateThread(CreateThreadRequest{
+		WorkspaceID: wsID,
+		Harness:     "fake",
+		Title:       "Fleet Hardware Watcher",
+		Role:        " " + RoleFleetHardwareAgent + " ",
+	})
+	if err != nil {
+		t.Fatalf("CreateThread(RoleFleetHardwareAgent) failed: %v", err)
+	}
+	if watcherInfo.Role != RoleFleetHardwareAgent {
+		t.Fatalf("watcherInfo.Role = %q, want %q", watcherInfo.Role, RoleFleetHardwareAgent)
+	}
+	if !m.FleetTelemetryEnabled(watcherInfo.ThreadID) {
+		t.Fatal("expected FleetTelemetryEnabled == true for fleet-hardware-agent thread")
+	}
+
+	orchInfo, err := m.CreateThread(CreateThreadRequest{
+		WorkspaceID: wsID,
+		Harness:     "fake",
+		Role:        RoleOrchestrator,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread(RoleOrchestrator) failed: %v", err)
+	}
+	if orchInfo.Role != RoleOrchestrator || !m.FleetTelemetryEnabled(orchInfo.ThreadID) {
+		t.Fatalf("unexpected orchestrator thread: %+v", orchInfo)
+	}
+
+	// Forged or arbitrary roles must be rejected.
+	for _, forged := range []string{RoleWorker, RoleSubagent, "admin", "worker ", "subagent"} {
+		if _, err := m.CreateThread(CreateThreadRequest{
+			WorkspaceID: wsID,
+			Harness:     "fake",
+			Role:        forged,
+		}); err == nil {
+			t.Fatalf("CreateThread accepted forged role %q", forged)
 		}
 	}
 }

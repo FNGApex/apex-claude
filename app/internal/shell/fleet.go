@@ -87,7 +87,8 @@ func (s *SwarmService) editFleet(change func(*FleetPreferences)) (FleetPreferenc
 }
 
 type FleetTelemetrySnapshot struct {
-	Hosts []FleetHostTelemetry `json:"hosts"`
+	Hosts      []FleetHostTelemetry  `json:"hosts"`
+	Advisories []swarm.FleetAdvisory `json:"advisories,omitempty"`
 }
 
 type FleetHostTelemetry struct {
@@ -292,11 +293,38 @@ func (s *SwarmService) fleetTelemetry(ctx context.Context) FleetTelemetrySnapsho
 		})
 	}
 	wg.Wait()
+	alertHosts := make([]swarm.FleetAlertHost, len(hosts))
 	for i := range hosts {
 		h := &hosts[i]
+		autoRouteDisabled := doc.Fleet.Hosts[h.HostID].AutoRouteDisabled
 		h.Name = redact(h.Name)
 		h.HostID = redact(h.HostID)
 		h.LastSeenAt = redact(h.LastSeenAt)
+		alertHosts[i] = swarm.FleetAlertHost{
+			HostID:            h.HostID,
+			Name:              h.Name,
+			Reachable:         h.Reachable,
+			LastSeenAt:        h.LastSeenAt,
+			AutoRouteDisabled: autoRouteDisabled,
+			Hardware:          h.Hardware,
+			Watchdog:          h.Watchdog,
+		}
 	}
-	return FleetTelemetrySnapshot{Hosts: hosts}
+	advisories := swarm.AnalyzeFleetAdvisories(alertHosts, time.Now().UTC())
+	for i := range advisories {
+		a := &advisories[i]
+		a.Key = redact(a.Key)
+		a.Condition = redact(a.Condition)
+		a.Severity = redact(a.Severity)
+		a.HostID = redact(a.HostID)
+		a.HostName = redact(a.HostName)
+		a.TargetHostID = redact(a.TargetHostID)
+		a.TargetHostName = redact(a.TargetHostName)
+		a.Summary = redact(a.Summary)
+		a.Recommendation = redact(a.Recommendation)
+		for j, ev := range a.Evidence {
+			a.Evidence[j] = redact(ev)
+		}
+	}
+	return FleetTelemetrySnapshot{Hosts: hosts, Advisories: advisories}
 }
