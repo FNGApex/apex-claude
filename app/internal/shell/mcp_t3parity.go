@@ -315,7 +315,7 @@ func (m *SessionManager) HandoffThread(ctx context.Context, callerThreadID strin
 	title := source.displayLabel()
 	source.mu.Lock()
 	sourceWS, cwd, branch, harness := source.workspaceID, source.cwd, source.branchName, source.harness
-	account, model, effort, last := source.accountID, source.requestedModel, cmp.Or(source.effort, source.requestedEffort), source.lastOutput
+	account, model, effort, last := source.accountID, source.requestedModel, cmp.Or(source.requestedEffort, source.effort), source.lastOutput
 	source.mu.Unlock()
 
 	workspaceID, targetEnv, err := m.resolveHandoffTarget(sourceWS, args.TargetEnv)

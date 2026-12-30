@@ -1369,6 +1369,10 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		} else if t.requestedEffort != "" {
 			evs = append(evs, SessionEvent{Kind: EvSystem,
 				Message: "requested effort not confirmed: effort " + t.requestedEffort + " is kept for the next resume"})
+		} else if quota.NormalizeHarness(harness) != quota.HarnessCodex && reqEffort != "" &&
+			hasEffort && !strings.EqualFold(reportedEffort, reqEffort) {
+			evs = append(evs, SessionEvent{Kind: EvSystem,
+				Message: fmt.Sprintf("Requested effort %s was not applied; session runs at %s", reqEffort, t.effort)})
 		}
 		if sandboxMode != "" {
 			sandboxMsg := fmt.Sprintf("sandbox active: %s", sandboxMode)

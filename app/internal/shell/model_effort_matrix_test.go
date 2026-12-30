@@ -21,7 +21,7 @@ import (
 // Mode "record" accepts everything and starts on values that no test asks for, so every request shows in the log.
 // Modes "row" and "good" start on model m-0 at effort ultra and answer a change with the whole state, shaped by the two
 // replies. A model change also resets the effort to low, the new model's own. Modes "fail" and "hang" refuse or never
-// answer session/new.
+// answer session/new. Mode "update-hang" reports effort high in a config_option_update before it hangs.
 const envMatrix = "APEX_TEST_MATRIX"
 
 func init() {
@@ -94,6 +94,14 @@ func init() {
 			result["protocolVersion"] = 1
 		case "session/new":
 			record("new")
+			if mode == "update-hang" {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": "matrix-1",
+					"update": map[string]any{"sessionUpdate": "config_option_update",
+						"configOptions": []any{option("reasoning_effort", "thought_level", "high")}},
+				}})
+				continue
+			}
 			if mode == "hang" {
 				continue
 			}
@@ -405,6 +413,16 @@ func TestModelEffortMatrix(t *testing.T) {
 						if want.savedRequest != "" && moment != "interrupted" && !told {
 							t.Errorf("no notice that effort %q was not applied", want.savedRequest)
 						}
+						// Nor is running on another effort than the one asked for. A refusal has its own notice.
+						if harness != "codex" && (moment == "start" || moment == "resume") && want.effort != "" && want.effort != "high" {
+							mismatch := "Requested effort high was not applied; session runs at " + want.effort
+							exact := slices.ContainsFunc(snap.Events, func(e SessionEvent) bool {
+								return e.Kind == EvSystem && e.Message == mismatch
+							})
+							if !told || effortReply != "refused" && !exact {
+								t.Errorf("no notice %q", mismatch)
+							}
+						}
 
 						th.Stop()
 						a.set(t, "record", "changed", "value")
@@ -421,25 +439,64 @@ func TestModelEffortMatrix(t *testing.T) {
 	}
 }
 
+// matrixManager opens a session manager on the state in dir, with a as the agent of every harness.
+func matrixManager(t *testing.T, a matrixAgent, dir, root string) *SessionManager {
+	t.Helper()
+	store := newStateStore(dir, t.Logf)
+	reg := NewWorkspaceRegistry(&recorder{})
+	reg.AttachStore(store)
+	if len(reg.List()) == 0 {
+		if _, err := reg.Add(AddWorkspaceRequest{Name: "ws", Roots: []string{root}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := NewSessionManager(&recorder{}, reg)
+	m.lookup = func(harness string) (acp.AgentConfig, error) { return a.config(harness), nil }
+	m.AttachStore(store)
+	t.Cleanup(m.Shutdown)
+	return m
+}
+
+// A request that is still pending wins over an effort the session reported while it was starting.
+func TestHandoffAndResumePreferPendingEffort(t *testing.T) {
+	a := matrixAgent{filepath.Join(t.TempDir(), "agent")}
+	a.set(t, "update-hang", "changed", "value")
+	m := matrixManager(t, a, filepath.Join(t.TempDir(), "state"), t.TempDir())
+	id := createThread(t, m, CreateThreadRequest{Harness: "claude", Effort: "xhigh"}).ThreadID
+	th, err := m.get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the reported effort", func() bool { return th.Snapshot().Effort == "high" })
+	th.Stop()
+	if s, meta := th.Snapshot(), th.persistedMeta(); s.Effort == "xhigh" || meta.Effort != "high" || meta.RequestedEffort != "xhigh" {
+		t.Fatalf("shown %q, saved %q, requested %q", s.Effort, meta.Effort, meta.RequestedEffort)
+	}
+
+	a.set(t, "record", "changed", "value")
+	r, err := m.HandoffThread(t.Context(), id, mcpbroker.HandoffThreadArgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitThreadState(t, m, r.TargetThreadID, StateIdle)
+	if _, e := a.requested(); e != "xhigh" {
+		t.Errorf("handoff requested %q, want xhigh", e)
+	}
+
+	a.set(t, "record", "changed", "value")
+	if err := matrixResume(th); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := a.requested(); e != "xhigh" {
+		t.Errorf("resume requested %q, want xhigh", e)
+	}
+}
+
 // A request survives a failed start, a restart of the app and a handoff, and is never shown as confirmed.
 func TestHandoffKeepsRequestedEffort(t *testing.T) {
 	a := matrixAgent{filepath.Join(t.TempDir(), "agent")}
 	dir, root := filepath.Join(t.TempDir(), "state"), t.TempDir()
-	openState := func() *SessionManager {
-		store := newStateStore(dir, t.Logf)
-		reg := NewWorkspaceRegistry(&recorder{})
-		reg.AttachStore(store)
-		if len(reg.List()) == 0 {
-			if _, err := reg.Add(AddWorkspaceRequest{Name: "ws", Roots: []string{root}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		m := NewSessionManager(&recorder{}, reg)
-		m.lookup = func(harness string) (acp.AgentConfig, error) { return a.config(harness), nil }
-		m.AttachStore(store)
-		t.Cleanup(m.Shutdown)
-		return m
-	}
+	openState := func() *SessionManager { return matrixManager(t, a, dir, root) }
 
 	a.set(t, "fail", "changed", "value")
 	m := openState()
