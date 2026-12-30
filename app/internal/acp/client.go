@@ -92,7 +92,13 @@ func Start(cfg AgentConfig, dir string, h Handler) (*Client, error) {
 		return nil, err
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
-	closeTree, err := startProcess(cmd)
+	var closeTree func()
+	if cfg.OwnProcessTree {
+		closeTree, err = startProcess(cmd)
+	} else {
+		setProcAttr(cmd)
+		err = cmd.Start()
+	}
 	if err != nil {
 		closeAll(stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW)
 		return nil, fmt.Errorf("acp: start %s: %w", cfg.Command, err)
@@ -382,13 +388,11 @@ func (c *Client) Close() {
 			return
 		case <-time.After(closeGrace):
 		}
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" && c.closeTree != nil {
 			// Kill the leader via its handle first so a stubborn agent exits non-zero;
 			// closing the Job Object handle alone terminates processes with exit code 0.
 			_ = kill(c.cmd.Process)
-			if c.closeTree != nil {
-				c.closeTree()
-			}
+			c.closeTree()
 			return
 		}
 		_ = terminate(c.cmd.Process)

@@ -101,10 +101,11 @@ func startVibeBridge(t *testing.T, env ...string) *vibeBridge {
 	b := &vibeBridge{cwd: t.TempDir(), log: filepath.Join(dir, "requests.log")}
 	b.h = &vibeBridgeHandler{changed: make(chan struct{}, 1)}
 	b.Client, err = acp.Start(acp.AgentConfig{
-		ID:      "vibe",
-		Command: node,
-		Args:    []string{bridge, fake},
-		Env:     append([]string{"FAKE_VIBE_LOG=" + b.log, "MISTRAL_API_KEY=k"}, env...),
+		ID:             "vibe",
+		Command:        node,
+		Args:           []string{bridge, fake},
+		Env:            append([]string{"FAKE_VIBE_LOG=" + b.log, "MISTRAL_API_KEY=k"}, env...),
+		OwnProcessTree: true,
 	}, b.cwd, b.h)
 	if err != nil {
 		t.Fatal(err)

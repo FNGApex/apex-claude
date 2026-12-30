@@ -3,12 +3,16 @@
 package acp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"apex/internal/sandbox"
@@ -22,12 +26,13 @@ const (
 )
 
 var (
-	acpKernel32        = syscall.NewLazyDLL("kernel32.dll")
-	procThread32First  = acpKernel32.NewProc("Thread32First")
-	procThread32Next   = acpKernel32.NewProc("Thread32Next")
-	procOpenThread     = acpKernel32.NewProc("OpenThread")
-	procResumeThread   = acpKernel32.NewProc("ResumeThread")
-	errNoThreadResumed = errors.New("no thread to resume")
+	acpKernel32             = syscall.NewLazyDLL("kernel32.dll")
+	procGetSystemDirectoryW = acpKernel32.NewProc("GetSystemDirectoryW")
+	procThread32First       = acpKernel32.NewProc("Thread32First")
+	procThread32Next        = acpKernel32.NewProc("Thread32Next")
+	procOpenThread          = acpKernel32.NewProc("OpenThread")
+	procResumeThread        = acpKernel32.NewProc("ResumeThread")
+	errNoThreadResumed      = errors.New("no thread to resume")
 )
 
 // setProcAttr suppresses flashing console windows for GUI-spawned ACP harnesses and puts each child in its own
@@ -66,7 +71,72 @@ func startProcess(cmd *exec.Cmd) (closeTree func(), err error) {
 }
 
 // terminate has no gentle form on Windows; the stdin close before it is the graceful step.
-func terminate(p *os.Process) error { return kill(p) }
+// For unmanaged process trees (!OwnProcessTree), terminate ends the tree via the system taskkill.exe.
+func terminate(p *os.Process) error { return killTree(p) }
+
+// systemTaskkillPath resolves taskkill.exe from the OS system directory via GetSystemDirectoryW
+// rather than trusting PATH or SystemRoot environment variables.
+func systemTaskkillPath() (string, error) {
+	size := uint32(syscall.MAX_PATH)
+	for range 2 {
+		buf := make([]uint16, size)
+		n, _, callErr := procGetSystemDirectoryW.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(size))
+		if n == 0 {
+			return "", fmt.Errorf("GetSystemDirectoryW: %w", callErr)
+		}
+		if uint32(n) >= size {
+			size = uint32(n) + 1
+			continue
+		}
+		sysDir := syscall.UTF16ToString(buf[:n])
+		if sysDir == "" || !filepath.IsAbs(sysDir) {
+			return "", fmt.Errorf("GetSystemDirectoryW returned non-absolute path %q", sysDir)
+		}
+		exe := filepath.Join(sysDir, "taskkill.exe")
+		if !filepath.IsAbs(exe) {
+			return "", fmt.Errorf("taskkill path %q is not absolute", exe)
+		}
+		info, err := os.Stat(exe)
+		if err != nil {
+			return "", fmt.Errorf("stat %q: %w", exe, err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("taskkill path %q is not a regular file", exe)
+		}
+		return exe, nil
+	}
+	return "", errors.New("GetSystemDirectoryW: path buffer too small")
+}
+
+// killTree terminates p and its descendants using the Windows system taskkill.exe.
+// Used only for forced close when OwnProcessTree is false; falls back to p.Kill() on any error.
+func killTree(p *os.Process) error {
+	if p == nil {
+		return nil
+	}
+	exe, err := systemTaskkillPath()
+	if err != nil {
+		return p.Kill()
+	}
+	sysDir := filepath.Dir(exe)
+	sysRoot := filepath.Dir(sysDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "/T", "/F", "/PID", strconv.Itoa(p.Pid))
+	cmd.Dir = sysDir
+	cmd.Env = []string{
+		"SystemRoot=" + sysRoot,
+		"WINDIR=" + sysRoot,
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+	if err := cmd.Run(); err != nil {
+		return p.Kill()
+	}
+	return nil
+}
 
 func kill(p *os.Process) error {
 	if p == nil {

@@ -1875,12 +1875,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnes
 		}
 	}
 	return acp.AgentConfig{
-		ID:      spec.id,
-		Name:    spec.name,
-		Badge:   spec.badge,
-		Command: binPath,
-		Args:    args,
-		Env:     env,
+		ID:             spec.id,
+		Name:           spec.name,
+		Badge:          spec.badge,
+		Command:        binPath,
+		Args:           args,
+		Env:            env,
+		OwnProcessTree: spec.id == "vibe",
 	}, nil
 }
 

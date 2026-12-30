@@ -20,8 +20,9 @@ type AgentConfig struct {
 	Command    string   // binary name or path
 	Args       []string // arguments that select ACP over stdio
 	Env        []string // extra KEY=VALUE pairs on top of the app's environment
-	Alternates []Launch // tried in order when Command does not resolve
-	OnCleanup  func()   `json:"-"` // optional deterministic cleanup hook run on Start failure or when Client exits
+	Alternates     []Launch // tried in order when Command does not resolve
+	OwnProcessTree bool     // when true, own the child process tree (Windows Job Object / POSIX group kill on exit)
+	OnCleanup      func()   `json:"-"` // optional deterministic cleanup hook run on Start failure or when Client exits
 }
 
 // Launch is one candidate command line for a harness.
@@ -51,7 +52,7 @@ var registry = []AgentConfig{
 		Alternates: []Launch{{Command: "claude-code-acp"}}},
 	{ID: "codex", Name: "Codex", Badge: "CDX", Command: "codex-acp"},
 	{ID: "grok", Name: "Grok Build", Badge: "GRK", Command: "grok", Args: []string{"--no-auto-update", "agent", "stdio"}},
-	{ID: "vibe", Name: "Mistral Vibe", Badge: "VIB", Command: "vibe-acp"},
+	{ID: "vibe", Name: "Mistral Vibe", Badge: "VIB", Command: "vibe-acp", OwnProcessTree: true},
 }
 
 // Agents returns the registry, with the dev overrides applied.
