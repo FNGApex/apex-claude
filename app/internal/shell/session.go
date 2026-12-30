@@ -1362,6 +1362,7 @@ func (m *SessionManager) StopThread(id string) error {
 	}
 	if t.remote != nil {
 		m.stopRemote(t)
+		m.revokeMCPToken(id)
 		return nil
 	}
 	defer m.bg.endThreads(false, id)()
@@ -2036,6 +2037,9 @@ func (m *SessionManager) Shutdown() {
 	threads := slices.Clone(m.order)
 	m.regMu.Unlock()
 
+	if p, _ := m.parityService(); p != nil {
+		p.stopSecrets()
+	}
 	m.bg.shutdown()
 	if reaperCancel != nil {
 		reaperCancel()
@@ -2279,6 +2283,7 @@ func (m *SessionManager) notifyThreadCreated(id string) {
 }
 
 func (m *SessionManager) notifyThreadClosed(id string) {
+	m.revokeMCPToken(id)
 	m.regMu.RLock()
 	st := m.store
 	m.regMu.RUnlock()
