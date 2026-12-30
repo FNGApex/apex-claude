@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,11 @@ import (
 	"time"
 
 	"apex/app/internal/acp"
+	"apex/internal/quota"
 )
+
+// modelsRepoVersion is the models.json schema. Before 3 discovery copied the current model's efforts onto every model.
+const modelsRepoVersion = 3
 
 // EventModelsChanged broadcasts updated Model Repository snapshots across open windows.
 const EventModelsChanged = "models:changed"
@@ -248,7 +253,7 @@ func (m *HarnessManager) modelsRepoPath() string {
 
 func (m *HarnessManager) loadModelRepoLocked() persistedModelRepo {
 	repo := persistedModelRepo{
-		Version:  2,
+		Version:  modelsRepoVersion,
 		Accounts: map[string]ProviderModelCatalog{},
 	}
 	path := m.modelsRepoPath()
@@ -266,10 +271,48 @@ func (m *HarnessManager) loadModelRepoLocked() persistedModelRepo {
 	if parsed.Accounts == nil {
 		parsed.Accounts = map[string]ProviderModelCatalog{}
 	}
-	if parsed.Version <= 0 {
-		parsed.Version = 2
+	if parsed.Version < modelsRepoVersion {
+		dropCopiedEfforts(parsed.Accounts)
+		parsed.Version = modelsRepoVersion
 	}
 	return parsed
+}
+
+// dropCopiedEfforts removes the efforts a catalog older than version 3 cannot vouch for: those of every discovered model
+// but the current one, and persistent on every discovered Codex model, including those an ID or name spells out. The
+// next probe records them again.
+func dropCopiedEfforts(accounts map[string]ProviderModelCatalog) {
+	for key, cat := range accounts {
+		harness, _, _ := strings.Cut(key, ":")
+		codex := quota.NormalizeHarness(harness) == quota.HarnessCodex
+		current := modelKey(cat.CurrentModelID)
+		for i := range cat.Models {
+			rm := &cat.Models[i]
+			if rm.Source != ModelSourceACP {
+				continue
+			}
+			if current == "" || modelKey(rm.ID) != current {
+				rm.Efforts = nil
+				rm.ID = withoutEffortLabel(rm.ID, "")
+				rm.Name = withoutEffortLabel(rm.Name, "")
+			} else if codex {
+				rm.ID = withoutEffortLabel(rm.ID, quota.EffortPersistent)
+				rm.Name = withoutEffortLabel(rm.Name, quota.EffortPersistent)
+				rm.Efforts = slices.DeleteFunc(rm.Efforts, func(e string) bool {
+					return NormalizeEffort(e) == quota.EffortPersistent
+				})
+			}
+		}
+	}
+}
+
+// withoutEffortLabel strips the effort embedded in a model ID or name, or only the given one.
+func withoutEffortLabel(raw, only string) string {
+	base, effort := stripEffortLabel(raw)
+	if base == "" || effort == "" || (only != "" && NormalizeEffort(effort) != only) {
+		return raw
+	}
+	return base
 }
 
 func (m *HarnessManager) saveModelRepoLocked(repo persistedModelRepo) error {
@@ -277,7 +320,7 @@ func (m *HarnessManager) saveModelRepoLocked(repo persistedModelRepo) error {
 	if path == "" {
 		return nil
 	}
-	repo.Version = 2
+	repo.Version = modelsRepoVersion
 	repo.UpdatedAt = m.now().UTC().Format(time.RFC3339)
 	return writeAtomicJSON(path, repo)
 }
@@ -396,7 +439,7 @@ func (m *HarnessManager) ListModels() ModelRepositorySnapshot {
 	}
 
 	return ModelRepositorySnapshot{
-		Version:   2,
+		Version:   modelsRepoVersion,
 		Path:      path,
 		UpdatedAt: repo.UpdatedAt,
 		Providers: providers,
@@ -454,11 +497,131 @@ func defaultProbeProviderModels(ctx context.Context, cfg acp.AgentConfig) (*acp.
 		return nil, err
 	}
 	if initResp.SupportsSessionClose() && sess.SessionID != "" {
-		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_ = client.CloseSession(closeCtx, sess.SessionID)
-		cancel()
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = client.CloseSession(closeCtx, sess.SessionID)
+		}()
 	}
-	return mergeConfigOptionModels(sess.Models, sess.ConfigOptions), nil
+	state := mergeConfigOptionModels(sess.Models, sess.ConfigOptions)
+	if err := probeModelEfforts(ctx, client, sess.SessionID, sess.ConfigOptions, state); err != nil {
+		if probeTimedOut(err) {
+			return state, err
+		}
+		return nil, err
+	}
+	return state, nil
+}
+
+// probeTimedOut reports whether err only says that a probe ran out of time, so what it read until then still holds.
+func probeTimedOut(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, acp.ErrServiceTierLocked)
+}
+
+type configOptionSetter interface {
+	SetConfigOption(ctx context.Context, sessionID, configID, value string) ([]acp.ConfigOption, error)
+}
+
+// probeModelEfforts selects each model that has no known efforts and adds to state the ones the agent then reports for
+// it. A model the agent does not confirm, or reports no efforts for, stays without any. It selects none unless it knows
+// the current one to put back. It returns an error if ctx ends first, since state is then incomplete, if the agent
+// leaves the standard service tier, or if a model it may have changed cannot be put back.
+func probeModelEfforts(ctx context.Context, client configOptionSetter, sessionID string, opts []acp.ConfigOption, state *acp.SessionModelState) (err error) {
+	modelOpt := findConfigOption(opts, "model")
+	if state == nil || modelOpt == nil || len(modelOpt.Options) < 2 {
+		return ctx.Err()
+	}
+	known := modelsWithEfforts(state.AvailableModels)
+	current := cmp.Or(strings.TrimSpace(modelOpt.CurrentValue), strings.TrimSpace(state.CurrentModelID))
+	if current == "" {
+		return ctx.Err()
+	}
+	configID := modelOpt.ID
+	// attempted is set once a selection is sent, changed once one may have reached the agent.
+	attempted, changed := false, false
+	// Some agents remember the last selected model, so put it back even when ctx has ended.
+	defer func() {
+		if !attempted {
+			return
+		}
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, restoreErr := client.SetConfigOption(restoreCtx, sessionID, configID, current)
+		// An agent that refused every selection still has its model, so its refusing this one too says nothing.
+		if restoreErr != nil && (changed || errors.Is(restoreErr, acp.ErrServiceTierLocked)) {
+			err = errors.Join(err, fmt.Errorf("restore model %s: %w", current, restoreErr))
+		}
+	}()
+	for _, v := range modelOpt.Options {
+		if ctx.Err() != nil {
+			break
+		}
+		val := strings.TrimSpace(v.Value)
+		if val == "" || isEffortOnly(val) || known[modelKey(val)] || modelKey(val) == modelKey(current) {
+			continue
+		}
+		attempted = true
+		next, setErr := client.SetConfigOption(ctx, sessionID, configID, val)
+		if errors.Is(setErr, acp.ErrServiceTierLocked) {
+			changed = true
+			return errors.Join(ctx.Err(), setErr)
+		}
+		if setErr != nil {
+			var refused *acp.Error
+			changed = changed || !errors.As(setErr, &refused)
+			continue
+		}
+		changed = true
+		got := findConfigOption(next, "model")
+		if got == nil {
+			continue
+		}
+		configID = cmp.Or(got.ID, configID)
+		if !strings.EqualFold(strings.TrimSpace(got.CurrentValue), val) {
+			continue
+		}
+		known[modelKey(val)] = true
+		state.AvailableModels = append(state.AvailableModels,
+			effortVariants(val, v.Name, findConfigOption(next, "thought_level", "effort"))...)
+	}
+	return ctx.Err()
+}
+
+// modelKey identifies the base model of an ID or display name.
+func modelKey(raw string) string {
+	base, _ := stripEffortLabel(strings.TrimSpace(raw))
+	return strings.ToLower(base)
+}
+
+// modelsWithEfforts is the models that have an effort variant in list.
+func modelsWithEfforts(list []acp.ModelInfo) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range list {
+		_, idEffort := stripEffortLabel(m.ModelID)
+		_, nameEffort := stripEffortLabel(m.Name)
+		if idEffort != "" || nameEffort != "" {
+			out[modelKey(m.ModelID)] = true
+		}
+	}
+	return out
+}
+
+// effortVariants is a "model:effort" entry for each effort that opt offers.
+func effortVariants(model, name string, opt *acp.ConfigOption) []acp.ModelInfo {
+	if opt == nil {
+		return nil
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		name = model
+	}
+	var out []acp.ModelInfo
+	for _, v := range opt.Options {
+		if e := NormalizeEffort(v.Value); e != "" {
+			out = append(out, acp.ModelInfo{ModelID: model + ":" + e, Name: name})
+		}
+	}
+	return out
 }
 
 // expandModelEfforts adds a "model:effort" variant for each effort that an agent reports per model. scanACPModels folds
@@ -481,21 +644,10 @@ func expandModelEfforts(models *acp.SessionModelState) *acp.SessionModelState {
 }
 
 // mergeConfigOptionModels extracts model and effort choices from ACP configOptions when legacy sess.Models is absent
-// or incomplete.
+// or incomplete. The effort option describes the current model only, so no other model gets its efforts.
 func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOption) *acp.SessionModelState {
 	models = expandModelEfforts(models)
-	var modelOpt *acp.ConfigOption
-	var effortOpt *acp.ConfigOption
-	for i := range opts {
-		cat := strings.ToLower(strings.TrimSpace(opts[i].Category))
-		id := strings.ToLower(strings.TrimSpace(opts[i].ID))
-		if modelOpt == nil && (cat == "model" || id == "model") {
-			modelOpt = &opts[i]
-		}
-		if effortOpt == nil && (cat == "thought_level" || id == "thought_level" || id == "effort") {
-			effortOpt = &opts[i]
-		}
-	}
+	modelOpt := findConfigOption(opts, "model")
 	if modelOpt == nil {
 		return models
 	}
@@ -504,23 +656,23 @@ func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOpt
 		out.CurrentModelID = models.CurrentModelID
 		out.AvailableModels = append([]acp.ModelInfo(nil), models.AvailableModels...)
 	}
-	if out.CurrentModelID == "" && modelOpt.CurrentValue != "" {
-		out.CurrentModelID = modelOpt.CurrentValue
+	// The configOption is what the agent runs on; the legacy current ID may lag behind it.
+	current := strings.TrimSpace(modelOpt.CurrentValue)
+	if current != "" {
+		out.CurrentModelID = current
+	} else {
+		current = out.CurrentModelID
 	}
 	seen := make(map[string]bool, len(out.AvailableModels))
 	for _, m := range out.AvailableModels {
 		seen[strings.ToLower(strings.TrimSpace(m.ModelID))] = true
 	}
-	var efforts []string
-	if effortOpt != nil {
-		for _, v := range effortOpt.Options {
-			if e := NormalizeEffort(v.Value); e != "" {
-				efforts = append(efforts, e)
-			}
-		}
-	}
+	currentName := ""
 	for _, v := range modelOpt.Options {
 		val := strings.TrimSpace(v.Value)
+		if val == current {
+			currentName = v.Name
+		}
 		if val == "" || seen[strings.ToLower(val)] {
 			continue
 		}
@@ -530,13 +682,10 @@ func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOpt
 		}
 		out.AvailableModels = append(out.AvailableModels, acp.ModelInfo{ModelID: val, Name: name})
 		seen[strings.ToLower(val)] = true
-		for _, e := range efforts {
-			variantID := val + ":" + e
-			if !seen[strings.ToLower(variantID)] {
-				out.AvailableModels = append(out.AvailableModels, acp.ModelInfo{ModelID: variantID, Name: name})
-				seen[strings.ToLower(variantID)] = true
-			}
-		}
+	}
+	if _, embedded := stripEffortLabel(current); current != "" && embedded == "" && !modelsWithEfforts(out.AvailableModels)[modelKey(current)] {
+		out.AvailableModels = append(out.AvailableModels,
+			effortVariants(current, currentName, findConfigOption(opts, "thought_level", "effort"))...)
 	}
 	return out
 }
@@ -665,11 +814,11 @@ func (m *HarnessManager) DiscoverModels(ctx context.Context, harnessID, accountI
 		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		modelsState, probeErr := probeFn(probeCtx, cfg)
 		cancel()
-		if probeErr != nil {
+		if probeErr != nil && (modelsState == nil || !probeTimedOut(probeErr)) {
 			m.recordProbeError(tgt, probeErr)
 			continue
 		}
-		m.recordProbeSuccess(tgt, modelsState)
+		m.recordProbe(tgt, modelsState, probeErr)
 	}
 
 	m.emitModels()
@@ -688,13 +837,18 @@ func (m *HarnessManager) recordProbeError(tgt probeTarget, err error) {
 	_ = m.saveModelRepoLocked(repo)
 }
 
-func (m *HarnessManager) recordProbeSuccess(tgt probeTarget, state *acp.SessionModelState) {
+// recordProbe replaces the catalog of tgt with the probed state. partialErr says why state is incomplete, if it is.
+func (m *HarnessManager) recordProbe(tgt probeTarget, state *acp.SessionModelState, partialErr error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	repo := m.loadModelRepoLocked()
 	key := accountCatalogKey(tgt.spec.id, tgt.accountID)
 	prev, hasPrev := repo.Accounts[key]
 	nowStr := m.now().UTC().Format(time.RFC3339)
+	probeError := ""
+	if partialErr != nil {
+		probeError = partialErr.Error()
+	}
 
 	prevACP := map[string]bool{}
 	prevEnabled := map[string]bool{}
@@ -761,7 +915,7 @@ func (m *HarnessManager) recordProbeSuccess(tgt probeTarget, state *acp.SessionM
 		Badge:          tgt.spec.badge,
 		CurrentModelID: currentBaseID,
 		LastProbedAt:   nowStr,
-		ProbeError:     "",
+		ProbeError:     probeError,
 		DriftDetected:  driftDetected,
 		DriftSummary:   driftSummary,
 		Models:         finalModels,

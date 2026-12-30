@@ -389,34 +389,35 @@ type uiStateFile struct {
 }
 
 type persistedThread struct {
-	ThreadID       string      `json:"threadId"`
-	Title          string      `json:"title"`
-	TitleSource    TitleSource `json:"titleSource,omitempty"`
-	WorkspaceID    string      `json:"workspaceId"`
-	Scratch        bool        `json:"scratch,omitempty"`
-	Harness        string      `json:"harness"`
-	AccountID      string      `json:"accountId,omitempty"`
-	Cwd            string      `json:"cwd"`
-	EnvTarget      string      `json:"envTarget,omitempty"`
-	EnvSummary     string      `json:"envSummary,omitempty"`
-	GuestCwd       string      `json:"guestCwd,omitempty"`
-	SandboxMode    string      `json:"sandboxMode,omitempty"`
-	SandboxBackend string      `json:"sandboxBackend,omitempty"`
-	SessionID      string      `json:"sessionId,omitempty"`
-	Model          string      `json:"model,omitempty"`
-	RequestedModel string      `json:"requestedModel,omitempty"`
-	Effort         string      `json:"effort,omitempty"`
-	Archived       bool        `json:"archived,omitempty"`
-	ArchivedAt     string      `json:"archivedAt,omitempty"`
-	AgentStarted   bool        `json:"agentStarted,omitempty"`
-	ParentThreadID string      `json:"parentThreadId,omitempty"`
-	WorkerID       string      `json:"workerId,omitempty"`
-	WorkerRepoPath string      `json:"workerRepoPath,omitempty"`
-	WorkerSlug     string      `json:"workerSlug,omitempty"`
-	Role           string      `json:"role,omitempty"`
-	CreatedAt      string      `json:"createdAt"`
-	LastActiveAt   string      `json:"lastActiveAt,omitempty"`
-	LastSeq        int64       `json:"lastSeq"`
+	ThreadID        string      `json:"threadId"`
+	Title           string      `json:"title"`
+	TitleSource     TitleSource `json:"titleSource,omitempty"`
+	WorkspaceID     string      `json:"workspaceId"`
+	Scratch         bool        `json:"scratch,omitempty"`
+	Harness         string      `json:"harness"`
+	AccountID       string      `json:"accountId,omitempty"`
+	Cwd             string      `json:"cwd"`
+	EnvTarget       string      `json:"envTarget,omitempty"`
+	EnvSummary      string      `json:"envSummary,omitempty"`
+	GuestCwd        string      `json:"guestCwd,omitempty"`
+	SandboxMode     string      `json:"sandboxMode,omitempty"`
+	SandboxBackend  string      `json:"sandboxBackend,omitempty"`
+	SessionID       string      `json:"sessionId,omitempty"`
+	Model           string      `json:"model,omitempty"`
+	RequestedModel  string      `json:"requestedModel,omitempty"`
+	Effort          string      `json:"effort,omitempty"`
+	RequestedEffort string      `json:"requestedEffort,omitempty"` // asked for, never confirmed
+	Archived        bool        `json:"archived,omitempty"`
+	ArchivedAt      string      `json:"archivedAt,omitempty"`
+	AgentStarted    bool        `json:"agentStarted,omitempty"`
+	ParentThreadID  string      `json:"parentThreadId,omitempty"`
+	WorkerID        string      `json:"workerId,omitempty"`
+	WorkerRepoPath  string      `json:"workerRepoPath,omitempty"`
+	WorkerSlug      string      `json:"workerSlug,omitempty"`
+	Role            string      `json:"role,omitempty"`
+	CreatedAt       string      `json:"createdAt"`
+	LastActiveAt    string      `json:"lastActiveAt,omitempty"`
+	LastSeq         int64       `json:"lastSeq"`
 }
 
 type threadsFile struct {

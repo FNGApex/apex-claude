@@ -3,8 +3,11 @@ import {
   defaultEffortForHarness,
   defaultEffortOptions,
   defaultModelForHarness,
+  effortsForAccountModel,
   effortsForHarness,
   effortsForModel,
+  formatReportedModel,
+  formatStatuslineModel,
   modelsForAccount,
   modelsForHarness,
   normalizeDefaultEffort,
@@ -97,6 +100,35 @@ describe('splitModelAndEffort', () => {
           badge: 'CDX',
           models: [
             { id: 'only-persistent', name: 'P', source: 'acp', enabled: true, efforts: ['persistent'] },
+            { id: 'no-efforts', name: 'No efforts', source: 'acp', enabled: true },
+            { id: 'empty-efforts', name: 'Empty efforts', source: 'acp', enabled: true, efforts: [] },
+            {
+              id: 'explicit-persistent',
+              name: 'Explicit persistent',
+              source: 'acp',
+              enabled: true,
+              efforts: ['high', 'xhigh', 'persistent'],
+            },
+          ],
+        },
+      ],
+      accounts: [
+        {
+          harnessId: 'codex',
+          accountId: 'acc-1',
+          accountLabel: 'Primary',
+          name: 'Codex',
+          badge: 'CDX',
+          models: [
+            { id: 'no-efforts', name: 'No efforts', source: 'acp', enabled: true },
+            { id: 'empty-efforts', name: 'Empty efforts', source: 'acp', enabled: true, efforts: [] },
+            {
+              id: 'explicit-persistent',
+              name: 'Explicit persistent',
+              source: 'acp',
+              enabled: true,
+              efforts: ['high', 'xhigh', 'persistent'],
+            },
           ],
         },
       ],
@@ -105,8 +137,31 @@ describe('splitModelAndEffort', () => {
     expect(defaultEffortOptions('codex', '').map((o) => o.value)).not.toContain('persistent');
     expect(normalizeDefaultEffort('Persistent')).toBe('');
     expect(normalizeDefaultEffort('xhigh')).toBe('xhigh');
-    // It stays available to pick by hand.
-    expect(effortsForModel('codex', 'gpt-6.3-astra').map((o) => o.value)).toContain('persistent');
+    // Fallback never assumes persistent until the backend explicitly reports it for the model.
+    expect(effortsForHarness('codex').map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForModel('codex', 'gpt-6.3-astra').map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForModel('codex', 'no-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForModel('codex', 'empty-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForAccountModel('codex', 'acc-1', 'no-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    expect(effortsForAccountModel('codex', 'acc-1', 'empty-efforts', repo).map((o) => o.value)).not.toContain('persistent');
+    // Explicitly reported persistent stays available to pick by hand, never as a default.
+    expect(effortsForModel('codex', 'explicit-persistent', repo).map((o) => o.value)).toEqual([
+      'high',
+      'xhigh',
+      'persistent',
+    ]);
+    expect(effortsForAccountModel('codex', 'acc-1', 'explicit-persistent', repo).map((o) => o.value)).toEqual([
+      'high',
+      'xhigh',
+      'persistent',
+    ]);
+    expect(defaultEffortOptions('codex', 'explicit-persistent', repo).map((o) => o.value)).toEqual([
+      'high',
+      'xhigh',
+    ]);
+    expect(
+      defaultEffortForHarness('codex', { codex: { defaultEffort: 'persistent' } }, 'explicit-persistent', repo),
+    ).toBe('high');
   });
 
   it('expands multi-account providers and isolates models per account', () => {
@@ -146,5 +201,37 @@ describe('splitModelAndEffort', () => {
 
     expect(modelsForAccount('claude', 'acc-1', repo)).toEqual([{ value: 'claude-opus-5-5', label: 'Opus 5.5' }]);
     expect(modelsForAccount('claude', 'acc-2', repo)).toEqual([{ value: 'claude-fable-5-2', label: 'Fable 5.2' }]);
+  });
+});
+
+describe('formatReportedModel and formatStatuslineModel', () => {
+  it('formats reported models and optional effort', () => {
+    expect(formatReportedModel('claude-opus-4-6')).toBe('claude-opus-4-6');
+    expect(formatReportedModel('claude-opus-4-6', 'high')).toBe('claude-opus-4-6 (high)');
+    expect(formatReportedModel('  gpt-5  ', '  xhigh  ')).toBe('gpt-5 (xhigh)');
+    expect(formatReportedModel('gpt-5', '   ')).toBe('gpt-5');
+  });
+
+  it('shows "not reported" when the session model is empty or blank', () => {
+    expect(formatReportedModel('')).toBe('not reported');
+    expect(formatReportedModel('   ')).toBe('not reported');
+    expect(formatReportedModel(null)).toBe('not reported');
+    expect(formatReportedModel(undefined)).toBe('not reported');
+    expect(formatReportedModel('', 'high')).toBe('not reported (high)');
+  });
+
+  it('shows "not reported" in the statusline for active sessions and omits when stopped/starting with no model or effort', () => {
+    expect(formatStatuslineModel('gpt-5', '', 'running')).toBe('gpt-5');
+    expect(formatStatuslineModel('gpt-5', 'high', 'idle')).toBe('gpt-5 (high)');
+    expect(formatStatuslineModel('', '', 'idle')).toBe('not reported');
+    expect(formatStatuslineModel('', '', 'running')).toBe('not reported');
+    expect(formatStatuslineModel('', '', 'waiting-permission')).toBe('not reported');
+    expect(formatStatuslineModel('', '', 'error')).toBe('not reported');
+    expect(formatStatuslineModel('   ', '   ', 'running')).toBe('not reported');
+    expect(formatStatuslineModel('', 'high', 'running')).toBe('not reported (high)');
+    expect(formatStatuslineModel('', 'high', 'starting')).toBe('not reported (high)');
+    expect(formatStatuslineModel('', '', 'stopped')).toBe('');
+    expect(formatStatuslineModel('', '', 'starting')).toBe('');
+    expect(formatStatuslineModel('claude-opus-4-6', '', 'stopped')).toBe('claude-opus-4-6');
   });
 });
