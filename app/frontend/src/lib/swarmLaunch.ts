@@ -11,6 +11,8 @@ import {
 } from './tabs';
 import type {
   ApexSwarmSnapshot,
+  CreateSwarmRequest,
+  FleetSyncBranchRequest,
   PlacementDecision,
   PlacementRequest,
   QuickLaunchOptions,
@@ -241,6 +243,8 @@ export function placeLaunchedThread(
 
 export const FLEET_WORKLOAD_OPTIONS: ReadonlyArray<{ value: WorkloadClass | ''; label: string }> = [
   { value: '', label: 'Auto / Linux Dev' },
+  { value: 'linux_dev', label: 'Linux Dev (local Windows fallback)' },
+  { value: 'linux_only', label: 'Linux Only (no Windows fallback)' },
   { value: 'cpu_heavy', label: 'CPU Heavy' },
   { value: 'ram_heavy', label: 'RAM Heavy' },
   { value: 'gpu_cuda', label: 'GPU / CUDA' },
@@ -261,16 +265,7 @@ export const FLEET_PREVIEW_DISCLAIMER =
   'Preview only — final host selection runs again when the swarm is created.';
 
 export function workloadClassLabel(value: string | undefined): string {
-  if (!value) return 'Auto / Linux Dev';
-  const labels: Record<string, string> = {
-    linux_dev: 'Linux Dev',
-    cpu_heavy: 'CPU Heavy',
-    ram_heavy: 'RAM Heavy',
-    gpu_cuda: 'GPU / CUDA',
-    general: 'General',
-    windows_only: 'Windows Only',
-  };
-  return labels[value] ?? value;
+  return FLEET_WORKLOAD_OPTIONS.find(opt => opt.value === (value ?? ''))?.label ?? value ?? '';
 }
 
 export function buildPlacementRequest(
@@ -279,6 +274,9 @@ export function buildPlacementRequest(
 ): PlacementRequest {
   const req: PlacementRequest = {};
   if (workloadClass) req.workloadClass = workloadClass;
+  if (workloadClass === 'linux_dev' || workloadClass === 'linux_only') {
+    req.allowLocalFallback = workloadClass === 'linux_dev';
+  }
   if (harness) req.requiredHarness = harness;
   return req;
 }
@@ -330,6 +328,28 @@ export interface AutoFleetCreateInput {
   repoPath: string;
   workloadClass: WorkloadClass | '';
   harness: string;
+  syncBranch?: boolean;
+}
+
+// A created snapshot can contain the host's repo path. Only use the local path from launch.
+export function fleetMismatchPush(
+  swarm: ApexSwarmSnapshot,
+  launch: Pick<AutoFleetCreateInput, 'repoPath' | 'syncBranch'>,
+): FleetSyncBranchRequest | null {
+  const placement = swarm.placement;
+  const hostId = placement?.selectedHostId;
+  const repoPath = launch.repoPath.trim();
+  if (launch.syncBranch || !repoPath || placement?.hostPolicy !== 'auto' ||
+      placement.commitsMatch !== false || !placement.localHeadCommit ||
+      !hostId || hostId === 'local' || hostId === 'auto' ||
+      (swarm.hostId && swarm.hostId !== hostId)) return null;
+  return { direction: 'push', hostId, repoPath, expectedCommit: placement.localHeadCommit };
+}
+
+export function fleetLaunchRepo(path: string, syncBranch = false): Pick<CreateSwarmRequest, 'repoPaths' | 'syncBranch'> {
+  const repo = path.trim();
+  if (syncBranch && !repo) throw new Error('Enter the local repository path to sync.');
+  return { repoPaths: repo ? [repo] : undefined, ...(syncBranch ? { syncBranch: true } : {}) };
 }
 
 export async function createAutoFleetSwarm(
@@ -338,14 +358,14 @@ export async function createAutoFleetSwarm(
   onCreated: (hostId: string, swarm: ApexSwarmSnapshot) => Promise<void> | void,
 ): Promise<ApexSwarmSnapshot> {
   const trimmedTitle = input.title.trim();
-  const trimmedRepo = input.repoPath.trim();
   const sw = await client.createSwarmOnHost('auto', {
     title: trimmedTitle,
-    repoPaths: trimmedRepo ? [trimmedRepo] : undefined,
+    ...fleetLaunchRepo(input.repoPath, input.syncBranch),
     preferredHarness: input.harness || undefined,
     hostPolicy: 'auto',
     workloadClass: input.workloadClass || undefined,
   });
-  await onCreated(sw.hostId || 'local', sw);
+  // Attaching closes the dialog. Leave an actionable mismatch visible until the user attaches.
+  if (!fleetMismatchPush(sw, input)) await onCreated(sw.hostId || 'local', sw);
   return sw;
 }
