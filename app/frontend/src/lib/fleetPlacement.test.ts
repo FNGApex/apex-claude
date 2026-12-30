@@ -206,8 +206,9 @@ describe('SwarmFleetPlacementPanel', () => {
     expect(createSwarmOnHost.mock.calls[0][1]).not.toHaveProperty('syncBranch');
     expect(attach).not.toHaveBeenCalled();
     expect(fleetMismatchPush(created, launch)).toStrictEqual({
-      direction: 'push', hostId: 'node', repoPath: '/local/repo', expectedCommit: 'a'.repeat(40),
+      direction: 'push', hostId: 'node', repoPath: '/local/repo', expectedCommit: 'a'.repeat(40), expectedSwarmId: 'created',
     });
+    expect(fleetMismatchPush({ ...created, swarmId: '' }, launch)).toBeNull();
     const html = renderPanel({ initialCreated: created, initialRepoPath: launch.repoPath });
     expect(html).toContain('Sync Branch to Host');
     expect(html).toContain('Attach to Created Swarm');

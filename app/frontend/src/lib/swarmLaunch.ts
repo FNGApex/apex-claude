@@ -339,11 +339,11 @@ export function fleetMismatchPush(
   const placement = swarm.placement;
   const hostId = placement?.selectedHostId;
   const repoPath = launch.repoPath.trim();
-  if (launch.syncBranch || !repoPath || placement?.hostPolicy !== 'auto' ||
+  if (launch.syncBranch || !repoPath || !swarm.swarmId?.trim() || placement?.hostPolicy !== 'auto' ||
       placement.commitsMatch !== false || !placement.localHeadCommit ||
       !hostId || hostId === 'local' || hostId === 'auto' ||
       (swarm.hostId && swarm.hostId !== hostId)) return null;
-  return { direction: 'push', hostId, repoPath, expectedCommit: placement.localHeadCommit };
+  return { direction: 'push', hostId, repoPath, expectedCommit: placement.localHeadCommit, expectedSwarmId: swarm.swarmId };
 }
 
 export function fleetLaunchRepo(path: string, syncBranch = false): Pick<CreateSwarmRequest, 'repoPaths' | 'syncBranch'> {

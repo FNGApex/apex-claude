@@ -4013,7 +4013,7 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     }
     callByName.mockResolvedValueOnce({ ...result, direction: 'push' });
     await expect(client.syncFleetBranch({
-      hostId: 'node', direction: 'push', repoPath: '/local', expectedCommit: 'b'.repeat(40),
+      hostId: 'node', direction: 'push', repoPath: '/local', expectedCommit: 'b'.repeat(40), expectedSwarmId: 'created',
     })).rejects.toThrow('Could not confirm');
     callByName.mockResolvedValueOnce({ ok: false, direction: 'push', hostId: 'node', summary: 'Rejected' });
     expect(await client.syncFleetBranch(push)).toMatchObject({ ok: false, summary: 'Rejected' });

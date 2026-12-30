@@ -1737,7 +1737,11 @@ func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) 
 		if err := swarm.ValidateFleetHostID(hostID); err != nil {
 			return swarm.SwarmSnapshot{}, err
 		}
-		if id := strings.TrimSpace(req.SwarmID); id != "" && !swarm.IsSafeSwarmID(id) {
+		req.SwarmID = strings.TrimSpace(req.SwarmID)
+		if req.SwarmID == "" {
+			req.SwarmID = newAutoSwarmID()
+		}
+		if !swarm.IsSafeSwarmID(req.SwarmID) {
 			return swarm.SwarmSnapshot{}, errors.New("invalid swarmId")
 		}
 	}
@@ -1762,9 +1766,16 @@ func (s *SwarmService) CreateSwarmOnHost(hostID string, req CreateSwarmRequest) 
 	defer cancel()
 	var snap swarm.SwarmSnapshot
 	if err := client.Call(ctx, "swarm.create", createSwarmParams(req), &snap); err != nil {
+		if req.SyncBranch {
+			return swarm.SwarmSnapshot{}, errFleetSyncCreate
+		}
 		return swarm.SwarmSnapshot{}, hostCallError(err, client)
 	}
-	if reqID := strings.TrimSpace(req.SwarmID); reqID != "" && snap.SwarmID != reqID {
+	if req.SyncBranch {
+		if !validFleetSyncLaunch(snap, req) {
+			return swarm.SwarmSnapshot{}, errFleetSyncCreate
+		}
+	} else if reqID := strings.TrimSpace(req.SwarmID); reqID != "" && snap.SwarmID != reqID {
 		return swarm.SwarmSnapshot{}, errors.New("remote swarm host returned mismatched swarmId")
 	}
 	if snap.SwarmID != "" {
