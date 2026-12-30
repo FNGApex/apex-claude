@@ -505,9 +505,18 @@ func defaultProbeProviderModels(ctx context.Context, cfg acp.AgentConfig) (*acp.
 	}
 	state := mergeConfigOptionModels(sess.Models, sess.ConfigOptions)
 	if err := probeModelEfforts(ctx, client, sess.SessionID, sess.ConfigOptions, state); err != nil {
+		if probeTimedOut(err) {
+			return state, err
+		}
 		return nil, err
 	}
 	return state, nil
+}
+
+// probeTimedOut reports whether err only says that a probe ran out of time, so what it read until then still holds.
+func probeTimedOut(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, acp.ErrServiceTierLocked)
 }
 
 type configOptionSetter interface {
@@ -515,25 +524,34 @@ type configOptionSetter interface {
 }
 
 // probeModelEfforts selects each model that has no known efforts and adds to state the ones the agent then reports for
-// it. A model the agent does not confirm, or reports no efforts for, stays without any. It returns an error if ctx ends
-// first, since state is then incomplete.
-func probeModelEfforts(ctx context.Context, client configOptionSetter, sessionID string, opts []acp.ConfigOption, state *acp.SessionModelState) error {
+// it. A model the agent does not confirm, or reports no efforts for, stays without any. It selects none unless it knows
+// the current one to put back. It returns an error if ctx ends first, since state is then incomplete, if the agent
+// leaves the standard service tier, or if a model it may have changed cannot be put back.
+func probeModelEfforts(ctx context.Context, client configOptionSetter, sessionID string, opts []acp.ConfigOption, state *acp.SessionModelState) (err error) {
 	modelOpt := findConfigOption(opts, "model")
 	if state == nil || modelOpt == nil || len(modelOpt.Options) < 2 {
 		return ctx.Err()
 	}
 	known := modelsWithEfforts(state.AvailableModels)
 	current := cmp.Or(strings.TrimSpace(modelOpt.CurrentValue), strings.TrimSpace(state.CurrentModelID))
+	if current == "" {
+		return ctx.Err()
+	}
 	configID := modelOpt.ID
-	switched := false
+	// attempted is set once a selection is sent, changed once one may have reached the agent.
+	attempted, changed := false, false
 	// Some agents remember the last selected model, so put it back even when ctx has ended.
 	defer func() {
-		if !switched || current == "" {
+		if !attempted {
 			return
 		}
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, _ = client.SetConfigOption(restoreCtx, sessionID, configID, current)
+		_, restoreErr := client.SetConfigOption(restoreCtx, sessionID, configID, current)
+		// An agent that refused every selection still has its model, so its refusing this one too says nothing.
+		if restoreErr != nil && (changed || errors.Is(restoreErr, acp.ErrServiceTierLocked)) {
+			err = errors.Join(err, fmt.Errorf("restore model %s: %w", current, restoreErr))
+		}
 	}()
 	for _, v := range modelOpt.Options {
 		if ctx.Err() != nil {
@@ -543,13 +561,18 @@ func probeModelEfforts(ctx context.Context, client configOptionSetter, sessionID
 		if val == "" || isEffortOnly(val) || known[modelKey(val)] || modelKey(val) == modelKey(current) {
 			continue
 		}
-		next, err := client.SetConfigOption(ctx, sessionID, configID, val)
-		if err != nil {
-			// A cancelled request may still have reached the agent.
-			switched = switched || ctx.Err() != nil
+		attempted = true
+		next, setErr := client.SetConfigOption(ctx, sessionID, configID, val)
+		if errors.Is(setErr, acp.ErrServiceTierLocked) {
+			changed = true
+			return errors.Join(ctx.Err(), setErr)
+		}
+		if setErr != nil {
+			var refused *acp.Error
+			changed = changed || !errors.As(setErr, &refused)
 			continue
 		}
-		switched = true
+		changed = true
 		got := findConfigOption(next, "model")
 		if got == nil {
 			continue
@@ -791,11 +814,11 @@ func (m *HarnessManager) DiscoverModels(ctx context.Context, harnessID, accountI
 		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		modelsState, probeErr := probeFn(probeCtx, cfg)
 		cancel()
-		if probeErr != nil {
+		if probeErr != nil && (modelsState == nil || !probeTimedOut(probeErr)) {
 			m.recordProbeError(tgt, probeErr)
 			continue
 		}
-		m.recordProbeSuccess(tgt, modelsState)
+		m.recordProbe(tgt, modelsState, probeErr)
 	}
 
 	m.emitModels()
@@ -814,13 +837,18 @@ func (m *HarnessManager) recordProbeError(tgt probeTarget, err error) {
 	_ = m.saveModelRepoLocked(repo)
 }
 
-func (m *HarnessManager) recordProbeSuccess(tgt probeTarget, state *acp.SessionModelState) {
+// recordProbe replaces the catalog of tgt with the probed state. partialErr says why state is incomplete, if it is.
+func (m *HarnessManager) recordProbe(tgt probeTarget, state *acp.SessionModelState, partialErr error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	repo := m.loadModelRepoLocked()
 	key := accountCatalogKey(tgt.spec.id, tgt.accountID)
 	prev, hasPrev := repo.Accounts[key]
 	nowStr := m.now().UTC().Format(time.RFC3339)
+	probeError := ""
+	if partialErr != nil {
+		probeError = partialErr.Error()
+	}
 
 	prevACP := map[string]bool{}
 	prevEnabled := map[string]bool{}
@@ -887,7 +915,7 @@ func (m *HarnessManager) recordProbeSuccess(tgt probeTarget, state *acp.SessionM
 		Badge:          tgt.spec.badge,
 		CurrentModelID: currentBaseID,
 		LastProbedAt:   nowStr,
-		ProbeError:     "",
+		ProbeError:     probeError,
 		DriftDetected:  driftDetected,
 		DriftSummary:   driftSummary,
 		Models:         finalModels,

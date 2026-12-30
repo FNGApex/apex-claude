@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"apex/app/internal/acp"
 	"apex/app/internal/acp/acptest"
@@ -404,4 +406,187 @@ func TestDropCopiedEffortsStripsEmbeddedLabels(t *testing.T) {
 	wantEfforts(t, got, map[string][]string{
 		"a": {"high"}, "b": nil, "c": nil, "d": nil, "mine": {"persistent"},
 	})
+}
+
+// envSlowProbe runs the test binary as an agent that reports the efforts of model b and never answers a selection of c.
+const envSlowProbe = "APEX_TEST_SLOW_PROBE"
+
+func init() {
+	if os.Getenv(envSlowProbe) == "" {
+		return
+	}
+	options := func(model string, efforts ...string) []acp.ConfigOption {
+		return []acp.ConfigOption{modelOption(model, "a", "b", "c", "d"), effortOption(efforts[0], efforts...)}
+	}
+	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	for {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Value string `json:"value"`
+			} `json:"params"`
+		}
+		if in.Decode(&m) != nil {
+			os.Exit(0)
+		}
+		if m.ID == nil {
+			continue
+		}
+		result := map[string]any{}
+		switch m.Method {
+		case "initialize":
+			result["protocolVersion"] = 1
+		case "session/new":
+			result["sessionId"] = "slow-1"
+			result["configOptions"] = options("a", "medium", "high")
+		case "session/set_config_option":
+			switch m.Params.Value {
+			case "c":
+				continue
+			case "b":
+				result["configOptions"] = options("b", "low")
+			default:
+				result["configOptions"] = options(m.Params.Value, "medium", "high")
+			}
+		}
+		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
+	}
+}
+
+// discoveryFixture is a manager with one agy account whose probe the test supplies.
+func discoveryFixture(t *testing.T) (*HarnessManager, string, func() ProviderModelCatalog) {
+	t.Helper()
+	hm := NewHarnessManager(filepath.Join(t.TempDir(), "ApexCode"), nil)
+	binPath := filepath.Join(t.TempDir(), "agy-acp")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hm.mu.Lock()
+	hm.installs["agy"] = persistedHarnessInstall{Installed: true, BinPath: binPath}
+	hm.mu.Unlock()
+	acc, err := hm.AddAccount("agy", "Personal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hm, acc.ID, func() ProviderModelCatalog {
+		t.Helper()
+		snap, err := hm.DiscoverModels(context.Background(), "agy", acc.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(snap.Accounts, func(c ProviderModelCatalog) bool { return c.AccountID == acc.ID })
+		return snap.Accounts[i]
+	}
+}
+
+func TestProbeTimeoutSavesWhatItRead(t *testing.T) {
+	hm, accountID, catalog := discoveryFixture(t)
+	hm.probeModels = func(context.Context, acp.AgentConfig) (*acp.SessionModelState, error) {
+		return &acp.SessionModelState{CurrentModelID: "a", AvailableModels: []acp.ModelInfo{
+			{ModelID: "a"}, {ModelID: "b"}, {ModelID: "d:max"}, {ModelID: "gone"},
+		}}, nil
+	}
+	catalog()
+	if _, err := hm.SetModelEnabled("agy", accountID, "b", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hm.AddCustomModel("agy", accountID, "mine", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	hm.probeModels = func(ctx context.Context, _ acp.AgentConfig) (*acp.SessionModelState, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return defaultProbeProviderModels(ctx, acp.AgentConfig{ID: "agy", Command: acptest.Command(),
+			Args: acptest.Args(), Env: []string{envSlowProbe + "=1", "GORACE=atexit_sleep_ms=0"}})
+	}
+	got := catalog()
+	if !strings.Contains(got.ProbeError, context.DeadlineExceeded.Error()) {
+		t.Errorf("probe error = %q", got.ProbeError)
+	}
+	efforts, enabled := map[string][]string{}, map[string]bool{}
+	for _, m := range got.Models {
+		efforts[m.ID], enabled[m.ID] = m.Efforts, m.Enabled
+	}
+	wantEfforts(t, efforts, map[string][]string{"a": {"medium", "high"}, "b": {"low"}, "c": nil, "d": nil, "mine": nil})
+	for _, id := range []string{"c", "d"} {
+		if efforts[id] != nil {
+			t.Errorf("%s: efforts = %#v, want nil", id, efforts[id])
+		}
+	}
+	if enabled["b"] || !enabled["mine"] {
+		t.Errorf("enabled = %v", enabled)
+	}
+}
+
+// tierLockedModels changes the model and only then fails on the service tier, and can fail to put the model back.
+type tierLockedModels struct {
+	selected  []string
+	err       error
+	restoreOK bool
+}
+
+func (s *tierLockedModels) SetConfigOption(_ context.Context, _, _, value string) ([]acp.ConfigOption, error) {
+	s.selected = append(s.selected, value)
+	if value != "a" {
+		return nil, s.err
+	}
+	if s.restoreOK {
+		return nil, nil
+	}
+	return nil, errRestore
+}
+
+var errRestore = errors.New("restore failed")
+
+func TestProbeRestoresAndReportsFailures(t *testing.T) {
+	opts := []acp.ConfigOption{modelOption("a", "a", "b")}
+	for _, tc := range []struct {
+		name string
+		err  error
+		ok   bool
+		want []error
+	}{
+		{"tier locked", acp.ErrServiceTierLocked, true, []error{acp.ErrServiceTierLocked}},
+		{"tier locked, not restored", acp.ErrServiceTierLocked, false, []error{acp.ErrServiceTierLocked, errRestore}},
+		{"reply lost, not restored", errors.New("lost"), false, []error{errRestore}},
+		{"refused", &acp.Error{Code: -32602, Message: "no"}, false, nil},
+	} {
+		client := &tierLockedModels{err: tc.err, restoreOK: tc.ok}
+		err := probeModelEfforts(context.Background(), client, "s", opts, mergeConfigOptionModels(nil, opts))
+		if (err == nil) != (tc.want == nil) {
+			t.Errorf("%s: error = %v", tc.name, err)
+		}
+		for _, want := range tc.want {
+			if !errors.Is(err, want) {
+				t.Errorf("%s: error = %v, want %v", tc.name, err, want)
+			}
+		}
+		if want := []string{"b", "a"}; !slices.Equal(client.selected, want) {
+			t.Errorf("%s: selected %v, want %v", tc.name, client.selected, want)
+		}
+	}
+
+	// Without a current model none could be put back.
+	client := &tierLockedModels{}
+	unknown := []acp.ConfigOption{modelOption("", "a", "b")}
+	if err := probeModelEfforts(context.Background(), client, "s", unknown, &acp.SessionModelState{}); err != nil || client.selected != nil {
+		t.Errorf("selected %v, error %v", client.selected, err)
+	}
+}
+
+func TestProbeTierLockedKeepsCatalog(t *testing.T) {
+	hm, _, catalog := discoveryFixture(t)
+	hm.probeModels = func(context.Context, acp.AgentConfig) (*acp.SessionModelState, error) {
+		return &acp.SessionModelState{CurrentModelID: "a", AvailableModels: []acp.ModelInfo{{ModelID: "a"}, {ModelID: "b:high"}}}, nil
+	}
+	good := catalog()
+	hm.probeModels = func(context.Context, acp.AgentConfig) (*acp.SessionModelState, error) {
+		return nil, errors.Join(context.DeadlineExceeded, acp.ErrServiceTierLocked)
+	}
+	got := catalog()
+	if !strings.Contains(got.ProbeError, acp.ErrServiceTierLocked.Error()) || !reflect.DeepEqual(got.Models, good.Models) {
+		t.Errorf("probe error = %q, models = %+v", got.ProbeError, got.Models)
+	}
 }
