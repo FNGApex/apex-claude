@@ -1,3 +1,5 @@
+#Requires -Version 7.3
+
 <#
 .SYNOPSIS
 Runs this checkout's Go tests on Linux under WSL2, from Windows PowerShell.
@@ -7,7 +9,7 @@ Runs `go test` inside a WSL distro against the working tree as it is on disk (un
 cross-compiling and no Git Bash path mangling. WSL translates the Windows directory itself (wsl.exe --cd), and every
 value reaches Linux as its own argument, so regexes and paths need no extra quoting.
 
-Go must be installed inside the distro. It is looked up on the login-shell PATH, then in the usual install
+Needs PowerShell 7.3 or newer (pwsh). Go must be installed inside the distro. It is looked up on the login-shell PATH, then in the usual install
 directories. The script exits with `go test`'s own exit code, or 127 when wsl.exe or Go is missing.
 
 The tree is read through /mnt/<drive>, so it is slower than a native Linux checkout. In a linked git worktree, Linux
@@ -109,7 +111,8 @@ exec go "$@"
 
 $wslArgs = @()
 if ($Distro) { $wslArgs += @('--distribution', $Distro) }
-$wslArgs += @('--cd', $moduleDir, '--exec', 'bash', '-lc', $bash, 'test-linux-wsl', ($workOff ? 'off' : 'default'))
+$workSwitch = if ($workOff) { 'off' } else { 'default' }
+$wslArgs += @('--cd', $moduleDir, '--exec', 'bash', '-lc', $bash, 'test-linux-wsl', $workSwitch)
 $wslArgs += $goArgs
 
 # wsl.exe writes its own errors (unknown distro, bad directory) as UTF-16 unless told otherwise.
