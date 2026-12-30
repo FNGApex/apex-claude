@@ -92,30 +92,50 @@ describe('virtual coordinates and reader anchoring', () => {
     const ids = ['a', 'b', 'c', 'd'];
     const before = layout(ids, [50, 50, 900, 100]);
     const after = layout(ids, [70, 49.75, 100, 600]);
-    expect(readerTarget(before, after, view(110), 110)).toBe(129.75);
-    expect(readerTarget(before, after, view(109), 109)).toBe(129);
-    expect(readerTarget(before, after, view(25), 25)).toBe(25);
-    expect(readerTarget(after, after, view(130), 130, -0.25)).toBe(129.75);
-    expect(readerTarget(after, before, view(130), 130, -0.25)).toBe(110);
+    expect(readerTarget(before, after, view(110), 110).top).toBe(129.75);
+    expect(readerTarget(before, after, view(109), 109).top).toBe(129);
+    expect(readerTarget(before, after, view(25), 25).top).toBe(25);
+    expect(readerTarget(after, after, view(130), 130, -0.25).top).toBe(129.75);
+    expect(readerTarget(after, before, view(130), 130, -0.25).top).toBe(110);
   });
 
   it('uses live movement during history fetch and excludes appended output and the removed banner', () => {
     const before = layout(['a', 'b', 'c'], [100, 100, 800], 54.5);
     const page = layout(['x', 'y', 'a', 'b', 'c', 'new'], [300, 200, 150, 120, 800, 900]);
     // Reader moved from the load bar to b. Include x, y and growth of a only.
-    const top = readerTarget(before, page, view(180, 2480), 0);
+    const { top } = readerTarget(before, page, view(180, 2480), 0);
     expect(top).toBe(685.5);
-    expect(readerTarget(page, page, view(top, 2480), top)).toBe(top);
+    expect(readerTarget(page, page, view(top, 2480), top).top).toBe(top);
     const measured = layout(['x', 'y', 'a', 'b', 'c', 'new'], [320, 195, 150, 120, 800, 1100]);
-    expect(readerTarget(page, measured, view(top, 2695), top)).toBe(top + 15);
-    expect(readerTarget(before, page, view(0, 2480), 0)).toBe(455.5);
+    expect(readerTarget(page, measured, view(top, 2695), top).top).toBe(top + 15);
+    expect(readerTarget(before, page, view(0, 2480), 0).top).toBe(455.5);
+  });
+
+  it.each([0, 24])('keeps the original first row through late prepend growth at %i', (start) => {
+    const before = layout(['a', 'b'], [100, 800], 46);
+    const ids = ['x', 'y', 'a', 'b'];
+    const page = layout(ids, [300, 200, 100, 800]);
+    const first = readerTarget(before, page, view(start, 1424), start);
+    expect(first.top).toBe(start + 464);
+    expect(first.anchor?.offset).toBe(start - 46);
+    const anchored = { ...page, anchor: first.anchor };
+    const measured = layout(ids, [300, 700, 100, 800]);
+    const second = readerTarget(anchored, measured, view(first.top, 1924), first.top);
+    expect(second.top).toBe(first.top + 500);
+    expect(measured.origin + measured.metrics.offsets[2] - second.top).toBe(46 - start);
+
+    // Moving into y or jumping there explicitly releases the old first row.
+    const moved = readerTarget(anchored, measured, view(first.top - 10, 1924), first.top);
+    expect(moved.top).toBe(first.top - 10);
+    expect(moved.anchor).toBeUndefined();
+    expect(readerTarget(page, measured, view(first.top, 1924), first.top).top).toBe(first.top);
   });
 
   it('counts browser clamping once when the rows above shrink and tolerates eviction', () => {
     const before = layout(['a', 'b'], [800, 390]);
     const after = layout(['a', 'b'], [600, 390]);
-    expect(readerTarget(before, after, view(800, 1000), 950)).toBe(750);
-    expect(readerTarget(before, layout(['c'], [900]), view(450), 450)).toBe(450);
+    expect(readerTarget(before, after, view(800, 1000), 950).top).toBe(750);
+    expect(readerTarget(before, layout(['c'], [900]), view(450), 450).top).toBe(450);
   });
 });
 
