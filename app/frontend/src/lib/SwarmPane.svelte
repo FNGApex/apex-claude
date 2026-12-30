@@ -46,6 +46,7 @@
     type SwarmEdgeKind,
     type SwarmRadialGraph,
   } from './swarmGraph';
+  import { formatDisplayPath } from './paths';
   import type { ThreadsState } from './threads';
   import type {
     AgySwarmLogEntry,
@@ -2708,7 +2709,7 @@
                 <div class="member-task">{tsk}</div>
               {/if}
               {#if isApex && m.worktreePath}
-                <div class="member-wt truncate" title={m.worktreePath} translate="no">{m.worktreePath}</div>
+                <div class="member-wt truncate" title={m.worktreePath} translate="no">{formatDisplayPath(m.worktreePath, { cwd: primaryRepoPath, workspaceRoots: activeSwarm?.repoPaths })}</div>
               {/if}
               <div class="member-actions">
                 <button

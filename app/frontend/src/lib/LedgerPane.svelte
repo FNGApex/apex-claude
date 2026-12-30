@@ -8,6 +8,7 @@
     type CloseReasonPrefix,
   } from './apex';
   import { parseApexError, type BackendClient } from './backend';
+  import { formatDisplayPath } from './paths';
   import type { ApexChangedEvent, LedgerItemDetail } from './types';
 
   interface Props {
@@ -544,7 +545,7 @@
             {#if item.path}
               <div class="meta-chip meta-file" title={item.path}>
                 <span class="meta-k">File</span>
-                <span class="meta-v mono truncate">{item.path}</span>
+                <span class="meta-v mono truncate">{formatDisplayPath(item.path, { cwd: repoPath })}</span>
               </div>
             {/if}
           </section>
