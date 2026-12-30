@@ -111,13 +111,23 @@
   import {
     blockMeasureKey,
     buildLayoutMetrics,
-    computeScrollAnchorDelta,
     computeVirtualWindow,
     DEFAULT_VIEWPORT_HEIGHT,
-    estimateBlockHeight,
     pruneMeasuredHeights,
     resolveOffscreenJumpTarget,
+    rowPaddingTop,
   } from './virtual';
+  import {
+    bottomOffset,
+    consumesScroll,
+    createViewportSync,
+    followsInput,
+    followsScroll,
+    listScrollTop,
+    readerTarget,
+    scrollKeyDirection,
+    type ReaderLayout,
+  } from './scrollState';
 
   interface Props {
     client: BackendClient;
@@ -967,7 +977,12 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(DEFAULT_VIEWPORT_HEIGHT);
   let measureRevision = $state(0);
-  const measuredHeights = new Map<string, number>();
+  let listEl: HTMLDivElement | undefined = $state();
+  let listOrigin = $state(0);
+  let measuredHeights = $derived.by(() => {
+    void threadId;
+    return new Map<string, number>();
+  });
 
   let session = $derived(thread.session);
   let effectiveCwd = $derived((session.cwd || thread.info.cwd || '').trim());
@@ -1162,7 +1177,11 @@
     void measureRevision;
     return buildLayoutMetrics(displayBlocks, measuredHeights);
   });
-  let virtualWindow = $derived(computeVirtualWindow(layoutMetrics, scrollTop, viewportHeight));
+  let virtualWindow = $derived(computeVirtualWindow(
+    layoutMetrics,
+    listScrollTop(pinnedToBottom, scrollTop, listOrigin, layoutMetrics.totalHeight, viewportHeight),
+    viewportHeight,
+  ));
   let visibleBlocks = $derived(
     displayBlocks.slice(virtualWindow.startIndex, virtualWindow.endIndex),
   );
@@ -1174,26 +1193,6 @@
         copyTimer = null;
       }
     };
-  });
-
-  // Track stream viewport height via ResizeObserver.
-  $effect(() => {
-    const el = streamEl;
-    if (!el) return;
-    if (el.clientHeight > 0) {
-      viewportHeight = el.clientHeight;
-    }
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const nextH = entry.contentRect.height || el.clientHeight;
-        if (nextH > 0 && Math.abs(nextH - viewportHeight) >= 1) {
-          viewportHeight = nextH;
-        }
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
   });
 
   // Save outgoing thread's draft, load incoming thread's draft, clear transient UI state,
@@ -1227,10 +1226,13 @@
       slashMenuDismissed = false;
       fileMenuItems = [];
       fileMenuDismissed = false;
-      measuredHeights.clear();
       groupCollapsedOverrides = {};
-      scrollTop = 0;
-      measureRevision += 1;
+      viewportSync.cancel();
+      hasScrollBaseline = false;
+      readerLayout = undefined;
+      remainder = 0;
+      scrollTop = streamEl?.scrollTop ?? 0;
+      listOrigin = 0;
       void tick().then(resizePrompt);
     }
   });
@@ -1473,96 +1475,146 @@
     }
   });
 
-  // Sticky auto-scroll to bottom while streaming (paused while actively navigating search hits).
-  $effect(() => {
-    void threadId;
-    void session.blocks.length;
-    void session.blocks.at(-1);
-    void activePermission?.requestId;
-    void activeQuestion?.requestId;
-    const totalHeight = layoutMetrics.totalHeight;
-    if (!pinnedToBottom || !streamEl || (searchOpen && activeSearchQuery.length > 0)) return;
-    const targetTop = Math.max(0, totalHeight - viewportHeight);
-    const currentTop = untrack(() => scrollTop);
-    if (Math.abs(currentTop - targetTop) > 1) {
-      scrollTop = targetTop;
-    }
-    void tick().then(() => {
-      if (streamEl && pinnedToBottom) {
-        streamEl.scrollTop = streamEl.scrollHeight;
-        const clamped = streamEl.scrollTop;
-        if (Math.abs(untrack(() => scrollTop) - clamped) > 1) {
-          scrollTop = clamped;
-        }
-      }
-    });
-  });
-
-  interface MeasureParams {
-    key: string;
-    index: number;
-    block: DisplayBlock;
+  // All size notifications share one post-render read. Never retain an action's
+  // old block/index across a keyed row update or a canvas reused for another thread.
+  let sizeObserver: ResizeObserver | undefined;
+  function observeStreamSize(node: HTMLElement) {
+    if (typeof ResizeObserver === 'undefined') return;
+    sizeObserver ??= new ResizeObserver(() => void viewportSync.schedule());
+    sizeObserver.observe(node, { box: 'border-box' });
+    return { destroy: () => sizeObserver?.unobserve(node) };
   }
 
-  function recordMeasuredHeight(params: MeasureParams, rawHeight: number): void {
-    if (!Number.isFinite(rawHeight) || rawHeight <= 0) return;
-    const prev = measuredHeights.get(params.key);
-    const oldHeight = prev ?? estimateBlockHeight(params.block);
-    if (prev !== undefined && Math.abs(rawHeight - prev) < 0.5) {
+  function measureRows(list: HTMLElement): void {
+    let changed = false;
+    for (const node of list.children) {
+      if (!(node instanceof HTMLElement) || node.dataset.blockIndex === undefined) continue;
+      const block = displayBlocks[Number(node.dataset.blockIndex)];
+      if (!block || block.id !== node.dataset.blockId) continue;
+      const key = blockMeasureKey(block);
+      const height = node.getBoundingClientRect().height;
+      if (Number.isFinite(height) && height > 0 && measuredHeights.get(key) !== height) {
+        measuredHeights.set(key, height);
+        changed = true;
+      }
+    }
+    if (changed) measureRevision += 1;
+  }
+
+  let readerLayout: ReaderLayout | undefined;
+  let remainder = 0;
+  let hasScrollBaseline = false;
+  const viewportSync = createViewportSync(tick, () => {
+    const el = streamEl;
+    if (!el?.clientHeight || document.hidden) {
+      hasScrollBaseline = false;
+      return 'done';
+    }
+    const gap = bottomOffset(el) - el.scrollTop;
+    syncViewport(el);
+    if (!pinnedToBottom || !listEl) return 'done';
+    return gap > 2 ? 'growing' : 'pinned';
+  }, globalThis);
+
+  function stopFollowing(): void {
+    viewportSync.cancel();
+    pinnedToBottom = false;
+    if (streamEl) scrollTop = streamEl.scrollTop;
+  }
+
+  function readScroll(el: HTMLElement): void {
+    // Also check before a pending frame writes, since native scrollbar drags
+    // can change scrollTop before Chromium delivers the scroll event.
+    const follow = followsScroll(pinnedToBottom, hasScrollBaseline ? scrollTop : undefined, el);
+    hasScrollBaseline = true;
+    if (follow !== pinnedToBottom) {
+      viewportSync.cancel();
+      pinnedToBottom = follow;
+    }
+    if (scrollTop !== el.scrollTop) remainder = 0;
+    scrollTop = el.scrollTop;
+    viewportHeight = el.clientHeight;
+  }
+
+  function syncViewport(el: HTMLElement): void {
+    const lastTop = scrollTop;
+    readScroll(el);
+    const list = listEl;
+    if (!list) {
+      readerLayout = undefined;
       return;
     }
-    const blockTop = layoutMetrics.offsets[params.index] ?? 0;
-    measuredHeights.set(params.key, rawHeight);
-    measureRevision += 1;
-    if (streamEl) {
-      const delta = computeScrollAnchorDelta({
-        pinnedToBottom,
-        blockTop,
-        currentScrollTop: streamEl.scrollTop,
-        oldHeight,
-        newHeight: rawHeight,
-      });
-      if (delta !== 0) {
-        streamEl.scrollTop += delta;
-        scrollTop = streamEl.scrollTop;
+    listOrigin = list.getBoundingClientRect().top - el.getBoundingClientRect().top
+      - el.clientTop + el.scrollTop;
+    measureRows(list);
+    const next = { blocks: displayBlocks, metrics: layoutMetrics, origin: listOrigin };
+    if (pinnedToBottom) {
+      remainder = 0;
+      el.scrollTop = el.scrollHeight;
+    } else if (readerLayout) {
+      const target = readerTarget(readerLayout, next, el, lastTop, remainder);
+      if (target !== scrollTop + remainder) {
+        el.scrollTop = target;
+        remainder = target - el.scrollTop;
       }
     }
+    readerLayout = next;
+    scrollTop = el.scrollTop;
   }
 
-  function measureBlock(node: HTMLElement, initial: MeasureParams) {
-    let current = initial;
-    const measure = (): void => {
-      const rectHeight = node.getBoundingClientRect().height;
-      const height = rectHeight > 0 ? rectHeight : node.offsetHeight;
-      recordMeasuredHeight(current, height);
-    };
+  $effect(() => {
+    void threadId;
+    void thread.hydrated;
+    void focused;
+    void session.hasEarlierHistory;
+    void session.truncated;
+    void virtualWindow;
+    void listEl;
+    void streamEl;
+    void viewportSync.schedule();
+  });
 
-    measure();
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => {
-        measure();
-      });
-      ro.observe(node);
-    }
-
-    return {
-      update(next: MeasureParams) {
-        const keyChanged = next.key !== current.key;
-        current = next;
-        if (keyChanged) {
-          measure();
-        }
-      },
-      destroy() {
-        ro?.disconnect();
-        ro = null;
-      },
+  $effect(() => {
+    const wake = () => {
+      viewportSync.cancel();
+      hasScrollBaseline = false;
+      if (!document.hidden && streamEl) {
+        scrollTop = streamEl.scrollTop;
+        void viewportSync.schedule();
+      }
     };
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      window.removeEventListener('focus', wake);
+      document.removeEventListener('visibilitychange', wake);
+      viewportSync.cancel();
+      sizeObserver?.disconnect();
+    };
+  });
+
+  function jumpToBlock(blockId: string, align: 'nearest' | 'center'): void {
+    if (!streamEl) return;
+    const jump = resolveOffscreenJumpTarget(
+      displayBlocks,
+      layoutMetrics,
+      blockId,
+      streamEl.scrollTop - listOrigin,
+      streamEl.clientHeight || viewportHeight,
+      align,
+    );
+    if (!jump) return;
+    stopFollowing();
+    remainder = 0;
+    readerLayout = { blocks: displayBlocks, metrics: layoutMetrics, origin: listOrigin };
+    streamEl.scrollTop = listOrigin + jump.targetScrollTop;
+    scrollTop = streamEl.scrollTop;
   }
 
   async function scrollToActiveMatch(index: number): Promise<void> {
     if (index < 0 || index >= searchResult.matches.length) return;
+    stopFollowing();
+    const generation = viewportSync.generation;
     const hit = searchResult.matches[index];
     if (hit.parentGroupId) {
       groupCollapsedOverrides = { ...groupCollapsedOverrides, [hit.parentGroupId]: false };
@@ -1573,25 +1625,14 @@
     if (hit.parentGroupId || hit.collapsible) {
       await tick();
     }
-    if (!streamEl) return;
-    const jump = resolveOffscreenJumpTarget(
-      displayBlocks,
-      layoutMetrics,
-      hit.blockId,
-      streamEl.scrollTop,
-      viewportHeight,
-      'center',
-    );
-    if (jump) {
-      pinnedToBottom = false;
-      scrollTop = jump.targetScrollTop;
-      streamEl.scrollTop = jump.targetScrollTop;
-    }
+    if (!streamEl || generation !== viewportSync.generation) return;
+    jumpToBlock(hit.blockId, 'center');
+    const jumpGeneration = viewportSync.generation;
     await tick();
-    if (!streamEl) return;
+    if (!streamEl || jumpGeneration !== viewportSync.generation) return;
     const el = streamEl.querySelector<HTMLElement>(`mark[data-match-index="${index}"]`);
     if (el) {
-      pinnedToBottom = false;
+      syncViewport(streamEl);
       el.scrollIntoView({ block: 'center' });
       scrollTop = streamEl.scrollTop;
     }
@@ -1677,66 +1718,104 @@
     loadingHistory = true;
     localError = null;
     const tid = threadId;
+    const switches = threadSwitches;
     try {
       const maxPages = loadAll ? 40 : 1;
       let cursor = session.oldestSeq;
       for (let i = 0; i < maxPages; i += 1) {
         if (tid !== threadId) break;
-        const prevHeight = streamEl?.scrollHeight ?? 0;
-        const prevTop = streamEl?.scrollTop ?? 0;
         const page = await client.loadThreadHistory(tid, cursor, loadAll ? 1000 : 500);
-        if (tid !== threadId) break;
+        if (tid !== threadId || switches !== threadSwitches || !streamEl) break;
+        // The regular layout reconciliation anchors the current reader after
+        // the page arrives, even if they moved or new output streamed meanwhile.
         onUpdateSession(tid, (s) =>
           prependHistoryPage(s, page.events, page.hasMore, page.oldestSeq),
         );
         await tick();
-        if (streamEl) {
-          const delta = streamEl.scrollHeight - prevHeight;
-          if (delta > 0) {
-            streamEl.scrollTop = prevTop + delta;
-            scrollTop = streamEl.scrollTop;
-          }
-        }
         if (!page.hasMore || page.events.length === 0 || (page.oldestSeq > 0 && page.oldestSeq >= cursor && cursor > 0)) {
           break;
         }
         cursor = page.oldestSeq;
       }
     } catch (err) {
-      localError = formatError(err);
+      if (tid === threadId && switches === threadSwitches) localError = formatError(err);
     } finally {
-      if (tid === threadId) {
+      if (tid === threadId && switches === threadSwitches) {
         loadingHistory = false;
       }
     }
   }
 
-  function handleStreamScroll(): void {
-    if (!streamEl) return;
-    scrollTop = streamEl.scrollTop;
-    if (streamEl.clientHeight > 0 && streamEl.clientHeight !== viewportHeight) {
-      viewportHeight = streamEl.clientHeight;
+  function nestedScrollerConsumes(event: Event, el: HTMLElement, direction: number): boolean {
+    for (const node of event.composedPath()) {
+      if (node === el) break;
+      if (!(node instanceof HTMLElement) || node.scrollHeight <= node.clientHeight) continue;
+      const style = getComputedStyle(node);
+      if (/^(auto|scroll|overlay)$/.test(style.overflowY)
+        && consumesScroll(node, direction, style.overscrollBehaviorY !== 'auto')) return true;
     }
-    const distanceFromBottom = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
-    pinnedToBottom = distanceFromBottom < 24;
-    if (streamEl.scrollTop <= 24 && !pinnedToBottom && session.hasEarlierHistory && !loadingHistory) {
+    return false;
+  }
+
+  $effect(() => {
+    const el = streamEl;
+    if (!el) return;
+    let touchY: number | undefined;
+    function intent(event: Event, direction: number): void {
+      if (!el || !direction || event.defaultPrevented || nestedScrollerConsumes(event, el, direction)) return;
+      const follow = followsInput(pinnedToBottom, direction, el);
+      if (follow !== pinnedToBottom) {
+        if (follow) scrollToBottom();
+        else stopFollowing();
+      }
+    }
+    const wheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) intent(event, event.deltaY);
+    };
+    const touchStart = (event: TouchEvent) => {
+      touchY = event.touches.length === 1 ? event.touches[0].clientY : undefined;
+    };
+    const touchMove = (event: TouchEvent) => {
+      const next = event.touches.length === 1 ? event.touches[0].clientY : undefined;
+      if (next !== undefined && touchY !== undefined) intent(event, touchY - next);
+      touchY = next;
+    };
+    const keydown = (event: KeyboardEvent) => {
+      if (event.altKey || event.metaKey || event.ctrlKey || isEditableTarget(event.target)) return;
+      if (event.key === ' ' && event.target instanceof Element && event.target.closest('button')) return;
+      intent(event, scrollKeyDirection(event.key, event.shiftKey));
+    };
+    const pointerDown = (event: PointerEvent) => {
+      if (event.button !== 0 || event.target !== el || bottomOffset(el) <= 0) return;
+      const x = event.clientX - el.getBoundingClientRect().left - el.clientLeft;
+      if (x < 0 || x >= el.clientWidth) stopFollowing();
+    };
+    const events = new AbortController();
+    const options = { passive: true, signal: events.signal };
+    el.addEventListener('wheel', wheel, options);
+    el.addEventListener('touchstart', touchStart, options);
+    el.addEventListener('touchmove', touchMove, options);
+    el.addEventListener('keydown', keydown, options);
+    el.addEventListener('pointerdown', pointerDown, options);
+    return () => events.abort();
+  });
+
+  function handleStreamScroll(): void {
+    const el = streamEl;
+    if (!el?.clientHeight || document.hidden) return;
+    if (!pinnedToBottom && scrollTop > bottomOffset(el)) syncViewport(el);
+    else readScroll(el);
+    if (pinnedToBottom && bottomOffset(el) - scrollTop > 2) void viewportSync.schedule();
+    if (scrollTop <= 24 && !pinnedToBottom && session.hasEarlierHistory && !loadingHistory) {
       void handleLoadEarlierHistory(false);
     }
   }
 
   function scrollToBottom(): void {
+    viewportSync.cancel();
     pinnedToBottom = true;
-    const targetTop = Math.max(0, layoutMetrics.totalHeight - viewportHeight);
-    scrollTop = targetTop;
-    if (streamEl) {
-      streamEl.scrollTop = streamEl.scrollHeight;
-      void tick().then(() => {
-        if (streamEl && pinnedToBottom) {
-          streamEl.scrollTop = streamEl.scrollHeight;
-          scrollTop = streamEl.scrollTop;
-        }
-      });
-    }
+    if (streamEl) scrollTop = streamEl.scrollTop;
+    void viewportSync.schedule();
   }
 
   function resizePrompt(): void {
@@ -1769,21 +1848,10 @@
 
   async function focusBlockElement(blockId: string | null): Promise<void> {
     if (!blockId || !streamEl) return;
-    const jump = resolveOffscreenJumpTarget(
-      displayBlocks,
-      layoutMetrics,
-      blockId,
-      streamEl.scrollTop,
-      viewportHeight,
-      'nearest',
-    );
-    if (jump && Math.abs(jump.targetScrollTop - streamEl.scrollTop) >= 1) {
-      pinnedToBottom = false;
-      scrollTop = jump.targetScrollTop;
-      streamEl.scrollTop = jump.targetScrollTop;
-    }
+    jumpToBlock(blockId, 'nearest');
+    const generation = viewportSync.generation;
     await tick();
-    if (!streamEl) return;
+    if (!streamEl || generation !== viewportSync.generation) return;
     const button =
       streamEl.querySelector<HTMLButtonElement>(
         `button[data-block-id="${CSS.escape(blockId)}"]`,
@@ -1792,7 +1860,8 @@
         `[data-block-id="${CSS.escape(blockId)}"] button[data-slot="collapsible-trigger"]`,
       );
     if (button) {
-      button.focus();
+      syncViewport(streamEl);
+      button.focus({ preventScroll: true });
       button.scrollIntoView({ block: 'nearest' });
       scrollTop = streamEl.scrollTop;
     }
@@ -3117,6 +3186,7 @@
     <div
       class="stream"
       bind:this={streamEl}
+      use:observeStreamSize
       onscroll={handleStreamScroll}
       role="log"
       aria-live="polite"
@@ -3129,7 +3199,7 @@
         </div>
       {:else}
         {#if session.hasEarlierHistory}
-          <div class="history-load-bar">
+          <div class="history-load-bar" use:observeStreamSize>
             <button
               type="button"
               class="history-load-btn"
@@ -3148,7 +3218,7 @@
             </button>
           </div>
         {:else if session.truncated}
-          <div class="stream-cap-notice">
+          <div class="stream-cap-notice" use:observeStreamSize>
             Earlier events from this legacy session were truncated before full archiving was enabled.
           </div>
         {/if}
@@ -3178,7 +3248,7 @@
             </div>
           </div>
         {:else}
-          <div class="virtual-list" data-total-blocks={displayBlocks.length}>
+          <div class="virtual-list" bind:this={listEl} use:observeStreamSize data-total-blocks={displayBlocks.length}>
             {#if virtualWindow.topSpacerPx > 0}
               <div
                 class="virtual-spacer"
@@ -3206,9 +3276,10 @@
                 class:is-message-bubble={isMessageBubble}
                 class:is-collapsible={isCollapsible && !parsedA2A}
                 class:is-turn-switch={isTurnSwitch}
+                style:padding-top="{rowPaddingTop(blockIndex, isCollapsible && !parsedA2A, isTurnSwitch)}px"
                 data-block-index={blockIndex}
                 data-block-id={block.id}
-                use:measureBlock={{ key: blockMeasureKey(block), index: blockIndex, block }}
+                use:observeStreamSize
               >
                 {#if block.kind === 'user'}
                   {#if legacyA2A}
@@ -4639,6 +4710,7 @@
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
+    overflow-anchor: none;
     padding: 10px 14px 14px;
     display: flex;
     flex-direction: column;
@@ -4650,7 +4722,6 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
     flex-shrink: 0;
   }
 
@@ -4669,15 +4740,6 @@
     align-items: flex-start;
     padding: 4px 0;
     flex-shrink: 0;
-  }
-
-  .virtual-row.is-turn-switch {
-    margin-top: 6px;
-  }
-
-  .virtual-row[data-block-index='0'] {
-    margin-top: 0;
-    padding-top: 0;
   }
 
   .virtual-row.is-collapsible {
@@ -4703,11 +4765,6 @@
     width: 100%;
     align-items: stretch;
     padding: 4px 0;
-  }
-
-  .virtual-row[data-block-index='0'].is-user,
-  .virtual-row[data-block-index='0'].is-message-bubble {
-    padding-top: 0;
   }
 
   .history-load-bar {

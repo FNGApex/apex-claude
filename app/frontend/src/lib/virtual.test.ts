@@ -11,12 +11,12 @@ import {
 import {
   blockMeasureKey,
   buildLayoutMetrics,
-  computeScrollAnchorDelta,
   computeScrollOffsetForIndex,
   computeVirtualWindow,
   estimateBlockHeight,
   pruneMeasuredHeights,
   resolveOffscreenJumpTarget,
+  rowPaddingTop,
 } from './virtual';
 
 function buildLargeStream(blockCount: number): StreamBlock[] {
@@ -233,40 +233,38 @@ describe('virtualized TUI scrollback', () => {
     expect(stayTop).toBe(jump!.targetScrollTop);
   });
 
-  it('never fights sticky-bottom during scrollTop compensation and prunes evicted heights', () => {
-    // Sticky bottom active -> always 0 even when an above-viewport block grows.
-    expect(
-      computeScrollAnchorDelta({
-        pinnedToBottom: true,
-        blockTop: 100,
-        currentScrollTop: 500,
-        oldHeight: 40,
-        newHeight: 160,
-      }),
-    ).toBe(0);
+  it('covers the entire clamped viewport after a shrink, even with no overscan', () => {
+    const blocks = buildLargeStream(200);
+    const metrics = buildLayoutMetrics(blocks);
+    const win = computeVirtualWindow(metrics, 1_000_000, 980, { overscanPx: 0, minOverscanItems: 0 });
+    expect(win.topSpacerPx).toBeLessThanOrEqual(metrics.totalHeight - 980);
+    expect(win.endIndex).toBe(blocks.length);
+    expect(win.bottomSpacerPx).toBe(0);
+  });
 
-    // Unpinned + above viewport -> compensates by exact delta.
-    expect(
-      computeScrollAnchorDelta({
-        pinnedToBottom: false,
-        blockTop: 100,
-        currentScrollTop: 500,
-        oldHeight: 40,
-        newHeight: 160,
-      }),
-    ).toBe(120);
+  it('counts fractional border boxes with turn and gap padding exactly once', () => {
+    expect(rowPaddingTop(0, false, false)).toBe(0);
+    expect(rowPaddingTop(1, true, false)).toBe(4);
+    expect(rowPaddingTop(2, false, true)).toBe(12);
+    const blocks = buildLargeStream(2000);
+    const measured = new Map<string, number>();
+    let total = 0;
+    for (const [i, block] of blocks.entries()) {
+      const tool = block.kind === 'tool_call';
+      const padding = rowPaddingTop(i, tool, i % 2 === 0);
+      measured.set(blockMeasureKey(block), 20.125 + padding + (tool ? 2 : 4));
+      total += 20.125 + (tool ? 2 : 4);
+      if (i > 0) total += (tool ? 2 : 4) + 2 + (i % 2 === 0 ? 6 : 0);
+    }
+    expect(buildLayoutMetrics(blocks, measured).totalHeight).toBe(total);
+    measured.set(blockMeasureKey(blocks[0]), 0);
+    measured.set(blockMeasureKey(blocks[1]), Number.NaN);
+    expect(buildLayoutMetrics(blocks, measured).offsets[2]).toBe(
+      estimateBlockHeight(blocks[0]) + estimateBlockHeight(blocks[1]),
+    );
+  });
 
-    // Unpinned + below viewport top -> 0 (no scroll jump).
-    expect(
-      computeScrollAnchorDelta({
-        pinnedToBottom: false,
-        blockTop: 600,
-        currentScrollTop: 500,
-        oldHeight: 40,
-        newHeight: 160,
-      }),
-    ).toBe(0);
-
+  it('prunes evicted heights', () => {
     // Prunes evicted block keys from measured height map.
     const blocks = buildLargeStream(10);
     const measured = new Map<string, number>();

@@ -261,7 +261,13 @@ export function computeVirtualWindow(
   }
 
   const safeViewport = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT;
-  const safeScrollTop = clamp(Number.isFinite(scrollTop) ? scrollTop : 0, 0, totalHeight);
+  // Content shrink can clamp the browser before a scroll event reaches the component.
+  // Include the entire last viewport even when the old offset exceeds the new total.
+  const safeScrollTop = clamp(
+    Number.isFinite(scrollTop) ? scrollTop : 0,
+    0,
+    Math.max(0, totalHeight - safeViewport),
+  );
   const overscanPx = options.overscanPx ?? DEFAULT_OVERSCAN_PX;
   const minOverscanItems = options.minOverscanItems ?? DEFAULT_MIN_OVERSCAN_ITEMS;
 
@@ -355,29 +361,10 @@ export function resolveOffscreenJumpTarget(
   return { index, targetScrollTop, window };
 }
 
-/**
- * Computes scrollTop compensation when a block's measured height changes.
- * Returns `0` when `pinnedToBottom` is true (never fights sticky auto-scroll) or when the
- * block begins at/below the current viewport top.
- */
-export function computeScrollAnchorDelta(params: {
-  pinnedToBottom: boolean;
-  blockTop: number;
-  currentScrollTop: number;
-  oldHeight: number;
-  newHeight: number;
-}): number {
-  if (params.pinnedToBottom) {
-    return 0;
-  }
-  const delta = params.newHeight - params.oldHeight;
-  if (!Number.isFinite(delta) || Math.abs(delta) < 0.5) {
-    return 0;
-  }
-  if (params.blockTop < params.currentScrollTop) {
-    return delta;
-  }
-  return 0;
+// All inter-row spacing belongs inside the observed border box.
+export function rowPaddingTop(index: number, collapsible: boolean, turnSwitch: boolean): number {
+  if (index === 0) return 0;
+  return (collapsible ? 2 : 4) + 2 + (turnSwitch ? 6 : 0);
 }
 
 /**
