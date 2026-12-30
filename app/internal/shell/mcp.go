@@ -1327,10 +1327,6 @@ func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, ar
 	if svc == nil {
 		return nil, errors.New("swarm service unavailable")
 	}
-	// Enforce 1-swarm-per-TUI across both native Antigravity swarms and apex-swarmd swarms.
-	if agySnap, aErr := m.GetAgySwarm(callerThreadID); aErr == nil && agySnap.Exists && agySnap.Live {
-		return nil, fmt.Errorf("thread %q already has an active Antigravity swarm (%s); conclude it before starting another swarm", callerThreadID, agySnap.SwarmID)
-	}
 	repos := args.RepoPaths
 	if len(repos) == 0 && cwd != "" {
 		repos = []string{cwd}

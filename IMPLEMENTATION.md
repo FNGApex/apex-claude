@@ -77,14 +77,13 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   fold effort-level variants (e.g. `gemini-helium-high`, `Gemini 4 Neon (Medium)`) into one base model entry with its
   discovered `efforts: []string` list, track ACP drift automatically, and emit `models:changed`. Designed so
   `/apex-init` can later consume it for `tiers.md` while accepting ACP drift.
-- **Live ACP Config, Slash Commands, Unified Swarms & `@file` Attachments (`session_config.go`, `agy_swarm.go`, `swarmd_bridge.go`, `prompt_files.go`, `SwarmPane.svelte`):**
+- **Live ACP Config, Slash Commands, Unified Swarms & `@file` Attachments (`session_config.go`, `agy_transcript.go`, `swarmd_bridge.go`, `prompt_files.go`, `SwarmPane.svelte`):**
   Applies requested model/effort via ACP `session/set_config_option` (with `session/set_model` fallback) on session
   start while keeping auto-approve bypass mode (`session/set_mode`) in sync; exposes live
   `SetMode`/`SetModel`/`SetConfigOption` controls, `/mode`/`/model`/`/effort`/`/swarm`/`/improve` and
-  `available_commands_update` forwarding; serves both persistent cross-ACP swarms (`apex-swarmd` via `SwarmService`)
-  and native Google Antigravity `/swarm` state under `<appData>/brain/<sessionId>/.system_generated/swarm/`
-  (`GetAgySwarm`/`ListAgySwarms`/`GetAgySwarmMemberLog`, instant `agy` ACP tool-call watcher nudges, `swarm:changed`)
-  inside one unified `SwarmPane` (**Overview**, **Board**, **Members**, **Graph**); feeds `usage_update` deltas and 429
+  `available_commands_update` forwarding; serves persistent cross-ACP swarms (`apex-swarmd` via `SwarmService`, the only
+  `/swarm` backend on every harness) inside `SwarmPane` (**Overview**, **Board**, **Members**, **Graph**); reads native
+  Antigravity subagent transcripts (`GetAgyConversationLog`); feeds `usage_update` deltas and 429
   rate-limit errors into `UsageService` (`usage_limits.json`); and supports permission-prompt diffs and workspace-scoped
   `ListThreadFiles` / `SendPromptWithFiles` (`resource` / `resource_link` blocks with inline text fallback when
   `embeddedContext` is unsupported).
@@ -284,8 +283,8 @@ confirmation) and isolates per-account profiles under `<stateDir>/harnesses/acco
   Hardware Watchdog (zero-cgo CPU/RAM/disk/lease admission control + exclusive `swarm_watchdog_decide`) + Swarm Workers
   (`swarm/<featureId>--<worker>` worktrees, strictly forbidden from subagents or swarm management). Elastic swarms never
   auto-conclude when workers finish; opt-in per orchestrator via `metadata.swarm: true` or `.apex/config.json`
-  `orchestration.mode: "swarm"`. Native Antigravity (`agy`) swarms remain intact; Claude Ultracode / Agent Teams and
-  Codex native swarm hooks are removed.
+  `orchestration.mode: "swarm"`. Native Antigravity (`agy`), Claude Ultracode / Agent Teams and Codex swarm hooks are
+  removed.
 - **Per-ACP Usage-Limit Tracking (`internal/quota`, `UsageService`, `apex quota`):** Tracks live 5-hour and weekly
   headroom per `(harness, accountId, modelFamily)` via live `agy usage --json`, Claude OAuth (+ macOS Keychain
   fallback), and Codex OAuth probes, ACP `usage_update` deltas, 429 cooldown windows, and optional soft token/cost

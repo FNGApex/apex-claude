@@ -150,23 +150,8 @@ func (s *SessionService) LoadThreadHistory(threadID string, beforeSeq int64, lim
 	return s.m.LoadThreadHistory(threadID, beforeSeq, limit)
 }
 
-// GetAgySwarm returns the parsed native Antigravity /swarm state for a thread.
-func (s *SessionService) GetAgySwarm(threadID string) (AgySwarmSnapshot, error) {
-	return s.m.GetAgySwarm(threadID)
-}
-
-// ListAgySwarms returns snapshots for every non-archived agy thread with an on-disk swarm.
-func (s *SessionService) ListAgySwarms() []AgySwarmSnapshot {
-	return s.m.ListAgySwarms()
-}
-
-// GetAgySwarmMemberLog returns the last 60 steps from a swarm member's transcript.jsonl.
-func (s *SessionService) GetAgySwarmMemberLog(threadID, memberName string) ([]AgySwarmLogEntry, error) {
-	return s.m.GetAgySwarmMemberLog(threadID, memberName)
-}
-
 // GetAgyConversationLog returns recent steps from a native Antigravity subagent's transcript.jsonl.
-func (s *SessionService) GetAgyConversationLog(threadID, conversationID string) ([]AgySwarmLogEntry, error) {
+func (s *SessionService) GetAgyConversationLog(threadID, conversationID string) ([]SwarmLogEntry, error) {
 	return s.m.GetAgyConversationLog(threadID, conversationID)
 }
 

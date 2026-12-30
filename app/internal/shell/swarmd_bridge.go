@@ -797,11 +797,11 @@ func (s *SwarmService) ReadBoard(swarmID string, since, limit int, seqs []int) (
 }
 
 // GetMemberLog returns recent activity entries for a swarm member from apex-swarmd.
-// Flexibly normalizes both AgySwarmLogEntry and swarmd MemberLogEntry JSON shapes.
-func (s *SwarmService) GetMemberLog(swarmID, memberName string) ([]AgySwarmLogEntry, error) {
+// Flexibly normalizes both SwarmLogEntry and swarmd MemberLogEntry JSON shapes.
+func (s *SwarmService) GetMemberLog(swarmID, memberName string) ([]SwarmLogEntry, error) {
 	c := s.tryConnect()
 	if c == nil {
-		return []AgySwarmLogEntry{}, nil
+		return []SwarmLogEntry{}, nil
 	}
 	ctx, cancel := context.WithTimeout(s.sseCtx, swarmdRPCTimeout)
 	defer cancel()
@@ -812,16 +812,16 @@ func (s *SwarmService) GetMemberLog(swarmID, memberName string) ([]AgySwarmLogEn
 		"name":    memberName,
 	}
 	if err := c.Call(ctx, "swarm.member.log", params, &rawEntries); err != nil {
-		return []AgySwarmLogEntry{}, err
+		return []SwarmLogEntry{}, err
 	}
-	out := make([]AgySwarmLogEntry, 0, len(rawEntries))
+	out := make([]SwarmLogEntry, 0, len(rawEntries))
 	for _, raw := range rawEntries {
 		out = append(out, decodeMemberLogEntry(raw))
 	}
 	return out, nil
 }
 
-func decodeMemberLogEntry(raw json.RawMessage) AgySwarmLogEntry {
+func decodeMemberLogEntry(raw json.RawMessage) SwarmLogEntry {
 	var flex struct {
 		StepIndex int      `json:"stepIndex"`
 		Seq       int      `json:"seq"`
@@ -838,9 +838,9 @@ func decodeMemberLogEntry(raw json.RawMessage) AgySwarmLogEntry {
 		ToolName  string   `json:"toolName"`
 	}
 	if err := json.Unmarshal(raw, &flex); err != nil {
-		return AgySwarmLogEntry{Type: "raw", Content: string(raw)}
+		return SwarmLogEntry{Type: "raw", Content: string(raw)}
 	}
-	entry := AgySwarmLogEntry{
+	entry := SwarmLogEntry{
 		StepIndex: flex.StepIndex,
 		Type:      flex.Type,
 		Status:    flex.Status,

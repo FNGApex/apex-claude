@@ -25,7 +25,7 @@ const (
 	AvailabilityEphemeral = "ephemeral"
 )
 
-// Member lifecycle states (aligned with AgySwarmMember / SwarmPane.svelte).
+// Member lifecycle states (aligned with SwarmPane.svelte).
 const (
 	MemberStateWorking = "working"
 	MemberStateWaiting = "waiting"
@@ -244,8 +244,8 @@ type SwarmLock struct {
 	FencingToken int64  `json:"fencingToken"`
 }
 
-// SwarmSnapshot is the unified swarm snapshot mirroring AgySwarmSnapshot fields
-// plus cross-ACP orchestration extensions for SwarmPane.svelte and CLI tools.
+// SwarmSnapshot is the unified swarm snapshot with cross-ACP orchestration
+// fields for SwarmPane.svelte and CLI tools.
 type SwarmSnapshot struct {
 	SwarmID          string            `json:"swarmId"`
 	Title            string            `json:"title"`
