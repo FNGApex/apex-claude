@@ -215,3 +215,17 @@ Shared package `internal/quota` tracks live usage and rate-limit headroom per `(
 - Whenever a Worker finishes, a Feature Orchestrator closes a feature, or an operator explicitly concludes/checkpoints a swarm, every signing-off agent writes an extensive structured reflection to `<state>/reflections/` (LF-only Markdown + YAML frontmatter; completely separate from the active work ledger).
 - Reflections capture: **Summary**, **Went Right**, **Went Wrong**, **Inconsistencies**, **Tooling Proposals**, and **Evidence**.
 - Reflections remain tucked away (`status: pending`) until the operator invokes an **Improvement Cycle** (`/improve` / `improve-cycle` skill + `apex reflect list|show|consume|stats`), which analyzes accumulated reflections across features, audits repo tooling/skills/configs for inconsistencies, implements improvements, and marks processed reflections `consumed`.
+
+## Fleet Telemetry Advisories & Hardware Agent (Phase 3)
+
+- **Deterministic advisories (`internal/swarm/fleet_alerts.go`):** `fleet_telemetry` evaluates local and paired host
+  snapshots alongside host preferences to attach a deterministic `advisories` list (busy-vs-idle offload hints,
+  CPU-bound GPU-candidate process hints, GPU spill hints, weak-vs-strong CPU hints, and host pressure/reachability).
+  Missing readings remain unknown (never zero/idle), and advisories remain strictly advisory-only with no automatic
+  routing.
+- **ApexCode-only protocol skill (`skills/fleet-hardware-agent/SKILL.md`):** Registered only under `apexcode:` in
+  `scripts/workflows.conf`. Runs as a single-instance persistent top-level watcher thread (`role: "fleet-hardware-agent"`)
+  on non-blocking `schedule_task` with adaptive cadence, 2-cycle hysteresis on non-critical alerts, per-alert cooldowns,
+  and atomic deduplicated alert state persisted under `<stateDir>/fleet_watcher_alerts.json`.
+- **One-click Swarm Hosts launch bar:** **Swarm Hosts** exposes a launch bar to start or focus the Fleet Hardware Agent
+  thread directly without manual setup.
