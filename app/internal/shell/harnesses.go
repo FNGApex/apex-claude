@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 	"unicode/utf16"
 
@@ -87,6 +88,93 @@ func resolveManagedClaudeCLI(installDir string) string {
 	return ""
 }
 
+// resolveRealPath resolves symlinks (and NTFS directory junctions on Windows)
+// and normalizes the resulting path. Missing paths or resolution errors fail closed.
+func resolveRealPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" {
+		return filepath.EvalSymlinks(abs)
+	}
+	// On Go 1.23+ on Windows, os.Lstat reports NTFS directory junctions with ModeIrregular
+	// rather than ModeSymlink, causing filepath.EvalSymlinks to fail when traversing them or
+	// leave a trailing junction unresolved. Resolve symlinks and junctions explicitly, then
+	// normalize volume and casing via filepath.EvalSymlinks.
+	cur := filepath.Clean(abs)
+	for hops := 0; hops < 64; hops++ {
+		vol := filepath.VolumeName(cur)
+		rest := strings.TrimPrefix(cur[len(vol):], string(os.PathSeparator))
+		if rest == "" {
+			return filepath.EvalSymlinks(cur)
+		}
+		parts := strings.Split(rest, string(os.PathSeparator))
+		prefix := vol + string(os.PathSeparator)
+		rewritten := false
+		for i, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			prefix = filepath.Join(prefix, part)
+			fi, err := os.Lstat(prefix)
+			if err != nil {
+				return "", err
+			}
+			if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				target, rErr := os.Readlink(prefix)
+				if rErr != nil {
+					return "", rErr
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(prefix), target)
+				}
+				tail := parts[i+1:]
+				if len(tail) > 0 {
+					cur = filepath.Clean(filepath.Join(append([]string{target}, tail...)...))
+				} else {
+					cur = filepath.Clean(target)
+				}
+				rewritten = true
+				break
+			}
+		}
+		if !rewritten {
+			return filepath.EvalSymlinks(cur)
+		}
+	}
+	return "", errors.New("too many symlink or junction hops")
+}
+
+// isWithinResolvedDir resolves symlinks on both dir and target and reports whether
+// target stays strictly inside dir. Missing paths or resolution errors fail closed.
+func isWithinResolvedDir(dir, target string) bool {
+	if dir == "" || target == "" {
+		return false
+	}
+	resolvedDir, err := resolveRealPath(dir)
+	if err != nil {
+		return false
+	}
+	resolvedTarget, err := resolveRealPath(target)
+	if err != nil {
+		return false
+	}
+	resolvedDir, err = filepath.Abs(filepath.Clean(resolvedDir))
+	if err != nil {
+		return false
+	}
+	resolvedTarget, err = filepath.Abs(filepath.Clean(resolvedTarget))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(resolvedDir, resolvedTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "" && rel != "." && filepath.IsLocal(rel)
+}
+
 func resolveClaudeCLI(installDir string) string {
 	return harnessTools{}.resolveClaudeCLI(installDir)
 }
@@ -95,12 +183,17 @@ func (t harnessTools) resolveClaudeCLI(installDir string) string {
 	// Prefer the version-matched native binary bundled inside @anthropic-ai/claude-agent-sdk
 	// so sign-in, auth status, and logout stay consistent with the managed SDK runtime.
 	if managed := resolveManagedClaudeCLI(installDir); managed != "" || t.trusted != nil {
-		if managed != "" && !t.canUseProgram(installDir, managed) {
-			return ""
+		if managed != "" {
+			if !t.canUseProgram(installDir, managed) {
+				return ""
+			}
+			if testing.Testing() && !isWithinResolvedDir(installDir, managed) {
+				return ""
+			}
 		}
 		return managed
 	}
-	if p, err := acp.Resolve("claude", acp.FallbackDirs()); err == nil {
+	if p, err := lookupHostCLI("claude"); err == nil {
 		return p
 	}
 	return ""
@@ -118,6 +211,9 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 	if installDir != "" {
 		codexJS := codexCLIPath(installDir)
 		if st, err := os.Stat(codexJS); err == nil && !st.IsDir() {
+			if testing.Testing() && !isWithinResolvedDir(installDir, codexJS) {
+				return "", nil
+			}
 			if nodePath, nErr := t.node(); nErr == nil {
 				if !t.canUseProgram(installDir, codexJS) {
 					return "", nil
@@ -132,13 +228,16 @@ func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 			if !t.canUseProgram(installDir, managedBin) {
 				return "", nil
 			}
+			if testing.Testing() && !isWithinResolvedDir(installDir, managedBin) {
+				return "", nil
+			}
 			return managedBin, nil
 		}
 	}
 	if t.trusted != nil {
 		return "", nil
 	}
-	if p, err := acp.Resolve("codex", acp.FallbackDirs()); err == nil {
+	if p, err := lookupHostCLI("codex"); err == nil {
 		return p, nil
 	}
 	return "", nil
@@ -178,6 +277,23 @@ func ensureClaudeSDKBridge(dir string) (string, error) {
 		}
 	}
 	return bridgePath, nil
+}
+
+// testHostCLI stands in for the lookup of claude and codex on this machine. Only a test sets it.
+var testHostCLI func(name string) (string, error)
+
+var errHostCLIInTest = errors.New("a test must not use the claude or codex of this machine")
+
+// lookupHostCLI finds the claude or codex that the operator installed. A test gets none, since it could change their
+// logins: it brings a managed one, or its own lookup.
+func lookupHostCLI(name string) (string, error) {
+	if !testing.Testing() {
+		return acp.Resolve(name, acp.FallbackDirs())
+	}
+	if testHostCLI == nil {
+		return "", errHostCLIInTest
+	}
+	return testHostCLI(name)
 }
 
 // EventHarnessesChanged broadcasts updated managed harness & multi-account state across windows.
@@ -1819,7 +1935,7 @@ func accountEnvPairs(harnessID, accDir string) []string {
 // entries keyed by CLAUDE_CONFIG_DIR are cleaned up when an account is removed.
 func (t harnessTools) logoutClaudeAccount(installDir, accDir string) {
 	claudePath := t.resolveClaudeCLI(installDir)
-	if claudePath == "" {
+	if claudePath == "" || !mayLogout(installDir, claudePath) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1828,6 +1944,27 @@ func (t harnessTools) logoutClaudeAccount(installDir, accDir string) {
 	hideWindow(cmd)
 	cmd.Env = append(t.environ(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
 	_ = cmd.Run()
+}
+
+// mayLogout refuses, in a test, to log out with anything but a managed program inside installDir
+// or the exact program that testHostCLI("claude") names.
+func mayLogout(installDir, path string) bool {
+	if !testing.Testing() {
+		return true
+	}
+	if path == "" {
+		return false
+	}
+	if isWithinResolvedDir(installDir, path) {
+		return true
+	}
+	if testHostCLI != nil {
+		allowed, err := testHostCLI("claude")
+		if err == nil && allowed != "" && filepath.Clean(path) == filepath.Clean(allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 func accountArgs(harnessID, accDir string) []string {

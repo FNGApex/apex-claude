@@ -309,12 +309,37 @@ func TestHarnessInstallLateLinkedProbe(t *testing.T) {
 	if err := copyExecutableAtomic(self, node); err != nil {
 		t.Fatal(err)
 	}
+	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", good)
 	t.Setenv(mockLoginEnv, "status:0:Logged in using ChatGPT")
 	m.trustToolPath = func(path string) bool { return path == good || path == node }
 	acc := t.TempDir()
 	if ok, _ := m.hostTools().probeCodexAuthWithDir(dir, acc); ok {
 		t.Fatal("daemon probed using a late linked script")
+	}
+	if ok, _ := probeCodexAuthWithDir(dir, acc); ok {
+		t.Fatal("desktop test probe accepted an outside linked script")
+	}
+
+	// Re-link to an absolute target inside installDir: daemon trust still rejects the
+	// absolute link/junction while test-mode resolved containment accepts the mock CLI.
+	if err := os.Remove(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+	inDirTarget, err := os.MkdirTemp(dir, "linked-bin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", origPath)
+	if err := linkDir(inDirTarget, filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", good)
+	if err := os.WriteFile(filepath.Join(inDirTarget, filepath.Base(path)), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := m.hostTools().probeCodexAuthWithDir(dir, acc); ok {
+		t.Fatal("daemon probed using a late in-dir linked script")
 	}
 	if ok, _ := probeCodexAuthWithDir(dir, acc); !ok {
 		t.Fatal("desktop probe did not reach the mock CLI")

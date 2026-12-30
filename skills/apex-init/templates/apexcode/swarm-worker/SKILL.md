@@ -55,3 +55,12 @@ You are an **ephemeral Swarm Worker** executing one scoped slice inside an isola
    - **Evidence:** exact file paths, line numbers, command outputs, and commit SHAs.
 5. **Report back to your Feature Orchestrator** using the `worker-protocol` five headings (`Summary`, `Changes`,
    `Verification`, `Notes`, `Blockers`) plus your `reflectionId`.
+
+## Windows PowerShell & WSL2 notes
+
+- **Env vars:** bash's `GOWORK=off go test ./...` fails in PowerShell. Set them as statements instead:
+  `$env:GOWORK='off'; $env:CGO_ENABLED='0'; go test ./...` (they persist for the rest of that shell).
+- **Linux tests:** where the repo ships `scripts/test-linux-wsl.ps1`, run Linux Go tests with it instead of
+  cross-compiling or calling `wsl` through Git Bash (which mangles paths):
+  `pwsh -NoProfile -File scripts/test-linux-wsl.ps1 -Packages ./internal/lease`.
+  `Get-Help ./scripts/test-linux-wsl.ps1 -Detailed` lists its options.
