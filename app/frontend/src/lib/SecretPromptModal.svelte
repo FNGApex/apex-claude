@@ -16,10 +16,6 @@
   let lastRequestId = $state('');
   let inputEl = $state<HTMLInputElement | null>(null);
 
-  const deliveryLabel = $derived(
-    request.delivery === 'file' ? 'ephemeral file' : 'env',
-  );
-
   // Reset local secret state whenever the active request changes.
   $effect(() => {
     const id = request.id;
@@ -105,18 +101,7 @@
           {request.label}
         </h2>
       </div>
-      <div class="secret-meta-chips">
-        <span
-          class="delivery-badge"
-          class:delivery-file={request.delivery === 'file'}
-          title="How this secret is delivered to the requested command"
-        >
-          {deliveryLabel}
-        </span>
-        {#if request.envVar}
-          <code class="env-chip">{request.envVar}</code>
-        {/if}
-      </div>
+      <span class="delivery-badge">Temporary file</span>
     </header>
 
     <p id="secret-modal-prompt-{request.id}" class="secret-prompt">
@@ -163,7 +148,7 @@
 
       <footer class="secret-footer">
         <span class="blind-note">
-          Blind handoff: value is cleared immediately on submit and never echoed to the agent.
+          The agent receives the file path and can use it to access the secret.
         </span>
         <div class="secret-actions">
           <button
@@ -245,13 +230,6 @@
     word-break: break-word;
   }
 
-  .secret-meta-chips {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
   .delivery-badge {
     font-family: var(--font-mono, monospace);
     font-size: 10px;
@@ -260,18 +238,11 @@
     letter-spacing: 0.04em;
     padding: 2px 6px;
     border-radius: var(--radius-pill, 999px);
-    background: var(--bg, #0b0c0f);
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.095));
-    color: var(--muted, var(--fg-muted, #939aa8));
-  }
-
-  .delivery-badge.delivery-file {
     color: var(--warn, #d29922);
-    border-color: color-mix(in srgb, var(--warn, #d29922) 40%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn, #d29922) 40%, transparent);
     background: var(--warn-soft, rgba(210, 153, 34, 0.15));
   }
 
-  .env-chip,
   .caller-chip {
     font-family: var(--font-mono, monospace);
     font-size: 11px;

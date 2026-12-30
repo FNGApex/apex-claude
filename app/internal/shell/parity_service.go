@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"apex/app/internal/htmlpreview"
+	"apex/app/internal/mcpbroker"
 	"apex/app/internal/prwatch"
 	"apex/app/internal/scheduler"
 )
@@ -28,7 +29,6 @@ const (
 
 // Secret request delivery modes and statuses.
 const (
-	SecretDeliveryEnv  = "env"
 	SecretDeliveryFile = "file"
 
 	SecretStatusPending  = "pending"
@@ -54,24 +54,20 @@ var (
 // SecretRequest describes an agent-initiated blind one-time secret prompt shown to the operator.
 // It never contains plaintext secret values.
 type SecretRequest struct {
-	ID        string    `json:"id"`
-	ThreadID  string    `json:"threadId"`
-	Label     string    `json:"label"`
-	Prompt    string    `json:"prompt"`
-	Delivery  string    `json:"delivery"` // "env" | "file"
-	EnvVar    string    `json:"envVar,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	Status    string    `json:"status"` // "pending" | "approved" | "denied" | "expired"
+	ID        string                   `json:"id"`
+	ThreadID  string                   `json:"threadId"`
+	Label     string                   `json:"label"`
+	Prompt    string                   `json:"prompt"`
+	Delivery  mcpbroker.SecretDelivery `json:"delivery"`
+	CreatedAt time.Time                `json:"createdAt"`
+	Status    string                   `json:"status"` // "pending" | "approved" | "denied" | "expired"
 }
 
 // SecretDeliveryResult is returned to the caller of RequestSecret after the operator resolves the prompt.
-// For "file" delivery, Value is always empty and FilePath points to a 0600 ephemeral file.
-// For "env" delivery, Value holds the secret in memory only and is never logged or persisted.
+// On approval FilePath points to a 0600 ephemeral file. The result never contains its contents.
 type SecretDeliveryResult struct {
 	Approved bool   `json:"approved"`
-	Delivery string `json:"delivery,omitempty"` // "env" | "file"
-	EnvVar   string `json:"envVar,omitempty"`
-	Value    string `json:"value,omitempty"`
+	Delivery string `json:"delivery,omitempty"`
 	FilePath string `json:"filePath,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 }
@@ -736,19 +732,17 @@ func (s *ParityService) RequestSecret(ctx context.Context, req SecretRequest) (S
 		ctx = context.Background()
 	}
 
-	delivery := strings.ToLower(strings.TrimSpace(req.Delivery))
-	if delivery != SecretDeliveryEnv && delivery != SecretDeliveryFile {
-		return SecretDeliveryResult{}, fmt.Errorf("parity: invalid secret delivery mode %q (must be %q or %q)", req.Delivery, SecretDeliveryEnv, SecretDeliveryFile)
+	if req.Delivery != "" && req.Delivery != SecretDeliveryFile {
+		return SecretDeliveryResult{}, errors.New(mcpbroker.SecretDeliveryError)
 	}
-	if delivery == SecretDeliveryFile && strings.TrimSpace(s.stateDir) == "" {
+	if strings.TrimSpace(s.stateDir) == "" {
 		return SecretDeliveryResult{}, errors.New("parity: stateDir is required for file secret delivery")
 	}
 
-	req.Delivery = delivery
+	req.Delivery = SecretDeliveryFile
 	req.ThreadID = strings.TrimSpace(req.ThreadID)
 	req.Label = strings.TrimSpace(req.Label)
 	req.Prompt = strings.TrimSpace(req.Prompt)
-	req.EnvVar = strings.TrimSpace(req.EnvVar)
 	if strings.TrimSpace(req.ID) == "" {
 		var raw [8]byte
 		_, _ = rand.Read(raw[:])
@@ -829,9 +823,8 @@ func (s *ParityService) RequestSecret(ctx context.Context, req SecretRequest) (S
 	}
 }
 
-// SubmitSecret fulfills a pending secret request without logging or persisting the plaintext value.
-// For "file" delivery, the secret is written to a 0600 ephemeral file under <stateDir>/ephemeral-secrets/
-// and only the file path is delivered to the waiting caller.
+// SubmitSecret writes the secret to a 0600 ephemeral file under <stateDir>/ephemeral-secrets/
+// and delivers only the file path to the waiting caller.
 func (s *ParityService) SubmitSecret(id, value string) error {
 	if s == nil {
 		return errParityClosed
@@ -855,43 +848,21 @@ func (s *ParityService) SubmitSecret(id, value string) error {
 		return errors.New("parity: secret request is already being resolved")
 	}
 	pending.resolving = true
-	origReq := pending.req
 	s.secretMu.Unlock()
 
-	resetResolving := func() {
+	filePath, err := s.writeEphemeralSecret(value)
+	if err != nil {
 		s.secretMu.Lock()
 		if cur, exists := s.pendingSecrets[reqID]; exists && cur == pending {
 			pending.resolving = false
 		}
 		s.secretMu.Unlock()
+		return err
 	}
-
-	var result SecretDeliveryResult
-	var filePath string
-
-	switch origReq.Delivery {
-	case SecretDeliveryFile:
-		path, err := s.writeEphemeralSecret(value)
-		if err != nil {
-			resetResolving()
-			return err
-		}
-		filePath = path
-		result = SecretDeliveryResult{
-			Approved: true,
-			Delivery: SecretDeliveryFile,
-			FilePath: path,
-		}
-	case SecretDeliveryEnv:
-		result = SecretDeliveryResult{
-			Approved: true,
-			Delivery: SecretDeliveryEnv,
-			EnvVar:   origReq.EnvVar,
-			Value:    value,
-		}
-	default:
-		resetResolving()
-		return fmt.Errorf("parity: invalid secret delivery mode %q", origReq.Delivery)
+	result := SecretDeliveryResult{
+		Approved: true,
+		Delivery: SecretDeliveryFile,
+		FilePath: filePath,
 	}
 
 	s.secretMu.Lock()
@@ -899,9 +870,7 @@ func (s *ParityService) SubmitSecret(id, value string) error {
 	var snapshot []SecretRequest
 	if !exists || cur != pending {
 		s.secretMu.Unlock()
-		if filePath != "" {
-			_ = s.CleanupSecretFile(filePath)
-		}
+		_ = s.CleanupSecretFile(filePath)
 		return errSecretNotFound
 	}
 	delete(s.pendingSecrets, reqID)

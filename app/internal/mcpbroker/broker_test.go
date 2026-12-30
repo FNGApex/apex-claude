@@ -621,7 +621,7 @@ func TestOptionalParityToolDiscoveryAndDispatch(t *testing.T) {
 		{"schedule_task", `{"action":"list"}`, `"got":"t1/list"`},
 		{"html_preview", `{"html":"h"}`, `"got":"t1/h"`},
 		{"html_render", `{"previewId":"p1"}`, `"got":"t1/p1"`},
-		{"request_secret", `{"label":"l","delivery":"env"}`, `"got":"t1/l"`},
+		{"request_secret", `{"label":"l","delivery":"file"}`, `"got":"t1/l"`},
 	} {
 		quoted := `"name":"` + tc.name + `"`
 		if strings.Contains(baseList, quoted) || !strings.Contains(fullList, quoted) {
