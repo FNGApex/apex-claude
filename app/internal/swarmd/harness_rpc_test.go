@@ -55,8 +55,9 @@ func (f *fakeHarnessHost) Close() {
 }
 func (f *fakeHarnessHost) List() swarm.HostHarnessList {
 	_ = f.call("list")
-	return swarm.HostHarnessList{Harnesses: []swarm.HostHarness{{ID: "claude"}}, Logins: []swarm.HarnessLogin{fakeLogin}}
+	return swarm.HostHarnessList{InstallSupported: true, Harnesses: []swarm.HostHarness{{ID: "claude"}}, Logins: []swarm.HarnessLogin{fakeLogin}}
 }
+func (f *fakeHarnessHost) InstallHarness(h string) error { return f.call("install", h) }
 func (f *fakeHarnessHost) ActiveAccountID(string) string { return f.active }
 func (f *fakeHarnessHost) SessionAccount(_, id string) (string, error) {
 	if f.selected != nil {
@@ -191,6 +192,55 @@ func TestHarnessRPC(t *testing.T) {
 	}
 }
 
+func TestHarnessInstallRPC(t *testing.T) {
+	host := &fakeHarnessHost{}
+	_, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) { cfg.HarnessHost = host })
+	var list swarm.HostHarnessList
+	if err := client.Call(t.Context(), "harness.list", nil, &list); err != nil || !list.InstallSupported {
+		t.Fatalf("install support: %+v, %v", list, err)
+	}
+	host.taken()
+	for _, id := range []string{"agy", "claude", "codex", "grok", "vibe", "vibe"} {
+		if err := client.InstallHarness(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		if calls := host.taken(); !slices.Equal(calls, []string{"install " + id}) {
+			t.Errorf("install %q: %v", id, calls)
+		}
+	}
+	for _, raw := range []string{
+		`null`, `{}`, `"codex"`, `["codex"]`, `{"harness":null}`, `{"harness":{}}`, `{"harness":42}`,
+		`{"harness":""}`, `{"harness":"other"}`, `{"harness":"Codex"}`, `{"harness":"claude "}`,
+		`{"harness":"../secret"}`, `{"harness":"codex --secret"}`, `{"Harness":"codex"}`,
+		`{"harness":"agy","harness":"codex"}`, `{"harness":"codex","h\u0061rness":"codex"}`,
+		`{"harness":"agy","sourcePath":"/secret"}`, `{"command":"secret","harness":"agy"}`,
+		`{"harness":"codex","args":[]}`, `{"harness":"grok","input":"secret"}`, `{"harness":"vibe","label":null}`,
+	} {
+		err := rpcErrorOf(t, client.Call(t.Context(), "harness.install", json.RawMessage(raw), nil))
+		if err.Code != -32602 || strings.Contains(err.Message, "secret") || len(err.Data) > 0 {
+			t.Errorf("params %s: %+v", raw, err)
+		}
+	}
+	if calls := host.taken(); len(calls) != 0 {
+		t.Fatalf("invalid requests reached the host: %v", calls)
+	}
+	for _, tc := range []struct {
+		err  error
+		want swarm.HarnessError
+	}{
+		{swarm.HarnessInstallNeedsUV, swarm.HarnessInstallNeedsUV},
+		{errors.New("open /secret: permission denied"), swarm.HarnessInstallFailed},
+		{swarm.HarnessError("secret installer output"), swarm.HarnessInstallFailed},
+		{&swarm.HarnessLoginActiveError{Current: fakeLogin}, swarm.HarnessInstallFailed},
+	} {
+		host.err = tc.err
+		err := rpcErrorOf(t, client.Call(t.Context(), "harness.install", map[string]string{"harness": "vibe"}, nil))
+		if err.Code != swarm.RPCHarnessError || err.Message != tc.want.Error() || len(err.Data) > 0 {
+			t.Errorf("error %v: %+v %s", tc.err, err, err.Data)
+		}
+	}
+}
+
 func TestHarnessRPCIsForTheOperator(t *testing.T) {
 	host := &fakeHarnessHost{}
 	d, client, _ := newTestDaemon(t, newFakeFactory(), func(cfg *Config) { cfg.HarnessHost = host })
@@ -211,15 +261,20 @@ func TestHarnessRPCIsForTheOperator(t *testing.T) {
 		d.Runner().mu.Unlock()
 		tokens[role] = token
 	}
-	methods := []string{"harness.list", "harness.account.add", "harness.account.remove", "harness.account.activate",
+	methods := []string{"harness.list", "harness.install", "harness.account.add", "harness.account.remove", "harness.account.activate",
 		"harness.login.start", "harness.login.status", "harness.login.submit", "harness.login.cancel"}
-	params := map[string]string{"harness": "claude", "accountId": "acc-1", "loginId": "login-1", "input": "x", "label": "x"}
+	params := func(method string) map[string]string {
+		if method == "harness.install" {
+			return map[string]string{"harness": "claude"}
+		}
+		return map[string]string{"harness": "claude", "accountId": "acc-1", "loginId": "login-1", "input": "x", "label": "x"}
+	}
 	for role, token := range tokens {
 		info := client.Info()
 		info.Token = token
 		member := swarm.NewClient(info)
 		for _, method := range methods {
-			if err := member.Call(t.Context(), method, params, nil); err == nil || !strings.Contains(err.Error(), "401") {
+			if err := member.Call(t.Context(), method, params(method), nil); err == nil || !strings.Contains(err.Error(), "401") {
 				t.Errorf("%s with the %q token: %v", method, role, err)
 			}
 		}
@@ -241,7 +296,7 @@ func TestHarnessRPCIsForTheOperator(t *testing.T) {
 		}
 		for _, method := range methods {
 			for _, name := range []string{method, strings.ReplaceAll(method, ".", "_"), strings.Replace(method, ".", "_", 1)} {
-				raw, rpcErr, _ := mcpCall(t, d.MCPURL(), token, "tools/call", map[string]any{"name": name, "arguments": params})
+				raw, rpcErr, _ := mcpCall(t, d.MCPURL(), token, "tools/call", map[string]any{"name": name, "arguments": params(method)})
 				var res mcpCallToolResult
 				if rpcErr == nil && (json.Unmarshal(raw, &res) != nil || !res.IsError) {
 					t.Errorf("%s called %s: %s", role, name, raw)
