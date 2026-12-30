@@ -176,15 +176,13 @@ func ValidateGitCommitSHA(sha string) error {
 func ResolveGitRepoPath(repoPath string, allowlist []string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return resolveGitRepoPath(ctx, repoPath, allowlist)
+	repo, err := resolveFleetRepo(ctx, repoPath, allowlist)
+	return repo.root, err
 }
 
-func resolveGitRepoPath(ctx context.Context, repoPath string, allowlist []string) (string, error) {
-	if strings.TrimSpace(repoPath) == "" || strings.ContainsRune(repoPath, 0) {
+func canonicalFleetRoot(repoPath string, allowlist []string) (string, error) {
+	if !validFleetPath(repoPath) {
 		return "", fmt.Errorf("%w: empty or invalid path", ErrGitRepoInvalid)
-	}
-	if !filepath.IsAbs(repoPath) {
-		return "", fmt.Errorf("%w: path must be absolute", ErrGitRepoInvalid)
 	}
 	abs, err := filepath.Abs(filepath.Clean(repoPath))
 	if err != nil {
@@ -194,7 +192,7 @@ func resolveGitRepoPath(ctx context.Context, repoPath string, allowlist []string
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrGitRepoInvalid, err)
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
+	if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return "", fmt.Errorf("%w: symlink repo path rejected", ErrGitRepoNotAllowed)
 	}
 	if !lfi.IsDir() {
@@ -210,15 +208,14 @@ func resolveGitRepoPath(ctx context.Context, repoPath string, allowlist []string
 		return "", fmt.Errorf("%w: %v", ErrGitRepoInvalid, err)
 	}
 	fiReq, err := os.Stat(resolved)
-	if err != nil || !fiReq.IsDir() {
+	if err != nil || !fiReq.IsDir() || !validFleetPath(resolved) || !os.SameFile(lfi, fiReq) {
 		return "", fmt.Errorf("%w: resolved path is not a directory", ErrGitRepoInvalid)
 	}
 
 	if allowlist != nil {
 		matched := false
 		for _, entry := range allowlist {
-			entry = strings.TrimSpace(entry)
-			if entry == "" || strings.ContainsRune(entry, 0) || !filepath.IsAbs(entry) {
+			if !validFleetPath(entry) {
 				continue
 			}
 			entryAbs, err := filepath.Abs(filepath.Clean(entry))
@@ -247,36 +244,6 @@ func resolveGitRepoPath(ctx context.Context, repoPath string, allowlist []string
 		}
 	}
 
-	gitPath, err := resolveGitBinary()
-	if err != nil {
-		return "", err
-	}
-	hooksDir, err := os.MkdirTemp("", "apex-git-nohooks-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(hooksDir)
-
-	topOut, _, err := runHardenedGitOutput(ctx, gitPath, resolved, hooksDir, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", fmt.Errorf("%w: not a git working tree", ErrGitRepoInvalid)
-	}
-	topPath := filepath.Clean(filepath.FromSlash(strings.TrimSpace(topOut)))
-	if topPath == "" {
-		return "", fmt.Errorf("%w: empty git toplevel", ErrGitRepoInvalid)
-	}
-	topResolved, err := filepath.EvalSymlinks(topPath)
-	if err != nil {
-		return "", fmt.Errorf("%w: resolve git toplevel", ErrGitRepoInvalid)
-	}
-	topResolved, err = filepath.Abs(filepath.Clean(topResolved))
-	if err != nil {
-		return "", fmt.Errorf("%w: canonicalize git toplevel", ErrGitRepoInvalid)
-	}
-	fiTop, err := os.Stat(topResolved)
-	if err != nil || !os.SameFile(fiReq, fiTop) {
-		return "", fmt.Errorf("%w: path is not repository top-level", ErrGitRepoInvalid)
-	}
 	return resolved, nil
 }
 
@@ -286,10 +253,11 @@ func InspectGitRepo(ctx context.Context, repoPath string) (GitRepoInfo, error) {
 	ctx, cancel := ensureGitContext(ctx)
 	defer cancel()
 
-	resolved, err := resolveGitRepoPath(ctx, repoPath, nil)
+	ctx, repo, err := resolveFleetTransfer(ctx, repoPath)
 	if err != nil {
 		return GitRepoInfo{}, err
 	}
+	resolved := repo.root
 	gitPath, err := resolveGitBinary()
 	if err != nil {
 		return GitRepoInfo{}, err
@@ -354,10 +322,11 @@ func ExportBranchBundle(ctx context.Context, repoPath, branch string, opts GitBu
 	ctx, cancel := ensureGitContext(ctx)
 	defer cancel()
 
-	resolved, err := resolveGitRepoPath(ctx, repoPath, nil)
+	ctx, repo, err := resolveFleetTransfer(ctx, repoPath)
 	if err != nil {
 		return GitBundleExport{}, err
 	}
+	resolved := repo.root
 	if err := ValidateGitBranchName(branch); err != nil {
 		return GitBundleExport{}, err
 	}
@@ -621,10 +590,11 @@ func ImportBranchBundleFromReader(ctx context.Context, repoPath, branch string, 
 	if r == nil {
 		return GitBundleImport{}, fmt.Errorf("%w: nil reader", ErrGitBundleInvalid)
 	}
-	resolved, err := resolveGitRepoPath(ctx, repoPath, nil)
+	ctx, repo, err := resolveFleetTransfer(ctx, repoPath)
 	if err != nil {
 		return GitBundleImport{}, err
 	}
+	resolved := repo.root
 	if err := ValidateGitBranchName(branch); err != nil {
 		return GitBundleImport{}, err
 	}
@@ -1012,6 +982,9 @@ func newHardenedGitCommand(ctx context.Context, gitPath, repoPath, hooksDir stri
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(ctx, gitPath, fullArgs...)
 	cmd.Env = hardenedGitEnv()
+	if repo, ok := ctx.Value(resolvedFleetRepoKey{}).(fleetRepo); ok {
+		cmd.Env = append(cmd.Env, "GIT_DIR="+repo.git, "GIT_COMMON_DIR="+repo.common, "GIT_WORK_TREE="+repo.root)
+	}
 	// Bound pipe drain wait if a canceled git subprocess leaves a grandchild holding stderr/stdout open (e.g. git pack-objects on Windows).
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
