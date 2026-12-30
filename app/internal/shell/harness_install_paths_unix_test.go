@@ -5,6 +5,7 @@ package shell
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -15,6 +16,69 @@ func installTestDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func TestHarnessInstallLateExecutableLink(t *testing.T) {
+	for _, tc := range []struct{ installer, name, initial string }{
+		{"npm", "node", "dangling"},
+		{"npm", "node", "nonexec"},
+		{"sh", "bash", "dangling"},
+		{"sh", "curl", "dangling"},
+	} {
+		t.Run(tc.name+"/"+tc.initial, func(t *testing.T) {
+			root := installTestDir(t)
+			early := filepath.Join(root, "early")
+			good := filepath.Join(root, "good")
+			shared := filepath.Join(root, "shared")
+			for _, dir := range []string{early, good, shared} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(shared, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("../shared/tool", filepath.Join(early, tc.name)); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(shared, "tool")
+			if tc.initial == "nonexec" {
+				if err := os.WriteFile(target, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{"npm", "node", "bash", "curl"} {
+				mockTool(t, good, name)
+			}
+			t.Setenv("PATH", early+":"+good)
+			tree := os.DirFS(root)
+			m := &HarnessManager{trustToolPath: func(path string) bool {
+				rel, ok := strings.CutPrefix(path, root+"/")
+				return ok && walkInstallPath(tree, "/"+rel, false)
+			}}
+			cmd, err := m.hostTools().hostInstallerCommand(tc.installer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The child searches by name after preflight. Simulate that lookup
+			// without running the installer or any of the mock executables.
+			if err := os.Rename(mockTool(t, shared, "new"), target); err != nil {
+				t.Fatal(err)
+			}
+			if got := findHostTool(filepath.SplitList(os.Getenv("PATH")), tc.name, nil); got != filepath.Join(early, tc.name) {
+				t.Fatalf("fixture did not shadow trusted tool: %q", got)
+			}
+			for _, pair := range cmd.Env {
+				if path, ok := strings.CutPrefix(pair, "PATH="); ok {
+					if got := findHostTool(filepath.SplitList(path), tc.name, nil); got != filepath.Join(good, tc.name) {
+						t.Fatalf("child resolved %s to %q", tc.name, got)
+					}
+					return
+				}
+			}
+			t.Fatal("missing child PATH")
+		})
+	}
 }
 
 func TestInstallPathSymlinkHops(t *testing.T) {

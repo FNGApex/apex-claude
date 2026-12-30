@@ -102,11 +102,12 @@ var installUserSID = sync.OnceValue(func() string {
 
 func trustedInstallSID(sid string) bool {
 	switch sid {
-	case "S-1-5-18", "S-1-5-19", "S-1-5-20", // SYSTEM, LocalService, NetworkService
+	case "S-1-5-18", // SYSTEM
 		"S-1-5-32-544", // Administrators
 		"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": // TrustedInstaller
 		return true
 	}
+	// Shared service identities are trusted only when running as that account.
 	return sid != "" && sid == installUserSID()
 }
 
