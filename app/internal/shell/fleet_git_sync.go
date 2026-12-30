@@ -18,6 +18,10 @@ type FleetSyncBranchRequest struct {
 	RepoPath       string `json:"repoPath"`
 	Branch         string `json:"branch"`
 	ExpectedCommit string `json:"expectedCommit,omitempty"`
+
+	// Pinned by MCP authorization. Never populated from the wire.
+	fleetGitDir    string
+	fleetCommonDir string
 }
 
 type FleetSyncBranchResult struct {

@@ -52,6 +52,10 @@ type CreateSwarmRequest struct {
 	SyncBranch       bool     `json:"syncBranch,omitempty"`
 	HostPolicy       string   `json:"hostPolicy,omitempty"`    // "" | "local" | "auto"
 	WorkloadClass    string   `json:"workloadClass,omitempty"` // "" | linux_dev | cpu_heavy | ram_heavy | gpu_cuda | general | windows_only
+
+	// Pinned by MCP authorization. Never populated from the wire.
+	fleetGitDir    string
+	fleetCommonDir string
 }
 
 // SwarmFeatureRequest submits a feature request to an existing persistent swarm.
