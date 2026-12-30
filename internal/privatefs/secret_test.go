@@ -29,7 +29,7 @@ func TestSecretLockAndCrashRecovery(t *testing.T) {
 		t.Fatal("sweep touched a live secret")
 	}
 	// Simulate process death by releasing the actual OS lock without cleanup.
-	if err := s.file.Close(); err != nil {
+	if err := s.lock.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if s.parent != nil {
@@ -105,12 +105,9 @@ func TestSecretRejectsReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a replacement between unlocking and a retry. Keep the old
-	// inode allocated so identity comparison is independent of ID reuse.
-	if runtime.GOOS == "windows" {
-		s.file.Close()
-	}
-	defer s.file.Close()
+	// Keep the old inode allocated so comparison is independent of ID reuse.
+	// On Windows only the companion stays locked during delivery.
+	defer s.lock.Close()
 	if err := os.Rename(s.Path(), s.Path()+".moved"); err != nil {
 		t.Fatal(err)
 	}

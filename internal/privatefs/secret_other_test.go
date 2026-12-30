@@ -64,3 +64,38 @@ func TestSecretRemovalUsesPinnedParent(t *testing.T) {
 		t.Fatal("original secret survived")
 	}
 }
+
+func TestSecretExpiryWithOpenReader(t *testing.T) {
+	dir := t.TempDir()
+	s, err := CreateSecret(dir, []byte("FAKE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	alias := filepath.Join(dir, "alias")
+	if err := os.Link(s.Path(), alias); err != nil {
+		t.Fatal(err)
+	}
+	if s.Remove() == nil {
+		t.Fatal("accepted hardlink")
+	}
+	if data, err := os.ReadFile(alias); err != nil || string(data) != "FAKE" {
+		t.Fatal("truncated linked file")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := reader.Stat(); err != nil || info.Size() != 0 {
+		t.Fatal("expired bytes accessible through open reader")
+	}
+	if _, err := os.Stat(s.Path()); !os.IsNotExist(err) {
+		t.Fatal("expired name survived")
+	}
+}

@@ -1,8 +1,12 @@
 package privatefs
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -32,51 +36,200 @@ func withSecretDir(dir string, fn func(*os.File) error) error {
 	})
 }
 
-func createSecretAt(root *os.File) (*os.File, *os.Root, error) {
+// Older sweepers assume a v2 file without an open writer has been abandoned.
+// Use a new namespace before releasing that writer for ordinary readers.
+var (
+	pendingSecret = regexp.MustCompile(`^secret-v3-[A-Z2-7]{26}\.new$`)
+	currentSecret = regexp.MustCompile(`^secret-v3-[A-Z2-7]{26}\.tmp$`)
+	secretLock    = regexp.MustCompile(`^(secret-v3-[A-Z2-7]{26}\.tmp)\.[a-f0-9]{32}\.lock$`)
+)
+
+// Bind even a post-crash sweep to the original file. The tag covers only
+// random and filesystem metadata, never the contents or the directory.
+func companionName(h syscall.Handle, name string) (string, error) {
+	var info syscall.ByHandleFileInformation
+	if syscall.GetFileInformationByHandle(h, &info) != nil || info.NumberOfLinks != 1 ||
+		info.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|syscall.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return "", errProtect
+	}
+	tag := sha256.Sum256(fmt.Appendf(nil, "%s:%x:%x:%x:%x", name, info.VolumeSerialNumber,
+		info.FileIndexHigh, info.FileIndexLow, info.CreationTime.Nanoseconds()))
+	return fmt.Sprintf("%s.%x.lock", name, tag[:16]), nil
+}
+
+func createSecretAt(root *os.File) (*SecretFile, *os.File, error) {
 	p, err := newPermissions()
 	if err != nil {
 		return nil, nil, err
 	}
-	// Keep write access and share read only. Readers can open the file but
-	// another openAt (including a sweep) cannot acquire it until we close.
-	f, err := p.createTempAt(syscall.Handle(root.Fd()), root.Name(), "secret-v2-*.tmp", 0)
-	return f, nil, err
+	d, err := p.descriptor(false, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Keep the empty staging file pinned against sweep until the lock
+	// exists and the final name has been published without replacement.
+	parent := syscall.Handle(root.Fd())
+	f, err := p.createTempAt(parent, root.Name(), "secret-v3-*.new", deleteAccess)
+	if err != nil {
+		return nil, nil, err
+	}
+	h := syscall.Handle(f.Fd())
+	committed := false
+	defer func() {
+		if !committed {
+			discardTemp(h)
+			f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, nil, errProtect
+	}
+	name := strings.TrimSuffix(filepath.Base(f.Name()), ".new") + ".tmp"
+	lockName, err := companionName(h, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, _, err := openAt(parent, lockName, readControl|deleteAccess, fileCreate, fileNonDirectory, d)
+	if err != nil {
+		return nil, nil, err
+	}
+	if d.verify(lock, p.user) != nil || publishSecret(h, name) != nil {
+		discardTemp(lock)
+		syscall.CloseHandle(lock)
+		return nil, nil, errProtect
+	}
+	committed = true
+	return &SecretFile{
+		lock: os.NewFile(uintptr(lock), filepath.Join(root.Name(), lockName)),
+		path: filepath.Join(root.Name(), name),
+		info: info,
+	}, f, nil
 }
 
-// Remove releases the delivery lock, then verifies the original identity
-// on the pinned handle used for disposition. Never reopen for writing.
+// FileRenameInformation with a bare leaf stays in the pinned directory.
+// Unlike atomic configuration writes, a collision must never replace a file.
+func publishSecret(h syscall.Handle, name string) error {
+	const fileRenameInformation = 10
+	info := struct {
+		replace bool
+		root    syscall.Handle
+		length  uint32
+		leaf    [syscall.MAX_PATH]uint16
+	}{}
+	leaf, err := syscall.UTF16FromString(name)
+	if err != nil || !currentSecret.MatchString(name) || len(leaf) > len(info.leaf) {
+		return errProtect
+	}
+	copy(info.leaf[:], leaf)
+	info.length = uint32(len(leaf)-1) * 2
+	var iosb [2]uintptr
+	status, _, _ := ntSetInformationFile.Call(uintptr(h), uintptr(unsafe.Pointer(&iosb)),
+		uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), fileRenameInformation)
+	if status != 0 {
+		return errProtect
+	}
+	return nil
+}
+
+// Keep the companion locked across retries. Once the original data is gone
+// (or replaced), only dispose of our own lock, always through its handle.
 func (s *SecretFile) Remove() error {
-	// Clear the content through the original locked handle before releasing
-	// it. Even a reader which denies delete sharing cannot delay this step.
-	var info syscall.ByHandleFileInformation
-	if syscall.GetFileInformationByHandle(syscall.Handle(s.file.Fd()), &info) == nil &&
-		info.NumberOfLinks == 1 && info.FileAttributes&(syscall.FILE_ATTRIBUTE_REPARSE_POINT|syscall.FILE_ATTRIBUTE_DIRECTORY) == 0 {
-		_ = s.file.Truncate(0)
-	}
-	_ = s.file.Close()
 	err := withParent(s.Path(), false, func(parent syscall.Handle, name string) error {
-		h, _, err := openAt(parent, name, readControl|deleteAccess, fileOpen, fileNonDirectory, nil)
-		if err != nil {
-			return err
-		}
-		f := os.NewFile(uintptr(h), name)
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || !info.Mode().IsRegular() {
-			return errProtect
-		}
-		if !os.SameFile(s.info, info) {
-			return ErrSecretReplaced
-		}
-		return deleteSecret(h)
+		return removeDelivery(parent, name, filepath.Base(s.lock.Name()), s.info)
 	})
-	if os.IsNotExist(err) {
-		return nil
+	if err != nil && !os.IsNotExist(err) && err != ErrSecretReplaced {
+		return safeError(err)
 	}
+	if deleteSecret(syscall.Handle(s.lock.Fd())) != nil {
+		return errProtect
+	}
+	s.lock.Close()
 	if err == ErrSecretReplaced {
 		return err
 	}
-	return safeError(err)
+	return nil
+}
+
+// The caller holds the companion for the entire check and disposition.
+// If a reader shares writes but denies delete, still clear the bytes after
+// checking the very same handle. More restrictive readers require a retry.
+func removeDelivery(parent syscall.Handle, name, lock string, expected os.FileInfo) error {
+	h, _, err := openAt(parent, name, readControl|deleteAccess, fileOpen, fileNonDirectory, nil)
+	truncate := err != nil && !os.IsNotExist(err)
+	if truncate {
+		h, _, err = openAt(parent, name, readControl|syscall.GENERIC_WRITE, fileOpen, fileNonDirectory, nil)
+	}
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(h), name)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errProtect
+	}
+	actual, err := companionName(h, name)
+	if err != nil {
+		return err
+	}
+	if actual != lock || (expected != nil && !os.SameFile(expected, info)) {
+		return ErrSecretReplaced
+	}
+	if truncate {
+		_ = f.Truncate(0)
+		return errProtect
+	}
+	return deleteSecret(h)
+}
+
+// Only companions authorize touching a published file. A stale listing
+// containing just the data name cannot endanger an active delivery or a
+// replacement. A crash before publication leaves at most two empty entries.
+func sweepCompanions(root *os.File, names []string) error {
+	p, err := newPermissions()
+	if err != nil {
+		return err
+	}
+	var result error
+	for _, name := range names {
+		var dataName string
+		if m := secretLock.FindStringSubmatch(name); m != nil {
+			dataName = m[1]
+		} else if !pendingSecret.MatchString(name) {
+			continue
+		}
+		if err := p.sweepCompanion(syscall.Handle(root.Fd()), name, dataName); err != nil && !os.IsNotExist(err) {
+			result = errProtect
+		}
+	}
+	return result
+}
+
+// A live owner denies delete sharing on its companion from creation until
+// cleanup completes. Claim it before opening the data, even for inspection.
+func (p *permissions) sweepCompanion(parent syscall.Handle, name, dataName string) error {
+	h, _, err := openAt(parent, name, readControl|deleteAccess, fileOpen, fileNonDirectory, nil)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(h), name)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		return errProtect
+	}
+	d, err := p.descriptor(false, false)
+	if err != nil || d.verify(h, p.user) != nil {
+		return errProtect
+	}
+	if dataName != "" {
+		err := removeDelivery(parent, dataName, name, nil)
+		if err != nil && !os.IsNotExist(err) && err != ErrSecretReplaced {
+			return err
+		}
+	}
+	return deleteSecret(h)
 }
 
 func sweepSecretAt(root *os.File, name string, expired func(os.FileInfo) bool) error {
