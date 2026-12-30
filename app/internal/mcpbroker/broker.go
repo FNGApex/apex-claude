@@ -2306,7 +2306,7 @@ func fleetSelectHostToolDefinition() toolDefinition {
 			"requiredTags":       stringArray("Optional tags the host must carry."),
 			"preferredTags":      stringArray("Optional tie-breaking preferred tags."),
 			"excludeHostIds":     stringArray("Optional host IDs to exclude."),
-			"allowLocalFallback": prop("boolean", "Allow falling back to local when no host has open slots and no hard requirements are unmet (default true)."),
+			"allowLocalFallback": prop("boolean", "Allow local fallback when no host has open slots and all hard requirements are met. Defaults to false for linux_only and true otherwise. linux_only always requires Linux."),
 		}),
 	}
 }

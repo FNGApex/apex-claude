@@ -516,6 +516,21 @@ func TestSelectFleetHost_LocalFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("linux_only_requires_explicit_local_fallback", func(t *testing.T) {
+		local := makeHost("local", "Local Linux", "linux", true, 16, 150, 96, 16, 32, nil, nil, nil)
+		local.Watchdog.Throttled = true
+		for _, tc := range []struct {
+			allow    *bool
+			wantHost string
+		}{{nil, ""}, {boolPtr(false), ""}, {boolPtr(true), "local"}} {
+			req := PlacementRequest{WorkloadClass: WorkloadLinuxOnly, AllowLocalFallback: tc.allow}
+			dec := SelectFleetHost([]FleetHostCandidate{local}, FleetSchedulerPreferences{}, req)
+			if dec.SelectedHostID != tc.wantHost || dec.FallbackUsed != (tc.wantHost != "") {
+				t.Fatalf("expected host %q, got %+v", tc.wantHost, dec)
+			}
+		}
+	})
+
 	t.Run("explicit_false_disables_local_fallback", func(t *testing.T) {
 		dec := SelectFleetHost(
 			[]FleetHostCandidate{offlineLinux(), throttledLocalWin()},

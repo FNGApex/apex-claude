@@ -154,6 +154,10 @@ func TestFleetSelectHostAndSwarmStartSchema(t *testing.T) {
 					t.Fatalf("fleet_select_host schema missing property %q", field)
 				}
 			}
+			fallback := props["allowLocalFallback"].(map[string]any)
+			if fallback["type"] != "boolean" || !strings.Contains(fallback["description"].(string), "false for linux_only and true otherwise") {
+				t.Fatalf("unexpected fallback schema: %+v", fallback)
+			}
 			if startDef == nil {
 				t.Fatal("missing swarm_start in tools/list")
 			}

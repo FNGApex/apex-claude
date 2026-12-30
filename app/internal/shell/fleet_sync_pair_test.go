@@ -264,14 +264,18 @@ func TestCreateSwarmAutoLinuxOnlyRejectsOverloadedLocal(t *testing.T) {
 	})
 	svc := newRouterTestService(t, local, nil)
 	req := swarm.PlacementRequest{WorkloadClass: swarm.WorkloadLinuxOnly}
-	if decision, err := svc.SelectFleetHost(req); err != nil || !decision.FallbackUsed {
-		t.Fatalf("expected load fallback with default settings: %+v %v", decision, err)
-	}
-	req.AllowLocalFallback = new(false)
-	if decision, err := svc.SelectFleetHost(req); err != nil || decision.SelectedHostID != "" {
+	if decision, err := svc.SelectFleetHost(req); err != nil || decision.SelectedHostID != "" || decision.FallbackUsed {
 		t.Fatalf("strict preview: %+v %v", decision, err)
 	}
-	_, err := svc.CreateSwarmOnHost("auto", CreateSwarmRequest{Title: "Strict", WorkloadClass: "linux_only"})
+	m := &SessionManager{swarmSvc: svc, threads: map[string]*thread{"operator": {id: "operator"}}}
+	preview, err := m.FleetSelectHost(t.Context(), "operator", mcpbroker.FleetSelectHostArgs{WorkloadClass: "linux_only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := preview.(map[string]any); result["selectedHostId"] != "" || result["fallbackUsed"] != false {
+		t.Fatalf("strict MCP preview: %+v", result)
+	}
+	_, err = svc.CreateSwarmOnHost("auto", CreateSwarmRequest{Title: "Strict", WorkloadClass: "linux_only"})
 	if err == nil || !strings.HasPrefix(err.Error(), "no eligible host") || local.createN.Load() != 0 {
 		t.Fatalf("strict creation bypassed load limits: %v", err)
 	}

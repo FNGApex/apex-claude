@@ -143,7 +143,10 @@ func SelectFleetHost(candidates []FleetHostCandidate, prefs FleetSchedulerPrefer
 	reqHarness := normalizeToken(req.RequiredHarness)
 	reqTags := normalizeSortedUnique(req.RequiredTags)
 	prefTags := normalizeSortedUnique(req.PreferredTags)
-	allowFallback := req.AllowLocalFallback == nil || *req.AllowLocalFallback
+	allowFallback := req.WorkloadClass != WorkloadLinuxOnly
+	if req.AllowLocalFallback != nil {
+		allowFallback = *req.AllowLocalFallback
+	}
 
 	var eligible []evaluatedCandidate
 	var ineligible []evaluatedCandidate
