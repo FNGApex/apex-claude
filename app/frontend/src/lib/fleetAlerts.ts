@@ -82,7 +82,9 @@ const SEVERITY_LABELS: Record<FleetAdvisorySeverity, string> = {
 const CONDITION_LABELS: Record<string, string> = {
   windows_busy_linux_idle: 'Linux offload available',
   prefer_linux_offload: 'Linux offload available',
+  gpu_work_on_cpu: 'Idle GPU during CPU load',
   gpu_idle_cpu_heavy: 'Idle GPU during CPU load',
+  gpu_saturated_secondary_idle: 'Secondary GPU idle',
   gpu_underutilized: 'GPU underutilized',
   gpu_imbalance: 'GPU load imbalance',
   gpu_saturated: 'GPU saturated',

@@ -99,7 +99,7 @@ func AnalyzeFleetAdvisories(hosts []FleetAlertHost, now time.Time) []FleetAdviso
 			continue
 		}
 
-		if !watchdogFresh(src, now) {
+		if !watchdogFresh(src, now) || lastSeenStale(src, now) {
 			continue
 		}
 		w := src.Watchdog
@@ -215,7 +215,7 @@ func AnalyzeFleetAdvisories(hosts []FleetAlertHost, now time.Time) []FleetAdviso
 					TargetHostID:   target.HostID,
 					TargetHostName: targetName,
 					Summary:        fmt.Sprintf("GPU %d on %s is saturated (%s) while GPU %d on %s is idle (%.1f%% util, %d/%d MB free).", satGPU.Index, srcName, strings.Join(satDetail, ", "), idleGPU.Index, targetName, *idleGPU.UtilPct, *idleGPU.VRAMFreeMB, idleGPU.VRAMTotalMB),
-					Recommendation: fmt.Sprintf("Consider spilling the next or queued GPU workload to %s (%d gpu_cuda slot(s) available, GPU %d at %.1f%% util and %d MB free VRAM).", targetName, slot.Available, idleGPU.Index, *idleGPU.UtilPct, *idleGPU.VRAMFreeMB),
+					Recommendation: fmt.Sprintf("Consider spilling the next GPU workload to %s (%d gpu_cuda slot(s) available, GPU %d at %.1f%% util and %d MB free VRAM).", targetName, slot.Available, idleGPU.Index, *idleGPU.UtilPct, *idleGPU.VRAMFreeMB),
 					Evidence:       evidence,
 				})
 			}
@@ -407,24 +407,28 @@ func canBeOffloadTarget(h FleetAlertHost, now time.Time) bool {
 	return !h.Watchdog.Throttled
 }
 
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func cpuKnown(w *HardwareSnapshot) bool {
-	return w != nil && !w.CPUUnknown && w.CPUPercent >= 0 && w.CPUPercent <= 100
+	return w != nil && !w.CPUUnknown && isFiniteFloat(w.CPUPercent) && w.CPUPercent >= 0 && w.CPUPercent <= 100
 }
 
 func ramKnown(w *HardwareSnapshot) bool {
-	return w != nil && w.RAMTotalGB > 0 && !math.IsInf(w.RAMTotalGB, 0) && w.RAMFreeGB >= 0 && w.RAMFreeGB <= w.RAMTotalGB
+	return w != nil && isFiniteFloat(w.RAMTotalGB) && isFiniteFloat(w.RAMFreeGB) && w.RAMTotalGB > 0 && w.RAMFreeGB >= 0 && w.RAMFreeGB <= w.RAMTotalGB
 }
 
 func diskKnown(w *HardwareSnapshot) bool {
-	return w != nil && w.DiskTotalGB > 0 && !math.IsInf(w.DiskTotalGB, 0) && w.DiskFreeGB >= 0 && w.DiskFreeGB <= w.DiskTotalGB
+	return w != nil && isFiniteFloat(w.DiskTotalGB) && isFiniteFloat(w.DiskFreeGB) && w.DiskTotalGB > 0 && w.DiskFreeGB >= 0 && w.DiskFreeGB <= w.DiskTotalGB
 }
 
 func validCPUScore(score float64) bool {
-	return score > 0 && !math.IsNaN(score) && !math.IsInf(score, 0)
+	return isFiniteFloat(score) && score > 0
 }
 
 func gpuUtilKnown(g GPUInfo) bool {
-	return g.UtilPct != nil && *g.UtilPct >= 0 && *g.UtilPct <= 100
+	return g.UtilPct != nil && isFiniteFloat(*g.UtilPct) && *g.UtilPct >= 0 && *g.UtilPct <= 100
 }
 
 func gpuVRAMKnown(g GPUInfo) bool {
@@ -436,7 +440,7 @@ func gpuUtilVRAMKnown(g GPUInfo) bool {
 }
 
 func gpuTempKnown(g GPUInfo) bool {
-	return g.TempC != nil && *g.TempC >= 0 && *g.TempC <= 150
+	return g.TempC != nil && isFiniteFloat(*g.TempC) && *g.TempC >= 0 && *g.TempC <= 150
 }
 
 func findSlot(w *HardwareSnapshot, class WorkloadClass) (WorkloadSlotOffer, bool) {
@@ -445,6 +449,9 @@ func findSlot(w *HardwareSnapshot, class WorkloadClass) (WorkloadSlotOffer, bool
 	}
 	for _, s := range w.Slots {
 		if s.Class == class {
+			if !isFiniteFloat(s.Score) {
+				return WorkloadSlotOffer{}, false
+			}
 			return s, true
 		}
 	}
@@ -481,7 +488,7 @@ func isSaturatedGPU(g GPUInfo) bool {
 	if gpuUtilKnown(g) && *g.UtilPct >= 85.0 {
 		return true
 	}
-	if gpuVRAMKnown(g) && (*g.VRAMFreeMB < 1024 || float64(*g.VRAMFreeMB)/float64(g.VRAMTotalMB) < 0.10) {
+	if gpuVRAMKnown(g) && ((g.VRAMTotalMB >= 2048 && *g.VRAMFreeMB < 1024) || float64(*g.VRAMFreeMB)/float64(g.VRAMTotalMB) < 0.10) {
 		return true
 	}
 	return false
@@ -554,7 +561,7 @@ func pickGPUCandidateProcess(procs []ProcessTelemetry) (ProcessTelemetry, bool) 
 	var best ProcessTelemetry
 	found := false
 	for _, p := range procs {
-		if p.CPUPct == nil || math.IsInf(*p.CPUPct, 0) || *p.CPUPct < 80.0 || p.GPUMemMB != 0 {
+		if p.CPUPct == nil || math.IsNaN(*p.CPUPct) || math.IsInf(*p.CPUPct, 0) || *p.CPUPct < 80.0 || p.GPUMemMB != 0 {
 			continue
 		}
 		if _, ok := gpuCandidateProcesses[normalizedProcessBaseName(p.Name)]; !ok {

@@ -162,6 +162,16 @@ func TestAnalyzeFleetAdvisoriesGPUWorkOnCPU(t *testing.T) {
 		t.Fatal("expected no gpu_work_on_cpu at 79.9%")
 	}
 
+	// NaN or Inf process CPUPct must never bypass < 80.0 guard.
+	h = baseHost([]ProcessTelemetry{
+		{PID: 10, Name: "blender.exe", CPUPct: f64p(math.NaN()), GPUMemMB: 0},
+		{PID: 11, Name: "ffmpeg.exe", CPUPct: f64p(math.Inf(1)), GPUMemMB: 0},
+		{PID: 12, Name: "python3", CPUPct: f64p(math.Inf(-1)), GPUMemMB: 0},
+	}, []GPUInfo{makeGPU(0, 8192, 7000, 5, 50)})
+	if _, ok := findAdvisory(AnalyzeFleetAdvisories([]FleetAlertHost{h}, now), "host-work", "gpu_work_on_cpu"); ok {
+		t.Fatal("expected no gpu_work_on_cpu for NaN or Inf CPUPct")
+	}
+
 	// Already using GPU memory -> no advisory.
 	h = baseHost([]ProcessTelemetry{{PID: 10, Name: "blender.exe", CPUPct: f64p(120.0), GPUMemMB: 256}}, []GPUInfo{makeGPU(0, 8192, 7000, 5, 50)})
 	if _, ok := findAdvisory(AnalyzeFleetAdvisories([]FleetAlertHost{h}, now), "host-work", "gpu_work_on_cpu"); ok {
@@ -272,6 +282,16 @@ func TestAnalyzeFleetAdvisoriesGPUSaturatedSecondaryIdle(t *testing.T) {
 	}
 	if adv, ok := findAdvisory(AnalyzeFleetAdvisories(makeHosts(makeGPU(0, 8192, 4096, 85.0, 70.0), idleDst), now), "host-gpu-a", "gpu_saturated_secondary_idle"); !ok || adv.TargetHostID != "host-gpu-b" {
 		t.Fatalf("expected gpu_saturated_secondary_idle at 85.0%% util, got %+v", adv)
+	} else if strings.Contains(adv.Recommendation, "queued") {
+		t.Fatalf("recommendation must not mention queued workloads: %q", adv.Recommendation)
+	}
+	// Sub-1 GB GPU with 100% free VRAM must not trigger the <1024 MB saturation threshold.
+	if _, ok := findAdvisory(AnalyzeFleetAdvisories(makeHosts(makeGPU(0, 512, 512, 10.0, 50.0), idleDst), now), "host-gpu-a", "gpu_saturated_secondary_idle"); ok {
+		t.Fatal("expected no saturation for sub-2048 MB GPU with 100% free VRAM")
+	}
+	// Sub-1 GB GPU below 10% free VRAM still triggers saturation.
+	if _, ok := findAdvisory(AnalyzeFleetAdvisories(makeHosts(makeGPU(0, 512, 50, 10.0, 50.0), idleDst), now), "host-gpu-a", "gpu_saturated_secondary_idle"); !ok {
+		t.Fatal("expected saturation for sub-2048 MB GPU below 10% free VRAM")
 	}
 	// Low VRAM by absolute threshold (< 1024 MB): 1024 no, 1023 yes (on 8192 MB GPU where 1024/8192 = 12.5%).
 	if _, ok := findAdvisory(AnalyzeFleetAdvisories(makeHosts(makeGPU(0, 8192, 1024, 50.0, 60.0), idleDst), now), "host-gpu-a", "gpu_saturated_secondary_idle"); ok {
@@ -494,6 +514,37 @@ func TestAnalyzeFleetAdvisoriesUnknownStaleDisabledAndSlotIsolation(t *testing.T
 	}
 	if advs := AnalyzeFleetAdvisories([]FleetAlertHost{busyWin, staleTarget, badTSTarget, staleLastSeenTarget}, now); len(advs) != 0 {
 		t.Fatalf("stale/bad-timestamp/stale-lastSeen hosts must not alert or act as targets, got %+v", advs)
+	}
+
+	// Source host with empty Watchdog.Timestamp and stale LastSeenAt must not emit live-metric alerts.
+	staleSourceNoWDTS := FleetAlertHost{
+		HostID: "host-stale-src", Name: "Stale Source", Reachable: true, LastSeenAt: staleTS,
+		Hardware: &HostHardwareProfile{OS: "linux", CPUScore: 60},
+		Watchdog: &HardwareSnapshot{
+			Timestamp: "", CPUPercent: 95, RAMTotalGB: 32, RAMFreeGB: 1, DiskTotalGB: 200, DiskFreeGB: 5, Throttled: true,
+			GPUs: []GPUInfo{makeGPU(0, 8192, 512, 95, 90)},
+		},
+	}
+	if advs := AnalyzeFleetAdvisories([]FleetAlertHost{staleSourceNoWDTS}, now); len(advs) != 0 {
+		t.Fatalf("stale LastSeenAt with empty Watchdog.Timestamp must be skipped, got %+v", advs)
+	}
+
+	// Non-finite slot Score (NaN / Inf) must never be selected as a placement target.
+	nanScoreTarget := FleetAlertHost{
+		HostID: "host-nan-score", Name: "NaN Score", Reachable: true,
+		Hardware: &HostHardwareProfile{OS: "linux", CPUScore: 150},
+		Watchdog: &HardwareSnapshot{
+			Timestamp: freshTS, CPUPercent: 5, RAMTotalGB: 64, RAMFreeGB: 48, DiskTotalGB: 500, DiskFreeGB: 300,
+			GPUs: []GPUInfo{makeGPU(0, 16384, 15000, 1, 40)},
+			Slots: []WorkloadSlotOffer{
+				{Class: WorkloadLinuxDev, Available: 2, Max: 4, Score: math.NaN()},
+				{Class: WorkloadCPUHeavy, Available: 2, Max: 4, Score: math.Inf(1)},
+				{Class: WorkloadGPUCUDA, Available: 2, Max: 4, Score: math.Inf(-1)},
+			},
+		},
+	}
+	if advs := AnalyzeFleetAdvisories([]FleetAlertHost{busyWin, nanScoreTarget}, now); len(advs) != 0 {
+		t.Fatalf("non-finite slot scores must not produce placement advisories, got %+v", advs)
 	}
 
 	// Exactly 5m0s old is still fresh.

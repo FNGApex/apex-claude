@@ -97,12 +97,19 @@ describe('fleetAlerts helpers', () => {
     ]);
   });
 
-  it('returns human-readable labels for known conditions and falls back safely', () => {
+  it('returns human-readable labels for all Go conditions and falls back safely', () => {
     expect(advisoryConditionLabel('windows_busy_linux_idle')).toBe('Linux offload available');
+    expect(advisoryConditionLabel('gpu_work_on_cpu')).toBe('Idle GPU during CPU load');
+    expect(advisoryConditionLabel('gpu_saturated_secondary_idle')).toBe('Secondary GPU idle');
+    expect(advisoryConditionLabel('weak_cpu_overloaded')).toBe('Faster host CPU idle');
+    expect(advisoryConditionLabel('host_throttled')).toBe('Host throttled');
+    expect(advisoryConditionLabel('ram_pressure')).toBe('RAM pressure');
+    expect(advisoryConditionLabel('gpu_thermal')).toBe('High GPU temperature');
+    expect(advisoryConditionLabel('disk_pressure')).toBe('Disk pressure');
+    expect(advisoryConditionLabel('host_unreachable')).toBe('Host unreachable');
     expect(advisoryConditionLabel('gpu_idle_cpu_heavy')).toBe('Idle GPU during CPU load');
     expect(advisoryConditionLabel('ram_low')).toBe('Low RAM');
     expect(advisoryConditionLabel('disk_low')).toBe('Low disk space');
-    expect(advisoryConditionLabel('gpu_thermal')).toBe('High GPU temperature');
     expect(advisoryConditionLabel('custom_future_condition')).toBe('custom_future_condition');
     expect(advisoryConditionLabel('')).toBe('Advisory');
   });
