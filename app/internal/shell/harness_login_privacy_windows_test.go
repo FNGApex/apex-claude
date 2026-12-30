@@ -5,9 +5,70 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"apex/internal/privatefs"
 	"apex/internal/swarm"
 )
+
+func TestLoginPrivacyUndoChangedFile(t *testing.T) {
+	f := promotedFile{dir: t.TempDir(), name: "auth.json", login: []byte("fake-new")}
+	path := filepath.Join(f.dir, f.name)
+	if err := os.WriteFile(path, f.login, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	synctest.Test(t, func(t *testing.T) {
+		// The original account had no file. Undo must recheck before
+		// deleting a file that was busy during the first attempt.
+		time.AfterFunc(500*time.Millisecond, func() {
+			if err := reader.Close(); err != nil {
+				t.Error(err)
+			}
+			if err := os.WriteFile(path, []byte("fake-other"), 0600); err != nil {
+				t.Error(err)
+			}
+		})
+		err := f.restore(privatefs.NewRetryBudget(t.Context()), func([]byte) bool { return true })
+		if err != errLoginFilesChanged {
+			t.Fatalf("expected changed-file warning, got %v", err)
+		}
+	})
+	if got, err := os.ReadFile(path); err != nil || string(got) != "fake-other" {
+		t.Fatal("undo removed another login")
+	}
+}
+
+func TestLoginPrivacyBusyAncestor(t *testing.T) {
+	m, acc := privacyAccount(t, "grok")
+	// DELETE access conflicts with the required read-only ancestor pin.
+	path, err := syscall.UTF16PtrFromString(`\\?\` + filepath.Dir(acc.ConfigDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deleteAccess = 0x10000
+	const share = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE
+	h, err := syscall.CreateFile(path, deleteAccess, share, nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	timer := time.AfterFunc(500*time.Millisecond, func() { released <- syscall.CloseHandle(h) })
+	err = m.prepareAccountSignIn("grok", acc.ID)
+	if timer.Stop() {
+		syscall.CloseHandle(h)
+		t.Fatalf("sign-in did not wait for the ancestor: %v", err)
+	}
+	if closeErr := <-released; closeErr != nil || err != nil {
+		t.Fatalf("sign-in after ancestor release: %v, close: %v", err, closeErr)
+	}
+	assertPrivacy(t, acc.ConfigDir, true, false)
+}
 
 func TestLoginPrivacyBusyPromotion(t *testing.T) {
 	// As in TestHarnessPrivacyLogin, keep t.TempDir under trusted ancestors.
@@ -20,7 +81,10 @@ func TestLoginPrivacyBusyPromotion(t *testing.T) {
 	m, acc := privacyAccount(t, "vibe")
 	l := NewHarnessLogins(m)
 	target := loginTarget{harness: "vibe", accDir: acc.ConfigDir, spec: loginSpecs["vibe"]}
-	staged, err := m.newStagedDir("vibe")
+	lg := newHarnessLogin()
+	defer lg.cancel()
+	lg.st.AccountID = acc.ID
+	staged, err := m.newStagedDir(lg.budget, "vibe")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +98,7 @@ func TestLoginPrivacyBusyPromotion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	backups, err := m.backupsDir("vibe", acc.ID)
+	backups, err := m.backupsDir(privatefs.NewRetryBudget(t.Context()), "vibe", acc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +141,11 @@ func TestLoginPrivacyBusyPromotion(t *testing.T) {
 	}
 	t.Logf("busy destination: ERROR_SHARING_VIOLATION (%d)", err)
 
-	state, msg := l.saveLogin(target, acc.ID, staged)
+	start := time.Now()
+	state, msg := l.saveLogin(target, lg, staged)
+	if elapsed := time.Since(start); elapsed < 1900*time.Millisecond || elapsed > 4*time.Second {
+		t.Errorf("unexpected wait for sustained conflict: %v", elapsed)
+	}
 	const legacy = "The host could not save the new login. The account has not changed."
 	if state != swarm.HarnessLoginFailed || msg != legacy+" Try again." {
 		t.Error("expected a fixed, path-free retry message")
@@ -109,18 +177,65 @@ func TestLoginPrivacyBusyPromotion(t *testing.T) {
 			t.Fatal("account login no longer recognized")
 		}
 	}
-	check(old)
-	if dirs := m.loginBackups("vibe", acc.ID); len(dirs) != 1 || dirs[0].path() != earlier {
-		t.Fatal("rollback did not retain just the earlier backup")
+	checkRollback := func() {
+		t.Helper()
+		check(old)
+		if dirs := m.loginBackups(privatefs.NewRetryBudget(t.Context()), "vibe", acc.ID); len(dirs) != 1 || dirs[0].path() != earlier {
+			t.Fatal("rollback did not retain just the earlier backup")
+		}
+		if got, err := os.ReadFile(previous); err != nil || string(got) != prior {
+			t.Fatal("earlier backup changed during rollback")
+		}
 	}
-	if got, err := os.ReadFile(previous); err != nil || string(got) != prior {
-		t.Fatal("earlier backup changed during rollback")
+	checkRollback()
+
+	// Cancel only after the primary has changed. Hold that replacement too,
+	// so rollback has to wait with a live budget after cancellation.
+	cancelled := newHarnessLogin()
+	defer cancelled.cancel()
+	cancelled.st.AccountID = acc.ID
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		state, msg = l.saveLogin(target, cancelled, staged)
+	}()
+	for {
+		if data, err := os.ReadFile(primary); err == nil && string(data) == next[0] {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("save ended before cancellation")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
-	if err := reader.Close(); err != nil {
+	first, err := os.Open(primary)
+	if err != nil {
+		cancelled.cancel()
+		<-done
 		t.Fatal(err)
 	}
-	if state, msg := l.saveLogin(target, acc.ID, staged); state != swarm.HarnessLoginSucceeded || msg != loginRestartNote {
-		t.Fatal("retry after releasing the reader failed")
+	start = time.Now()
+	l.giveUp(cancelled, swarm.HarnessLoginCancelled, "")
+	time.Sleep(500 * time.Millisecond)
+	first.Close()
+	<-done
+	if state != swarm.HarnessLoginCancelled || msg != "" || time.Since(start) > 1500*time.Millisecond {
+		t.Fatal("cancellation failed to interrupt promotion and undo the first write promptly")
+	}
+	checkRollback()
+
+	retry := newHarnessLogin()
+	defer retry.cancel()
+	retry.st.AccountID = acc.ID
+	released := make(chan error, 1)
+	time.AfterFunc(500*time.Millisecond, func() { released <- reader.Close() })
+	state, msg = l.saveLogin(target, retry, staged)
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if state != swarm.HarnessLoginSucceeded || msg != loginRestartNote {
+		t.Fatal("retry with a 500ms reader failed")
 	}
 	check(next)
 	if m.hasLoginBackups() {

@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"unsafe"
+
+	"apex/internal/privatefs"
 )
 
 type privacyACL struct {
@@ -154,7 +156,7 @@ func TestHarnessPrivacyFirstWrite(t *testing.T) {
 	for p := dir; p != m.root; p = filepath.Dir(p) {
 		assertPrivacy(t, p, true, false)
 	}
-	staged, err := m.newStagedDir("codex")
+	staged, err := m.newStagedDir(privatefs.NewRetryBudget(t.Context()), "codex")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +174,7 @@ func TestHarnessPrivacyFirstWrite(t *testing.T) {
 		}
 		assertPrivacy(t, filepath.Join(dir, "env.json"), true, false)
 	}
-	backups, err := m.backupsDir("codex", acc.ID)
+	backups, err := m.backupsDir(privatefs.NewRetryBudget(t.Context()), "codex", acc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

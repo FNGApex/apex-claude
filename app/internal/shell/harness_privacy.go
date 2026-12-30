@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"log"
 	"os"
@@ -77,6 +78,10 @@ func accountPrivacy(rel string) privatefs.Mode {
 // privateDir is also used for installed programs and cleanup. Only callers
 // preparing credential storage require private ACLs on every component.
 func (m *HarnessManager) credentialDir(parts ...string) (string, error) {
+	return m.credentialDirWith(privatefs.MkdirAll, parts...)
+}
+
+func (m *HarnessManager) credentialDirWith(mkdir func(string) error, parts ...string) (string, error) {
 	if runtime.GOOS != "windows" {
 		return m.privateDir(parts...)
 	}
@@ -89,7 +94,7 @@ func (m *HarnessManager) credentialDir(parts ...string) (string, error) {
 			return "", errCredentialProtection
 		}
 		dir = filepath.Join(dir, part)
-		if err := privatefs.MkdirAll(dir); err != nil {
+		if err := mkdir(dir); err != nil {
 			return "", errCredentialProtection
 		}
 	}
@@ -104,21 +109,21 @@ func protectCredentialDir(dir string) error {
 	return nil
 }
 
-func prepareCredentialParents(dir, name string) error {
+func prepareCredentialParents(b *privatefs.RetryBudget, dir, name string) error {
 	for _, part := range strings.Split(filepath.Dir(name), string(filepath.Separator)) {
 		if part == "." {
 			continue
 		}
 		dir = filepath.Join(dir, part)
-		if err := privatefs.MkdirAll(dir); err != nil {
+		if err := b.MkdirAll(dir); err != nil {
 			return errCredentialProtection
 		}
 	}
 	return nil
 }
 
-func protectExistingCredential(path string) error {
-	if err := privatefs.ProtectFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+func protectExistingCredential(b *privatefs.RetryBudget, path string) error {
+	if err := b.ProtectFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errCredentialProtection
 	}
 	return nil
@@ -138,15 +143,16 @@ func accountCredentialNames(harness string) []string {
 // The interactive CLI writes directly in the account. In particular, Codex
 // inherits the parent defaults on first login but copies an existing auth.json DACL.
 func (m *HarnessManager) prepareAccountSignIn(harness, id string) error {
-	dir, err := m.credentialDir("accounts", harness, id)
+	b := privatefs.NewRetryBudget(context.Background())
+	dir, err := m.credentialDirWith(b.MkdirAll, "accounts", harness, id)
 	if err != nil || runtime.GOOS != "windows" {
 		return err
 	}
 	for _, name := range accountCredentialNames(harness) {
-		if err := prepareCredentialParents(dir, name); err != nil {
+		if err := prepareCredentialParents(b, dir, name); err != nil {
 			return err
 		}
-		if err := protectExistingCredential(filepath.Join(dir, name)); err != nil {
+		if err := protectExistingCredential(b, filepath.Join(dir, name)); err != nil {
 			return err
 		}
 	}
@@ -174,14 +180,18 @@ func prepareCodexTools(dir string) error {
 }
 
 func writeCredential(path string, data []byte) error {
+	return writeCredentialWith(privatefs.NewRetryBudget(context.Background()), path, data)
+}
+
+func writeCredentialWith(b *privatefs.RetryBudget, path string, data []byte) error {
 	if runtime.GOOS != "windows" {
 		return store.WriteMode(filepath.Dir(path), filepath.Base(path), data, 0o600, os.Rename)
 	}
 	// Repair the old file too, in case replacement fails and it stays in use.
-	if err := protectExistingCredential(path); err != nil {
+	if err := protectExistingCredential(b, path); err != nil {
 		return err
 	}
-	if err := privatefs.WritePrivateFileAtomic(path, data); err != nil {
+	if err := b.WritePrivateFileAtomic(path, data); err != nil {
 		return errCredentialProtection
 	}
 	return nil

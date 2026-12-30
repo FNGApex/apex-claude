@@ -3,12 +3,14 @@ package shell
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -58,8 +60,8 @@ func (m *HarnessManager) ownDir(parts ...string) (ownDir, error) {
 }
 
 // newStagedDir makes the directory for a sign-in command.
-func (m *HarnessManager) newStagedDir(harnessID string) (ownDir, error) {
-	staging, err := m.credentialDir(stagingName)
+func (m *HarnessManager) newStagedDir(b *privatefs.RetryBudget, harnessID string) (ownDir, error) {
+	staging, err := m.credentialDirWith(b.MkdirAll, stagingName)
 	if err != nil {
 		return ownDir{}, err
 	}
@@ -67,8 +69,8 @@ func (m *HarnessManager) newStagedDir(harnessID string) (ownDir, error) {
 	if err != nil {
 		return ownDir{}, err
 	}
-	if err := protectCredentialDir(path); err != nil {
-		return ownDir{}, err
+	if err := b.Protect(path); err != nil {
+		return ownDir{}, errCredentialProtection
 	}
 	return m.ownDir(stagingName, filepath.Base(path))
 }
@@ -111,13 +113,13 @@ const (
 	backupPrefix = "before-"
 )
 
-func (m *HarnessManager) backupsDir(harnessID, accountID string) (string, error) {
-	return m.credentialDir(backupsName, harnessID+"-"+accountID)
+func (m *HarnessManager) backupsDir(b *privatefs.RetryBudget, harnessID, accountID string) (string, error) {
+	return m.credentialDirWith(b.MkdirAll, backupsName, harnessID+"-"+accountID)
 }
 
 // loginBackups returns the backups of an account.
-func (m *HarnessManager) loginBackups(harnessID, accountID string) []ownDir {
-	dir, err := m.backupsDir(harnessID, accountID)
+func (m *HarnessManager) loginBackups(b *privatefs.RetryBudget, harnessID, accountID string) []ownDir {
+	dir, err := m.backupsDir(b, harnessID, accountID)
 	if err != nil {
 		return nil
 	}
@@ -292,17 +294,17 @@ type promotedFile struct {
 }
 
 // promote moves the login in dir into the account. After an error, undo is needed.
-func (p *loginPromotion) promote(staged ownDir) error {
+func (p *loginPromotion) promote(b *privatefs.RetryBudget, staged ownDir) error {
 	if err := p.m.checkHostAccount(p.t.harness, p.account); err != nil {
 		return err
 	}
-	if _, err := p.m.credentialDir("accounts", p.t.harness, p.account); err != nil {
+	if _, err := p.m.credentialDirWith(b.MkdirAll, "accounts", p.t.harness, p.account); err != nil {
 		return err
 	}
 	if err := staged.check(); err != nil {
 		return err
 	}
-	if err := privatefs.ProtectTree(staged.path(), nil); err != nil {
+	if err := b.ProtectTree(staged.path(), nil); err != nil {
 		return errCredentialProtection
 	}
 	var files []promotedFile
@@ -311,7 +313,7 @@ func (p *loginPromotion) promote(staged ownDir) error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := protectExistingCredential(filepath.Join(p.t.accDir, name)); err != nil {
+		if err := protectExistingCredential(b, filepath.Join(p.t.accDir, name)); err != nil {
 			return err
 		}
 		old, err := readPlainFile(p.t.accDir, name) // replacing a link would cut the account off from its target
@@ -350,7 +352,7 @@ func (p *loginPromotion) promote(staged ownDir) error {
 		return err
 	}
 
-	backups, err := p.m.backupsDir(p.t.harness, p.account)
+	backups, err := p.m.backupsDir(b, p.t.harness, p.account)
 	if err != nil {
 		return err
 	}
@@ -361,23 +363,23 @@ func (p *loginPromotion) promote(staged ownDir) error {
 	if p.backup, err = p.m.ownDir(backupsName, filepath.Base(backups), filepath.Base(dir)); err != nil {
 		return err
 	}
-	if err := protectCredentialDir(dir); err != nil {
-		return err
+	if err := b.Protect(dir); err != nil {
+		return errCredentialProtection
 	}
 	for _, f := range files {
 		if f.old == nil {
 			continue
 		}
-		if err := writeCredential(filepath.Join(dir, filepath.Base(f.name)), f.old); err != nil {
+		if err := writeCredentialWith(b, filepath.Join(dir, filepath.Base(f.name)), f.old); err != nil {
 			return err
 		}
 	}
 	for _, f := range files {
-		if err := prepareCredentialParents(f.dir, f.name); err != nil {
+		if err := prepareCredentialParents(b, f.dir, f.name); err != nil {
 			return err
 		}
 		p.changes = append(p.changes, f) // before the change: undoing nothing does no harm
-		if err := f.write(f.login); err != nil {
+		if err := f.write(b, f.login); err != nil {
 			return err
 		}
 	}
@@ -389,15 +391,20 @@ var errLoginFilesChanged = errors.New("another program changed the login files")
 // undo gives the account its old files back and checks that it has them. A file that no longer is what promote wrote
 // stays: a login that somebody made meanwhile, without the account's lock, is newer. After an error the backup must stay.
 func (p *loginPromotion) undo() error {
+	if len(p.changes) == 0 {
+		return nil
+	}
+	// Rollback must still work after cancellation or an exhausted promotion.
+	b := privatefs.NewRetryBudget(context.Background())
 	if err := p.m.checkHostAccount(p.t.harness, p.account); err != nil {
 		return err
 	}
-	if _, err := p.m.credentialDir("accounts", p.t.harness, p.account); err != nil {
+	if _, err := p.m.credentialDirWith(b.MkdirAll, "accounts", p.t.harness, p.account); err != nil {
 		return err
 	}
 	var errs []error
 	for i, f := range p.changes { // the credentials first: if they were changed, the other files belong to them
-		err := f.restore(func(got []byte) bool { return i > 0 || isLogin(p.t.harness, got) || !blankLogin(p.t.harness, got) })
+		err := f.restore(b, func(got []byte) bool { return i > 0 || isLogin(p.t.harness, got) || !blankLogin(p.t.harness, got) })
 		errs = append(errs, err)
 		if i == 0 && errors.Is(err, errLoginFilesChanged) {
 			break
@@ -406,13 +413,13 @@ func (p *loginPromotion) undo() error {
 	return errors.Join(errs...)
 }
 
-func (f promotedFile) write(data []byte) error {
-	return writeCredential(filepath.Join(f.dir, f.name), data)
+func (f promotedFile) write(b *privatefs.RetryBudget, data []byte) error {
+	return writeCredentialWith(b, filepath.Join(f.dir, f.name), data)
 }
 
 // restore puts the old file back, unless another program changed it to something that keep accepts, or deleted it.
-func (f promotedFile) restore(keep func(got []byte) bool) error {
-	return retryFile(func() error {
+func (f promotedFile) restore(b *privatefs.RetryBudget, keep func(got []byte) bool) error {
+	restore := func() error {
 		got, err := readPlainFile(f.dir, f.name)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
@@ -429,14 +436,29 @@ func (f promotedFile) restore(keep func(got []byte) bool) error {
 		case f.old == nil:
 			return os.Remove(filepath.Join(f.dir, f.name))
 		}
-		if err := f.write(f.old); err != nil {
+		if err := f.write(b, f.old); err != nil {
 			return err
 		}
 		if got, err := readPlainFile(f.dir, f.name); err != nil || !bytes.Equal(got, f.old) {
 			return cmp.Or(err, errLoginFilesChanged)
 		}
 		return nil
+	}
+	if runtime.GOOS != "windows" {
+		return retryFile(restore)
+	}
+	// A busy read or removal must recheck the contents before trying again.
+	// Atomic writes already consume this budget and return a fixed error.
+	var changed bool
+	err := b.RetrySharing(func() error {
+		err := restore()
+		changed = errors.Is(err, errLoginFilesChanged)
+		return err
 	})
+	if changed { // preserve the domain error across privatefs error redaction
+		return errLoginFilesChanged
+	}
+	return err
 }
 
 // retryFile repeats a file operation for a second: a file that another program has open cannot be changed on Windows.
