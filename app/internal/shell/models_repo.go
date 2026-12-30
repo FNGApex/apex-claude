@@ -12,7 +12,11 @@ import (
 	"time"
 
 	"apex/app/internal/acp"
+	"apex/internal/quota"
 )
+
+// modelsRepoVersion is the models.json schema. Before 3 discovery copied the current model's efforts onto every model.
+const modelsRepoVersion = 3
 
 // EventModelsChanged broadcasts updated Model Repository snapshots across open windows.
 const EventModelsChanged = "models:changed"
@@ -248,7 +252,7 @@ func (m *HarnessManager) modelsRepoPath() string {
 
 func (m *HarnessManager) loadModelRepoLocked() persistedModelRepo {
 	repo := persistedModelRepo{
-		Version:  2,
+		Version:  modelsRepoVersion,
 		Accounts: map[string]ProviderModelCatalog{},
 	}
 	path := m.modelsRepoPath()
@@ -266,10 +270,34 @@ func (m *HarnessManager) loadModelRepoLocked() persistedModelRepo {
 	if parsed.Accounts == nil {
 		parsed.Accounts = map[string]ProviderModelCatalog{}
 	}
-	if parsed.Version <= 0 {
-		parsed.Version = 2
+	if parsed.Version < modelsRepoVersion {
+		dropCopiedEfforts(parsed.Accounts)
+		parsed.Version = modelsRepoVersion
 	}
 	return parsed
+}
+
+// dropCopiedEfforts removes the efforts a catalog older than version 3 cannot vouch for: those of every discovered model
+// but the current one, and persistent on every discovered Codex model. The next probe records them again.
+func dropCopiedEfforts(accounts map[string]ProviderModelCatalog) {
+	for key, cat := range accounts {
+		harness, _, _ := strings.Cut(key, ":")
+		codex := quota.NormalizeHarness(harness) == quota.HarnessCodex
+		current := modelKey(cat.CurrentModelID)
+		for i := range cat.Models {
+			rm := &cat.Models[i]
+			if rm.Source != ModelSourceACP {
+				continue
+			}
+			if current == "" || modelKey(rm.ID) != current {
+				rm.Efforts = nil
+			} else if codex {
+				rm.Efforts = slices.DeleteFunc(rm.Efforts, func(e string) bool {
+					return NormalizeEffort(e) == quota.EffortPersistent
+				})
+			}
+		}
+	}
 }
 
 func (m *HarnessManager) saveModelRepoLocked(repo persistedModelRepo) error {
@@ -277,7 +305,7 @@ func (m *HarnessManager) saveModelRepoLocked(repo persistedModelRepo) error {
 	if path == "" {
 		return nil
 	}
-	repo.Version = 2
+	repo.Version = modelsRepoVersion
 	repo.UpdatedAt = m.now().UTC().Format(time.RFC3339)
 	return writeAtomicJSON(path, repo)
 }
@@ -396,7 +424,7 @@ func (m *HarnessManager) ListModels() ModelRepositorySnapshot {
 	}
 
 	return ModelRepositorySnapshot{
-		Version:   2,
+		Version:   modelsRepoVersion,
 		Path:      path,
 		UpdatedAt: repo.UpdatedAt,
 		Providers: providers,
@@ -453,12 +481,90 @@ func defaultProbeProviderModels(ctx context.Context, cfg acp.AgentConfig) (*acp.
 	if err != nil {
 		return nil, err
 	}
+	state := mergeConfigOptionModels(sess.Models, sess.ConfigOptions)
+	probeModelEfforts(ctx, client, sess.SessionID, sess.ConfigOptions, state)
 	if initResp.SupportsSessionClose() && sess.SessionID != "" {
 		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_ = client.CloseSession(closeCtx, sess.SessionID)
 		cancel()
 	}
-	return mergeConfigOptionModels(sess.Models, sess.ConfigOptions), nil
+	return state, nil
+}
+
+type configOptionSetter interface {
+	SetConfigOption(ctx context.Context, sessionID, configID, value string) ([]acp.ConfigOption, error)
+}
+
+// probeModelEfforts selects each model that has no known efforts and adds to state the ones the agent then reports for
+// it, until ctx ends. A model the agent does not confirm, or reports no efforts for, stays without any.
+func probeModelEfforts(ctx context.Context, client configOptionSetter, sessionID string, opts []acp.ConfigOption, state *acp.SessionModelState) {
+	modelOpt := findConfigOption(opts, "model")
+	if state == nil || modelOpt == nil || len(modelOpt.Options) < 2 || findConfigOption(opts, "thought_level", "effort") == nil {
+		return
+	}
+	known := modelsWithEfforts(state.AvailableModels)
+	current := strings.TrimSpace(modelOpt.CurrentValue)
+	switched := false
+	for _, v := range modelOpt.Options {
+		if ctx.Err() != nil {
+			return
+		}
+		val := strings.TrimSpace(v.Value)
+		if val == "" || isEffortOnly(val) || known[modelKey(val)] || modelKey(val) == modelKey(current) {
+			continue
+		}
+		next, err := client.SetConfigOption(ctx, sessionID, modelOpt.ID, val)
+		if err != nil {
+			continue
+		}
+		switched = true
+		got := findConfigOption(next, "model")
+		if got == nil || !strings.EqualFold(strings.TrimSpace(got.CurrentValue), val) {
+			continue
+		}
+		state.AvailableModels = append(state.AvailableModels,
+			effortVariants(val, v.Name, findConfigOption(next, "thought_level", "effort"))...)
+	}
+	// Some agents remember the last selected model.
+	if switched && current != "" {
+		_, _ = client.SetConfigOption(ctx, sessionID, modelOpt.ID, current)
+	}
+}
+
+// modelKey identifies the base model of an ID or display name.
+func modelKey(raw string) string {
+	base, _ := stripEffortLabel(strings.TrimSpace(raw))
+	return strings.ToLower(base)
+}
+
+// modelsWithEfforts is the models that have an effort variant in list.
+func modelsWithEfforts(list []acp.ModelInfo) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range list {
+		_, idEffort := stripEffortLabel(m.ModelID)
+		_, nameEffort := stripEffortLabel(m.Name)
+		if idEffort != "" || nameEffort != "" {
+			out[modelKey(m.ModelID)] = true
+		}
+	}
+	return out
+}
+
+// effortVariants is a "model:effort" entry for each effort that opt offers.
+func effortVariants(model, name string, opt *acp.ConfigOption) []acp.ModelInfo {
+	if opt == nil {
+		return nil
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		name = model
+	}
+	var out []acp.ModelInfo
+	for _, v := range opt.Options {
+		if e := NormalizeEffort(v.Value); e != "" {
+			out = append(out, acp.ModelInfo{ModelID: model + ":" + e, Name: name})
+		}
+	}
+	return out
 }
 
 // expandModelEfforts adds a "model:effort" variant for each effort that an agent reports per model. scanACPModels folds
@@ -481,21 +587,10 @@ func expandModelEfforts(models *acp.SessionModelState) *acp.SessionModelState {
 }
 
 // mergeConfigOptionModels extracts model and effort choices from ACP configOptions when legacy sess.Models is absent
-// or incomplete.
+// or incomplete. The effort option describes the current model only, so no other model gets its efforts.
 func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOption) *acp.SessionModelState {
 	models = expandModelEfforts(models)
-	var modelOpt *acp.ConfigOption
-	var effortOpt *acp.ConfigOption
-	for i := range opts {
-		cat := strings.ToLower(strings.TrimSpace(opts[i].Category))
-		id := strings.ToLower(strings.TrimSpace(opts[i].ID))
-		if modelOpt == nil && (cat == "model" || id == "model") {
-			modelOpt = &opts[i]
-		}
-		if effortOpt == nil && (cat == "thought_level" || id == "thought_level" || id == "effort") {
-			effortOpt = &opts[i]
-		}
-	}
+	modelOpt := findConfigOption(opts, "model")
 	if modelOpt == nil {
 		return models
 	}
@@ -504,23 +599,23 @@ func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOpt
 		out.CurrentModelID = models.CurrentModelID
 		out.AvailableModels = append([]acp.ModelInfo(nil), models.AvailableModels...)
 	}
-	if out.CurrentModelID == "" && modelOpt.CurrentValue != "" {
-		out.CurrentModelID = modelOpt.CurrentValue
+	current := strings.TrimSpace(modelOpt.CurrentValue)
+	if out.CurrentModelID == "" {
+		out.CurrentModelID = current
+	}
+	if current == "" {
+		current = out.CurrentModelID
 	}
 	seen := make(map[string]bool, len(out.AvailableModels))
 	for _, m := range out.AvailableModels {
 		seen[strings.ToLower(strings.TrimSpace(m.ModelID))] = true
 	}
-	var efforts []string
-	if effortOpt != nil {
-		for _, v := range effortOpt.Options {
-			if e := NormalizeEffort(v.Value); e != "" {
-				efforts = append(efforts, e)
-			}
-		}
-	}
+	currentName := ""
 	for _, v := range modelOpt.Options {
 		val := strings.TrimSpace(v.Value)
+		if val == current {
+			currentName = v.Name
+		}
 		if val == "" || seen[strings.ToLower(val)] {
 			continue
 		}
@@ -530,13 +625,10 @@ func mergeConfigOptionModels(models *acp.SessionModelState, opts []acp.ConfigOpt
 		}
 		out.AvailableModels = append(out.AvailableModels, acp.ModelInfo{ModelID: val, Name: name})
 		seen[strings.ToLower(val)] = true
-		for _, e := range efforts {
-			variantID := val + ":" + e
-			if !seen[strings.ToLower(variantID)] {
-				out.AvailableModels = append(out.AvailableModels, acp.ModelInfo{ModelID: variantID, Name: name})
-				seen[strings.ToLower(variantID)] = true
-			}
-		}
+	}
+	if _, embedded := stripEffortLabel(current); current != "" && embedded == "" && !modelsWithEfforts(out.AvailableModels)[modelKey(current)] {
+		out.AvailableModels = append(out.AvailableModels,
+			effortVariants(current, currentName, findConfigOption(opts, "thought_level", "effort"))...)
 	}
 	return out
 }

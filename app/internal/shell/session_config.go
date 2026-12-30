@@ -239,6 +239,8 @@ func applyInitialSessionConfig(
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
 						updatedConfig = next
+					} else {
+						opt.CurrentValue = target
 					}
 					appliedModel = target
 				} else {
@@ -270,6 +272,8 @@ func applyInitialSessionConfig(
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
 						updatedConfig = next
+					} else {
+						opt.CurrentValue = target
 					}
 					appliedEffort = target
 				} else {
@@ -281,6 +285,19 @@ func applyInitialSessionConfig(
 		}
 	}
 	return appliedModel, appliedEffort, updatedConfig, err
+}
+
+// unconfirmedEffort reports whether nothing shows that a session runs on the requested effort and it reports no other:
+// applied is what applyInitialSessionConfig returned and opts the session's configOptions. Without an effort option an
+// adapter may have taken the effort from its environment, except Codex, and never persistent.
+func unconfirmedEffort(harness string, opts []acp.ConfigOption, requested, applied string) bool {
+	if requested == "" || applied != "" {
+		return false
+	}
+	if opt := findConfigOption(opts, "thought_level", "effort"); opt != nil {
+		return strings.TrimSpace(opt.CurrentValue) == ""
+	}
+	return quota.NormalizeHarness(harness) == quota.HarnessCodex || NormalizeEffort(requested) == quota.EffortPersistent
 }
 
 // checkCodexSession returns an error naming the model and effort in use unless a Codex session confirms the requested
