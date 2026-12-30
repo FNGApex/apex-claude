@@ -1,0 +1,153 @@
+package privatefs
+
+import (
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// Protect replaces the DACL of one existing local file or directory.
+func Protect(path string) error {
+	return protect(path, nil, false)
+}
+
+// ProtectTree repairs each existing entry independently, continuing through
+// siblings on error. The policy receives "." for the root and filepath-relative
+// names below it. A nil policy makes everything private.
+func ProtectTree(path string, policy func(rel string) Mode) error {
+	return protect(path, policy, true)
+}
+
+func protect(path string, policy func(string) Mode, recurse bool) error {
+	p, err := newPermissions()
+	if err != nil {
+		return err
+	}
+	return withParent(path, false, func(parent syscall.Handle, name string) error {
+		return p.walk(parent, name, ".", policy, recurse, false)
+	})
+}
+
+func (p *permissions) walk(parent syscall.Handle, name, rel string, policy func(string) Mode, recurse, parentRead bool) error {
+	mode := Private
+	if policy != nil {
+		mode = policy(rel)
+	}
+	if mode == SkipTree {
+		return nil
+	}
+	h, dir, err := openAt(parent, name, repairAccess, fileOpen, 0, nil)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(h), name)
+	defer f.Close()
+	read := mode == SandboxRead && (dir || parentRead)
+	d, result := p.descriptor(dir, read)
+	if result != nil {
+		// A failed group lookup must not leave a broad DACL in place.
+		read = false
+		d, err = p.descriptor(dir, false)
+		if err != nil {
+			return errProtect
+		}
+	}
+	if d.apply(h, p.user) != nil {
+		result = errProtect
+	}
+	if recurse && dir {
+		names, err := f.Readdirnames(-1)
+		if err != nil {
+			result = errProtect
+		}
+		for _, child := range names {
+			if p.walk(h, child, filepath.Join(rel, child), policy, true, read) != nil {
+				result = errProtect
+			}
+		}
+	}
+	return result
+}
+
+// MkdirAll creates missing directories and protects only the final directory.
+// Existing ancestors keep their permissions.
+func MkdirAll(path string) error {
+	p, err := newPermissions()
+	if err != nil {
+		return err
+	}
+	d, err := p.descriptor(true, false)
+	if err != nil {
+		return err
+	}
+	return withParent(path, true, func(parent syscall.Handle, name string) error {
+		h, _, err := openAt(parent, name, repairAccess, fileOpenIf, fileDirectory, d)
+		if err != nil {
+			return err
+		}
+		defer syscall.CloseHandle(h)
+		return d.apply(h, p.user)
+	})
+}
+
+// CreateTemp creates an exclusive read/write file with a protected DACL at
+// creation. Verify that the filesystem honored it before exposing the handle.
+func CreateTemp(dir, pattern string) (*os.File, error) {
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return createTemp(dir, pattern, false)
+}
+
+// CreatePrivateTemp also protects the directory used for creation. Only use
+// this for dedicated private directories, never shared application roots.
+func CreatePrivateTemp(dir, pattern string) (*os.File, error) {
+	return createTemp(dir, pattern, true)
+}
+
+func createTemp(dir, pattern string, private bool) (*os.File, error) {
+	p, err := newPermissions()
+	if err != nil {
+		return nil, err
+	}
+	d, err := p.descriptor(false, false)
+	if err != nil {
+		return nil, err
+	}
+	var file *os.File
+	err = withParent(dir, false, func(parent syscall.Handle, name string) error {
+		var access uint32
+		if private {
+			access = repairAccess
+		}
+		root, _, err := openAt(parent, name, access, fileOpen, fileDirectory, nil)
+		if err != nil {
+			return err
+		}
+		defer syscall.CloseHandle(root)
+		if private {
+			parentACL, err := p.descriptor(true, false)
+			if err != nil || parentACL.apply(root, p.user) != nil {
+				return errProtect
+			}
+		}
+		for range 100 {
+			leaf := tempName(pattern)
+			h, _, err := openAt(root, leaf, syscall.GENERIC_READ|syscall.GENERIC_WRITE, fileCreate, fileNonDirectory, d)
+			if err == os.ErrExist {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := d.verify(h, p.user); err != nil {
+				syscall.CloseHandle(h)
+				return err
+			}
+			file = os.NewFile(uintptr(h), filepath.Join(dir, leaf))
+			return nil
+		}
+		return errProtect
+	})
+	return file, err
+}
