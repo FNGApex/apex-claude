@@ -1466,9 +1466,18 @@ func (m *SessionManager) SwarmStatus(_ context.Context, callerThreadID string, a
 				r.RequestedBy = redact(r.RequestedBy)
 				r.ToolName = redact(r.ToolName)
 				r.Pool = redact(r.Pool)
+				r.CommitSHA = redact(r.CommitSHA)
+				r.ExpiresAt = redact(r.ExpiresAt)
 				r.Status = redact(r.Status)
 				r.CreatedAt = redact(r.CreatedAt)
 				r.DecidedAt = redact(r.DecidedAt)
+			}
+			for i := range snap.MergeQueue {
+				mr := &snap.MergeQueue[i]
+				mr.HoldReason = redact(mr.HoldReason)
+				mr.ReviewedCommitSHA = redact(mr.ReviewedCommitSHA)
+				mr.ReviewedTreeSHA = redact(mr.ReviewedTreeSHA)
+				mr.ReviewedBy = redact(mr.ReviewedBy)
 			}
 		}
 		return snap.Status(opts)

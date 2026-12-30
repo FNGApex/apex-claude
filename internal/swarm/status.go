@@ -12,6 +12,8 @@ type HardwareToolStatus struct {
 	RequestedBy string `json:"requestedBy"`
 	ToolName    string `json:"toolName"`
 	Pool        string `json:"pool,omitempty"`
+	CommitSHA   string `json:"commitSha,omitempty"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
 	Status      string `json:"status"`
 	CreatedAt   string `json:"createdAt"`
 	DecidedAt   string `json:"decidedAt,omitempty"`
@@ -26,6 +28,7 @@ func hardwareToolStatuses(requests []HardwareToolRequest) []HardwareToolStatus {
 	for _, r := range requests {
 		item := HardwareToolStatus{
 			ID: r.ID, RequestedBy: r.RequestedBy, ToolName: r.ToolName, Pool: r.Pool,
+			CommitSHA: r.CommitSHA, ExpiresAt: r.ExpiresAt,
 			Status: r.Status, CreatedAt: r.CreatedAt, DecidedAt: r.DecidedAt,
 		}
 		switch r.Status {
@@ -115,6 +118,7 @@ func (s SwarmSnapshot) Status(opts StatusOptions) SwarmSnapshot {
 		for i := range s.MergeQueue {
 			m := &s.MergeQueue[i]
 			m.VerdictReason = statusPreview(m.VerdictReason, 1024)
+			m.HoldReason = statusPreview(m.HoldReason, 1024)
 		}
 		if s.Watchdog != nil {
 			w := *s.Watchdog
@@ -152,6 +156,8 @@ func (s SwarmSnapshot) Status(opts StatusOptions) SwarmSnapshot {
 			}
 		}
 		m.VerdictReason = truncateSnippet(m.VerdictReason, 120)
+		m.HoldReason = truncateSnippet(m.HoldReason, 120)
+		m.ReviewedBy = truncateSnippet(m.ReviewedBy, 80)
 		s.MergeQueue = append(s.MergeQueue, m)
 	}
 	slices.Reverse(s.MergeQueue)

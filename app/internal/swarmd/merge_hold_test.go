@@ -65,6 +65,18 @@ func TestMergeHoldMCPAndResolverWake(t *testing.T) {
 		t.Fatalf("hold result: %+v", got)
 	}
 	checkWake(second)
+	for _, args := range []string{`{}`, `{"compact":false,"includePosts":false}`} {
+		res := d.callMCPTool(t.Context(), resolver, "swarm_status", json.RawMessage(args))
+		var snap swarm.SwarmSnapshot
+		if res.IsError || json.Unmarshal([]byte(res.Content[0].Text), &snap) != nil || len(snap.MergeQueue) != 2 {
+			t.Fatalf("resolver status: %+v", res)
+		}
+		mr := snap.MergeQueue[0]
+		if mr.ID != first.ID || !mr.Hold || mr.HoldReason != "pending" || mr.ReviewedCommitSHA != "abc" ||
+			mr.ReviewedTreeSHA != "def" || mr.ReviewedBy != "one" || snap.MergeQueue[1].Status != swarm.MergeStatusReviewing {
+			t.Fatalf("unexpected resolver queue: %+v", snap.MergeQueue)
+		}
+	}
 	noFlag := fmt.Sprintf(`{"mrId":%q}`, first.ID)
 	if res := d.callMCPTool(t.Context(), orch, "swarm_merge_hold", json.RawMessage(noFlag)); !res.IsError {
 		t.Fatal("omitting hold must not release a request")

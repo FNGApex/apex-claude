@@ -15,7 +15,12 @@ func TestMCPSwarmStatusAndRead(t *testing.T) {
 	mock.snap.Members[0].Task = "brief"
 	mock.snap.Members = append(mock.snap.Members, swarm.Member{Name: "retired", Killed: true})
 	mock.snap.Posts = append(mock.snap.Posts, swarm.BoardPost{Seq: 2, Text: "recent " + mock.token})
-	mock.snap.ToolRequests = []swarm.HardwareToolStatus{{ID: "hw-1", ToolName: "test " + mock.token, Pool: mock.server.URL}}
+	mock.snap.ToolRequests = []swarm.HardwareToolStatus{{
+		ID: "hw-1", ToolName: "test " + mock.token, Pool: mock.server.URL, CommitSHA: mock.token, ExpiresAt: mock.token,
+	}}
+	mock.snap.MergeQueue = []swarm.MergeRequest{{
+		ID: "mr-1", Hold: true, HoldReason: mock.token, ReviewedBy: mock.token, ReviewedTreeSHA: mock.token, ReviewedCommitSHA: mock.token,
+	}}
 	mock.snap.Watchdog = &swarm.HardwareSnapshot{TopProcesses: []swarm.ProcessTelemetry{{Name: "go", Command: "secret-command"}}}
 	svc := NewSwarmService(dir, newCaptureEmitter())
 	t.Cleanup(func() { _ = svc.ServiceShutdown() })

@@ -60,8 +60,9 @@ func TestStatusHardwareRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sha, expiry := strings.Repeat("a", 40), "2030-01-02T00:00:00Z"
 	state := WatchdogState{ToolRequests: []HardwareToolRequest{
-		{ID: "pending", RequestedBy: "worker", Status: ToolRequestPending, Command: "secret"},
+		{ID: "pending", RequestedBy: "worker", Status: ToolRequestPending, Command: "secret", CommitSHA: sha, ExpiresAt: expiry},
 		{ID: "late", Status: ToolRequestRejected, DecidedAt: "2026-01-02T00:00:00Z", DecisionNote: "secret"},
 	}}
 	for i := range 8 {
@@ -83,7 +84,7 @@ func TestStatusHardwareRequests(t *testing.T) {
 		raw, err := json.Marshal(out)
 		r := out.ToolRequests
 		if err != nil || strings.Contains(string(raw), "secret") || len(r) != 6 || r[0].ID != "pending" ||
-			r[0].RequestedBy != "worker" || r[1].ID != "late" || r[2].ID != "7" {
+			r[0].CommitSHA != sha || r[0].ExpiresAt != expiry || r[0].RequestedBy != "worker" || r[1].ID != "late" || r[2].ID != "7" {
 			t.Fatalf("hardware summary: %s, %v", raw, err)
 		}
 	}
