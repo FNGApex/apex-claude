@@ -10,9 +10,31 @@ interface Pending {
   unconfirmed: boolean;
 }
 
-type Listener = (hostId: string, finished: boolean, final?: HostHarnessLogin) => void;
+const loginLifetime = 15 * 60_000;
+type Listener = (hostId: string, retiring?: Pending, final?: HostHarnessLogin) => void;
 const pending = new WeakMap<BackendClient, Set<Pending>>();
 const listeners = new WeakMap<BackendClient, Set<Listener>>();
+const unknownStarts = new WeakMap<BackendClient, Map<string, ReturnType<typeof setTimeout>>>();
+
+function notify(client: BackendClient, hostId: string) {
+  listeners.get(client)?.forEach((listener) => listener(hostId));
+}
+
+export function hasUnknownStart(client: BackendClient, hostId: string) {
+  return unknownStarts.get(client)?.has(hostId) ?? false;
+}
+
+// A lost reply gives us no ID to check or cancel. Keep one warning timer per host.
+export function warnUnknownStart(client: BackendClient, hostId: string) {
+  const hosts = unknownStarts.get(client) ?? new Map<string, ReturnType<typeof setTimeout>>();
+  unknownStarts.set(client, hosts);
+  clearTimeout(hosts.get(hostId));
+  hosts.set(hostId, setTimeout(() => {
+    hosts.delete(hostId);
+    notify(client, hostId);
+  }, loginLifetime));
+  notify(client, hostId);
+}
 
 export function pendingSetupCancellation(client: BackendClient, hostId: string, loginId?: string): boolean {
   return [...pending.get(client) ?? []].some((p) => p.hostId === hostId && (!loginId || loginId === p.loginId));
@@ -43,12 +65,12 @@ export function cancelSetupLogin(
   let busy = false;
   let reconnected = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  const expiry = setTimeout(() => finish(), 15 * 60_000);
+  const expiry = setTimeout(() => finish(), loginLifetime);
   const off = client.onSwarmHostsChanged((hosts) => {
     const online = hosts.some((h) => h.profile.id === hostId && h.connected);
     if (!online && !item.unconfirmed) {
       item.unconfirmed = true;
-      notify();
+      notify(client, hostId);
     }
     if (online && !connected) {
       reconnected = true;
@@ -57,16 +79,16 @@ export function cancelSetupLogin(
     connected = online;
   });
 
-  function notify(final?: HostHarnessLogin) {
-    listeners.get(client)?.forEach((listener) => listener(hostId, !set.has(item), final));
-  }
-
   function finish(final?: HostHarnessLogin) {
-    if (!set.delete(item)) return;
+    if (!set.has(item)) return;
     clearTimeout(expiry);
     clearTimeout(retry);
     off();
-    notify(final && { ...final, prompt: undefined, acceptsInput: false });
+    // Drop stale prompts in every open watcher before releasing UI suppression.
+    const result = final && { ...final, prompt: undefined, acceptsInput: false };
+    listeners.get(client)?.forEach((listener) => listener(hostId, item, result));
+    set.delete(item);
+    notify(client, hostId);
   }
 
   function matches(login: HostHarnessLogin) {
@@ -93,11 +115,11 @@ export function cancelSetupLogin(
     }
     if (!set.has(item)) return;
     item.unconfirmed = true;
-    notify();
+    notify(client, hostId);
     if (reconnected) void attempt(true);
     else retry = setTimeout(() => void attempt(true), 15_000);
   }
 
-  notify();
+  notify(client, hostId);
   void attempt(false);
 }

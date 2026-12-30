@@ -2,7 +2,9 @@ import { formatError, safeHostInstallError, type BackendClient } from './backend
 import {
   emptyHostHarnessView, hostAccountLogin, hostLoginRunning, type HostHarnessView, type HostHarnessWatch,
 } from './hostHarnesses';
-import { cancelSetupLogin, cancellationWarning, onSetupCancellation } from './hostSetupCancellation';
+import {
+  cancelSetupLogin, cancellationWarning, hasUnknownStart, onSetupCancellation, warnUnknownStart,
+} from './hostSetupCancellation';
 import { isLocalSwarmHost } from './swarm';
 import type { HostHarness, HostHarnessAccount, HostHarnessLogin } from './types';
 
@@ -68,16 +70,28 @@ export function createHostSetup(
   let executing = false;
   let wake: (() => void) | undefined;
 
-  const unsubscribe = onSetupCancellation(client, (id, finished, final) => {
+  const unsubscribe = onSetupCancellation(client, (id, retiring, final) => {
     if (id !== hostId) return;
-    if (final) watch.received(final);
-    else if (finished && connected) void watch.reload();
+    if (retiring) {
+      watch.retire(retiring);
+      if (final) watch.received(final);
+      else if (connected) void watch.reload();
+      return;
+    }
+    if (!hasUnknownStart(client, hostId)) {
+      for (const step of state.steps) {
+        if (step.error === unknownStart) step.error = 'Could not confirm sign-in.';
+      }
+    }
     publish();
   });
+  publish(); // A cold, offline mount may never receive a successful list.
 
   function publish() {
     if (stopped) return;
-    const error = [state.error, cancellationWarning(client, hostId)].filter(Boolean).join(' ') || undefined;
+    const warning = hasUnknownStart(client, hostId) && !state.steps.some((s) => s.error === unknownStart)
+      ? unknownStart : '';
+    const error = [state.error, cancellationWarning(client, hostId), warning].filter(Boolean).join(' ') || undefined;
     onChange({ ...state, error, steps: state.steps.map((s) => ({ ...s })) });
   }
 
@@ -240,12 +254,14 @@ export function createHostSetup(
     } catch (err) {
       // A lost start reply gives us no ID to cancel. Never adopt an event as proof of ownership.
       if (formatError(err) === conflict) fail(step, conflict);
-      else if (unfinished(step)) fail(step, unknownStart);
-      else state.error = unknownStart;
+      else {
+        fail(step, unknownStart);
+        warnUnknownStart(client, hostId);
+      }
       return;
     }
     if (!login.loginId || login.harness !== h.id || login.accountId !== account.id ||
-        view.logins.some((l) => l.loginId === login.loginId && !sameLogin(l, login))) {
+        !watch.bindStart(hostId, login)) {
       return fail(step, 'The host returned an unexpected sign-in.');
     }
     if (!unfinished(step)) {
@@ -253,7 +269,7 @@ export function createHostSetup(
       return;
     }
     watch.received(login);
-    // The watcher can reject an ID previously bound to a different account, even after it left the list.
+    // An event may already have replaced the sign-in while we waited for the start reply.
     const accepted = hostAccountLogin(view, h.id, account.id);
     if (!accepted || !sameLogin(login, accepted)) return fail(step, 'The host returned an unexpected sign-in.');
     await follow(step, accepted);
