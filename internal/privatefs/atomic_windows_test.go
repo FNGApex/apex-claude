@@ -105,6 +105,8 @@ func TestAtomicSharingAndCleanup(t *testing.T) {
 	if os.Rename(tmp, tmp+".moved") == nil || os.Link(tmp, tmp+".alias") == nil {
 		t.Fatal("temp file not pinned")
 	}
+	// Keep a readable destination open past the former 300 ms retry loop.
+	time.Sleep(500 * time.Millisecond)
 	must(t, reader.Close())
 	err = <-done
 	done = nil

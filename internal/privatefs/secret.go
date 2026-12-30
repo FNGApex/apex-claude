@@ -30,12 +30,21 @@ var (
 // CreateSecret writes only after verifying the dedicated directory and file.
 // On a write failure the returned file, if any, still needs Remove.
 func CreateSecret(dir string, data []byte) (*SecretFile, error) {
+	return shortBudget().CreateSecret(dir, data)
+}
+
+// CreateSecret shares the operation budget across directory and file creation.
+// As for the package function, remove any returned file even on error.
+func (b *RetryBudget) CreateSecret(dir string, data []byte) (*SecretFile, error) {
+	if err := b.err(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(dir) {
 		return nil, errProtect
 	}
 	var secret *SecretFile
-	err := withSecretDir(dir, func(root *secretDir) error {
-		created, f, err := createSecretAt(root)
+	err := b.withSecretDir(dir, func(root *secretDir) error {
+		created, f, err := b.createSecretAt(root)
 		if err != nil {
 			return errProtect
 		}
@@ -43,27 +52,44 @@ func CreateSecret(dir string, data []byte) (*SecretFile, error) {
 		if f != secret.lock {
 			defer f.Close()
 		}
+		if err := b.err(); err != nil {
+			return err
+		}
 		if _, err := f.Write(data); err != nil || f.Sync() != nil {
 			return errProtect
 		}
 		return nil
 	})
-	return secret, safeError(err)
+	return secret, b.safeError(err)
 }
 
 // SweepSecrets repairs legacy permissions immediately. Only legacy files
 // have no owner lock. Apply the migration cutoff exclusively to those files.
 func SweepSecrets(dir string, now time.Time, otherProcess func() bool) error {
+	return shortBudget().SweepSecrets(dir, now, otherProcess)
+}
+
+// SweepSecrets retries only directory access. Live delivery locks are never waited on.
+func (b *RetryBudget) SweepSecrets(dir string, now time.Time, otherProcess func() bool) error {
+	if err := b.err(); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(dir) {
 		return errProtect
 	}
-	return safeError(withSecretDir(dir, func(root *secretDir) error {
+	err := b.withSecretDir(dir, func(root *secretDir) error {
 		names, err := root.Readdirnames(-1)
 		result := safeError(err)
+		if err := b.err(); err != nil {
+			return err
+		}
 		if sweepCompanions(root, names) != nil {
 			result = errProtect
 		}
 		for _, name := range names {
+			if err := b.err(); err != nil {
+				return err
+			}
 			legacy := legacySecret.MatchString(name)
 			if !legacy && !v2Secret.MatchString(name) {
 				continue
@@ -77,5 +103,6 @@ func SweepSecrets(dir string, now time.Time, otherProcess func() bool) error {
 			}
 		}
 		return result
-	}))
+	})
+	return b.safeError(err)
 }

@@ -14,7 +14,11 @@ import (
 type secretDir = os.File
 
 func withSecretDir(dir string, fn func(*os.File) error) error {
-	p, err := newPermissions()
+	return shortBudget().withSecretDir(dir, fn)
+}
+
+func (b *RetryBudget) withSecretDir(dir string, fn func(*os.File) error) error {
+	p, err := b.newPermissions()
 	if err != nil {
 		return err
 	}
@@ -22,8 +26,8 @@ func withSecretDir(dir string, fn func(*os.File) error) error {
 	if err != nil {
 		return err
 	}
-	return withParent(dir, false, func(parent syscall.Handle, name string) error {
-		h, _, err := openAt(parent, name, repairAccess, fileOpenIf, fileDirectory, d)
+	return b.withParent(dir, false, func(parent syscall.Handle, name string) error {
+		h, _, err := b.openAt(parent, name, repairAccess, fileOpenIf, fileDirectory, d)
 		if err != nil {
 			return err
 		}
@@ -57,8 +61,8 @@ func companionName(h syscall.Handle, name string) (string, error) {
 	return fmt.Sprintf("%s.%x.lock", name, tag[:16]), nil
 }
 
-func createSecretAt(root *os.File) (*SecretFile, *os.File, error) {
-	p, err := newPermissions()
+func (b *RetryBudget) createSecretAt(root *os.File) (*SecretFile, *os.File, error) {
+	p, err := b.newPermissions()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,11 +94,11 @@ func createSecretAt(root *os.File) (*SecretFile, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	lock, _, err := openAt(parent, lockName, readControl|deleteAccess, fileCreate, fileNonDirectory, d)
+	lock, _, err := b.openAt(parent, lockName, readControl|deleteAccess, fileCreate, fileNonDirectory, d)
 	if err != nil {
 		return nil, nil, err
 	}
-	if d.verify(lock, p.user) != nil || publishSecret(h, name) != nil {
+	if d.verify(lock, p.user) != nil || b.publishSecret(h, name) != nil {
 		discardTemp(lock)
 		syscall.CloseHandle(lock)
 		return nil, nil, errProtect
@@ -109,7 +113,7 @@ func createSecretAt(root *os.File) (*SecretFile, *os.File, error) {
 
 // FileRenameInformation with a bare leaf stays in the pinned directory.
 // Unlike atomic configuration writes, a collision must never replace a file.
-func publishSecret(h syscall.Handle, name string) error {
+func (b *RetryBudget) publishSecret(h syscall.Handle, name string) error {
 	const fileRenameInformation = 10
 	info := struct {
 		replace bool
@@ -123,13 +127,25 @@ func publishSecret(h syscall.Handle, name string) error {
 	}
 	copy(info.leaf[:], leaf)
 	info.length = uint32(len(leaf)-1) * 2
-	var iosb [2]uintptr
-	status, _, _ := ntSetInformationFile.Call(uintptr(h), uintptr(unsafe.Pointer(&iosb)),
-		uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), fileRenameInformation)
-	if status != 0 {
-		return errProtect
+	var retry backoff
+	for {
+		if err := b.err(); err != nil {
+			return err
+		}
+		var iosb [2]uintptr
+		status, _, _ := ntSetInformationFile.Call(uintptr(h), uintptr(unsafe.Pointer(&iosb)),
+			uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), fileRenameInformation)
+		switch uint32(status) {
+		case 0:
+			return nil
+		case statusSharingViolation:
+			if err := retry.wait(b); err != nil {
+				return err
+			}
+		default:
+			return errProtect
+		}
 	}
-	return nil
 }
 
 // Keep the companion locked across retries. Once the original data is gone

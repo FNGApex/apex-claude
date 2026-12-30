@@ -70,17 +70,25 @@ func sandboxSID() (string, error) {
 
 // Cache the self-relative descriptors only for the duration of one walk.
 type permissions struct {
+	budget      *RetryBudget
 	user        string
 	sandbox     func() (string, error)
 	descriptors [2][2]descriptor // indexed by private/read and file/directory
 }
 
 func newPermissions() (*permissions, error) {
+	return (*RetryBudget)(nil).newPermissions()
+}
+
+func (b *RetryBudget) newPermissions() (*permissions, error) {
+	if err := b.err(); err != nil {
+		return nil, err
+	}
 	user, err := processSID()
 	if err != nil {
 		return nil, err
 	}
-	return &permissions{user: user, sandbox: sync.OnceValues(sandboxSID)}, nil
+	return &permissions{budget: b, user: user, sandbox: sync.OnceValues(sandboxSID)}, nil
 }
 
 func (p *permissions) descriptor(dir, read bool) (descriptor, error) {

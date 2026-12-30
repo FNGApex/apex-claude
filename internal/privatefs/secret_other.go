@@ -22,7 +22,7 @@ func (r *secretDir) Readdirnames(n int) ([]string, error) {
 
 // Walk one component at a time, pinning each directory and comparing its
 // identity with the no-follow lookup before operating below it.
-func withSecretDir(dir string, fn func(*secretDir) error) error {
+func (b *RetryBudget) withSecretDir(dir string, fn func(*secretDir) error) error {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
 		return errProtect
 	}
@@ -95,7 +95,7 @@ var currentSecret = v2Secret
 
 func sweepCompanions(*secretDir, []string) error { return nil }
 
-func createSecretAt(root *secretDir) (*SecretFile, *os.File, error) {
+func (b *RetryBudget) createSecretAt(root *secretDir) (*SecretFile, *os.File, error) {
 	name := tempName("secret-v2-*.tmp")
 	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
