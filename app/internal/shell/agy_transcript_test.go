@@ -110,6 +110,13 @@ func TestSwarmLogEntryJSONKeys(t *testing.T) {
 	if keys := slices.Sorted(maps.Keys(got)); !slices.Equal(keys, want) {
 		t.Fatalf("SwarmLogEntry JSON keys = %v, want %v", keys, want)
 	}
+	zero, err := json.Marshal(SwarmLogEntry{})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if got, want := string(zero), `{"stepIndex":0,"type":""}`; got != want {
+		t.Fatalf("zero SwarmLogEntry JSON = %s, want %s", got, want)
+	}
 }
 
 func TestAgyAppDataDirsUsesHarnessManagerAccount(t *testing.T) {
