@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"apex/internal/lease"
 )
 
 type hardwareCache struct {
@@ -39,7 +41,7 @@ func (w *Watchdog) HostTelemetry(repoPath string) (HostHardwareProfile, Hardware
 				h.p = localProfile()
 			}
 		}
-		s := w.Snapshot(repoPath)
+		s := w.snapshot(repoPath, lease.Telemetry)
 		if refresh {
 			if !h.injected {
 				updateHostLoad(&s)
