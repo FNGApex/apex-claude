@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -463,4 +464,129 @@ func TestMCPToolsListGatedBySwarmQuotaEnabled(t *testing.T) {
 			t.Fatalf("expected tool %q to be listed when services attached", want)
 		}
 	}
+}
+
+func TestUsageServiceExpiredWindowParityAndNaNSafety(t *testing.T) {
+	baseNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	resetAt := baseNow.Add(30 * time.Minute)
+
+	// 1. Expired-window parity between quota.Store and recomputeAccountHeadroom
+	//    (before ResetsAt -> throttled; at ResetsAt and after ResetsAt -> cleared).
+	for _, tc := range []struct {
+		name         string
+		now          time.Time
+		wantHeadroom float64
+		wantStatus   string
+	}{
+		{"before_reset", baseNow, 0.0, quota.StatusThrottled},
+		{"at_exact_reset", resetAt, 0.80, quota.StatusHealthy},
+		{"after_reset", resetAt.Add(time.Second), 0.80, quota.StatusHealthy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windows := []quota.UsageWindow{
+				{Name: "5h", Utilization: 1.0, ResetsAt: resetAt, Source: "codex-oauth"},
+				{Name: "7d", Utilization: 0.20, ResetsAt: baseNow.Add(48 * time.Hour), Source: "codex-oauth"},
+			}
+			store := quota.NewStore("").WithClock(func() time.Time { return tc.now })
+			store.UpdateWindows(quota.HarnessCodex, "acc-1", quota.WildcardFamily, windows)
+			storeAcc := store.Snapshot().Accounts[0]
+
+			svcAcc := quota.AccountUsage{
+				Harness:     quota.HarnessCodex,
+				AccountID:   "acc-1",
+				ModelFamily: quota.WildcardFamily,
+				Windows:     windows,
+			}
+			recomputeAccountHeadroom(&svcAcc, tc.now)
+
+			if math.Abs(storeAcc.Headroom-tc.wantHeadroom) > 1e-9 || storeAcc.Status != tc.wantStatus {
+				t.Errorf("quota.Store: got headroom=%.4f status=%q, want %.4f %q",
+					storeAcc.Headroom, storeAcc.Status, tc.wantHeadroom, tc.wantStatus)
+			}
+			if math.Abs(svcAcc.Headroom-tc.wantHeadroom) > 1e-9 || svcAcc.Status != tc.wantStatus {
+				t.Errorf("recomputeAccountHeadroom: got headroom=%.4f status=%q, want %.4f %q",
+					svcAcc.Headroom, svcAcc.Status, tc.wantHeadroom, tc.wantStatus)
+			}
+			if math.Abs(storeAcc.Headroom-svcAcc.Headroom) > 1e-9 || storeAcc.Status != svcAcc.Status {
+				t.Errorf("parity mismatch: store=(%.4f,%q) svc=(%.4f,%q)",
+					storeAcc.Headroom, storeAcc.Status, svcAcc.Headroom, svcAcc.Status)
+			}
+		})
+	}
+
+	// 2. NaN / +Inf / -Inf safety in recomputeAccountHeadroom matches quota.Store clamp01.
+	t.Run("nan_and_inf_safety", func(t *testing.T) {
+		future := baseNow.Add(time.Hour)
+		cases := []struct {
+			name         string
+			windows      []quota.UsageWindow
+			wantHeadroom float64
+			wantStatus   string
+		}{
+			{
+				name:         "nan_only_treated_as_zero_utilization",
+				windows:      []quota.UsageWindow{{Name: "5h", Utilization: math.NaN(), ResetsAt: future, Source: "oauth"}},
+				wantHeadroom: 1.0,
+				wantStatus:   quota.StatusHealthy,
+			},
+			{
+				name: "nan_with_active_window_keeps_active_headroom",
+				windows: []quota.UsageWindow{
+					{Name: "5h", Utilization: math.NaN(), ResetsAt: future, Source: "oauth"},
+					{Name: "7d", Utilization: 0.25, ResetsAt: future, Source: "oauth"},
+				},
+				wantHeadroom: 0.75,
+				wantStatus:   quota.StatusHealthy,
+			},
+			{
+				name:         "pos_inf_clamped_to_full_utilization",
+				windows:      []quota.UsageWindow{{Name: "5h", Utilization: math.Inf(1), ResetsAt: future, Source: "oauth"}},
+				wantHeadroom: 0.0,
+				wantStatus:   quota.StatusThrottled,
+			},
+			{
+				name:         "neg_inf_clamped_to_zero_utilization",
+				windows:      []quota.UsageWindow{{Name: "5h", Utilization: math.Inf(-1), ResetsAt: future, Source: "oauth"}},
+				wantHeadroom: 1.0,
+				wantStatus:   quota.StatusHealthy,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				acc := quota.AccountUsage{
+					Harness:     quota.HarnessCodex,
+					AccountID:   "acc-1",
+					ModelFamily: quota.WildcardFamily,
+					Windows:     tc.windows,
+				}
+				recomputeAccountHeadroom(&acc, baseNow)
+				if math.IsNaN(acc.Headroom) || math.Abs(acc.Headroom-tc.wantHeadroom) > 1e-9 || acc.Status != tc.wantStatus {
+					t.Errorf("%s: got headroom=%v status=%q, want %.4f %q",
+						tc.name, acc.Headroom, acc.Status, tc.wantHeadroom, tc.wantStatus)
+				}
+			})
+		}
+	})
+
+	// 3. End-to-end UsageService.GetUsageSnapshot clears expired exhausted window.
+	t.Run("usage_service_snapshot_skips_expired_exhausted_window", func(t *testing.T) {
+		svc := NewUsageService(t.TempDir(), nil, nil)
+		defer svc.ServiceShutdown()
+
+		past := time.Now().UTC().Add(-time.Minute)
+		future := time.Now().UTC().Add(time.Hour)
+		svc.Store().UpdateWindows(quota.HarnessCodex, "acc-expired", quota.WildcardFamily, []quota.UsageWindow{
+			{Name: "5h", Utilization: 1.0, ResetsAt: past, Source: "codex-oauth"},
+			{Name: "7d", Utilization: 0.01, ResetsAt: future, Source: "codex-oauth"},
+		})
+		snap := svc.GetUsageSnapshot()
+		if len(snap.Accounts) != 1 {
+			t.Fatalf("expected 1 account, got %+v", snap.Accounts)
+		}
+		acc := snap.Accounts[0]
+		if math.Abs(acc.Headroom-0.99) > 1e-9 || acc.Status != quota.StatusHealthy {
+			t.Fatalf("expected expired 5h window skipped leaving headroom=0.99 healthy, got headroom=%.4f status=%q",
+				acc.Headroom, acc.Status)
+		}
+	})
 }
