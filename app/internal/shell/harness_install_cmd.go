@@ -61,14 +61,24 @@ func (m *HarnessManager) hostTools() harnessTools {
 		if !filepath.IsAbs(dir) || slices.Contains(safe, dir) || !trusted(dir) {
 			continue
 		}
-		// An otherwise trusted directory can contain a node link through
-		// writable parents. Keep it out of /usr/bin/env node's search too.
-		if node, err := exec.LookPath(filepath.Join(dir, "node")); err == nil && !trusted(node) {
+		if !trustedChildTool(dir, "node", trusted) {
 			continue
 		}
 		safe = append(safe, dir)
 	}
 	return harnessTools{dirs: safe, trusted: trusted}
+}
+
+// A child may search PATH again after preflight. On Unix even a dangling
+// link or a non-executable target can become executable via a writable hop.
+func trustedChildTool(dir, name string, trusted func(string) bool) bool {
+	path := filepath.Join(dir, name)
+	if runtime.GOOS == "windows" {
+		tool, err := exec.LookPath(path)
+		return err != nil || trusted(tool)
+	}
+	_, err := os.Lstat(path)
+	return os.IsNotExist(err) || (err == nil && trusted(path))
 }
 
 func (t harnessTools) pathEnv() string {
@@ -148,6 +158,10 @@ func (t harnessTools) hostInstallerCommand(name string, args ...string) (*exec.C
 			return nil, swarm.HarnessInstallNeedsNode
 		}
 	case "sh":
+		// The install pipeline invokes both commands by name.
+		t.dirs = slices.DeleteFunc(slices.Clone(t.dirs), func(dir string) bool {
+			return !trustedChildTool(dir, "bash", t.trusted) || !trustedChildTool(dir, "curl", t.trusted)
+		})
 		path = tool("bash")
 		if path == "" || tool("curl") == "" {
 			return nil, swarm.HarnessInstallNeedsCurl
