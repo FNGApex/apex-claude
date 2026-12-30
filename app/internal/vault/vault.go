@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"apex/internal/privatefs"
 )
 
 const (
@@ -149,7 +151,7 @@ func (s *Store) saveEncryptedLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(s.stateDir, vaultFilename), sealed, 0o600)
+	return privatefs.WriteFileAtomic(filepath.Join(s.stateDir, vaultFilename), sealed)
 }
 
 func (s *Store) loadAuditLocked() {

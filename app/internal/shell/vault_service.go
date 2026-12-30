@@ -316,7 +316,7 @@ func (m *VaultManager) persistConfigLocked() error {
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	return writeAtomicJSON(path, vaultMCPFile{
+	return writePrivateJSON(path, vaultMCPFile{
 		Version:       vaultMCPFileVersion,
 		Config:        m.cfg,
 		ExternalToken: m.extTok,

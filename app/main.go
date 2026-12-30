@@ -62,6 +62,7 @@ func main() {
 	if stateDir == "" {
 		stateDir = shell.DefaultStateDir()
 	}
+	shell.ProtectStateFiles(stateDir)
 	cefCacheDir := filepath.Join(stateDir, "cef-cache")
 	if err := os.MkdirAll(cefCacheDir, 0700); err != nil {
 		log.Printf("apexcode: creating cef cache dir: %v", err)

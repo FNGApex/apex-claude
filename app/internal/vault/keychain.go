@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"apex/internal/privatefs"
 )
 
 const keychainServicePrefix = "dev.apex.apexcode.vault"
@@ -252,10 +254,17 @@ func (p *osKeyProvider) windowsGetOrCreate() ([]byte, error) {
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("%w: Windows DPAPI protect failed", ErrKeyUnavailable)
 	}
-	if err := writeFileAtomic(dpapiPath, []byte(strings.TrimSpace(stdout.String())), 0o600); err != nil {
-		return nil, fmt.Errorf("%w: failed to persist DPAPI key file", ErrKeyUnavailable)
+	if err := persistDPAPIKey(dpapiPath, stdout.String()); err != nil {
+		return nil, err
 	}
 	return key, nil
+}
+
+func persistDPAPIKey(path, encoded string) error {
+	if err := privatefs.WriteFileAtomic(path, []byte(strings.TrimSpace(encoded))); err != nil {
+		return fmt.Errorf("%w: failed to persist DPAPI key file", ErrKeyUnavailable)
+	}
+	return nil
 }
 
 func (p *osKeyProvider) linuxGetOrCreate() ([]byte, string, error) {
