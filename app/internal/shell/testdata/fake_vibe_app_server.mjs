@@ -1,10 +1,53 @@
 // A stand-in for `vibe-app-server`, with the message shapes recorded from Vibe 3.2.9. The text of a prompt picks what
 // happens. $FAKE_VIBE_ACCOUNT is the answer to account/read, and
 // $FAKE_VIBE_APPROVAL holds further fields for an approval request. Every request is appended to $FAKE_VIBE_LOG as a JSON line.
-import { appendFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, renameSync, writeFileSync } from 'node:fs';
 import readline from 'node:readline';
 
-const { FAKE_VIBE_LOG: logFile, FAKE_VIBE_PROTOCOL: protocol, FAKE_VIBE_TRUST: trust, FAKE_VIBE_ACCOUNT: account, FAKE_VIBE_APPROVAL: approval, MISTRAL_API_KEY: key } = process.env;
+const {
+  FAKE_VIBE_LOG: logFile,
+  FAKE_VIBE_PROTOCOL: protocol,
+  FAKE_VIBE_VERSION: version,
+  FAKE_VIBE_TRUST: trust,
+  FAKE_VIBE_ACCOUNT: account,
+  FAKE_VIBE_APPROVAL: approval,
+  FAKE_VIBE_INIT_ERROR: initError,
+  FAKE_VIBE_START_ERROR: startError,
+  FAKE_VIBE_STDERR_AND_EXIT: stderrAndExit,
+  FAKE_VIBE_FAIL_IN: failIn,
+  FAKE_VIBE_STALL_IN: stallIn,
+  FAKE_VIBE_PID_FILE: pidFile,
+  FAKE_VIBE_CHILD_PID_FILE: childPidFile,
+  FAKE_VIBE_IGNORE_EOF: ignoreEof,
+  MISTRAL_API_KEY: key,
+} = process.env;
+const STALL = Symbol('stall');
+const rawProtocol = protocol === undefined ? 1 : (/^-?\d+$/.test(protocol) ? Number(protocol) : protocol);
+const writeAtomic = (file, data) => {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, data);
+  renameSync(tmp, file);
+};
+const stallWithChild = () => {
+  if (childPidFile) {
+    const script =
+      'const fs = require("node:fs");' +
+      'const f = process.env.FAKE_VIBE_CHILD_PID_FILE;' +
+      'fs.writeFileSync(f + ".tmp", String(process.pid));' +
+      'fs.renameSync(f + ".tmp", f);' +
+      'process.stdin.resume();' +
+      'setInterval(() => {}, 60000);';
+    const child = spawn(process.execPath, ['-e', script], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      env: { ...process.env, FAKE_VIBE_CHILD_PID_FILE: childPidFile },
+      windowsHide: true,
+    });
+    child.unref();
+  }
+  if (pidFile) writeAtomic(pidFile, String(process.pid));
+  return STALL;
+};
 const SID = '0e12963d-844e-813a-29c1-b979978a8fe1';
 const LEVELS = ['low', 'medium', 'high'];
 const model = (alias, requires = null) => ({ name: alias, alias, displayName: alias.toUpperCase(), thinking: 'high', thinkingLevels: LEVELS, requires });
@@ -72,8 +115,22 @@ async function run(text) {
 }
 
 const methods = {
-  initialize: () => ({ serverInfo: { name: 'vibe-app-server', version: '3.2.9' }, protocolVersion: Number(protocol ?? 1) }),
+  initialize: () => {
+    if (stallIn === 'initialize') return stallWithChild();
+    if (stderrAndExit && failIn === 'initialize') {
+      process.stderr.write(stderrAndExit + '\n');
+      process.exit(4);
+    }
+    if (initError) throw JSON.parse(initError);
+    return { serverInfo: { name: 'vibe-app-server', version: version ?? '3.2.9' }, protocolVersion: rawProtocol };
+  },
   'session/start': () => {
+    if (stallIn === 'session/start') return stallWithChild();
+    if (stderrAndExit && (failIn ?? 'session/start') === 'session/start') {
+      process.stderr.write(stderrAndExit + '\n');
+      process.exit(4);
+    }
+    if (startError) throw JSON.parse(startError);
     if (!key) throw { code: 'unauthorized', message: 'Missing MISTRAL_API_KEY' };
     return { state: { session: { id: SID } } };
   },
@@ -128,9 +185,14 @@ readline
     if (id === undefined || !method) return;
     try {
       if (!methods[method]) throw { code: 'method_not_found', message: method };
-      send({ id, result: methods[method](params) });
+      const result = methods[method](params);
+      if (result === STALL) return;
+      send({ id, result });
     } catch (error) {
       send({ id, error });
     }
   })
-  .on('close', () => process.exit(0));
+  .on('close', () => {
+    if (ignoreEof === '1') return;
+    process.exit(0);
+  });

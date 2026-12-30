@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -546,5 +549,287 @@ func TestVibeBridgeStartErrors(t *testing.T) {
 	}
 	if _, err := b.NewSession(b.ctx, b.cwd); !isAuthRequiredError(err) {
 		t.Errorf("session without a key = %v, want an authentication error", err)
+	}
+}
+
+type vibeEventRecorder struct {
+	mu     sync.Mutex
+	events []struct {
+		name string
+		data any
+	}
+}
+
+func (r *vibeEventRecorder) Emit(event string, data any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, struct {
+		name string
+		data any
+	}{name: event, data: data})
+}
+
+func (r *vibeEventRecorder) marshaled(name string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var b strings.Builder
+	for _, ev := range r.events {
+		if ev.name != name {
+			continue
+		}
+		raw, _ := json.Marshal(ev.data)
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func TestVibeBridgeProbeErrorSanitization(t *testing.T) {
+	node, err := acp.Resolve("node", acp.FallbackDirs())
+	if err != nil {
+		t.Skip("node not found")
+	}
+	fake, err := filepath.Abs(filepath.Join("testdata", "fake_vibe_app_server.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sentinel = "SENTINEL_SECRET_SK_98765_INTERNAL_URL"
+	cases := []struct {
+		name         string
+		env          []string
+		wantAuth     bool
+		wantContains string
+	}{
+		{
+			name: "initialize rpc error",
+			env: []string{
+				fmt.Sprintf(`FAKE_VIBE_INIT_ERROR={"code":"internal","message":"bad %s","data":{"message":"detail %s","reason":"reason %s"}}`, sentinel, sentinel, sentinel),
+			},
+			wantContains: "vibe-app-server request failed",
+		},
+		{
+			name: "session start rpc error",
+			env: []string{
+				fmt.Sprintf(`FAKE_VIBE_START_ERROR={"code":"internal","message":"bad %s","data":{"message":"detail %s","reason":"reason %s"}}`, sentinel, sentinel, sentinel),
+			},
+			wantContains: "vibe-app-server request failed",
+		},
+		{
+			name: "initialize stderr crash",
+			env: []string{
+				"FAKE_VIBE_FAIL_IN=initialize",
+				"FAKE_VIBE_STDERR_AND_EXIT=traceback token=" + sentinel + " https://secret.example/" + sentinel,
+			},
+		},
+		{
+			name: "session start stderr crash",
+			env: []string{
+				"FAKE_VIBE_FAIL_IN=session/start",
+				"FAKE_VIBE_STDERR_AND_EXIT=traceback token=" + sentinel + " https://secret.example/" + sentinel,
+			},
+		},
+		{
+			name: "auth error with sentinel",
+			env: []string{
+				fmt.Sprintf(`FAKE_VIBE_START_ERROR={"code":"unauthorized","message":"invalid key %s","data":{"reason":"%s"}}`, sentinel, sentinel),
+			},
+			wantAuth:     true,
+			wantContains: "Mistral Vibe authentication required",
+		},
+		{
+			name: "protocol mismatch sanitizes version and protocol",
+			env: []string{
+				"FAKE_VIBE_VERSION=3.2.9 " + sentinel,
+				"FAKE_VIBE_PROTOCOL=" + sentinel,
+			},
+			wantContains: "Vibe unknown uses app-server protocol unknown",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Use a single token with no spaces so acp.withOverride's strings.Fields keeps it intact (e.g. Program Files).
+			t.Setenv(acp.OverrideEnv("vibe"), filepath.Base(node))
+			stateDir := t.TempDir()
+			bridge := filepath.Join(stateDir, "vibe-app-server-acp.mjs")
+			if err := os.WriteFile(bridge, vibeBridgeScript, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			emitter := &vibeEventRecorder{}
+			mgr := NewHarnessManager(stateDir, emitter)
+			mgr.accounts = []persistedAccount{{ID: "acc-1", Harness: "vibe", Label: "Work"}}
+			if _, rErr := mgr.ResolveLaunch("vibe", "acc-1"); rErr != nil {
+				t.Fatalf("ResolveLaunch failed: %v", rErr)
+			}
+			// DiscoverModels runs defaultProbeProviderModels against the real bridge + fake server.
+			cfg := acp.AgentConfig{
+				ID:      "vibe",
+				Command: node,
+				Args:    []string{bridge, fake},
+				Env:     append([]string{"MISTRAL_API_KEY=k"}, tc.env...),
+			}
+			var probeErr error
+			mgr.probeModels = func(ctx context.Context, _ acp.AgentConfig) (*acp.SessionModelState, error) {
+				var st *acp.SessionModelState
+				st, probeErr = defaultProbeProviderModels(ctx, cfg)
+				return st, probeErr
+			}
+
+			snap, err := mgr.DiscoverModels(context.Background(), "vibe", "acc-1")
+			if err != nil {
+				t.Fatalf("DiscoverModels returned unexpected error: %v", err)
+			}
+			if probeErr == nil {
+				t.Fatal("expected probe error, got nil")
+			}
+			if tc.wantAuth && !isAuthRequiredError(probeErr) {
+				t.Errorf("probe error = %v, want auth required error", probeErr)
+			}
+			if tc.wantContains != "" && !strings.Contains(probeErr.Error(), tc.wantContains) {
+				t.Errorf("probe error = %q, want substring %q", probeErr.Error(), tc.wantContains)
+			}
+			if strings.Contains(probeErr.Error(), sentinel) {
+				t.Errorf("returned probe error leaked sentinel: %q", probeErr.Error())
+			}
+
+			diskBytes, err := os.ReadFile(filepath.Join(stateDir, "models.json"))
+			if err != nil {
+				t.Fatalf("read models.json: %v", err)
+			}
+			if strings.Contains(string(diskBytes), sentinel) {
+				t.Errorf("persisted models.json leaked sentinel: %s", diskBytes)
+			}
+			var repo persistedModelRepo
+			if err := json.Unmarshal(diskBytes, &repo); err != nil {
+				t.Fatalf("parse models.json: %v", err)
+			}
+			cat := repo.Accounts[accountCatalogKey("vibe", "acc-1")]
+			if cat.ProbeError == "" {
+				t.Errorf("expected persisted ProbeError to be non-empty, got %+v", cat)
+			}
+			if strings.Contains(cat.ProbeError, sentinel) {
+				t.Errorf("persisted ProbeError leaked sentinel: %q", cat.ProbeError)
+			}
+
+			evJSON := emitter.marshaled(EventModelsChanged)
+			if evJSON == "" {
+				t.Fatalf("expected %s event to be emitted", EventModelsChanged)
+			}
+			if strings.Contains(evJSON, sentinel) {
+				t.Errorf("emitted %s event leaked sentinel: %s", EventModelsChanged, evJSON)
+			}
+			snapJSON, _ := json.Marshal(snap)
+			if strings.Contains(string(snapJSON), sentinel) {
+				t.Errorf("returned snapshot leaked sentinel: %s", snapJSON)
+			}
+		})
+	}
+}
+
+func readPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for PID file %s", path)
+	return 0
+}
+
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").Output()
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid))
+	}
+	return exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil
+}
+
+func forceKillPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run()
+		return
+	}
+	_ = exec.Command("kill", "-9", strconv.Itoa(pid)).Run()
+}
+
+func TestVibeBridgeShutdownKillsStalledTree(t *testing.T) {
+	for _, stage := range []string{"initialize", "session/start"} {
+		t.Run("stalled in "+stage, func(t *testing.T) {
+			dir := t.TempDir()
+			serverPIDFile := filepath.Join(dir, "server.pid")
+			childPIDFile := filepath.Join(dir, "child.pid")
+			b := startVibeBridge(t,
+				"FAKE_VIBE_STALL_IN="+stage,
+				"FAKE_VIBE_IGNORE_EOF=1",
+				"FAKE_VIBE_PID_FILE="+serverPIDFile,
+				"FAKE_VIBE_CHILD_PID_FILE="+childPIDFile,
+			)
+
+			var serverPID, childPID int
+			t.Cleanup(func() {
+				forceKillPID(childPID)
+				forceKillPID(serverPID)
+			})
+
+			callCtx, cancelCall := context.WithCancel(context.Background())
+			defer cancelCall()
+			done := make(chan error, 1)
+			go func() {
+				if stage == "initialize" {
+					_, err := b.Initialize(callCtx, ClientInfo)
+					done <- err
+					return
+				}
+				if _, err := b.Initialize(callCtx, ClientInfo); err != nil {
+					done <- err
+					return
+				}
+				_, err := b.NewSession(callCtx, b.cwd)
+				done <- err
+			}()
+
+			serverPID = readPIDFile(t, serverPIDFile, 10*time.Second)
+			childPID = readPIDFile(t, childPIDFile, 10*time.Second)
+			if !isPIDAlive(serverPID) {
+				t.Fatalf("expected server PID %d to be alive while stalled", serverPID)
+			}
+			if !isPIDAlive(childPID) {
+				t.Fatalf("expected child PID %d to be alive while stalled", childPID)
+			}
+
+			cancelCall()
+			b.Client.Close()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("stalled RPC goroutine did not return after Close")
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if !isPIDAlive(serverPID) && !isPIDAlive(childPID) {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			t.Fatalf("orphaned process after Close: serverPID=%d alive=%v, childPID=%d alive=%v",
+				serverPID, isPIDAlive(serverPID), childPID, isPIDAlive(childPID))
+		})
 	}
 }
