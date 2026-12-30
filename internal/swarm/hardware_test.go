@@ -33,7 +33,7 @@ func TestHostTelemetryCache(t *testing.T) {
 		}))
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Go(func() { w.HostTelemetry() })
+		wg.Go(func() { w.HostTelemetry("") })
 	}
 	<-started
 	admitted := make(chan HardwareSnapshot, 1)
@@ -48,19 +48,19 @@ func TestHostTelemetryCache(t *testing.T) {
 	}
 	close(finish)
 	wg.Wait()
-	p, s := w.HostTelemetry()
+	p, s := w.HostTelemetry("")
 	p.Tags[0] = "changed"
 	*p.GPUs[0].TempC = 99
 	*s.GPUs[0].VRAMFreeMB = 0
 	*s.TopProcesses[0].CPUPct = 0
 	s.PausedPools["x"] = "changed"
 	s.Slots[0].Class = "changed"
-	p, s = w.HostTelemetry()
+	p, s = w.HostTelemetry("")
 	if p.Tags[0] != "test" || *s.GPUs[0].TempC != 38 || *p.GPUs[0].VRAMFreeMB != 2048 || *s.TopProcesses[0].CPUPct != 10 || s.PausedPools["x"] != "paused" || s.Slots[0].Class != WorkloadLinuxDev || live.Load() != 1 {
 		t.Fatalf("cache leaked or refreshed: %+v", s)
 	}
 	now = now.Add(3 * time.Second)
-	w.HostTelemetry()
+	w.HostTelemetry("")
 	if profiles.Load() != 1 || live.Load() != 2 {
 		t.Fatal("wrong refresh counts")
 	}
@@ -107,8 +107,27 @@ func BenchmarkHardwareCPU(b *testing.B) {
 }
 func BenchmarkHostTelemetry(b *testing.B) {
 	for b.Loop() {
-		w := NewWatchdog(WatchdogPolicy{}, WithProbes(nil, nil, nil, func(string) (int, int, map[string]string) { return 0, 0, nil }))
-		p, s := w.HostTelemetry()
+		w := NewWatchdog(WatchdogPolicy{})
+		w.probeLease = func(string) (int, int, map[string]string) { return 0, 0, nil }
+		p, s := w.HostTelemetry("")
 		b.Logf("%s %s %d CPUs score %.0f load %.1f%% unknown=%t RAM %.1f/%.1f GB disk %.1f/%.1f GB GPUs=%d processes=%d slots=%+v", p.OS, p.CPUModel, p.CPUCores, p.CPUScore, s.CPUPercent, s.CPUUnknown, s.RAMFreeGB, p.RAMTotalGB, p.DiskFreeGB, p.DiskTotalGB, len(p.GPUs), len(s.TopProcesses), s.Slots)
+	}
+}
+
+func TestHostTelemetryRepoPath(t *testing.T) {
+	var disk, lease string
+	w := NewWatchdog(WatchdogPolicy{}, WithCPUCount(4), WithProbes(
+		func() (float64, float64, float64) { return 1, 1, 1 },
+		func() (float64, float64) { return 16, 32 },
+		func(path string) (float64, float64) { disk = path; return 50, 100 },
+		func(path string) (int, int, map[string]string) { lease = path; return 1, 0, nil }))
+	for _, path := range []string{t.TempDir(), t.TempDir()} {
+		p, s := w.HostTelemetry(path)
+		if disk != path || lease != path || p.DiskPath != path || s.DiskPath != path || s.ActiveLeases != 1 {
+			t.Fatal("wrong repository", path, disk, lease, p, s)
+		}
+		if p.CPUModel != "" || p.CPUScore != 0 || s.CPUPercent != 25 || len(s.GPUs)+len(s.TopProcesses) != 0 {
+			t.Fatal("real probes enabled", p, s)
+		}
 	}
 }
