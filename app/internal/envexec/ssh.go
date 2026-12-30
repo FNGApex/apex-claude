@@ -325,12 +325,8 @@ func (m *Manager) pinHostKey(ctx context.Context, host string, port int, expecte
 	if len(matched) == 0 {
 		return "", fmt.Errorf("envexec: host key fingerprint mismatch for %s:%d (expected %s, saw %v)", host, port, expectedFingerprint, seen)
 	}
-	pinnedPath := filepath.Join(dir, "pinned_known_hosts")
 	content := strings.Join(matched, "\n") + "\n"
-	if err := os.WriteFile(pinnedPath, []byte(content), 0o600); err != nil {
-		return "", fmt.Errorf("envexec: write pinned known_hosts: %w", err)
-	}
-	return pinnedPath, nil
+	return writeCredential(dir, "pinned_known_hosts-*", content, false)
 }
 
 func (m *Manager) sshStatus(spec WorkspaceSpec, mounts []config.MountSpec) Status {

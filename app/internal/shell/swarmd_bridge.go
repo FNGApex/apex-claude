@@ -550,6 +550,11 @@ func (s *SwarmService) callHostFenced(hostID string, client *swarm.Client, swarm
 // checkLocalLock fences a write made straight to the store. A live daemon that misses the ping looks absent, so another
 // client may well hold the lock.
 func (s *SwarmService) checkLocalLock(swarmID string) error {
+	// tryConnect also returns nil when discovery cannot be read. In that
+	// case we cannot assume the store is offline and safe to change.
+	if _, err := swarm.ReadDaemonInfo(s.stateDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	held, _ := s.ownedHostLock(localSwarmHostID, swarmID)
 	err := swarm.NewStore(s.stateDir).ValidateLock(swarmID, held.LockID)
 	if held.LockID != "" && errors.Is(err, swarm.ErrSwarmLocked) {
