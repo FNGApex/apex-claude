@@ -214,7 +214,8 @@ func matchLegacyModelID(models *acp.SessionModelState, requestedModel, requested
 
 // applyInitialSessionConfig applies requestedModel and requestedEffort via ACP RPCs right after session/new or
 // session/load so adapters that ignore spawn env vars (e.g. agy) still honor Launcher selections. If an adapter rejects
-// a value, the session keeps its own and err says why; the caller decides whether it may run.
+// a value, the session keeps its own and err says why; the caller decides whether it may run. A configOption counts as
+// applied only when the agent reports it as current, so an empty or partial reply confirms nothing.
 func applyInitialSessionConfig(
 	ctx context.Context,
 	client *acp.Client,
@@ -239,10 +240,8 @@ func applyInitialSessionConfig(
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
 						updatedConfig = next
-					} else {
-						opt.CurrentValue = target
 					}
-					appliedModel = target
+					appliedModel = confirmedOptionValue(next, target, "model")
 				} else {
 					err = errors.Join(err, setErr)
 				}
@@ -272,10 +271,8 @@ func applyInitialSessionConfig(
 				if next, setErr := client.SetConfigOption(ctx, sessionID, opt.ID, target); setErr == nil {
 					if len(next) > 0 {
 						updatedConfig = next
-					} else {
-						opt.CurrentValue = target
 					}
-					appliedEffort = target
+					appliedEffort = confirmedOptionValue(next, target, "thought_level", "effort")
 				} else {
 					err = errors.Join(err, setErr)
 				}
@@ -285,6 +282,14 @@ func applyInitialSessionConfig(
 		}
 	}
 	return appliedModel, appliedEffort, updatedConfig, err
+}
+
+// confirmedOptionValue is want if opts report it as the current value of the named option, and "" otherwise.
+func confirmedOptionValue(opts []acp.ConfigOption, want string, categoriesOrIDs ...string) string {
+	if opt := findConfigOption(opts, categoriesOrIDs...); opt != nil && strings.EqualFold(strings.TrimSpace(opt.CurrentValue), want) {
+		return want
+	}
+	return ""
 }
 
 // unconfirmedEffort reports whether nothing shows that a session runs on the requested effort and it reports no other:
@@ -340,6 +345,9 @@ func (t *thread) SetConfigOption(ctx context.Context, configID, value string) er
 		}
 		if len(next) > 0 {
 			t.configOptions = convertConfigOptions(next)
+		} else if quota.NormalizeHarness(t.harness) == quota.HarnessCodex || NormalizeEffort(value) == quota.EffortPersistent {
+			// An empty reply confirms nothing, so the last confirmed values stay.
+			return []SessionEvent{t.stateEventLocked()}
 		} else {
 			for i := range t.configOptions {
 				if t.configOptions[i].ID == configID {

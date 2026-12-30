@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -283,4 +284,124 @@ func TestModelRepositoryDropsCopiedEffortsOfOlderCatalogs(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), `"version": 3`) {
 		t.Fatalf("saved %s, %v", data, err)
 	}
+}
+
+// cancellingModels cancels the probe while it selects model b, and records each request and whether its context was
+// still live.
+type cancellingModels struct {
+	cancel   context.CancelFunc
+	selected []string
+}
+
+func (s *cancellingModels) SetConfigOption(ctx context.Context, _, _, value string) ([]acp.ConfigOption, error) {
+	if value == "b" {
+		s.selected = append(s.selected, value)
+		s.cancel()
+		return nil, ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.selected = append(s.selected, value)
+	return nil, nil
+}
+
+func TestProbeCancelledRestoresModelAndKeepsCatalog(t *testing.T) {
+	hm := NewHarnessManager(filepath.Join(t.TempDir(), "ApexCode"), nil)
+	binPath := filepath.Join(t.TempDir(), "agy-acp")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hm.mu.Lock()
+	hm.installs["agy"] = persistedHarnessInstall{Installed: true, BinPath: binPath}
+	hm.mu.Unlock()
+	acc, err := hm.AddAccount("agy", "Personal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := func() ProviderModelCatalog {
+		snap, err := hm.DiscoverModels(context.Background(), "agy", acc.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(snap.Accounts, func(c ProviderModelCatalog) bool { return c.AccountID == acc.ID })
+		return snap.Accounts[i]
+	}
+	hm.probeModels = func(context.Context, acp.AgentConfig) (*acp.SessionModelState, error) {
+		return &acp.SessionModelState{CurrentModelID: "a", AvailableModels: []acp.ModelInfo{
+			{ModelID: "a"}, {ModelID: "b:high"}, {ModelID: "c:low"},
+		}}, nil
+	}
+	good := catalog()
+
+	client := &cancellingModels{}
+	hm.probeModels = func(ctx context.Context, _ acp.AgentConfig) (*acp.SessionModelState, error) {
+		ctx, client.cancel = context.WithCancel(ctx)
+		// The option reports no current value, so the legacy current model is the one to restore.
+		opts := []acp.ConfigOption{modelOption("", "a", "b", "c")}
+		state := &acp.SessionModelState{CurrentModelID: "a"}
+		if err := probeModelEfforts(ctx, client, "s", opts, state); err != nil {
+			return nil, err
+		}
+		return state, nil
+	}
+	got := catalog()
+	if want := []string{"b", "a"}; !slices.Equal(client.selected, want) {
+		t.Errorf("selected %v, want %v", client.selected, want)
+	}
+	if got.ProbeError != context.Canceled.Error() {
+		t.Errorf("probe error = %q", got.ProbeError)
+	}
+	if !reflect.DeepEqual(got.Models, good.Models) {
+		t.Errorf("models = %+v, want %+v", got.Models, good.Models)
+	}
+}
+
+// renamingModels renames its model option once another model is selected.
+type renamingModels struct{ requests []string }
+
+func (s *renamingModels) SetConfigOption(_ context.Context, _, configID, value string) ([]acp.ConfigOption, error) {
+	s.requests = append(s.requests, configID+"="+value)
+	o := modelOption(value, "a", "b", "B")
+	o.ID = "model2"
+	return []acp.ConfigOption{o, effortOption("low", "low")}, nil
+}
+
+func TestProbeModelWithoutInitialEffortOption(t *testing.T) {
+	opts := []acp.ConfigOption{modelOption("a", "a", "b", "B")}
+	legacy := &acp.SessionModelState{CurrentModelID: "b"}
+	state := mergeConfigOptionModels(legacy, opts)
+	if state.CurrentModelID != "a" {
+		t.Errorf("current = %q", state.CurrentModelID)
+	}
+	client := &renamingModels{}
+	if err := probeModelEfforts(context.Background(), client, "s", opts, state); err != nil {
+		t.Fatal(err)
+	}
+	efforts := scannedEfforts(state)
+	if len(efforts["a"]) != 0 || !slices.Equal(efforts["b"], []string{"low"}) {
+		t.Errorf("efforts = %v", efforts)
+	}
+	if want := []string{"model=b", "model2=a"}; !slices.Equal(client.requests, want) {
+		t.Errorf("requests %v, want %v", client.requests, want)
+	}
+}
+
+func TestDropCopiedEffortsStripsEmbeddedLabels(t *testing.T) {
+	accounts := map[string]ProviderModelCatalog{"codex:x": {HarnessID: "codex", CurrentModelID: "a", Models: []RegisteredModel{
+		{ID: "a:persistent", Name: "A (Persistent)", Source: ModelSourceACP, Efforts: []string{"high"}},
+		{ID: "b:persistent", Name: "B", Source: ModelSourceACP},
+		{ID: "c", Name: "C (Persistent)", Source: ModelSourceACP},
+		{ID: "d:high", Name: "D (High)", Source: ModelSourceACP},
+		{ID: "mine:persistent", Name: "Mine", Source: ModelSourceCustom},
+	}}}
+	dropCopiedEfforts(accounts)
+	spec, _ := findHarnessSpec("codex")
+	got := map[string][]string{}
+	for _, m := range buildAccountCatalog(spec, "x", "", accounts["codex:x"], true).Models {
+		got[m.ID] = m.Efforts
+	}
+	wantEfforts(t, got, map[string][]string{
+		"a": {"high"}, "b": nil, "c": nil, "d": nil, "mine": {"persistent"},
+	})
 }

@@ -2,11 +2,15 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"apex/app/internal/acp"
 	"apex/app/internal/acp/acptest"
@@ -458,6 +462,201 @@ func TestEffortUnconfirmed(t *testing.T) {
 	} {
 		if got := unconfirmedEffort(tc.harness, tc.opts, tc.requested, tc.applied); got != tc.want {
 			t.Errorf("unconfirmedEffort(%q, %v, %q, %q) = %v", tc.harness, tc.opts, tc.requested, tc.applied, got)
+		}
+	}
+}
+
+// envSparse runs the test binary as an agent whose session/set_config_option succeeds with a reply that confirms less
+// than asked: "empty" lists no option, "model" only the model option.
+const envSparse = "APEX_TEST_SPARSE_REPLY"
+
+func init() {
+	mode := os.Getenv(envSparse)
+	if mode == "" {
+		return
+	}
+	model := "gpt-6.2-astra"
+	option := func(id, category, current string, values ...string) map[string]any {
+		var opts []map[string]any
+		for _, v := range values {
+			opts = append(opts, map[string]any{"value": v, "name": v})
+		}
+		return map[string]any{"id": id, "name": id, "category": category, "type": "select",
+			"currentValue": current, "options": opts}
+	}
+	modelOpt := func() map[string]any { return option("model", "model", model, "gpt-6.2-astra", "gpt-6.3-astra") }
+	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	for {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				ConfigID string `json:"configId"`
+				Value    string `json:"value"`
+			} `json:"params"`
+		}
+		if in.Decode(&m) != nil {
+			os.Exit(0)
+		}
+		if m.ID == nil {
+			continue
+		}
+		result := map[string]any{}
+		switch m.Method {
+		case "initialize":
+			result["protocolVersion"] = 1
+		case "session/new":
+			result["sessionId"] = "sparse-1"
+			result["configOptions"] = []any{modelOpt(),
+				option("reasoning_effort", "thought_level", "medium", "medium", "high", "persistent")}
+		case "session/set_config_option":
+			options := []any{}
+			if mode == "model" {
+				if m.Params.ConfigID == "model" {
+					model = m.Params.Value
+				}
+				options = append(options, modelOpt())
+			}
+			result["configOptions"] = options
+		}
+		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
+	}
+}
+
+func sparseThread(t *testing.T, harness, mode, model, effort string) *thread {
+	t.Helper()
+	th := newThread(&eventLog{}, t.TempDir())
+	th.lookup = func(string) (acp.AgentConfig, error) {
+		return acp.AgentConfig{ID: harness, Command: acptest.Command(), Args: acptest.Args(),
+			Env: []string{envSparse + "=" + mode, "GORACE=atexit_sleep_ms=0"}}, nil
+	}
+	t.Cleanup(th.Stop)
+	th.setModelAndEffort(model, effort)
+	if _, err := th.Start(StartSessionRequest{Harness: harness}); err != nil {
+		t.Fatal(err)
+	}
+	return th
+}
+
+func currentValue(s SessionSnapshot, id string) string {
+	for _, o := range s.ConfigOptions {
+		if o.ID == id {
+			return o.CurrentValue
+		}
+	}
+	return ""
+}
+
+func TestCodexSparseReplyAtStartConfirmsNothing(t *testing.T) {
+	for _, tc := range []struct{ harness, mode, effort, model string }{
+		{"codex", "empty", "medium", "gpt-6.2-astra"},
+		{"codex", "model", "", "gpt-6.3-astra"},
+		{"custom", "empty", "medium", "gpt-6.2-astra"},
+		{"custom", "model", "", "gpt-6.3-astra"},
+	} {
+		th := sparseThread(t, tc.harness, tc.mode, "gpt-6.3-astra", "persistent")
+		snap := th.Snapshot()
+		if snap.Effort != tc.effort || th.persistedMeta().Effort != tc.effort {
+			t.Errorf("%s %s: effort %q, persisted %q", tc.harness, tc.mode, snap.Effort, th.persistedMeta().Effort)
+		}
+		if got := currentValue(snap, "model"); got != tc.model {
+			t.Errorf("%s %s: model option shows %q", tc.harness, tc.mode, got)
+		}
+		if got := currentValue(snap, "reasoning_effort"); got != tc.effort {
+			t.Errorf("%s %s: effort option shows %q", tc.harness, tc.mode, got)
+		}
+		noticed := slices.ContainsFunc(snap.Events, func(e SessionEvent) bool {
+			return e.Kind == EvSystem && strings.HasPrefix(e.Message, codexNotice)
+		})
+		if noticed != (tc.harness == "codex") {
+			t.Errorf("%s %s: notice = %v", tc.harness, tc.mode, noticed)
+		}
+	}
+}
+
+func TestSetConfigOptionSparseReplyKeepsConfirmedValues(t *testing.T) {
+	for _, harness := range []string{"codex", "custom"} {
+		for _, mode := range []string{"empty", "model"} {
+			th := sparseThread(t, harness, mode, "gpt-6.2-astra", "medium")
+			if err := th.SetConfigOption(t.Context(), "reasoning_effort", "persistent"); err != nil {
+				t.Fatal(err)
+			}
+			snap := th.Snapshot()
+			if snap.Effort != "medium" || th.persistedMeta().Effort != "medium" {
+				t.Errorf("%s %s: effort %q, persisted %q", harness, mode, snap.Effort, th.persistedMeta().Effort)
+			}
+			if got := currentValue(snap, "reasoning_effort"); mode == "empty" && got != "medium" {
+				t.Errorf("%s: effort option shows %q", harness, got)
+			}
+		}
+	}
+	th := sparseThread(t, "codex", "empty", "gpt-6.2-astra", "medium")
+	if err := th.SetConfigOption(t.Context(), "model", "gpt-6.3-astra"); err != nil {
+		t.Fatal(err)
+	}
+	if meta := th.persistedMeta(); meta.Model != "gpt-6.2-astra" || meta.RequestedModel != "gpt-6.2-astra" {
+		t.Errorf("unconfirmed model change persisted %q, requested %q", meta.Model, meta.RequestedModel)
+	}
+}
+
+func TestCodexAutoResumeWithoutOptionsDropsPersistent(t *testing.T) {
+	var env atomic.Pointer[[]string]
+	env.Store(&[]string{codexAccount})
+	th := newThread(&eventLog{}, t.TempDir())
+	th.lookup = codexLookup(&env)
+	th.backoff = func(int) time.Duration { return 0 }
+	t.Cleanup(th.Stop)
+	th.setModelAndEffort("", "persistent")
+	if _, err := th.Start(StartSessionRequest{Harness: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := th.Snapshot().Effort; got != "persistent" {
+		t.Fatalf("started at %q", got)
+	}
+	env.Store(&[]string{})
+	if err := th.SendPrompt(acptest.PromptCrash); err != nil {
+		t.Fatal(err)
+	}
+	var snap SessionSnapshot
+	waitUntil(t, "auto-resume", func() bool {
+		snap = th.Snapshot()
+		return snap.State == StateIdle && slices.ContainsFunc(snap.Events, func(e SessionEvent) bool {
+			return e.Kind == EvSystem && strings.HasPrefix(e.Message, "session recovered")
+		})
+	})
+	if snap.Effort != "" || th.persistedMeta().Effort != "" || len(snap.ConfigOptions) != 0 {
+		t.Errorf("recovered at %q, persisted %q, options %+v", snap.Effort, th.persistedMeta().Effort, snap.ConfigOptions)
+	}
+}
+
+func TestPersistentEffortIsNotPersistedBeforeTheHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		state     RunState
+	}{
+		{"failed start", acptest.EnvAuthFail + "=1", StateError},
+		{"interrupted start", acptest.EnvHangInit + "=1", StateStarting},
+	} {
+		var env atomic.Pointer[[]string]
+		env.Store(&[]string{codexAccount, tc.env})
+		open := openCodexStore(t, &env)
+		m := open()
+		id := createThread(t, m, CreateThreadRequest{Harness: "codex", Effort: "persistent"}).ThreadID
+		waitThreadState(t, m, id, tc.state)
+		th, _ := m.get(id)
+		if got := th.persistedMeta().Effort; got != "" {
+			t.Errorf("%s: persisted %q", tc.name, got)
+		}
+		m.Shutdown()
+
+		env.Store(&[]string{codexAccount})
+		m = open()
+		th, _ = m.get(id)
+		if got := th.persistedMeta().Effort; got != "" {
+			t.Errorf("%s: reloaded %q", tc.name, got)
+		}
+		if _, requested := resumeAndRequested(t, m, id); requested != "high" {
+			t.Errorf("%s: resume requested %q", tc.name, requested)
 		}
 	}
 }

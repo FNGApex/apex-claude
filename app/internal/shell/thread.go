@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -154,7 +155,10 @@ type thread struct {
 	lastActiveAt   time.Time
 	accountID      string
 	requestedModel string
-	effort         string
+	// requestedEffort is what a start that has not settled was asked for. effort, which is persisted, never holds an
+	// unconfirmed persistent.
+	requestedEffort string
+	effort          string
 	agentStarted   bool // launched by another agent, which holds Codex to quota.AutoModel and quota.AutoEffort
 	parentThreadID string
 	workerID       string
@@ -669,7 +673,10 @@ func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
 	model, effort := splitRequested(rawModel, rawEffort)
 	t.mu.Lock()
 	t.requestedModel = model
-	t.effort = effort
+	t.requestedEffort, t.effort = effort, effort
+	if effort == quota.EffortPersistent {
+		t.effort = ""
+	}
 	if model != "" && t.model == "" {
 		t.model = model
 	}
@@ -679,11 +686,12 @@ func (t *thread) setModelAndEffort(rawModel, rawEffort string) {
 func (t *thread) getModelAndEffort() (string, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	effort := cmp.Or(t.requestedEffort, t.effort)
 	if t.agentStarted && quota.NormalizeHarness(t.harness) == quota.HarnessCodex {
 		// The agent may have reported other values since. A restart returns to the rule.
-		return quota.CodexModel, quota.AutoEffort(t.harness, t.effort)
+		return quota.CodexModel, quota.AutoEffort(t.harness, effort)
 	}
-	return t.requestedModel, t.effort
+	return t.requestedModel, effort
 }
 
 // setTitle renames the thread explicitly (blocks future agent auto-renames).
@@ -817,6 +825,7 @@ func (t *thread) begin(req StartSessionRequest) (*startPlan, error) {
 		t.state, t.harness, t.cwd, t.branchName = StateStarting, harness, cwd, branch
 		t.sandboxMode, t.sandboxBackend = "", ""
 		t.sessionID, t.lastSessionID, t.model, t.mode, t.errMsg = "", "", "", "", ""
+		t.availableModes, t.configOptions = nil, nil
 		t.startCancel = cancel
 		var evs []SessionEvent
 		if hadHistory {
@@ -897,6 +906,7 @@ func (t *thread) beginResume() (*startPlan, error) {
 		t.commsInjected = false
 		t.state, t.harness, t.cwd, t.branchName = StateStarting, harness, cwd, branch
 		t.sessionID, t.model, t.mode, t.errMsg = "", "", "", ""
+		t.availableModes, t.configOptions = nil, nil
 		t.startCancel = cancel
 		return []SessionEvent{t.stateEventLocked()}
 	})
@@ -968,6 +978,7 @@ func (t *thread) beginAutoResume(expectedGen uint64, attempt int) (*startPlan, e
 		t.commsInjected = false
 		t.state, t.harness, t.cwd, t.branchName = StateStarting, harness, cwd, branch
 		t.sessionID, t.model, t.mode, t.errMsg = "", "", "", ""
+		t.availableModes, t.configOptions = nil, nil
 		t.startCancel = cancel
 		return []SessionEvent{
 			{Kind: EvSystem, Message: fmt.Sprintf("recovering session (attempt %d/%d)", attempt, t.maxRetriesLocked())},
@@ -1323,6 +1334,7 @@ func (t *thread) finish(p *startPlan) (SessionSnapshot, error) {
 		} else if sessModes != nil && t.mode == "" {
 			t.mode = sessModes.CurrentModeID
 		}
+		t.requestedEffort = ""
 		t.syncFromConfigOptionsLocked()
 		evs := []SessionEvent{
 			{Kind: EvSystem, Message: startMsg},
@@ -1403,6 +1415,7 @@ func (t *thread) failStart(p *startPlan, client *acp.Client, cause error) error 
 		t.gen++
 		t.client, t.startCancel = nil, nil
 		t.suppressReplay = false
+		t.requestedEffort = ""
 		revoked = true
 		t.state, t.errMsg = StateError, cause.Error()
 
@@ -1701,6 +1714,7 @@ func (t *thread) stop(closing bool, notice string) {
 		t.unreadSteerSeqs = nil
 		t.queuePaused = false
 		t.availableModes, t.configOptions, t.availableCommands = nil, nil, nil
+		t.requestedEffort = ""
 		return append(evs, SessionEvent{Kind: EvSystem, Message: notice}, t.stateEventLocked())
 	})
 	if cancelRecover != nil {
