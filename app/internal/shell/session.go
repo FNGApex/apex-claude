@@ -939,6 +939,7 @@ func (m *SessionManager) resolveAgentForWorkspace(workspaceID, harnessID, accoun
 	}
 	if spec.id == "vibe" {
 		guestCfg.Command = "vibe-acp"
+		guestCfg.OwnProcessTree = true
 	}
 	m.regMu.RLock()
 	h := m.harnesses

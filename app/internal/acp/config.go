@@ -14,12 +14,12 @@ import (
 
 // AgentConfig is how to launch one ACP harness.
 type AgentConfig struct {
-	ID         string   // registry id, e.g. "agy"
-	Name       string   // display name
-	Badge      string   // three-letter sidebar badge, e.g. "AGY"
-	Command    string   // binary name or path
-	Args       []string // arguments that select ACP over stdio
-	Env        []string // extra KEY=VALUE pairs on top of the app's environment
+	ID             string   // registry id, e.g. "agy"
+	Name           string   // display name
+	Badge          string   // three-letter sidebar badge, e.g. "AGY"
+	Command        string   // binary name or path
+	Args           []string // arguments that select ACP over stdio
+	Env            []string // extra KEY=VALUE pairs on top of the app's environment
 	Alternates     []Launch // tried in order when Command does not resolve
 	OwnProcessTree bool     // when true, own the child process tree (Windows Job Object / POSIX group kill on exit)
 	OnCleanup      func()   `json:"-"` // optional deterministic cleanup hook run on Start failure or when Client exits
