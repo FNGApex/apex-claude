@@ -2,6 +2,8 @@ import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryClient, normalizeSwarmHostHarnesses, type BackendClient } from './backend';
 import HostHarnessAccountRow from './HostHarnessAccountRow.svelte';
+import SwarmHostHarnessesPanel from './SwarmHostHarnesses.svelte';
+import * as hostHarnesses from './hostHarnesses';
 import {
   hostAccountLogin,
   isUnencryptedHost,
@@ -73,14 +75,184 @@ function fakeHost(first: Partial<SwarmHostHarnesses> = {}) {
     hostId: 'h1', supported: true, harnesses: [harness], logins: [], ...first,
   });
   const logins = vi.fn<BackendClient['hostHarnessLogins']>().mockResolvedValue([]);
+  const install = vi.fn<BackendClient['installHostHarness']>().mockResolvedValue(undefined);
   const client = {
-    ...createMemoryClient(), listHostHarnesses: list, hostHarnessLogins: logins,
+    ...createMemoryClient(), listHostHarnesses: list, hostHarnessLogins: logins, installHostHarness: install,
     onSwarmHostHarness: (h: typeof handler) => { handler = h; return off; },
   };
   let view!: HostHarnessView;
   const watch = watchHostHarnesses(client, 'h1', (next) => (view = next));
-  return { watch, list, logins, off, emit: (event: SwarmHostHarnessEvent) => handler(event), view: () => view };
+  return { watch, list, logins, install, off, emit: (event: SwarmHostHarnessEvent) => handler(event), view: () => view };
 }
+
+describe('paired host installs', () => {
+  const missing = { ...harness, installed: false, onPath: true, loginSupported: false, accounts: [] };
+  const sdk = { ...missing, id: 'claude', name: 'Claude' };
+  const active = { ...missing, installing: true };
+  const node = 'install Node.js and npm on this host and retry';
+  const list = (...harnesses: HostHarness[]): SwarmHostHarnesses => ({
+    hostId: 'h1', supported: true, installSupported: true, harnesses, logins: [],
+  });
+
+  function panel(snapshot: SwarmHostHarnesses) {
+    const initial = vi.spyOn(hostHarnesses, 'emptyHostHarnessView').mockReturnValueOnce({
+      ...hostHarnesses.emptyHostHarnessView(), ...snapshot, loaded: true,
+    });
+    try {
+      return render(SwarmHostHarnessesPanel, {
+        props: {
+          client: createMemoryClient(), connected: true,
+          host: { id: 'h1', name: 'Studio', url: 'https://studio', mode: 'lan' },
+        },
+      }).body.replace(/<!--.*?-->/g, '').replace(/\s+/g, ' ');
+    } finally {
+      initial.mockRestore();
+    }
+  }
+
+  it('guides setup, distinguishes PATH from the managed SDK and preserves existing accounts', () => {
+    const html = panel(list(missing, sdk));
+    expect(html).toContain('Install Codex on Studio');
+    expect(html).toContain('Install Claude on Studio');
+    expect(html.match(/CLI found on PATH/g)).toHaveLength(1);
+    expect(html).toContain('managed SDK');
+    expect(html).not.toContain('Add Account');
+    const mixed = panel(list(active, { ...sdk, installError: node }));
+    expect(mixed).toContain('Installing…');
+    expect(mixed).toContain(node);
+    expect(mixed).toContain('Retry installing Claude');
+    const old = panel({ ...list(harness, sdk), installSupported: undefined });
+    expect(old).toContain('Update apex-swarmd on this host');
+    expect(old).not.toContain('Install Claude');
+    expect(old).toContain('Add Account');
+    expect(old).toContain('Sign In');
+  });
+
+  it('shows only the fixed permission guidance and disables actions for the affected account', () => {
+    const hint = 'check the permissions of this account directory on the host';
+    const html = panel(list({ ...harness, accounts: [
+      { ...account, authDetail: hint },
+      { ...account, id: 'acc-2', label: 'Other', authDetail: hint + ' /private/path' },
+    ] }));
+    const [work, other] = html.split('data-account="acc-2"');
+    expect(work).toContain('For <bdi>Work</bdi>, ' + hint);
+    expect(work).toMatch(/<button[^>]*disabled[^>]*>\s*Sign In/);
+    expect(work).toMatch(/<button[^>]*disabled[^>]*>Remove/);
+    expect(other).not.toContain(hint);
+    expect(other).not.toContain('disabled');
+    expect(html).not.toContain('/private/path');
+  });
+
+  it('refuses unsupported hosts and IDs, absent rows and installed harnesses', async () => {
+    const old = fakeHost({ harnesses: [missing] });
+    await old.watch.reload();
+    await old.watch.install('codex');
+    expect(old.install).not.toHaveBeenCalled();
+    const h = fakeHost(list(harness, { ...sdk, id: ' claude' }));
+    await h.watch.reload();
+    for (const id of ['codex', ' claude', 'grok']) await h.watch.install(id);
+    expect(h.install).not.toHaveBeenCalled();
+  });
+
+  it('starts independently, ignores duplicates and reconciles a lost reply with the list', async () => {
+    const h = fakeHost(list(missing, sdk));
+    await h.watch.reload();
+    let reject!: (err: Error) => void;
+    h.install.mockReturnValueOnce(new Promise((_, fail) => (reject = fail)));
+    const first = h.watch.install('codex');
+    await h.watch.install('codex');
+    h.list.mockResolvedValue(list(missing, { ...sdk, installError: node }));
+    await h.watch.install('claude');
+    expect(h.install.mock.calls).toEqual([['h1', 'codex'], ['h1', 'claude']]);
+    expect(h.view().harnesses).toMatchObject([active, { installError: node }]);
+    h.list.mockResolvedValue(list(harness, { ...sdk, installError: node }));
+    reject(new Error('secret'));
+    await first;
+    expect(h.view().harnesses[0]).toEqual(harness);
+    h.list.mockResolvedValue(list(harness, { ...sdk, installed: true }));
+    await h.watch.install('claude');
+    expect(h.view().harnesses[1].installed).toBe(true);
+    expect(h.view().harnesses[1].installError).toBeUndefined();
+  });
+
+  it('hides raw failures, supports retry and confirms delayed install events with a fresh list', async () => {
+    const h = fakeHost(list(missing));
+    await h.watch.reload();
+    h.install.mockRejectedValueOnce(new Error('token=secret /home/private'));
+    await h.watch.install('codex');
+    expect(h.view().harnesses[0].installError).toBe('could not install harness on this host');
+    h.list.mockResolvedValue(list(active));
+    await h.watch.install('codex');
+    expect(h.view().harnesses).toEqual([active]);
+    await h.watch.install('codex');
+    expect(h.install).toHaveBeenCalledTimes(2);
+    h.list.mockResolvedValue(list(harness));
+    h.emit({ hostId: 'h1', harness });
+    await vi.waitFor(() => expect(h.view().harnesses).toEqual([harness]));
+    h.emit({ hostId: 'h1', harness: active });
+    await vi.waitFor(() => expect(h.view().loading).toBe(false));
+    expect(h.view().harnesses).toEqual([harness]);
+    h.watch.stop();
+  });
+
+  it('keeps a row locked when a read started before the install was accepted', async () => {
+    const h = fakeHost(list(missing));
+    await h.watch.reload();
+    let finishOld!: (snapshot: SwarmHostHarnesses) => void;
+    h.list.mockReturnValueOnce(new Promise((resolve) => (finishOld = resolve)));
+    const stale = h.watch.reload();
+    const installing = h.watch.install('codex');
+    h.list.mockRejectedValueOnce(new Error('offline'));
+    finishOld(list(missing));
+    await Promise.all([stale, installing]);
+    expect(h.view().error).toBe('offline');
+    expect(h.view().harnesses[0].installing).toBe(true);
+    h.list.mockResolvedValue(list(harness));
+    h.emit({ hostId: 'h1', resync: true });
+    await vi.waitFor(() => expect(h.view().harnesses).toEqual([harness]));
+    h.watch.stop();
+  });
+
+  it('recovers from missed events and failed reads without polling after completion or stop', async () => {
+    vi.useFakeTimers();
+    const h = fakeHost(list(missing));
+    try {
+      await h.watch.reload();
+      h.list.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(list(active)).mockResolvedValue(list(harness));
+      await h.watch.install('codex');
+      expect(h.view().error).toBe('offline');
+      expect(h.view().harnesses[0].installing).toBe(true);
+      await h.watch.install('codex');
+      expect(h.install).toHaveBeenCalledOnce();
+      await vi.advanceTimersToNextTimerAsync();
+      expect(h.view().error).toBe('');
+      expect(h.view().harnesses).toEqual([active]);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(h.view().harnesses).toEqual([harness]);
+      expect(vi.getTimerCount()).toBe(0);
+      h.list.mockResolvedValue(list(active));
+      await h.watch.reload();
+      expect(vi.getTimerCount()).toBe(1);
+      h.watch.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('installs on the in-memory host and unlocks account creation', async () => {
+    const client = createMemoryClient();
+    const { profile: { id } } = await client.addHost({ name: 'Studio', url: 'https://studio', token: 't' });
+    let view!: HostHarnessView;
+    const watch = watchHostHarnesses(client, id, (next) => (view = next));
+    await watch.reload();
+    await watch.install('vibe');
+    expect(view.harnesses.find((h) => h.id === 'vibe')).toMatchObject({ installed: true, loginSupported: true });
+    const added = await client.addHostHarnessAccount(id, 'vibe', 'Work');
+    expect(view.harnesses.find((h) => h.id === 'vibe')?.accounts).toEqual([added]);
+    watch.stop();
+  });
+});
 
 describe('watchHostHarnesses', () => {
   it('recovers a running sign-in on open and after a resync', async () => {

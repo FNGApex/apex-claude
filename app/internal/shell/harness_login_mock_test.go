@@ -93,6 +93,9 @@ func mockCredential(name string) string {
 // with code 1.
 func runMockHarness() {
 	scenario := os.Getenv(mockLoginEnv)
+	if want := os.Getenv("APEX_TEST_LOGIN_PATH"); want != "" && os.Getenv("PATH") != want {
+		os.Exit(98)
+	}
 	args := os.Args[1:]
 	has := func(arg string) bool { return slices.Contains(args, arg) }
 	switch {
@@ -303,6 +306,7 @@ func installMockHarnesses(t *testing.T, stateDir string) {
 	shim(filepath.Join(m.installDir("grok"), "node_modules", "@xai-official", "grok", "bin", "grok-native"))
 	shim(filepath.Join(m.installDir("vibe"), "venv", venvBinDir(), "vibe-acp"))
 	shim(filepath.Join(m.installDir("vibe"), "venv", venvBinDir(), "vibe-app-server"))
+	write(filepath.Join(m.installDir("vibe"), vibeInterpreterRel()), "mock")
 
 	write(claudeSDKEntryPath(m.installDir("claude")), "")
 	write(filepath.Join(m.installDir("claude"), "claude-sdk-acp.mjs"), "")

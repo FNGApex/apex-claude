@@ -22,6 +22,7 @@ import (
 
 	"apex/app/internal/acp"
 	"apex/internal/store"
+	"apex/internal/swarm"
 )
 
 //go:embed claude_sdk_acp.mjs
@@ -87,9 +88,16 @@ func resolveManagedClaudeCLI(installDir string) string {
 }
 
 func resolveClaudeCLI(installDir string) string {
+	return harnessTools{}.resolveClaudeCLI(installDir)
+}
+
+func (t harnessTools) resolveClaudeCLI(installDir string) string {
 	// Prefer the version-matched native binary bundled inside @anthropic-ai/claude-agent-sdk
 	// so sign-in, auth status, and logout stay consistent with the managed SDK runtime.
-	if managed := resolveManagedClaudeCLI(installDir); managed != "" {
+	if managed := resolveManagedClaudeCLI(installDir); managed != "" || t.trusted != nil {
+		if managed != "" && !t.canUseProgram(installDir, managed) {
+			return ""
+		}
 		return managed
 	}
 	if p, err := acp.Resolve("claude", acp.FallbackDirs()); err == nil {
@@ -99,16 +107,36 @@ func resolveClaudeCLI(installDir string) string {
 }
 
 func resolveCodexCLI(installDir string) (string, []string) {
+	return harnessTools{}.resolveCodexCLI(installDir)
+}
+
+func codexCLIPath(installDir string) string {
+	return filepath.Join(installDir, "node_modules", "@openai", "codex", "bin", "codex.js")
+}
+
+func (t harnessTools) resolveCodexCLI(installDir string) (string, []string) {
 	if installDir != "" {
-		codexJS := filepath.Join(installDir, "node_modules", "@openai", "codex", "bin", "codex.js")
+		codexJS := codexCLIPath(installDir)
 		if st, err := os.Stat(codexJS); err == nil && !st.IsDir() {
-			if nodePath, nErr := acp.Resolve("node", acp.FallbackDirs()); nErr == nil {
+			if nodePath, nErr := t.node(); nErr == nil {
+				if !t.canUseProgram(installDir, codexJS) {
+					return "", nil
+				}
 				return nodePath, []string{codexJS}
+			}
+			if t.trusted != nil {
+				return "", nil
 			}
 		}
 		if managedBin := resolveManagedBin(installDir, filepath.Join("node_modules", ".bin", "codex")); managedBin != "" {
+			if !t.canUseProgram(installDir, managedBin) {
+				return "", nil
+			}
 			return managedBin, nil
 		}
+	}
+	if t.trusted != nil {
+		return "", nil
 	}
 	if p, err := acp.Resolve("codex", acp.FallbackDirs()); err == nil {
 		return p, nil
@@ -301,6 +329,7 @@ type persistedHarnessInstall struct {
 	BinPath     string `json:"binPath,omitempty"`
 	Version     string `json:"version,omitempty"`
 	InstalledAt string `json:"installedAt,omitempty"`
+	Nonce       string `json:"installNonce,omitempty"`
 }
 
 type harnessRegistryFile struct {
@@ -335,14 +364,17 @@ func (f *harnessRegistryFile) check() error {
 
 // HarnessManager owns ApexCode-managed harness installations and isolated per-harness account profiles.
 type HarnessManager struct {
-	stateDir    string
-	root        string
-	emitter     Emitter
-	now         func() time.Time
-	runCmd      func(ctx context.Context, name string, args ...string) ([]byte, error)
-	openGUI     func(cmd string) error
-	probeAuth   func(harnessID, accDir string) (bool, string)
-	probeModels func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error)
+	stateDir      string
+	root          string
+	emitter       Emitter
+	now           func() time.Time
+	runCmd        func(ctx context.Context, name string, args ...string) ([]byte, error)
+	openGUI       func(cmd string) error
+	probeAuth     func(harnessID, accDir string) (bool, string)
+	probeModels   func(ctx context.Context, cfg acp.AgentConfig) (*acp.SessionModelState, error)
+	trustToolPath func(string) bool // test override for host tool discovery
+	unlinkMarker  func(string) error
+	daemon        bool // set when serving HarnessLogins
 
 	mu              sync.Mutex
 	hostOS          string // runtime.GOOS; tests set another
@@ -368,6 +400,7 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 		emitter:        emitter,
 		now:            time.Now,
 		runCmd:         defaultRunCmd,
+		unlinkMarker:   os.Remove,
 		openGUI:        defaultLaunchTerminal,
 		installs:       map[string]persistedHarnessInstall{},
 		activeAccounts: map[string]string{},
@@ -379,6 +412,9 @@ func NewHarnessManager(stateDir string, emitter Emitter) *HarnessManager {
 }
 
 func defaultRunCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if install, ok := ctx.Value(hostInstallKey{}).(hostInstall); ok {
+		return nil, runHostInstaller(ctx, install.ownDir, name, args...)
+	}
 	path, err := acp.Resolve(name, acp.FallbackDirs())
 	if err != nil {
 		if name == "npm" || name == "node" {
@@ -465,8 +501,10 @@ func (m *HarnessManager) downloadManagedBinary(ctx context.Context, spec harness
 		// Remove any existing agy.exe in the managed folder so the official installer performs a fresh install.
 		_ = os.Remove(filepath.Join(dir, "agy.exe"))
 		shellExe := "powershell.exe"
-		if p, err := exec.LookPath("pwsh"); err == nil {
-			shellExe = p
+		if ctx.Value(hostInstallKey{}) == nil {
+			if p, err := exec.LookPath("pwsh"); err == nil {
+				shellExe = p
+			}
 		}
 		psScript := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 $tmp = Join-Path $env:TEMP ('agy-install-' + [guid]::NewGuid().ToString('N') + '.ps1')
@@ -534,6 +572,9 @@ func (m *HarnessManager) resolveAccountDir(harnessID, accountID string) string {
 	}
 	for _, a := range m.accounts {
 		if a.Harness == harnessID && a.ID == accountID {
+			if m.daemon && m.checkHostAccount(harnessID, accountID) != nil {
+				return ""
+			}
 			return m.accountDir(harnessID, a.ID)
 		}
 	}
@@ -569,6 +610,11 @@ func (m *HarnessManager) currentAccountDir(harnessID, accountID string) (string,
 	if m.accountIndexLocked(harnessID, accountID) < 0 {
 		return "", fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 	}
+	if m.daemon {
+		if err := m.checkHostAccount(harnessID, accountID); err != nil {
+			return "", err
+		}
+	}
 	return m.accountDir(harnessID, accountID), nil
 }
 
@@ -586,6 +632,9 @@ func (m *HarnessManager) sessionAccountLocked(harnessID, accountID string) (stri
 	}
 	if m.accountIndexLocked(harnessID, accountID) < 0 {
 		return "", fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
+	}
+	if err := m.checkHostAccount(harnessID, accountID); err != nil {
+		return "", err
 	}
 	return accountID, nil
 }
@@ -638,9 +687,8 @@ var (
 	ErrAccountBusy         = errors.New("a sign-in or another change of this account is running; try again when it has ended")
 )
 
-// change makes one change of the registry. No other process changes it meanwhile, fn sees what they wrote, and nothing
-// changes unless the result is on disk. fn runs under m.mu.
-func (m *HarnessManager) change(fn func() error) error {
+// withRegistryLocked runs fn with a current registry under both the process lock and m.mu.
+func (m *HarnessManager) withRegistryLocked(fn func() error) error {
 	if m.root != "" {
 		if err := os.MkdirAll(m.root, 0o700); err != nil { // the lock would make it readable for others
 			return err
@@ -657,17 +705,38 @@ func (m *HarnessManager) change(fn func() error) error {
 	if err := m.reloadLocked(); err != nil {
 		return err
 	}
-	nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
-	err := fn()
-	if err == nil {
-		if err = m.saveLocked(); err != nil {
-			err = fmt.Errorf("save the harness registry: %w", err)
+	return fn()
+}
+
+// change rolls back even if fn panics, before another reader can reuse the cached registry.
+func (m *HarnessManager) change(fn func() error) error {
+	return m.changeWithAccount(func(*ownDir) error { return fn() })
+}
+
+// Roll back a newly allocated account before releasing the registry lock.
+func (m *HarnessManager) changeWithAccount(fn func(created *ownDir) error) error {
+	return m.withRegistryLocked(func() error {
+		nextID, installs, active, accounts := m.nextAccountID, maps.Clone(m.installs), maps.Clone(m.activeAccounts), slices.Clone(m.accounts)
+		saved := false
+		var created ownDir
+		defer func() {
+			if !saved {
+				m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
+				if created.info != nil && created.check() == nil {
+					// Never remove a replacement or files added after creation.
+					_ = os.Remove(created.path())
+				}
+			}
+		}()
+		if err := fn(&created); err != nil {
+			return err
 		}
-	}
-	if err != nil {
-		m.nextAccountID, m.installs, m.activeAccounts, m.accounts = nextID, installs, active, accounts
-	}
-	return err
+		if err := m.saveLocked(); err != nil {
+			return fmt.Errorf("save the harness registry: %w", err)
+		}
+		saved = true
+		return nil
+	})
 }
 
 // lockAccount keeps other processes from signing in, changing or removing an account until the lock is released.
@@ -765,10 +834,10 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 		}
 		dir := m.installDir(spec.id)
 		rec := installs[spec.id]
-		binPath, installed := m.installedBin(spec, rec.BinPath)
+		binPath, installed := m.installedBin(spec, rec.BinPath, m.daemon)
 
 		detectedSrc := ""
-		if spec.installKind == "binary" {
+		if spec.installKind == "binary" && stop == nil {
 			for _, name := range spec.sourceBinNames {
 				if p, err := acp.Resolve(name, acp.FallbackDirs()); err == nil {
 					detectedSrc = p
@@ -807,10 +876,18 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 		accounts := make([]HarnessAccount, 0, len(specAccounts))
 		for _, a := range specAccounts {
 			accDir := m.accountDir(spec.id, a.ID)
-			hasKey := accountHasAPIKey(accDir)
+			accessible := !m.daemon || m.checkHostAccount(spec.id, a.ID) == nil
+			var hasKey bool
+			if accessible {
+				env, err := accountEnv(spec, accDir, m.daemon)
+				accessible = err == nil
+				hasKey = accountHasAPIKey(env)
+			}
 			status := "auth-needed"
 			authDetail := ""
-			if hasKey {
+			if !accessible {
+				authDetail = accountPermissionsDetail
+			} else if hasKey {
 				status = "ready"
 				authDetail = "api key"
 				if spec.id == "grok" {
@@ -818,7 +895,7 @@ func (m *HarnessManager) listHarnesses(only string, stop <-chan struct{}) []Mana
 						authDetail = "xAI login (used instead of the saved API key)"
 					}
 				}
-			} else if probeAuth != nil && !isClosed(stop) {
+			} else if probeAuth != nil && !isClosed(stop) && (installed || stop == nil && !m.installIncomplete(spec.id)) {
 				if ok, detail := probeAuth(spec.id, accDir); ok {
 					status = "ready"
 					authDetail = detail
@@ -873,12 +950,15 @@ func (m *HarnessManager) harnessInstall(harnessID string) (harnessMeta, bool) {
 	m.syncLocked()
 	binPath := m.installs[spec.id].BinPath
 	m.mu.Unlock()
-	binPath, installed := m.installedBin(spec, binPath)
+	binPath, installed := m.installedBin(spec, binPath, true)
 	return harnessMeta{Name: spec.name, BinPath: binPath, Installed: installed}, true
 }
 
 // installedBin finds the program of a harness, preferring the recorded path.
-func (m *HarnessManager) installedBin(spec harnessSpec, recorded string) (binPath string, installed bool) {
+func (m *HarnessManager) installedBin(spec harnessSpec, recorded string, host bool) (binPath string, installed bool) {
+	if m.installIncomplete(spec.id) {
+		return "", false
+	}
 	dir := m.installDir(spec.id)
 	binPath = recorded
 	if binPath != "" {
@@ -893,7 +973,12 @@ func (m *HarnessManager) installedBin(spec harnessSpec, recorded string) (binPat
 		if installed = isClaudeSDKInstalled(dir); installed {
 			binPath = filepath.Join(dir, spec.binRelPath)
 		}
-		return binPath, installed
+		if !installed || !host {
+			return binPath, installed
+		}
+	}
+	if host && binPath != "" && (m.validateHostInstall(binPath, spec) != nil || m.installIncomplete(spec.id)) {
+		return "", false
 	}
 	return binPath, binPath != ""
 }
@@ -931,14 +1016,30 @@ func (m *HarnessManager) AgentInfos() []AgentInfo {
 
 // InstallHarness installs (or updates) one managed harness after explicit user permission.
 func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath string) (ManagedHarnessStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return ManagedHarnessStatus{}, err
+	}
 	spec, ok := specByID(id)
 	if !ok {
 		return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, id)
 	}
-	dir := m.installDir(spec.id)
-	if dir == "" {
-		return ManagedHarnessStatus{}, errors.New("harness manager has no state directory")
+	hostDir, remote := ctx.Value(hostInstallKey{}).(hostInstall)
+	if remote {
+		// installOnHost holds the lock for this manager and directory through publication or rollback.
+		if sourcePath != "" || hostDir.m != m || id != spec.id || !slices.Equal(hostDir.parts, []string{"bin", id}) {
+			return ManagedHarnessStatus{}, swarm.HarnessInstallPermissions
+		}
+	} else {
+		lock, err := m.lockDesktopInstall(spec.id)
+		if err != nil {
+			return ManagedHarnessStatus{}, err
+		}
+		defer lock.Release()
+		if err := ctx.Err(); err != nil {
+			return ManagedHarnessStatus{}, err
+		}
 	}
+	dir := m.installDir(spec.id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return ManagedHarnessStatus{}, fmt.Errorf("create harness dir: %w", err)
 	}
@@ -960,11 +1061,12 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		if st, err := os.Stat(claudeSDKEntryPath(dir)); err != nil || st.IsDir() {
 			return ManagedHarnessStatus{}, fmt.Errorf("installed package missing SDK entry %s", claudeSDKEntryPath(dir))
 		}
-		bridgePath, err := ensureClaudeSDKBridge(dir)
-		if err != nil {
-			return ManagedHarnessStatus{}, fmt.Errorf("install claude-sdk bridge: %w", err)
+		binPath = filepath.Join(dir, spec.binRelPath)
+		if !remote {
+			if _, err := ensureClaudeSDKBridge(dir); err != nil {
+				return ManagedHarnessStatus{}, fmt.Errorf("install claude-sdk bridge: %w", err)
+			}
 		}
-		binPath = bridgePath
 	case "npm":
 		if err := ensureNPMDirPackageJSON(dir, "apexcode-"+spec.id); err != nil {
 			return ManagedHarnessStatus{}, fmt.Errorf("prepare %s package.json: %w", spec.id, err)
@@ -988,7 +1090,10 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		}
 	case "binary":
 		src := strings.TrimSpace(sourcePath)
-		if src == "" {
+		if remote {
+			// Never adopt a caller-provided or PATH-resolved binary on a daemon.
+			src = ""
+		} else if src == "" {
 			for _, name := range spec.sourceBinNames {
 				if p, err := acp.Resolve(name, acp.FallbackDirs()); err == nil {
 					src = p
@@ -1020,21 +1125,33 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		return ManagedHarnessStatus{}, fmt.Errorf("unsupported install kind %q", spec.installKind)
 	}
 
-	ver := readPyPackageVersion(dir, spec.pyPackage)
-	if ver == "" {
-		ver = probeBinaryVersion(ctx, binPath)
+	var ver string
+	if remote {
+		// Don't run newly installed binaries or return their --version output to a remote operator.
+		if err := hostDir.validateInstall(binPath, spec); err != nil {
+			return ManagedHarnessStatus{}, err
+		}
+	} else {
+		ver = readPyPackageVersion(dir, spec.pyPackage)
+		if ver == "" {
+			ver = probeBinaryVersion(ctx, binPath)
+		}
 	}
 
-	err := m.change(func() error {
+	err := m.changeWithAccount(func(created *ownDir) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		m.installs[spec.id] = persistedHarnessInstall{
 			Installed:   true,
 			BinPath:     binPath,
 			Version:     ver,
 			InstalledAt: m.now().UTC().Format(time.RFC3339),
+			Nonce:       hostDir.nonce,
 		}
 		// Ensure at least one default account exists so the user can sign in right away.
 		if !slices.ContainsFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }) {
-			rec, err := m.newAccountLocked(spec.id, "Default")
+			rec, err := m.newAccountLocked(spec.id, "Default", created, remote)
 			if err != nil {
 				return err
 			}
@@ -1046,6 +1163,10 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 		return ManagedHarnessStatus{}, err
 	}
 
+	if remote {
+		// The host publishes a fresh snapshot once the in-progress marker is gone.
+		return ManagedHarnessStatus{ID: spec.id, Installed: true, BinPath: binPath}, nil
+	}
 	list := m.ListHarnesses()
 	m.emitChangedWith(list)
 	for _, s := range list {
@@ -1053,7 +1174,7 @@ func (m *HarnessManager) InstallHarness(ctx context.Context, id, sourcePath stri
 			return s, nil
 		}
 	}
-	return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, id)
+	return ManagedHarnessStatus{}, fmt.Errorf("%w: %q", ErrUnknownHarness, spec.id)
 }
 
 // UninstallHarness removes the managed binary directory for one harness (accounts are preserved).
@@ -1064,6 +1185,11 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 	}
 	dir := m.installDir(spec.id)
 	if dir != "" {
+		lock, err := m.lockDesktopInstall(spec.id)
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
 		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("remove harness dir: %w", err)
 		}
@@ -1078,7 +1204,7 @@ func (m *HarnessManager) UninstallHarness(id string) error {
 
 // newAccountLocked appends an account with an empty directory. It never takes a directory that exists: that one can hold
 // the login of an account that is gone, or that the registry has lost.
-func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAccount, error) {
+func (m *HarnessManager) newAccountLocked(harnessID, label string, created *ownDir, host bool) (persistedAccount, error) {
 	rec := persistedAccount{Harness: harnessID, Label: label, CreatedAt: m.now().UTC().Format(time.RFC3339)}
 	for {
 		m.nextAccountID++
@@ -1090,11 +1216,26 @@ func (m *HarnessManager) newAccountLocked(harnessID, label string) (persistedAcc
 		if dir == "" {
 			break
 		}
+		if host {
+			if err := m.checkHostAccount(harnessID, ""); err != nil {
+				return rec, err
+			}
+		}
 		if _, err := m.privateDir("accounts", harnessID); err != nil {
 			return rec, fmt.Errorf("create account dir: %w", err)
 		}
 		err := os.Mkdir(dir, 0o700)
 		if err == nil {
+			owned, err := m.ownDir("accounts", harnessID, rec.ID)
+			if err != nil || !owned.info.IsDir() {
+				return rec, errDirReplaced
+			}
+			*created = owned
+			if host {
+				if err := m.checkHostAccount(harnessID, rec.ID); err != nil {
+					return rec, err
+				}
+			}
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -1118,8 +1259,8 @@ func (m *HarnessManager) AddAccount(harnessID, label string) (HarnessAccount, er
 
 	var rec persistedAccount
 	var active bool
-	err := m.change(func() (err error) {
-		if rec, err = m.newAccountLocked(spec.id, label); err != nil {
+	err := m.changeWithAccount(func(created *ownDir) (err error) {
+		if rec, err = m.newAccountLocked(spec.id, label, created, m.daemon); err != nil {
 			return err
 		}
 		if m.activeAccounts[spec.id] == "" {
@@ -1154,6 +1295,11 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 		if m.accountIndexLocked(spec.id, accountID) < 0 {
 			return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 		}
+		if m.daemon {
+			if err := m.checkHostAccount(spec.id, accountID); err != nil {
+				return err
+			}
+		}
 		m.activeAccounts[spec.id] = accountID
 		return nil
 	})
@@ -1167,19 +1313,28 @@ func (m *HarnessManager) SetActiveAccount(harnessID, accountID string) error {
 
 // RemoveAccount deletes an account profile and its isolated config directory.
 func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
+	skipped, err := m.removeAccount(harnessID, accountID)
+	if skipped {
+		return errors.Join(errors.New("the account was removed locally, but you were not signed out at the provider because the installation is incomplete. Sign out with Claude directly"), err)
+	}
+	return err
+}
+
+// removeAccount reports skipped provider logout separately from removal failures.
+func (m *HarnessManager) removeAccount(harnessID, accountID string) (providerLogoutSkipped bool, err error) {
 	spec, ok := specByID(harnessID)
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
+		return false, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
 	fl, err := m.lockAccount(spec.id, accountID, registryLockTimeout)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer fl.Release()
 	accDir := m.accountDir(spec.id, accountID)
 	if accDir != "" {
 		if _, err := m.privateDir("accounts", spec.id); err != nil {
-			return fmt.Errorf("account directory: %w", err)
+			return false, fmt.Errorf("account directory: %w", err)
 		}
 	}
 	err = m.change(func() error {
@@ -1187,29 +1342,52 @@ func (m *HarnessManager) RemoveAccount(harnessID, accountID string) error {
 		if idx < 0 {
 			return fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 		}
+		if m.daemon {
+			if err := m.checkHostAccount(spec.id, accountID); err != nil {
+				return err
+			}
+		}
 		m.accounts = slices.Delete(m.accounts, idx, idx+1)
 		if m.activeAccounts[spec.id] == accountID {
 			delete(m.activeAccounts, spec.id)
-			if next := slices.IndexFunc(m.accounts, func(a persistedAccount) bool { return a.Harness == spec.id }); next >= 0 {
-				m.activeAccounts[spec.id] = m.accounts[next].ID
+			for _, a := range m.accounts {
+				if a.Harness == spec.id && (!m.daemon || m.checkHostAccount(spec.id, a.ID) == nil) {
+					m.activeAccounts[spec.id] = a.ID
+					break
+				}
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if accDir != "" {
+		// The registry transaction may have waited for another writer. Recheck before logout and deletion.
+		if m.daemon && m.checkHostAccount(spec.id, accountID) != nil {
+			m.emitChanged()
+			return false, ErrAccountFilesLeft
+		}
 		// A link in place of the directory is only deleted itself.
 		if fi, err := os.Lstat(accDir); spec.id == "claude" && err == nil && fi.IsDir() {
-			logoutClaudeAccount(m.installDir("claude"), accDir)
+			if m.installIncomplete(spec.id) {
+				providerLogoutSkipped = true
+			} else if !m.daemon {
+				harnessTools{}.logoutClaudeAccount(m.installDir("claude"), accDir)
+			} else if h, _ := m.harnessInstall("claude"); h.Installed {
+				m.hostTools().logoutClaudeAccount(m.installDir("claude"), accDir)
+				if m.checkHostAccount(spec.id, accountID) != nil {
+					m.emitChanged()
+					return false, ErrAccountFilesLeft
+				}
+			}
 		}
 		if err = errors.Join(m.removePrivate("accounts", spec.id, accountID), m.removePrivate(backupsName, spec.id+"-"+accountID)); err != nil {
 			err = fmt.Errorf("%w: %v", ErrAccountFilesLeft, err)
 		}
 	}
 	m.emitChanged()
-	return err
+	return providerLogoutSkipped, err
 }
 
 // SetAccountAPIKey saves (or clears when value is empty) an account-scoped API key in <accountDir>/env.json (0600).
@@ -1248,14 +1426,7 @@ func (m *HarnessManager) SetAccountAPIKey(harnessID, accountID, value string) er
 	if value == "" {
 		_ = os.Remove(envPath)
 	} else {
-		envMap := map[string]string{spec.authEnvKey: value}
-		if spec.id == "agy" {
-			envMap["GEMINI_API_KEY"] = value
-		}
-		if spec.id == "vibe" {
-			envMap["VIBE_AUTH_MECHANISM"] = "api_key" // otherwise a Mistral sign-in wins over the key
-		}
-		payload, err := json.Marshal(envMap)
+		payload, err := json.Marshal(spec.apiKeyEnv(value))
 		if err != nil {
 			return err
 		}
@@ -1288,6 +1459,9 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 	if !found {
 		return SignInResult{}, fmt.Errorf("%w: %q", ErrUnknownAccount, accountID)
 	}
+	if m.installIncomplete(spec.id) {
+		return SignInResult{}, errHarnessQuarantined
+	}
 	if binPath != "" {
 		if st, err := os.Stat(binPath); err != nil || st.IsDir() {
 			binPath = ""
@@ -1304,6 +1478,9 @@ func (m *HarnessManager) LaunchAccountSignIn(harnessID, accountID string) (SignI
 		if _, err := m.privateDir("accounts", spec.id, accountID); err != nil {
 			return SignInResult{}, fmt.Errorf("account directory: %w", err)
 		}
+	}
+	if m.installIncomplete(spec.id) {
+		return SignInResult{}, errHarnessQuarantined
 	}
 	fullCmd := buildSignInCommand(spec, m.installDir(spec.id), binPath, accDir)
 
@@ -1383,17 +1560,46 @@ func (m *HarnessManager) ListAccountsMeta() []HarnessAccount {
 
 // ResolveLaunch resolves the managed binary and account-isolated environment for spawning an ACP session.
 func (m *HarnessManager) ResolveLaunch(harnessID, accountID string) (acp.AgentConfig, error) {
-	return m.resolveLaunch(harnessID, accountID, false)
+	return m.resolveLaunch(harnessID, accountID, harnessTools{})
 }
 
 // ResolveAccountLaunch is ResolveLaunch for apex-swarmd, with the account that sessionAccount returned. It fails if that
 // account does not exist now, or for "" if the harness has an account now: such a session would use the login of the
 // machine instead.
 func (m *HarnessManager) ResolveAccountLaunch(harnessID, accountID string) (acp.AgentConfig, error) {
-	return m.resolveLaunch(harnessID, accountID, true)
+	tools := m.hostTools()
+	cfg, err := m.resolveLaunch(harnessID, accountID, tools)
+	if err == nil {
+		// An install can start (and even publish the first account) while
+		// resolving the command. Let accountUse retry with that account.
+		m.mu.Lock()
+		err = m.reloadLocked()
+		if err == nil {
+			var current string
+			current, err = m.sessionAccountLocked(cfg.ID, accountID)
+			if err == nil && current != accountID {
+				err = acp.ErrAccountUnavailable
+			}
+		}
+		m.mu.Unlock()
+		if m.installIncomplete(cfg.ID) {
+			err = ErrHarnessNotInstalled
+		}
+	}
+	if err != nil {
+		// swarmd otherwise retries with an unfiltered acp.Lookup.
+		if !errors.Is(err, acp.ErrAccountUnavailable) {
+			err = fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
+		}
+		return acp.AgentConfig{}, err
+	}
+	// acp.Start applies cfg.Env last, after its desktop PATH enrichment.
+	cfg.Env = append(cfg.Env, tools.pathEnv())
+	return cfg, nil
 }
 
-func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount bool) (acp.AgentConfig, error) {
+func (m *HarnessManager) resolveLaunch(harnessID, accountID string, tools harnessTools) (acp.AgentConfig, error) {
+	needAccount := tools.trusted != nil
 	spec, ok := specByID(harnessID)
 	if !ok {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %q", acp.ErrUnknownAgent, harnessID)
@@ -1403,6 +1609,9 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		(spec.id == acp.DefaultAgent && strings.TrimSpace(os.Getenv(acp.EnvCommandOverride)) != "")
 	if override && !needAccount {
 		return acp.Lookup(spec.id)
+	}
+	if m.installIncomplete(spec.id) {
+		return acp.AgentConfig{}, ErrHarnessNotInstalled
 	}
 
 	m.mu.Lock()
@@ -1431,19 +1640,40 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 	m.mu.Unlock()
 	if needAccount && err == nil && accDir != "" {
 		_, err = m.privateDir("accounts", spec.id, accountID)
+	} else if !needAccount && m.daemon && accDir != "" {
+		err = m.checkHostAccount(spec.id, accountID)
 	}
 	if err != nil {
 		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
 	}
 
+	accEnv, err := accountEnv(spec, accDir, needAccount || m.daemon)
+	if err != nil {
+		return acp.AgentConfig{}, fmt.Errorf("%w: %w", acp.ErrAccountUnavailable, err)
+	}
 	if accDir != "" {
 		SyncAccountGlobalSkills(spec.id, accDir)
 	}
+	env := sessionAccountEnv(spec.id, accDir, accEnv)
 	if override {
-		cfg, err := acp.Lookup(spec.id)
+		cfg, err := tools.lookup(spec.id, true)
 		cfg.Args = append(cfg.Args, accountArgs(spec.id, accDir)...)
-		cfg.Env = append(slices.Clone(cfg.Env), sessionAccountEnv(spec.id, accDir)...)
+		cfg.Env = append(slices.Clone(cfg.Env), env...)
 		return cfg, err
+	}
+
+	if needAccount {
+		// Preserve pre-managed CLI sessions on hosts with no account or
+		// installation. Never replace a damaged or incomplete installation.
+		if binPath == "" && accountID == "" && spec.id != "claude" && !rec.Installed {
+			if _, err := os.Lstat(m.installDir(spec.id)); errors.Is(err, os.ErrNotExist) {
+				return tools.lookup(spec.id, false)
+			}
+		}
+		var installed bool
+		if binPath, installed = m.installedBin(spec, binPath, true); !installed {
+			return acp.AgentConfig{}, ErrHarnessNotInstalled
+		}
 	}
 
 	if spec.installKind == "claude-sdk" {
@@ -1455,11 +1685,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		if err != nil {
 			return acp.AgentConfig{}, fmt.Errorf("refresh claude-sdk bridge: %w", err)
 		}
-		nodePath, err := acp.Resolve("node", acp.FallbackDirs())
+		nodePath, err := tools.node()
 		if err != nil {
 			return acp.AgentConfig{}, fmt.Errorf("node runtime not found for Claude Agent SDK: %w", err)
 		}
-		env := sessionAccountEnv(spec.id, accDir)
+		if !tools.canUseProgram(dir, bridgePath) || !tools.canUseProgram(dir, claudeSDKEntryPath(dir)) {
+			return acp.AgentConfig{}, swarm.HarnessInstallPermissions
+		}
 		args := append([]string{bridgePath}, spec.defaultArgs...)
 		args = append(args, accountArgs(spec.id, accDir)...)
 		return acp.AgentConfig{
@@ -1479,11 +1711,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 		return acp.AgentConfig{}, fmt.Errorf("%w: %s (%v)", ErrHarnessNotInstalled, spec.name, err)
 	}
 
-	env := sessionAccountEnv(spec.id, accDir)
 	if spec.id == "codex" {
 		if indexJS := codexACPIndexPath(m.installDir(spec.id)); indexJS != "" {
 			if st, err := os.Stat(indexJS); err == nil && !st.IsDir() {
-				if nodePath, nErr := acp.Resolve("node", acp.FallbackDirs()); nErr == nil {
+				if nodePath, nErr := tools.node(); nErr == nil {
+					if !tools.canUseProgram(m.installDir(spec.id), indexJS) {
+						return acp.AgentConfig{}, swarm.HarnessInstallPermissions
+					}
 					args := append([]string{indexJS}, spec.defaultArgs...)
 					args = append(args, accountArgs(spec.id, accDir)...)
 					return acp.AgentConfig{
@@ -1494,6 +1728,8 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 						Args:    args,
 						Env:     env,
 					}, nil
+				} else if needAccount {
+					return acp.AgentConfig{}, nErr
 				}
 			}
 		}
@@ -1502,8 +1738,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 	args = append(args, accountArgs(spec.id, accDir)...)
 	if spec.id == "vibe" {
 		var err error
-		if binPath, args, err = vibeBridgeLaunch(m.installDir(spec.id)); err != nil {
+		dir := m.installDir(spec.id)
+		if binPath, args, err = tools.vibeBridgeLaunch(dir); err != nil {
 			return acp.AgentConfig{}, err
+		}
+		// The bridge selects the server again, including Windows shim extensions.
+		if !tools.canUseProgram(dir, args[0]) || !tools.canUseProgram(dir, args[1]) {
+			return acp.AgentConfig{}, swarm.HarnessInstallPermissions
 		}
 	}
 	return acp.AgentConfig{
@@ -1517,9 +1758,13 @@ func (m *HarnessManager) resolveLaunch(harnessID, accountID string, needAccount 
 }
 
 // sessionAccountEnv makes a session use the login or the saved API key of an account.
-func sessionAccountEnv(harnessID, accDir string) []string {
-	env := accountEnvPairs(harnessID, accDir)
-	accEnv := readAccountEnvFile(accDir)
+func sessionAccountEnv(harnessID, accDir string, accEnv map[string]string) []string {
+	var env []string
+	if harnessID == "vibe" && accDir != "" {
+		env = vibeAccountEnvWithKey(accDir, accEnv["MISTRAL_API_KEY"])
+	} else {
+		env = accountEnvPairs(harnessID, accDir)
+	}
 	if len(accEnv) > 0 {
 		env = append(env, "APEXCODE_EXPLICIT_API_KEY=1")
 		for k, v := range accEnv {
@@ -1566,8 +1811,8 @@ func accountEnvPairs(harnessID, accDir string) []string {
 
 // logoutClaudeAccount runs a bounded best-effort `claude auth logout` for accDir so macOS Keychain
 // entries keyed by CLAUDE_CONFIG_DIR are cleaned up when an account is removed.
-func logoutClaudeAccount(installDir, accDir string) {
-	claudePath := resolveClaudeCLI(installDir)
+func (t harnessTools) logoutClaudeAccount(installDir, accDir string) {
+	claudePath := t.resolveClaudeCLI(installDir)
 	if claudePath == "" {
 		return
 	}
@@ -1575,7 +1820,7 @@ func logoutClaudeAccount(installDir, accDir string) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, claudePath, "auth", "logout")
 	hideWindow(cmd)
-	cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
+	cmd.Env = append(t.environ(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
 	_ = cmd.Run()
 }
 
@@ -1778,8 +2023,8 @@ func readAccountEnvFile(accDir string) map[string]string {
 	return m
 }
 
-func accountHasAPIKey(accDir string) bool {
-	for _, v := range readAccountEnvFile(accDir) {
+func accountHasAPIKey(env map[string]string) bool {
+	for _, v := range env {
 		if strings.TrimSpace(v) != "" {
 			return true
 		}
@@ -1792,6 +2037,15 @@ func (m *HarnessManager) defaultProbeAccountAuth(harnessID, accDir string) (bool
 		return false, ""
 	}
 	installDir := m.installDir(harnessID)
+	var tools harnessTools
+	var hostBin string
+	if m.daemon && (harnessID == "agy" || harnessID == "claude" || harnessID == "codex") {
+		h, _ := m.harnessInstall(harnessID)
+		if !h.Installed {
+			return false, ""
+		}
+		hostBin, tools = h.BinPath, m.hostTools()
+	}
 	switch harnessID {
 	case "agy":
 		m.mu.Lock()
@@ -1803,7 +2057,9 @@ func (m *HarnessManager) defaultProbeAccountAuth(harnessID, accDir string) (bool
 			}
 		}
 		m.mu.Unlock()
-		if recBin != "" {
+		if m.daemon {
+			recBin = hostBin
+		} else if recBin != "" {
 			if st, err := os.Stat(recBin); err != nil || st.IsDir() {
 				recBin = ""
 			}
@@ -1811,15 +2067,15 @@ func (m *HarnessManager) defaultProbeAccountAuth(harnessID, accDir string) (bool
 		if recBin == "" {
 			recBin = resolveManagedBin(installDir, "agy")
 		}
-		ok, detail, unified := probeAgyAuthDetailed(recBin, accDir)
+		ok, detail, unified := tools.probeAgyAuthDetailed(recBin, accDir)
 		if ok && unified && agyAccCount > 1 {
 			return true, detail + " (shared Google login)"
 		}
 		return ok, detail
 	case "claude":
-		return probeClaudeAuthWithDir(installDir, accDir)
+		return tools.probeClaudeAuthWithDir(installDir, accDir)
 	case "codex":
-		return probeCodexAuthWithDir(installDir, accDir)
+		return tools.probeCodexAuthWithDir(installDir, accDir)
 	case "grok":
 		return probeGrokAuth(accDir)
 	case "vibe":
@@ -1834,7 +2090,7 @@ func probeAgyAuth(accDir string) (bool, string) {
 }
 
 func probeAgyAuthWithBin(binPath, accDir string) (bool, string) {
-	ok, detail, _ := probeAgyAuthDetailed(binPath, accDir)
+	ok, detail, _ := (harnessTools{}).probeAgyAuthDetailed(binPath, accDir)
 	return ok, detail
 }
 
@@ -1892,21 +2148,21 @@ func runAuthProbe(cmd *exec.Cmd, withStderr bool) ([]byte, error) {
 	return []byte(out.String()), err
 }
 
-func probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unified bool) {
+func (t harnessTools) probeAgyAuthDetailed(binPath, accDir string) (ok bool, detail string, unified bool) {
 	if ok, detail := agyAccountAuth(accDir); ok {
 		return true, detail, false
 	}
 	// Modern Antigravity CLI (>= 1.5.28) stores a unified Google OAuth session in OS keyring;
 	// `agy login --status` is the official non-interactive status probe.
 	agyPath := strings.TrimSpace(binPath)
-	if agyPath == "" {
+	if agyPath == "" && t.trusted == nil {
 		if p, err := acp.Resolve("agy", acp.FallbackDirs()); err == nil {
 			agyPath = p
 		}
 	}
 	if agyPath != "" {
 		cmd := exec.Command(agyPath, "login", "--status")
-		cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(agyPath)), "CI=1", "NO_COLOR=1")
+		cmd.Env = append(t.environ(filepath.Dir(agyPath)), "CI=1", "NO_COLOR=1")
 		if out, err := runAuthProbe(cmd, true); err == nil {
 			if ok, detail := parseAgyLoginStatus(string(out)); ok {
 				return true, detail, true
@@ -1949,11 +2205,15 @@ func probeClaudeAuth(accDir string) (bool, string) {
 }
 
 func probeClaudeAuthWithDir(installDir, accDir string) (bool, string) {
+	return harnessTools{}.probeClaudeAuthWithDir(installDir, accDir)
+}
+
+func (t harnessTools) probeClaudeAuthWithDir(installDir, accDir string) (bool, string) {
 	// On macOS, Claude Code stores OAuth tokens in the macOS Keychain keyed by CLAUDE_CONFIG_DIR,
 	// so `claude auth status` is the official source of truth.
-	if claudePath := resolveClaudeCLI(installDir); claudePath != "" {
+	if claudePath := t.resolveClaudeCLI(installDir); claudePath != "" {
 		cmd := exec.Command(claudePath, "auth", "status")
-		cmd.Env = append(acp.EnrichedEnviron(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
+		cmd.Env = append(t.environ(filepath.Dir(claudePath)), "CLAUDE_CONFIG_DIR="+accDir, "NO_COLOR=1")
 		if out, err := runAuthProbe(cmd, false); len(out) > 0 {
 			var st map[string]json.RawMessage
 			_ = json.Unmarshal(out, &st)
@@ -1991,6 +2251,10 @@ func probeCodexAuth(accDir string) (bool, string) {
 }
 
 func probeCodexAuthWithDir(installDir, accDir string) (bool, string) {
+	return harnessTools{}.probeCodexAuthWithDir(installDir, accDir)
+}
+
+func (t harnessTools) probeCodexAuthWithDir(installDir, accDir string) (bool, string) {
 	// Official Codex credentials file at $CODEX_HOME/auth.json.
 	authPath := filepath.Join(accDir, "auth.json")
 	if data, err := os.ReadFile(authPath); err == nil && len(data) > 2 {
@@ -2012,14 +2276,14 @@ func probeCodexAuthWithDir(installDir, accDir string) (bool, string) {
 		}
 	}
 	// Fallback when Codex uses OS keyring storage (`codex login status`), preferring the managed bundled CLI.
-	if codexBin, codexPrefix := resolveCodexCLI(installDir); codexBin != "" {
+	if codexBin, codexPrefix := t.resolveCodexCLI(installDir); codexBin != "" {
 		args := append(append([]string(nil), codexPrefix...), "login", "status")
 		cmd := exec.Command(codexBin, args...)
 		extraDirs := []string{filepath.Dir(codexBin)}
-		if nodePath, nErr := acp.Resolve("node", acp.FallbackDirs()); nErr == nil {
+		if nodePath, nErr := t.node(); nErr == nil {
 			extraDirs = append(extraDirs, filepath.Dir(nodePath))
 		}
-		cmd.Env = append(acp.EnrichedEnviron(extraDirs...), "CODEX_HOME="+accDir, "NO_COLOR=1")
+		cmd.Env = append(t.environ(extraDirs...), "CODEX_HOME="+accDir, "NO_COLOR=1")
 		if out, err := runAuthProbe(cmd, true); err == nil {
 			line := strings.TrimSpace(string(out))
 			if line != "" && !strings.Contains(strings.ToLower(line), "not logged in") {

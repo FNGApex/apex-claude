@@ -91,6 +91,7 @@ import type {
   HelperMode,
   HostHarness,
   HostHarnessAccount,
+  HostHarnessAccountRemoval,
   HostHarnessLogin,
   HostHarnessLoginState,
   HostKeyPolicy,
@@ -259,6 +260,7 @@ export const SWARM_METHODS = {
   attachHostSession: `${SWARM_SERVICE_FQN}.AttachHostSession`,
   detachHostSession: `${SWARM_SERVICE_FQN}.DetachHostSession`,
   listHostHarnesses: `${SWARM_SERVICE_FQN}.ListHostHarnesses`,
+  installHostHarness: `${SWARM_SERVICE_FQN}.InstallHostHarness`,
   addHostHarnessAccount: `${SWARM_SERVICE_FQN}.AddHostHarnessAccount`,
   removeHostHarnessAccount: `${SWARM_SERVICE_FQN}.RemoveHostHarnessAccount`,
   setActiveHostHarnessAccount: `${SWARM_SERVICE_FQN}.SetActiveHostHarnessAccount`,
@@ -937,8 +939,9 @@ export interface BackendClient {
   onSwarmHostsChanged(handler: (hosts: SwarmHostStatus[]) => void): () => void;
   /** The harness accounts of a paired host. Sign-ins run there, as the harness's own login command. */
   listHostHarnesses(hostId: string): Promise<SwarmHostHarnesses>;
+  installHostHarness(hostId: string, harness: string): Promise<void>;
   addHostHarnessAccount(hostId: string, harness: string, label: string): Promise<HostHarnessAccount>;
-  removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
+  removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<HostHarnessAccountRemoval>;
   setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void>;
   startHostHarnessLogin(hostId: string, harness: string, accountId: string): Promise<HostHarnessLogin>;
   hostHarnessLogins(hostId: string): Promise<HostHarnessLogin[]>;
@@ -2722,6 +2725,33 @@ function uniqueById<T extends { id: string }>(list: T[]): T[] {
   return list.filter(({ id }) => id !== '' && !seen.has(id) && seen.add(id));
 }
 
+export function validInstallHarness(id: string): boolean {
+  return ['agy', 'claude', 'codex', 'grok', 'vibe'].includes(id);
+}
+
+// Keep in sync with swarm.SafeInstallError. Never display installer output or host paths.
+const HOST_INSTALL_ERRORS = new Set([
+  'unknown harness',
+  'harness is already installed',
+  'harness service is closed',
+  'could not install harness on this host',
+  'harness installation timed out',
+  'install Node.js and npm on this host and retry',
+  'install uv on this host and retry',
+  'check that uv can set up managed Python 3.14 on this host and retry',
+  'install curl and bash on this host and retry',
+  'install PowerShell on this host and retry',
+  'check harness data directory permissions on this host and retry',
+  'harness installation was cancelled',
+  'update apex-swarmd on this host to install harnesses',
+  'could not confirm the install request; check the host connection and retry',
+]);
+
+export function safeHostInstallError(err: unknown): string {
+  const message = formatError(err);
+  return HOST_INSTALL_ERRORS.has(message) ? message : 'could not install harness on this host';
+}
+
 function normalizeHostHarness(raw: unknown): HostHarness {
   const rec = isRecord(raw) ? raw : {};
   const harness: HostHarness = {
@@ -2731,6 +2761,11 @@ function normalizeHostHarness(raw: unknown): HostHarness {
     loginSupported: rec.loginSupported === true,
     accounts: uniqueById((Array.isArray(rec.accounts) ? rec.accounts : []).map(normalizeHostHarnessAccount)),
   };
+  if (validInstallHarness(harness.id)) {
+    if (rec.onPath === true && harness.id !== 'claude') harness.onPath = true;
+    if (rec.installing === true) harness.installing = true;
+    if (asString(rec.installError)) harness.installError = safeHostInstallError(rec.installError);
+  }
   for (const key of ['badge', 'binPath', 'version', 'loginNote'] as const) {
     if (typeof rec[key] === 'string') harness[key] = rec[key];
   }
@@ -2789,6 +2824,7 @@ export function normalizeSwarmHostHarnesses(raw: unknown): SwarmHostHarnesses {
   return {
     hostId: asString(rec.hostId),
     supported: rec.supported === true,
+    installSupported: rec.installSupported === true,
     harnesses: uniqueById((Array.isArray(rec.harnesses) ? rec.harnesses : []).map(normalizeHostHarness)),
     logins: normalizeHostHarnessLogins(rec.logins),
   };
@@ -6568,13 +6604,23 @@ export function createWailsBackend(input?: BackendAdapterInput): BackendClient {
       return normalizeSwarmHostHarnesses(await adapter.callByName(SWARM_METHODS.listHostHarnesses, hostId));
     },
 
+    async installHostHarness(hostId: string, harness: string): Promise<void> {
+      if (!validInstallHarness(harness)) throw new Error('unknown harness');
+      try {
+        await adapter.callByName(SWARM_METHODS.installHostHarness, hostId, harness);
+      } catch (err) {
+        throw new Error(safeHostInstallError(err));
+      }
+    },
+
     async addHostHarnessAccount(hostId: string, harness: string, label: string): Promise<HostHarnessAccount> {
       return normalizeHostHarnessAccount(
         await adapter.callByName(SWARM_METHODS.addHostHarnessAccount, hostId, harness, label));
     },
 
-    async removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void> {
-      await adapter.callByName(SWARM_METHODS.removeHostHarnessAccount, hostId, harness, accountId);
+    async removeHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<HostHarnessAccountRemoval> {
+      const result = await adapter.callByName(SWARM_METHODS.removeHostHarnessAccount, hostId, harness, accountId);
+      return { providerLogoutSkipped: harness === 'claude' && isRecord(result) && result.providerLogoutSkipped === true };
     },
 
     async setActiveHostHarnessAccount(hostId: string, harness: string, accountId: string): Promise<void> {
@@ -6861,11 +6907,11 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
     let view = hostHarnesses.get(id);
     if (!view) {
       view = {
-        hostId: id, supported: true, logins: [],
+        hostId: id, supported: true, installSupported: true, logins: [],
         harnesses: [
           { id: 'claude', name: 'Claude Code', badge: 'CLD', installed: true, version: '0.0.0-mock', loginSupported: true, accounts: [] },
           { id: 'codex', name: 'Codex', badge: 'CDX', installed: true, version: '0.0.0-mock', loginSupported: true, accounts: [] },
-          { id: 'vibe', name: 'Mistral Vibe', badge: 'VIB', installed: false, loginSupported: false, loginNote: 'Not installed on this host.', accounts: [] },
+          { id: 'vibe', name: 'Mistral Vibe', badge: 'VIB', installed: false, onPath: true, loginSupported: false, accounts: [] },
         ],
       };
       hostHarnesses.set(id, view);
@@ -7227,6 +7273,19 @@ export function createMockEnvAdapter(initialStatuses: EnvironmentStatus[] = []):
         }
         case SWARM_METHODS.listHostHarnesses:
           return getHostHarnesses(String(args[0]));
+        case SWARM_METHODS.installHostHarness: {
+          const [hostId, id] = args.map(String);
+          const owner = getHostHarness(hostId, id);
+          if (owner.installed) throw new Error('harness is already installed');
+          if (owner.installing) return;
+          owner.installing = true;
+          emit(EVENT_SWARM_HOST_HARNESS, { hostId, harness: owner });
+          queueMicrotask(() => {
+            Object.assign(owner, { installing: false, installed: true, version: '0.0.0-mock', loginSupported: true });
+            emit(EVENT_SWARM_HOST_HARNESS, { hostId, harness: owner });
+          });
+          return;
+        }
         case SWARM_METHODS.hostHarnessLogins:
           return getHostHarnesses(String(args[0])).logins;
         case SWARM_METHODS.addHostHarnessAccount: {

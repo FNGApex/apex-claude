@@ -3,7 +3,6 @@ package shell
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -307,12 +306,18 @@ func (m *HarnessManager) UpdateHarness(ctx context.Context, harnessID string) (H
 	if !ok {
 		return HarnessUpdateResult{}, fmt.Errorf("%w: %q", ErrUnknownHarness, harnessID)
 	}
-	dir := m.installDir(spec.id)
-	if dir == "" {
-		return HarnessUpdateResult{}, errors.New("harness manager has no state directory")
+	lock, err := m.lockDesktopInstall(spec.id)
+	if err != nil {
+		return HarnessUpdateResult{}, err
 	}
+	defer lock.Release()
+	dir := m.installDir(spec.id)
 
 	m.mu.Lock()
+	if err := m.reloadLocked(); err != nil {
+		m.mu.Unlock()
+		return HarnessUpdateResult{}, err
+	}
 	rec := m.installs[spec.id]
 	m.mu.Unlock()
 
@@ -412,7 +417,7 @@ func (m *HarnessManager) UpdateHarness(ctx context.Context, harnessID string) (H
 		newVer = extractSemver(probeBinaryVersion(ctx, binPath))
 	}
 
-	err := m.change(func() error {
+	err = m.change(func() error {
 		m.installs[spec.id] = persistedHarnessInstall{
 			Installed:   true,
 			BinPath:     binPath,

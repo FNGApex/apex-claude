@@ -226,7 +226,7 @@ func TestVibeInstallWithoutUV(t *testing.T) {
 }
 
 func TestVibeWithoutAppServerSaysSo(t *testing.T) {
-	if _, _, err := vibeBridgeLaunch(t.TempDir()); !errors.Is(err, ErrHarnessNotInstalled) {
+	if _, _, err := (harnessTools{}).vibeBridgeLaunch(t.TempDir()); !errors.Is(err, ErrHarnessNotInstalled) {
 		t.Errorf("err = %v, want ErrHarnessNotInstalled", err)
 	}
 }

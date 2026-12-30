@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,7 +39,7 @@ type loginRig struct {
 // newLoginRig runs HarnessLogins with the mock CLIs in the given scenario.
 func newLoginRig(t *testing.T, scenario string) *loginRig {
 	t.Helper()
-	r := &loginRig{t: t, stateDir: t.TempDir(), approve: t.TempDir()}
+	r := &loginRig{t: t, stateDir: installTestDir(t), approve: t.TempDir()}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -153,6 +154,49 @@ func (r *loginRig) harness(id string) swarm.HostHarness {
 	}
 	r.t.Fatalf("no harness %s", id)
 	return swarm.HostHarness{}
+}
+
+func TestHarnessListDuringInstall(t *testing.T) {
+	r, events := newInstallRig(t)
+	if err := mockInstallFile(r.m, "vibe"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.m.AddAccount("vibe", "Existing"); err != nil {
+		t.Fatal(err)
+	}
+	checking, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var blocked atomic.Bool
+	r.m.probeAuth = func(id, _ string) (bool, string) {
+		if id == "vibe" && blocked.CompareAndSwap(false, true) {
+			close(checking)
+			<-resume
+		}
+		return false, ""
+	}
+	r.m.runCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, mockInstallFile(r.m, "grok")
+	}
+	result := make(chan swarm.HostHarnessList, 1)
+	go func() { result <- r.l.List() }()
+	select {
+	case <-checking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("list never reached the Vibe account")
+	}
+	if err := r.l.InstallHarness("grok"); err != nil {
+		t.Fatal(err)
+	}
+	installEvent(t, events, "grok", true)
+	installEvent(t, events, "grok", false)
+	unblock()
+	for _, h := range (<-result).Harnesses {
+		if h.ID == "grok" && h.Installed && !h.Installing && len(h.Accounts) == 1 {
+			return
+		}
+	}
+	t.Fatal("list returned stale registry data after install")
 }
 
 func (r *loginRig) status(harness, account string) string {
@@ -594,7 +638,7 @@ func TestHarnessListMarksSharedAgyLogin(t *testing.T) {
 	if a := r.harness("agy").Accounts[0]; a.ID != acc || a.AuthStatus != "ready" || !a.Shared {
 		t.Fatalf("shared: %+v", a)
 	}
-	if r.l.probeLogin("agy", r.m.accountDir("agy", acc), nil) {
+	if r.l.probeLogin("agy", acc, r.m.accountDir("agy", acc), nil) {
 		t.Fatal("the shared login counts as the account's own")
 	}
 	state := filepath.Join(r.m.accountDir("agy", acc), "antigravity-cli", "cache", "acp-auth-state.json")
@@ -1300,7 +1344,7 @@ func TestHarnessLoginPromotesOnlyPlainFiles(t *testing.T) {
 		"linked account": {nil, func(dir string) error { return linkDir(t.TempDir(), filepath.Join(dir, "antigravity-cli")) }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m := NewHarnessManager(t.TempDir(), nil)
+			m := NewHarnessManager(installTestDir(t), nil)
 			staged, err := m.newStagedDir("agy")
 			if err != nil {
 				t.Fatal(err)
@@ -1426,6 +1470,93 @@ func waitGone(t *testing.T, path string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s was not deleted", path)
 		}
+	}
+}
+
+func TestHarnessLoginRefusesUnsafeAccount(t *testing.T) {
+	r, _ := newInstallRig(t)
+	if err := mockInstallFile(r.m, "grok"); err != nil {
+		t.Fatal(err)
+	}
+	first, unsafe, last := r.account("grok"), r.account("grok"), r.account("grok")
+	dir := r.m.accountDir("grok", unsafe)
+	if err := os.Rename(dir, dir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	makeWritableAccountDir(t, dir)
+	env := filepath.Join(dir, "env.json")
+	const original = `{"XAI_API_KEY":"mock"}`
+	if err := os.WriteFile(env, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := r.harness("grok")
+	if len(h.Accounts) != 3 || h.Accounts[1].AuthStatus != "auth-needed" || h.Accounts[1].HasAPIKey ||
+		h.Accounts[1].AuthDetail != "check the permissions of this account directory on the host" {
+		t.Fatalf("unsafe account not identified: %+v", h)
+	}
+	if safeAuthDetail(accountPermissionsDetail+" "+dir) != "" {
+		t.Fatal("accepted host data appended to permission hint")
+	}
+	if r.l.probeLogin("grok", unsafe, dir, nil) {
+		t.Fatal("verified a login in an unsafe account")
+	}
+	_, startErr := r.l.StartLogin("grok", unsafe)
+	_, sessionErr := r.l.SessionAccount("grok", unsafe)
+	for _, err := range []error{startErr, sessionErr, r.l.SetActiveAccount("grok", unsafe),
+		r.m.SetAccountAPIKey("grok", unsafe, ""), r.l.RemoveAccount("grok", unsafe)} {
+		if err != swarm.HarnessInstallPermissions {
+			t.Fatalf("expected fixed permissions error, got %v", err)
+		}
+	}
+	if r.m.resolveAccountDir("grok", unsafe) != "" || r.l.ActiveAccountID("grok") != first {
+		t.Fatal("used or activated unsafe account")
+	}
+	if err := r.l.RemoveAccount("grok", first); err != nil {
+		t.Fatal(err)
+	}
+	if h := r.harness("grok"); h.ActiveAccountID != last || len(h.Accounts) != 2 || h.Accounts[0].ID != unsafe {
+		t.Fatalf("unsafe account removed or selected as default: %+v", h)
+	}
+	if got, err := os.ReadFile(env); err != nil || string(got) != original {
+		t.Fatal("unsafe account contents changed")
+	}
+}
+
+func TestHarnessLoginRefusesUnsafePromotionAndUndo(t *testing.T) {
+	r, _ := newInstallRig(t)
+	id := r.account("codex")
+	dir := r.m.accountDir("codex", id)
+	staged, err := r.m.newStagedDir("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const login = `{"tokens":{"access_token":"mock"}}`
+	if err := os.WriteFile(filepath.Join(staged.path(), "auth.json"), []byte(login), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := loginTarget{spec: loginSpecs["codex"], harness: "codex", accDir: dir}
+	p := loginPromotion{m: r.m, t: target, account: id}
+	if err := p.promote(staged); err != nil {
+		t.Fatal(err)
+	}
+	// A writable replacement with identical content must not be touched even by rollback.
+	if err := os.Rename(dir, dir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	makeWritableAccountDir(t, dir)
+	file := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(file, []byte(login), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.undo(); err != swarm.HarnessInstallPermissions {
+		t.Fatalf("undo: %v", err)
+	}
+	next := loginPromotion{m: r.m, t: target, account: id}
+	if err := next.promote(staged); err != swarm.HarnessInstallPermissions || next.backup.info != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != login {
+		t.Fatal("changed a login in an unsafe account")
 	}
 }
 
@@ -1954,7 +2085,7 @@ func TestKnownLoginMessages(t *testing.T) {
 func TestLoginEnviron(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "host-token")
 	t.Setenv("DISPLAY", ":0")
-	env := loginEnviron("/opt/x/claude", []string{"CLAUDE_CONFIG_DIR=/acc"})
+	env := NewHarnessManager(t.TempDir(), nil).hostTools().loginEnviron([]string{"CLAUDE_CONFIG_DIR=/acc"})
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "CLAUDE_CODE_OAUTH_TOKEN=") || strings.HasPrefix(kv, "DISPLAY=") {
 			t.Errorf("kept %s", kv)

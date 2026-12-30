@@ -169,6 +169,34 @@ func (c *Client) Ping(ctx context.Context) error {
 	return c.Call(ctx, "ping", nil, nil)
 }
 
+// InstallHarness asks the host to start a managed install. Acknowledgement also covers a running install.
+// Check harness.list for completion. Neither RPC error data nor HTTP response bodies are safe to display.
+func (c *Client) InstallHarness(ctx context.Context, harness string) error {
+	if !ValidInstallHarness(harness) {
+		return HarnessInstallUnknown
+	}
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	err := c.Call(ctx, "harness.install", map[string]string{"harness": harness}, &out)
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case -32601:
+			return HarnessInstallUnsupported
+		case RPCHarnessError:
+			if msg := SafeInstallError(rpcErr.Message); msg != "" {
+				return HarnessError(msg)
+			}
+		}
+		return HarnessInstallFailed
+	}
+	if err != nil || !out.OK {
+		return HarnessInstallUnavailable
+	}
+	return nil
+}
+
 // PingInfo asks for host metadata. Only method-not-found identifies an older
 // daemon. Authentication, transport and other RPC errors must reach the caller.
 func (c *Client) PingInfo(ctx context.Context) (HostInfo, error) {
