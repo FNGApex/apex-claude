@@ -588,37 +588,34 @@ func TestRequestSecretClientDisconnectCancelsTheCall(t *testing.T) {
 	}
 }
 
-func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing.T) {
-	const canarySecret = "sk_env_Canary_S3cr3t!+/=424242"
+func TestRequestSecretFileDeliveryStreamingAndBackendErrorSanitization(t *testing.T) {
+	const canarySecret = "fake_Canary_S3cr3t!+/=424242"
+	var logs strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() {
+		log.SetOutput(previous)
+		assertNoSecretValueLeak(t, "logs", logs.String(), canarySecret)
+	})
 
-	type envSecretResult struct {
-		ID       string `json:"id"`
-		Label    string `json:"label"`
+	fileResult := struct {
 		Approved bool   `json:"approved"`
-		Status   string `json:"status"`
 		Delivery string `json:"delivery"`
-		EnvVar   string `json:"envVar"`
-		Value    string `json:"value"`
-	}
-	prodEnvResult := envSecretResult{
-		ID:       "sreq-env-101",
-		Label:    "Deploy Token",
+		FilePath string `json:"filePath"`
+	}{
 		Approved: true,
-		Status:   "approved",
-		Delivery: "env",
-		EnvVar:   "DEPLOY_TOKEN",
-		Value:    canarySecret,
+		Delivery: "file",
+		FilePath: "/tmp/ephemeral-secrets/secret-101.tmp",
 	}
 
-	t.Run("env_delivery_streaming_leaks_nothing_in_keepalive_or_progress_and_adds_zero_copies", func(t *testing.T) {
-		// Baseline: non-streamed JSON response (master behavior).
+	t.Run("file_delivery_returns_only_path_in_json_and_streams", func(t *testing.T) {
 		jsonBroker := questionBroker(t, secretStreamBackend{
 			requestSecret: func(_ context.Context, _ string, _ RequestSecretArgs) (any, error) {
-				return prodEnvResult, nil
+				return fileResult, nil
 			},
 		})
-		const envCallWithToken = `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"env","envVar":"DEPLOY_TOKEN"},"_meta":{"progressToken":"env-prog-1"}}}`
-		jsonResp := postAs(t, context.Background(), jsonBroker, "top", "application/json", envCallWithToken)
+		const fileCallWithToken = `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"},"_meta":{"progressToken":"file-prog-1"}}}`
+		jsonResp := postAs(t, context.Background(), jsonBroker, "top", "application/json", fileCallWithToken)
 		if ct := jsonResp.Header.Get("Content-Type"); ct != "application/json" {
 			t.Fatalf("JSON Content-Type = %q, want application/json", ct)
 		}
@@ -627,22 +624,25 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 			t.Fatal(err)
 		}
 		baselineJSON := string(baselineBytes)
-		baselineCount := strings.Count(baselineJSON, canarySecret)
-		if baselineCount == 0 {
-			t.Fatalf("expected approved env result in baseline JSON response: %s", baselineJSON)
+		assertNoSecretValueLeak(t, "json", baselineJSON, canarySecret)
+		wantResult, err := json.Marshal(fileResult)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(baselineJSON, `"structuredContent":`+string(wantResult)) {
+			t.Fatalf("expected approved file result in JSON response: %s", baselineJSON)
 		}
 
-		// 1. Streamed with progressToken: comments and notifications/progress must NEVER contain canarySecret;
-		// only the single terminal event: message JSON-RPC response carries prodEnvResult.
+		// With a progress token, wait for two notifications before approving.
 		releaseProg := make(chan struct{})
 		progBroker := questionBroker(t, secretStreamBackend{
 			requestSecret: func(ctx context.Context, _ string, args RequestSecretArgs) (any, error) {
-				if args.Delivery != "env" || args.EnvVar != "DEPLOY_TOKEN" {
+				if args.Delivery != "file" {
 					t.Errorf("unexpected args: %+v", args)
 				}
 				select {
 				case <-releaseProg:
-					return prodEnvResult, nil
+					return fileResult, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
@@ -650,7 +650,7 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 		})
 		progBroker.keepAlive = 5 * time.Millisecond
 
-		sseResp := postAs(t, context.Background(), progBroker, "top", "application/json, text/event-stream", envCallWithToken)
+		sseResp := postAs(t, context.Background(), progBroker, "top", "application/json, text/event-stream", fileCallWithToken)
 		if ct := sseResp.Header.Get("Content-Type"); ct != "text/event-stream" {
 			t.Fatalf("SSE Content-Type = %q, want text/event-stream", ct)
 		}
@@ -695,28 +695,26 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 		if len(terminalResponses) != 1 {
 			t.Fatalf("expected exactly 1 terminal JSON-RPC response, got %d: %q", len(terminalResponses), terminalResponses)
 		}
+		assertNoSecretValueLeak(t, "sse_with_progress", fullWire.String(), canarySecret)
 		if terminalResponses[0] != baselineJSON {
 			t.Fatalf("terminal SSE response differs from baseline JSON:\ngot:  %s\nwant: %s", terminalResponses[0], baselineJSON)
 		}
-		if gotCount := strings.Count(fullWire.String(), canarySecret); gotCount != baselineCount {
-			t.Fatalf("streaming added extra secret copies: got %d occurrences on wire, want %d", gotCount, baselineCount)
-		}
 
-		// 2. Streamed without progressToken (periodic comment keepalives).
+		// Without a progress token, wait for periodic comment keepalives.
 		releaseComments := make(chan struct{})
 		commentBroker := questionBroker(t, secretStreamBackend{
 			requestSecret: func(ctx context.Context, _ string, _ RequestSecretArgs) (any, error) {
 				select {
 				case <-releaseComments:
-					return prodEnvResult, nil
+					return fileResult, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
 			},
 		})
 		commentBroker.keepAlive = 5 * time.Millisecond
-		const envCallNoToken = `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"env","envVar":"DEPLOY_TOKEN"}}}`
-		cResp := postAs(t, context.Background(), commentBroker, "top", "text/event-stream", envCallNoToken)
+		const fileCallNoToken = `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}}`
+		cResp := postAs(t, context.Background(), commentBroker, "top", "text/event-stream", fileCallNoToken)
 		var (
 			cWire     strings.Builder
 			cComments int
@@ -747,8 +745,9 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 		if cComments < 3 || len(cTerminal) != 1 {
 			t.Fatalf("expected >=3 comments and 1 terminal response, got comments=%d terminal=%d", cComments, len(cTerminal))
 		}
-		if gotCount := strings.Count(cWire.String(), canarySecret); gotCount != baselineCount {
-			t.Fatalf("comment streaming added extra secret copies: got %d, want %d", gotCount, baselineCount)
+		assertNoSecretValueLeak(t, "sse_with_comments", cWire.String(), canarySecret)
+		if cTerminal[0] != baselineJSON {
+			t.Fatalf("terminal comment SSE response differs from baseline JSON:\ngot:  %s\nwant: %s", cTerminal[0], baselineJSON)
 		}
 	})
 
@@ -776,7 +775,17 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 			{
 				name: "invalid_delivery_mode_with_canary",
 				err:  fmt.Errorf("parity: invalid secret delivery mode %q", canarySecret),
-				want: `parity: invalid secret delivery mode (must be \"env\" or \"file\")`,
+				want: SecretDeliveryError,
+			},
+			{
+				name: "file_delivery_required",
+				err:  errors.New(SecretDeliveryError),
+				want: SecretDeliveryError,
+			},
+			{
+				name: "delivery_error_with_untrusted_suffix",
+				err:  errors.New(SecretDeliveryError + " " + canarySecret),
+				want: "secret request failed",
 			},
 		}
 		for _, tc := range cases {
@@ -788,7 +797,7 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 						},
 					})
 					b.keepAlive = 5 * time.Millisecond
-					call := `{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"env"}}}`
+					call := `{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"request_secret","arguments":{"label":"Deploy Token","delivery":"file"}}}`
 					resp := postAs(t, context.Background(), b, "top", accept, call)
 					rawBytes, err := io.ReadAll(resp.Body)
 					if err != nil {
@@ -796,7 +805,11 @@ func TestRequestSecretEnvDeliveryStreamingAndBackendErrorSanitization(t *testing
 					}
 					wire := string(rawBytes)
 					assertNoSecretValueLeak(t, tc.name, wire, canarySecret)
-					if !strings.Contains(wire, `"isError":true`) || !strings.Contains(wire, tc.want) {
+					wantText, err := json.Marshal(tc.want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(wire, `"isError":true`) || !strings.Contains(wire, `"text":`+string(wantText)) {
 						t.Fatalf("expected sanitized error %q in response, got:\n%s", tc.want, wire)
 					}
 				})
