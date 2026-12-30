@@ -972,7 +972,8 @@ func startTestSwarmHost(t *testing.T, edit ...func(*swarmd.Config)) *testSwarmHo
 	t.Setenv("APEX_LEASE_DIR", t.TempDir()) // its watchdog reads the leases
 	h := &testSwarmHost{sessions: &stubHostSessionFactory{}}
 	h.cfg = swarmd.Config{
-		StateDir: t.TempDir(), ListenAddr: "127.0.0.1:0", Token: testHostToken, WatchdogInterval: time.Hour,
+		WatchdogOptions: fleetTestProbes(),
+		StateDir:        t.TempDir(), ListenAddr: "127.0.0.1:0", Token: testHostToken, WatchdogInterval: time.Hour,
 		SessionFactory: stubMemberFactory{}, HostSessionFactory: h.sessions,
 	}
 	for _, fn := range edit {

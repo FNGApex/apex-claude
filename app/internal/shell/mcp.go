@@ -1310,6 +1310,24 @@ func (m *SessionManager) SwarmQuotaEnabled() bool {
 	return m.swarmService() != nil || m.usageService() != nil
 }
 
+func (m *SessionManager) FleetTelemetryEnabled(id string) bool {
+	t, err := m.get(id)
+	if err != nil || m.swarmService() == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.closed && t.parentThreadID == "" && t.workerID == "" && (t.role == "" || t.role == RoleOrchestrator)
+}
+
+func (m *SessionManager) FleetTelemetry(ctx context.Context, id string) (any, error) {
+	svc := m.swarmService()
+	if svc == nil || !m.FleetTelemetryEnabled(id) {
+		return nil, errors.New("fleet telemetry unavailable")
+	}
+	return fleetForMCP(svc.fleetTelemetry(ctx)), nil
+}
+
 // SwarmStart implements mcpbroker.SwarmQuotaBackend.
 func (m *SessionManager) SwarmStart(_ context.Context, callerThreadID string, args mcpbroker.SwarmStartArgs) (any, error) {
 	caller, err := m.get(callerThreadID)

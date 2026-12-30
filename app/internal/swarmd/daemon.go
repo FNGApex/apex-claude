@@ -92,6 +92,10 @@ type Daemon struct {
 	store        *swarm.Store
 	quota        *quota.Store
 	watchdog     *swarm.Watchdog
+	readyMu      sync.Mutex
+	readyIDs     []string
+	readyAfter   time.Time
+	readyPending chan struct{}
 	runner       *Runner
 	hostSessions *HostSessionManager
 	accounts     *accountUse
@@ -392,6 +396,56 @@ func (d *Daemon) Close() error {
 		d.stateLock.Release()
 	})
 	return err
+}
+
+// List may probe account logins. Serve immutable IDs from the last completed
+// refresh and allow only one background check even during a burst of pings.
+func (d *Daemon) refreshHarnesses() chan struct{} {
+	host := d.cfg.HarnessHost
+	d.readyMu.Lock()
+	defer d.readyMu.Unlock()
+	if d.readyPending == nil && time.Now().After(d.readyAfter) {
+		d.readyPending = make(chan struct{})
+		go func() {
+			var ids []string
+			for _, h := range host.List().Harnesses {
+				if !h.Installed {
+					continue
+				}
+				for _, a := range h.Accounts {
+					if a.AuthStatus == "ready" || a.HasAPIKey {
+						ids = append(ids, h.ID)
+						break
+					}
+				}
+			}
+			d.readyMu.Lock()
+			d.readyIDs = ids
+			d.readyAfter = time.Now().Add(30 * time.Second)
+			close(d.readyPending)
+			d.readyPending = nil
+			d.readyMu.Unlock()
+		}()
+	}
+	if d.readyAfter.IsZero() {
+		return d.readyPending
+	}
+	return nil
+}
+
+func (d *Daemon) readyHarnesses() []string {
+	if d.cfg.HarnessHost == nil {
+		return nil
+	}
+	if cold := d.refreshHarnesses(); cold != nil {
+		select {
+		case <-cold:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	d.readyMu.Lock()
+	defer d.readyMu.Unlock()
+	return append([]string(nil), d.readyIDs...)
 }
 
 func (d *Daemon) runWatchdogLoop() {
@@ -977,13 +1031,14 @@ func (d *Daemon) dispatch(ctx context.Context, method string, rawParams json.Raw
 			return nil, appErr(err)
 		}
 		info := d.Info()
-		wd := d.watchdog.Snapshot(d.cfg.DefaultRepoPath)
+		hardware, wd := d.watchdog.HostTelemetry(d.cfg.DefaultRepoPath)
+		hardware.ReadyHarnesses = d.readyHarnesses()
 		return swarm.HostInfo{
 			PID: info.PID, Version: info.Version, HostName: info.HostName,
 			OS: runtime.GOOS, Arch: runtime.GOARCH, StartedAt: info.StartedAt,
 			URL: info.URL, AdvertiseURL: info.AdvertiseURL, ListenAddr: info.ListenAddr,
 			NetworkMode: info.NetworkMode, Capabilities: info.Capabilities,
-			DefaultRepoPath: d.cfg.DefaultRepoPath, SwarmCount: len(swarms), Watchdog: &wd,
+			DefaultRepoPath: d.cfg.DefaultRepoPath, SwarmCount: len(swarms), Watchdog: &wd, Hardware: &hardware,
 		}, nil
 
 	case "host.harnesses":
