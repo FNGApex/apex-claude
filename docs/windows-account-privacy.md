@@ -6,6 +6,12 @@ On Windows, the harness manager repairs existing directories and files at startu
 
 The repair refuses redirects such as junctions and symlinks, skips unsafe files and continues with siblings. A fixed warning means some entries may still be exposed. An existing login remains available subject to the normal host trust checks. New credential writes fail if ApexCode cannot secure their destination. POSIX account directories and credentials retain their existing creation modes of 0700 and 0600.
 
+## Checking saved account settings
+
+Before changing permissions, ApexCode checks the owner and write permissions on the accounts directory, each harness and account directory, and each account’s `env.json`. If another account could change those settings or ApexCode cannot verify access, it logs one warning after the accounts repair. Read and execute access alone does not trigger it. Review your saved settings. If anything looks wrong, re-enter your API key or sign in again.
+
+Repair fixes permissions only. It cannot tell whether anyone changed the contents earlier. The host trust check sees only the new permissions after repair, so a warning about a removed write grant appears once. ApexCode keeps no access history. A failed check or a new grant can trigger another warning at a later startup.
+
 ## Private state files
 
 On Windows, ApexCode and `apex-swarmd` repair permissions on nine existing files at startup. Each protected file grants full control only to the launching user, SYSTEM and Administrators. The state directory and installed programs keep their existing permissions. New writes use private temporary files before replacing the originals. Startup also restricts recognized older temporary files and leaves them in place because another process may still be using them.

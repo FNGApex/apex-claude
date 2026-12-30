@@ -24,11 +24,13 @@ func (m *HarnessManager) repairHarnessPrivacy(repairs *privatefs.RetryBudget) {
 		return
 	}
 	for _, name := range []string{"accounts", stagingName, backupsName} {
-		var policy func(string) privatefs.Mode
+		path := filepath.Join(m.root, name)
+		var err error
 		if name == "accounts" {
-			policy = skillPrivacyPolicy(filepath.Join(m.root, name), true)
+			err = repairAccountTree(repairs, path)
+		} else {
+			err = repairs.ProtectTree(path, nil)
 		}
-		err := repairs.ProtectTree(filepath.Join(m.root, name), policy)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Print(harnessPrivacyWarning)
 		}
