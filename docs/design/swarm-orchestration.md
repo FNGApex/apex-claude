@@ -96,6 +96,23 @@ the token out of command arguments. Remote commands skip local daemon discovery 
 Local commands use the store directly when no daemon is listening. Legacy commands can also use the store when
 an older daemon lacks the requested method. A listening daemon retains control of all `sleep`, `wake` and `lock` writes.
 
+### Installing Harnesses on a Paired Host
+
+In **Swarm Hosts**, select the paired host. Under **Harnesses & Accounts**, choose **Install** for the harness.
+Accounts require a managed install even if the CLI is on `PATH`. Claude requires the managed SDK. Once the list
+refreshes, choose **Add Account** if needed, then **Sign In**.
+
+The host continues the install if ApexCode disconnects. After reconnecting, use **Check Again** to see the current
+status. If the install failed, resolve any reported prerequisites on the host and choose **Retry**.
+
+Shutting down `apex-swarmd` cancels active installs. On Linux and macOS, the daemon terminates each installer's
+process group. A helper that detaches with `setsid` leaves that group and can outlive daemon shutdown.
+
+On Linux with systemd, run `systemctl show apex-swarmd -p KillMode` and confirm the output is
+`KillMode=control-group`. With this setting, systemd terminates remaining processes in the service's cgroup,
+including detached helpers still in that cgroup, when the service stops. Cancelling a single install does not
+trigger this cleanup. This safeguard does not apply on macOS or when the daemon runs outside systemd.
+
 ### Events
 
 `/events` streams changes as server-sent events. A client that reads too slowly loses messages: after dropping one, the
