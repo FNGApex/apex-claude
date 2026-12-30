@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,6 +575,46 @@ func TestManagerUIAutofill(t *testing.T) {
 	resOTP, err := mgr.FillAuthCodeUI(ctx, tab.TabID, "")
 	if err != nil || !resOTP.Filled || !resOTP.Submitted {
 		t.Fatalf("FillAuthCodeUI failed: %+v, err=%v", resOTP, err)
+	}
+}
+
+// An engine event of the previous page that is still queued when a navigation commits must not move the snapshot epoch
+// afterwards: that drops the refs which an autofill is about to use.
+func TestManagerNavigateAfterQueuedNavigationEvent(t *testing.T) {
+	var hold atomic.Bool
+	held, release := make(chan struct{}), make(chan struct{})
+	mock := NewMockEngineDriver()
+	mgr := NewManager(ManagerConfig{Driver: mock, OnEvent: func(BrowserEvent) {
+		if hold.CompareAndSwap(true, false) {
+			close(held)
+			<-release
+		}
+	}})
+	defer mgr.Close()
+	ctx := context.Background()
+	const oldURL, newURL = "http://127.0.0.1:9000/login", "http://127.0.0.1:9000/2fa"
+	tab, err := mgr.Open(ctx, OpenTabOptions{URL: oldURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.syncEvents(ctx)
+
+	// Stop the event pump, and queue an event behind it.
+	hold.Store(true)
+	mock.EmitEvent(EngineEvent{Kind: "closed", TabID: tab.TabID})
+	<-held
+	mock.EmitEvent(EngineEvent{Kind: "navigation", TabID: tab.TabID, URL: oldURL})
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	res, err := mgr.Navigate(ctx, NavigateOptions{TabID: tab.TabID, Action: NavGoto, URL: newURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt, _ := mgr.lookupTab(tab.TabID)
+	committed := mgr.snapshotTabInfo(mt).SnapshotEpoch
+	<-release
+	mgr.syncEvents(ctx)
+	if got := mgr.snapshotTabInfo(mt); got.SnapshotEpoch != committed || got.CommittedURL != newURL {
+		t.Fatalf("after %+v: epoch %d -> %d, URL %q", res, committed, got.SnapshotEpoch, got.CommittedURL)
 	}
 }
 
