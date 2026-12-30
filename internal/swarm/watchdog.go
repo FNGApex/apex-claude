@@ -257,6 +257,20 @@ func (w *Watchdog) Admit(kind string, repoPath string) (bool, string, HardwareSn
 	return true, "", snap
 }
 
+func validateToolExpiry(expiresAt string, now time.Time) error {
+	if expiresAt == "" {
+		return nil
+	}
+	expiry, err := time.Parse(time.RFC3339Nano, expiresAt)
+	if err != nil {
+		return fmt.Errorf("%w: expiresAt must be an RFC3339 timestamp", exit.Usage)
+	}
+	if !expiry.After(now) {
+		return fmt.Errorf("%w: hardware tool request expired at %s", exit.Transition, expiresAt)
+	}
+	return nil
+}
+
 // RequestTool enqueues a hardware-intensive tool/wrapper request for the Hardware Watchdog role.
 func (w *Watchdog) RequestTool(req HardwareToolRequest) (HardwareToolRequest, error) {
 	w.mu.Lock()
@@ -264,6 +278,17 @@ func (w *Watchdog) RequestTool(req HardwareToolRequest) (HardwareToolRequest, er
 
 	if strings.TrimSpace(req.ToolName) == "" {
 		return HardwareToolRequest{}, fmt.Errorf("%w: tool name is required", exit.Usage)
+	}
+	req.CommitSHA = strings.TrimSpace(req.CommitSHA)
+	if req.CommitSHA != "" {
+		if err := ValidateGitCommitSHA(req.CommitSHA); err != nil {
+			return HardwareToolRequest{}, fmt.Errorf("%w: commitSha: %v", exit.Usage, err)
+		}
+	}
+	now := w.now().UTC()
+	req.ExpiresAt = strings.TrimSpace(req.ExpiresAt)
+	if err := validateToolExpiry(req.ExpiresAt, now); err != nil {
+		return HardwareToolRequest{}, err
 	}
 	st, err := w.loadStateLocked()
 	if err != nil {
@@ -276,7 +301,7 @@ func (w *Watchdog) RequestTool(req HardwareToolRequest) (HardwareToolRequest, er
 		req.SwarmID = w.swarmID
 	}
 	req.Status = ToolRequestPending
-	req.CreatedAt = w.now().UTC().Format(time.RFC3339Nano)
+	req.CreatedAt = now.Format(time.RFC3339Nano)
 	req.DecidedAt = ""
 	req.DecisionNote = ""
 	st.ToolRequests = append(st.ToolRequests, req)
@@ -308,9 +333,15 @@ func (w *Watchdog) DecideTool(reqID, actorRole, status, note string) (HardwareTo
 			if st.ToolRequests[i].Status != ToolRequestPending {
 				return HardwareToolRequest{}, fmt.Errorf("%w: tool request %q is already %s", exit.Transition, reqID, st.ToolRequests[i].Status)
 			}
+			now := w.now().UTC()
+			if status == ToolRequestApproved {
+				if err := validateToolExpiry(st.ToolRequests[i].ExpiresAt, now); err != nil {
+					return HardwareToolRequest{}, err
+				}
+			}
 			st.ToolRequests[i].Status = status
 			st.ToolRequests[i].DecisionNote = strings.TrimSpace(note)
-			st.ToolRequests[i].DecidedAt = w.now().UTC().Format(time.RFC3339Nano)
+			st.ToolRequests[i].DecidedAt = now.Format(time.RFC3339Nano)
 			decided := st.ToolRequests[i]
 			if err := w.saveStateLocked(st); err != nil {
 				return HardwareToolRequest{}, err

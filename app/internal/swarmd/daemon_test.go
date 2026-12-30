@@ -446,7 +446,7 @@ func TestClientLockFencing(t *testing.T) {
 	for _, method := range []string{
 		"swarm.request", "swarm.post", "swarm.sleep", "swarm.wake", "swarm.autosleep.set",
 		"swarm.hitl.ack", "swarm.member.add", "swarm.member.retire", "swarm.feature.complete",
-		"swarm.merge.submit", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
+		"swarm.merge.submit", "swarm.merge.hold", "swarm.merge.verdict", "watchdog.tool.request", "watchdog.tool.decide",
 		"swarm.conclude", "swarm.archive.checkpoint", "host.session.start", "host.session.prompt",
 		"host.session.cancel", "host.session.permission", "host.session.config", "host.session.stop",
 	} {
@@ -1735,7 +1735,7 @@ func TestSwarmWaitMidTurnPreservesWorkingState(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &midResp); err != nil {
 		t.Fatalf("decode swarm_wait response: %v", err)
 	}
-	if midResp.State != swarm.MemberStateWorking || midResp.WaitSince != 5 || !midResp.MentionsOnly || midResp.LastReadSeq != 5 {
+	if midResp.Task != "" || midResp.Name != "w-busy" || midResp.State != swarm.MemberStateWorking || midResp.WaitSince != 5 || !midResp.MentionsOnly || midResp.LastReadSeq != 5 {
 		t.Fatalf("unexpected mid-turn swarm_wait member: %+v", midResp)
 	}
 	storedMid := d.lookupMember(snap.SwarmID, "w-busy")
