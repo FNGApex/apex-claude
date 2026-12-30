@@ -2402,6 +2402,7 @@ export interface ApexSwarmMember {
   tier?: string;
   repoPath?: string;
   featureId?: string;
+  spawnedBy?: string;
   worktreePath?: string;
   branch?: string;
   state: SwarmMemberState;

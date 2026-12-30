@@ -3012,7 +3012,7 @@ export function normalizeSwarmHardwareSnapshot(raw: unknown): SwarmHardwareSnaps
   return out;
 }
 
-function normalizeApexSwarmMember(raw: unknown): ApexSwarmMember | null {
+export function normalizeApexSwarmMember(raw: unknown): ApexSwarmMember | null {
   if (!isRecord(raw)) return null;
   const name = asString(raw.name);
   if (!name) return null;
@@ -3036,6 +3036,7 @@ function normalizeApexSwarmMember(raw: unknown): ApexSwarmMember | null {
   if (typeof raw.tier === 'string' && raw.tier) m.tier = raw.tier;
   if (typeof raw.repoPath === 'string' && raw.repoPath) m.repoPath = raw.repoPath;
   if (typeof raw.featureId === 'string' && raw.featureId) m.featureId = raw.featureId;
+  if (typeof raw.spawnedBy === 'string' && raw.spawnedBy) m.spawnedBy = raw.spawnedBy;
   if (typeof raw.worktreePath === 'string' && raw.worktreePath) m.worktreePath = raw.worktreePath;
   if (typeof raw.branch === 'string' && raw.branch) m.branch = raw.branch;
   if (typeof raw.waitSince === 'number' && Number.isFinite(raw.waitSince)) m.waitSince = raw.waitSince;

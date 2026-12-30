@@ -46,6 +46,7 @@ import {
   harnessBadge,
   normalizeApexChangedEvent,
   normalizeSwarmLogEntryList,
+  normalizeApexSwarmMember,
   normalizeApexSwarmSnapshot,
   normalizeApexSwarmSnapshotList,
   normalizeBrowserTabInfo,
@@ -3986,5 +3987,48 @@ describe('item 114 sandboxing & remote helper RPCs and normalizers', () => {
     expect(withoutSwarm?.swarmFeatureId).toBeUndefined();
     expect(withoutSwarm?.swarmSummary).toBeUndefined();
     expect(withoutSwarm?.swarmBody).toBeUndefined();
+  });
+
+  it('preserves non-empty spawnedBy on normalizeApexSwarmMember and snapshot members', () => {
+    const member = normalizeApexSwarmMember({
+      name: 'p116-frontend',
+      role: 'swarm-worker',
+      state: 'working',
+      killed: false,
+      featureId: 'feat-012',
+      spawnedBy: 'fo-feat-012',
+    });
+    expect(member).toMatchObject({
+      name: 'p116-frontend',
+      featureId: 'feat-012',
+      spawnedBy: 'fo-feat-012',
+    });
+
+    const emptySpawner = normalizeApexSwarmMember({
+      name: 'legacy-worker',
+      role: 'swarm-worker',
+      state: 'waiting',
+      killed: false,
+      spawnedBy: '',
+    });
+    expect(emptySpawner?.spawnedBy).toBeUndefined();
+
+    const nonStringSpawner = normalizeApexSwarmMember({
+      name: 'bad-spawner',
+      role: 'swarm-worker',
+      state: 'waiting',
+      killed: false,
+      spawnedBy: 123,
+    });
+    expect(nonStringSpawner?.spawnedBy).toBeUndefined();
+
+    const snap = normalizeApexSwarmSnapshot({
+      swarmId: 'sw-1',
+      members: [
+        { name: 'fo-feat-012', role: 'feature-orchestrator', state: 'working', killed: false, spawnedBy: 'swarm-orch' },
+      ],
+      posts: [],
+    });
+    expect(snap.members[0]?.spawnedBy).toBe('swarm-orch');
   });
 });

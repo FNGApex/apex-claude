@@ -37,6 +37,7 @@
     computeGraphHighlight,
     detectCoreRole,
     layoutSwarmRadialGraph,
+    type FeatureClusterInfo,
     type PositionedRadialNode,
     type RadialGraphEdge,
     type SwarmCoreRole,
@@ -1121,6 +1122,7 @@
   let graphLive = $state(true);
   let replaySeq = $state(0);
   let showFinishedGraph = $state(false);
+  let expandedFeaturesBySwarm = $state<Record<string, string[]>>({});
   let graphZoom = $state(1);
   let graphPanX = $state(0);
   let graphPanY = $state(0);
@@ -1136,6 +1138,30 @@
   let dragStartY = 0;
   let dragStartPanX = 0;
   let dragStartPanY = 0;
+
+  let activeSwarmKey = $derived(activeSwarm?.key ?? '');
+  let activeExpandedFeatures = $derived<string[]>(
+    activeSwarmKey ? (expandedFeaturesBySwarm[activeSwarmKey] ?? []) : [],
+  );
+
+  function setFeatureExpanded(clusterKey: string, nextExpanded: boolean): void {
+    const key = activeSwarmKey;
+    const target = clusterKey.trim();
+    if (!key || !target) return;
+    const current = expandedFeaturesBySwarm[key] ?? [];
+    const exists = current.includes(target);
+    if (nextExpanded === exists) return;
+    const next = nextExpanded ? [...current, target] : current.filter((item) => item !== target);
+    expandedFeaturesBySwarm = {
+      ...expandedFeaturesBySwarm,
+      [key]: next,
+    };
+  }
+
+  function toggleFeatureCluster(node: PositionedRadialNode): void {
+    if (!node.cluster || node.cluster.visibleWorkerCount <= 0) return;
+    setFeatureExpanded(node.cluster.clusterKey, !node.cluster.expanded);
+  }
 
   let graphMarkerPrefix = $derived(
     `swarm-arrow-${paneId.replace(/[^a-zA-Z0-9_-]/g, '') || 'default'}`,
@@ -1173,8 +1199,50 @@
       maxSeq: graphLive ? undefined : replaySeq,
       showFinished: showFinishedGraph,
       toolRequests,
+      expandedFeatures: activeExpandedFeatures,
     });
   });
+
+  let expandableClusters = $derived(
+    graph.nodes.filter((n) => n.cluster && n.cluster.visibleWorkerCount > 0),
+  );
+
+  let allClustersExpanded = $derived(
+    expandableClusters.length > 0 && expandableClusters.every((n) => Boolean(n.cluster?.expanded)),
+  );
+
+  function toggleExpandAllClusters(): void {
+    const key = activeSwarmKey;
+    if (!key || expandableClusters.length === 0) return;
+    const next = allClustersExpanded
+      ? []
+      : expandableClusters.map((n) => n.cluster!.clusterKey);
+    expandedFeaturesBySwarm = {
+      ...expandedFeaturesBySwarm,
+      [key]: next,
+    };
+  }
+
+  function featureClusterSummary(cluster: FeatureClusterInfo): string {
+    if (cluster.totalWorkerCount === 0) {
+      return '0 workers';
+    }
+    const parts: string[] = [];
+    if (cluster.workingWorkerCount > 0) {
+      parts.push(`${cluster.workingWorkerCount} working`);
+    }
+    if (cluster.waitingWorkerCount > 0) {
+      parts.push(`${cluster.waitingWorkerCount} waiting`);
+    }
+    if (cluster.stoppedWorkerCount > 0 && parts.length < 2) {
+      parts.push(`${cluster.stoppedWorkerCount} stopped`);
+    }
+    if (cluster.retiredWorkerCount > 0 && parts.length < 2) {
+      const label = showFinishedGraph || cluster.liveWorkerCount === 0 ? 'retired' : 'done';
+      parts.push(`${cluster.retiredWorkerCount} ${label}`);
+    }
+    return parts.join(' · ') || `${cluster.totalWorkerCount} workers`;
+  }
 
   let hiddenGraphCount = $derived(
     graph.hiddenFinishedFeatureCount + graph.hiddenKilledCount,
@@ -1204,6 +1272,9 @@
   $effect(() => {
     if (selectedGraphNode && !graph.nodes.some((n) => n.name === selectedGraphNode)) {
       selectedGraphNode = '';
+    }
+    if (hoveredGraphNode && !graph.nodes.some((n) => n.name === hoveredGraphNode)) {
+      hoveredGraphNode = '';
     }
   });
 
@@ -2802,6 +2873,20 @@
         <span class="replay-readout" translate="no">
           {graphLive ? `Live (#${fullMaxSeq})` : `#${replaySeq} / #${fullMaxSeq}`}
         </span>
+        {#if expandableClusters.length > 0}
+          <button
+            type="button"
+            class="ctrl-btn"
+            class:selected={allClustersExpanded}
+            aria-pressed={allClustersExpanded}
+            title={allClustersExpanded
+              ? 'Collapse all expanded feature worker clusters'
+              : `Expand workers for all ${expandableClusters.length} visible ${expandableClusters.length === 1 ? 'feature' : 'features'}`}
+            onclick={toggleExpandAllClusters}
+          >
+            {allClustersExpanded ? 'Collapse all' : 'Expand all'}
+          </button>
+        {/if}
         {#if graph.hiddenFinishedFeatureCount > 0 || graph.hiddenKilledCount > 0 || hasFinishedFeatures || hasKilledNodes}
           <button
             type="button"
@@ -3063,17 +3148,25 @@
                 {@const isSelected = selectedGraphNode === node.name}
                 {@const isPathNode = activeFocus !== '' && highlight.pathNodes.has(node.name)}
                 {@const subLabel = nodeSubLabel(node)}
+                {@const cluster = node.cluster}
+                {@const canToggleCluster = Boolean(cluster && cluster.visibleWorkerCount > 0)}
                 {@const ringStroke = node.isCore ? coreNodeStroke(node) : stateDotColor(node.state)}
+                {@const nodeAriaLabel = cluster
+                  ? `@${node.name} (feature ${cluster.featureId || node.name}, ${node.state}, ${featureClusterSummary(cluster)}${canToggleCluster ? (cluster.expanded ? ', expanded' : ', collapsed') : ''})`
+                  : `@${node.name} (${node.role}, ${node.state}, ${node.postCount} posts)`}
                 <g
                   class="graph-node"
                   class:core={node.isCore}
+                  class:feature-owner={Boolean(cluster)}
+                  class:expanded={Boolean(cluster?.expanded)}
                   class:killed={node.killed}
                   class:selected={isSelected}
                   transform={`translate(${node.x.toFixed(1)}, ${node.y.toFixed(1)})`}
                   style={`opacity: ${nodeGeometryOpacity(node)};`}
                   tabindex="0"
                   role="button"
-                  aria-label={`@${node.name} (${node.role}, ${node.state}, ${node.postCount} posts)`}
+                  aria-expanded={canToggleCluster ? Boolean(cluster?.expanded) : undefined}
+                  aria-label={nodeAriaLabel}
                   onmouseenter={() => (hoveredGraphNode = node.name)}
                   onmouseleave={() => {
                     if (hoveredGraphNode === node.name) hoveredGraphNode = '';
@@ -3085,19 +3178,39 @@
                   onclick={(e) => {
                     e.stopPropagation();
                     if (consumeGraphDragClick()) return;
-                    selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
+                    if (cluster && canToggleCluster) {
+                      selectedGraphNode = node.name;
+                      toggleFeatureCluster(node);
+                    } else {
+                      selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
+                    }
                   }}
                   onkeydown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       e.stopPropagation();
-                      selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
+                      if (cluster && canToggleCluster) {
+                        selectedGraphNode = node.name;
+                        toggleFeatureCluster(node);
+                      } else {
+                        selectedGraphNode = selectedGraphNode === node.name ? '' : node.name;
+                      }
+                    } else if (e.key === 'ArrowRight' && cluster && canToggleCluster) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      selectedGraphNode = node.name;
+                      setFeatureExpanded(cluster.clusterKey, true);
+                    } else if (e.key === 'ArrowLeft' && cluster && canToggleCluster) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      selectedGraphNode = node.name;
+                      setFeatureExpanded(cluster.clusterKey, false);
                     }
                   }}
                 >
                   {#if isSelected || isPathNode}
                     <circle
-                      r={node.isCore ? 34 : 27}
+                      r={node.isCore ? 34 : cluster ? 37 : 27}
                       fill="none"
                       stroke="var(--accent)"
                       stroke-opacity={isSelected ? '0.85' : '0.45'}
@@ -3198,6 +3311,120 @@
                         {subLabel}
                       </text>
                     {/if}
+                  {:else if cluster}
+                    {@const shortFeatLabel = truncateSvgLabel(cluster.featureId || node.name, 9)}
+                    {@const workerCountText = cluster.liveWorkerCount > 0
+                      ? `${cluster.liveWorkerCount}w`
+                      : cluster.totalWorkerCount > 0
+                        ? `${cluster.totalWorkerCount}r`
+                        : `${node.postCount}p`}
+                    {@const summaryLine = featureClusterSummary(cluster)}
+                    {#if (node.state === 'working' && !node.killed) || cluster.workingWorkerCount > 0}
+                      <circle
+                        class="node-pulse-ring"
+                        r="32.5"
+                        fill="none"
+                        stroke="var(--ok)"
+                        stroke-width="1.4"
+                      />
+                    {/if}
+                    {#if cluster.expanded}
+                      <circle
+                        r="33"
+                        fill="none"
+                        stroke="var(--accent)"
+                        stroke-opacity="0.7"
+                        stroke-width="1.5"
+                      />
+                    {:else if canToggleCluster}
+                      <circle
+                        r="33"
+                        fill="none"
+                        stroke="var(--accent)"
+                        stroke-opacity="0.48"
+                        stroke-width="1.35"
+                        stroke-dasharray="4 3"
+                      />
+                    {:else}
+                      <circle
+                        r="32"
+                        fill="none"
+                        stroke={ringStroke}
+                        stroke-opacity="0.28"
+                        stroke-width="1.1"
+                      />
+                    {/if}
+                    <circle
+                      r="28"
+                      fill="var(--bg-surface)"
+                      stroke={ringStroke}
+                      stroke-width="2.15"
+                      stroke-dasharray={node.killed || node.state === 'stopped' ? '4 3' : undefined}
+                    />
+                    <circle cx="20.5" cy="-20.5" r="4.2" fill={stateDotColor(node.state)} stroke="var(--bg)" stroke-width="1.2" />
+                    <text
+                      y="-1.5"
+                      text-anchor="middle"
+                      fill="var(--fg)"
+                      font-size="9"
+                      font-weight="700"
+                      font-family="var(--font-mono)"
+                    >
+                      {shortFeatLabel}
+                    </text>
+                    <text
+                      y="11"
+                      text-anchor="middle"
+                      fill={cluster.workingWorkerCount > 0 ? 'var(--ok)' : 'var(--fg-muted)'}
+                      font-size="8.5"
+                      font-weight="600"
+                      font-family="var(--font-mono)"
+                    >
+                      {workerCountText}
+                    </text>
+                    {#if canToggleCluster}
+                      {@const toggleText = cluster.expanded ? `−${cluster.visibleWorkerCount}` : `+${cluster.visibleWorkerCount}`}
+                      {@const badgeW = Math.max(24, toggleText.length * 6.2 + 10)}
+                      <rect
+                        x={22 - badgeW / 2}
+                        y="11.5"
+                        width={badgeW}
+                        height="15"
+                        rx="7.5"
+                        fill={cluster.expanded ? 'var(--accent)' : 'var(--bg-elevated)'}
+                        stroke="var(--accent)"
+                        stroke-width="1.1"
+                      />
+                      <text
+                        x="22"
+                        y="21.8"
+                        text-anchor="middle"
+                        fill={cluster.expanded ? 'var(--bg)' : 'var(--accent)'}
+                        font-size="8.5"
+                        font-weight="700"
+                        font-family="var(--font-mono)"
+                      >
+                        {toggleText}
+                      </text>
+                    {/if}
+                    <text
+                      y="43"
+                      text-anchor="middle"
+                      fill="var(--fg)"
+                      font-size="11"
+                      font-weight="600"
+                    >
+                      @{truncateSvgLabel(node.name, 20)}
+                    </text>
+                    <text
+                      y="55"
+                      text-anchor="middle"
+                      fill="var(--fg-dim)"
+                      font-size="8.5"
+                      font-family="var(--font-mono)"
+                    >
+                      {truncateSvgLabel(summaryLine, 24)}
+                    </text>
                   {:else}
                     {#if node.state === 'working' && !node.killed}
                       <circle
@@ -3284,6 +3511,30 @@
             {#if node.parentName}
               <span class="meta-chip" translate="no">parent @{node.parentName}</span>
             {/if}
+            {#if node.spawnedBy}
+              <span class="meta-chip" translate="no">spawned by @{node.spawnedBy}</span>
+            {/if}
+            {#if node.cluster}
+              {#if node.cluster.featureId}
+                <span class="meta-chip" translate="no">{node.cluster.featureId}</span>
+              {/if}
+              {#if node.cluster.featureStatus}
+                <span class="meta-chip">{node.cluster.featureStatus.replace(/_/g, ' ')}</span>
+              {/if}
+              <span class="meta-chip" translate="no">{node.cluster.liveWorkerCount} live</span>
+              {#if node.cluster.workingWorkerCount > 0}
+                <span class="meta-chip" translate="no">{node.cluster.workingWorkerCount} working</span>
+              {/if}
+              {#if node.cluster.waitingWorkerCount > 0}
+                <span class="meta-chip" translate="no">{node.cluster.waitingWorkerCount} waiting</span>
+              {/if}
+              {#if node.cluster.stoppedWorkerCount > 0}
+                <span class="meta-chip" translate="no">{node.cluster.stoppedWorkerCount} stopped</span>
+              {/if}
+              {#if node.cluster.retiredWorkerCount > 0}
+                <span class="meta-chip" translate="no">{node.cluster.retiredWorkerCount} retired</span>
+              {/if}
+            {/if}
             {#if node.firstSeenSeq > 0}
               <span class="meta-chip" translate="no">first #{node.firstSeenSeq}</span>
             {/if}
@@ -3304,6 +3555,25 @@
           </div>
 
           <div class="inspector-actions">
+            {#if node.cluster}
+              {#if node.cluster.visibleWorkerCount > 0}
+                <button
+                  type="button"
+                  class="ctrl-btn"
+                  class:selected={node.cluster.expanded}
+                  aria-expanded={node.cluster.expanded}
+                  onclick={() => toggleFeatureCluster(node)}
+                >
+                  {node.cluster.expanded
+                    ? `Collapse workers (${node.cluster.visibleWorkerCount})`
+                    : `Expand workers (${node.cluster.visibleWorkerCount})`}
+                </button>
+              {:else if node.cluster.retiredWorkerCount > 0 && !showFinishedGraph}
+                <span class="meta">
+                  All {node.cluster.retiredWorkerCount} {node.cluster.retiredWorkerCount === 1 ? 'worker is' : 'workers are'} retired — enable Show finished to expand
+                </span>
+              {/if}
+            {/if}
             <button
               type="button"
               class="ctrl-btn"
