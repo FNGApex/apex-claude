@@ -1452,19 +1452,40 @@ func (m *SessionManager) SwarmStatus(_ context.Context, callerThreadID string, a
 		return nil, errors.New("swarm service unavailable")
 	}
 	redact := svc.currentRedactor()
+	opts := swarm.StatusOptions{
+		Compact: args.Compact, IncludePosts: args.IncludePosts,
+		IncludeKilled: args.IncludeKilled, PostLimit: args.PostLimit,
+	}
+	status := func(snap swarm.SwarmSnapshot) swarm.SwarmSnapshot {
+		snap = sanitizeSwarmSnapshotForMCP(snap, redact)
+		if redact != nil {
+			snap.ToolRequests = slices.Clone(snap.ToolRequests)
+			for i := range snap.ToolRequests {
+				r := &snap.ToolRequests[i]
+				r.ID = redact(r.ID)
+				r.RequestedBy = redact(r.RequestedBy)
+				r.ToolName = redact(r.ToolName)
+				r.Pool = redact(r.Pool)
+				r.Status = redact(r.Status)
+				r.CreatedAt = redact(r.CreatedAt)
+				r.DecidedAt = redact(r.DecidedAt)
+			}
+		}
+		return snap.Status(opts)
+	}
 	if id := strings.TrimSpace(args.SwarmID); id != "" {
 		snap, err := svc.GetSwarm(id)
 		if err != nil {
 			return nil, sanitizeSwarmErrorForMCP(err, redact, svc.stateDir)
 		}
-		return sanitizeSwarmSnapshotForMCP(snap, redact), nil
+		return status(snap), nil
 	}
 	snaps, err := svc.ListAllSwarms()
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, redact, svc.stateDir)
 	}
 	for i := range snaps {
-		snaps[i] = sanitizeSwarmSnapshotForMCP(snaps[i], redact)
+		snaps[i] = status(snaps[i])
 	}
 	return snaps, nil
 }
@@ -1503,7 +1524,7 @@ func (m *SessionManager) SwarmRead(_ context.Context, callerThreadID string, arg
 	if err != nil {
 		return nil, sanitizeSwarmErrorForMCP(err, svc.currentRedactor(), svc.stateDir)
 	}
-	return sanitizeBoardPostsForMCP(posts, svc.currentRedactor()), nil
+	return swarm.NewBoardReadResult(sanitizeBoardPostsForMCP(posts, svc.currentRedactor())), nil
 }
 
 // SwarmConclude implements mcpbroker.SwarmQuotaBackend.

@@ -157,7 +157,7 @@ func allMCPToolDefs() map[string]mcpToolDef {
 		},
 		{
 			Name:        "swarm_read",
-			Description: "Read messages from the swarm board.",
+			Description: "Read messages from the swarm board. Returns {posts, count}.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -183,10 +183,15 @@ func allMCPToolDefs() map[string]mcpToolDef {
 		},
 		{
 			Name:        "swarm_status",
-			Description: "Inspect the current swarm snapshot including members, features, merge queue, and watchdog telemetry.",
+			Description: "Inspect members, features, merge queue and pending or recent hardware requests. Compact by default.",
 			InputSchema: map[string]any{
-				"type":                 "object",
-				"properties":           map[string]any{},
+				"type": "object",
+				"properties": map[string]any{
+					"compact":       map[string]any{"type": "boolean", "description": "Summarize active work without prompts (default true). Set false for details and telemetry."},
+					"includePosts":  map[string]any{"type": "boolean", "description": "Include recent board previews (default false). Use swarm_read for complete posts."},
+					"includeKilled": map[string]any{"type": "boolean", "description": "Include killed members (default false)."},
+					"postLimit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Recent posts per swarm when includePosts is true (default 5, maximum 50)."},
+				},
 				"additionalProperties": false,
 			},
 		},
@@ -715,7 +720,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			return mcpToolError(err)
 		}
 		posts, err := d.store.ReadBoard(id.SwarmID, args.Since, args.Limit, args.Seqs)
-		return mcpToolOutcome(posts, err)
+		return mcpToolOutcome(swarm.NewBoardReadResult(posts), err)
 
 	case "swarm_wait":
 		var args struct {
@@ -750,14 +755,18 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 		if err == nil {
 			d.emitSwarmUpdated(id.SwarmID)
 		}
-		return mcpToolOutcome(m, err)
+		return mcpToolOutcome(map[string]any{
+			"name": m.Name, "role": m.Role, "state": m.State, "waitSince": m.WaitSince,
+			"mentionsOnly": m.MentionsOnly, "lastReadSeq": m.LastReadSeq,
+		}, err)
 
 	case "swarm_status":
-		if err := decodeOptionalStrictJSON(rawArgs, &struct{}{}); err != nil {
+		var args swarm.StatusOptions
+		if err := decodeOptionalStrictJSON(rawArgs, &args); err != nil {
 			return mcpToolError(err)
 		}
 		snap, err := d.store.LoadSwarm(id.SwarmID)
-		return mcpToolOutcome(d.clientSnapshot(snap), err)
+		return mcpToolOutcome(d.clientSnapshot(snap).Status(args), err)
 
 	case "swarm_reflect":
 		var args struct {
@@ -896,7 +905,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			Worktree:         args.Worktree,
 			Lazy:             targetRole == swarm.RoleHardwareWatchdog && strings.TrimSpace(args.Brief) == "",
 		})
-		return mcpToolOutcome(m, err)
+		return memberOutcome(m, err)
 
 	case "swarm_member_retire":
 		var args struct {
@@ -920,7 +929,7 @@ func (d *Daemon) callMCPTool(ctx context.Context, id MemberIdentity, name string
 			}
 		}
 		m, err := d.retireMemberWithReflection(id.SwarmID, args.Name, jsonStringOrRaw(args.Reflection))
-		return mcpToolOutcome(m, err)
+		return memberOutcome(m, err)
 
 	case "swarm_feature_create":
 		var args swarm.CreateFeatureOpts
@@ -1099,6 +1108,11 @@ func jsonStringOrRaw(s string) json.RawMessage {
 	return b
 }
 
+func memberOutcome(m swarm.Member, err error) mcpCallToolResult {
+	m.Task, m.LastPostSnippet = "", ""
+	return mcpToolOutcome(m, err)
+}
+
 func mcpToolError(err error) mcpCallToolResult {
 	return mcpCallToolResult{
 		Content: []mcpTextContent{{Type: "text", Text: err.Error()}},
@@ -1117,8 +1131,7 @@ func mcpToolOutcome(res any, err error) mcpCallToolResult {
 	result := mcpCallToolResult{
 		Content: []mcpTextContent{{Type: "text", Text: string(b)}},
 	}
-	// MCP requires structuredContent to be an object. Keep the original
-	// JSON in text for all tools, including the array returned by swarm_read.
+	// MCP requires structuredContent to be an object.
 	if len(b) > 0 && b[0] == '{' {
 		result.StructuredContent = res
 	}

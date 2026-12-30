@@ -400,6 +400,7 @@ func (s *Store) loadSwarmFromDirLocked(dir string) (SwarmSnapshot, error) {
 		Features:       nonNilFeatures(features),
 		MergeQueue:     nonNilMergeRequests(mergeQueue),
 		Watchdog:       wdState.Latest,
+		ToolRequests:   hardwareToolStatuses(wdState.ToolRequests),
 
 		PowerState:        meta.PowerState,
 		SleepingAt:        meta.SleepingAt,

@@ -1735,7 +1735,7 @@ func TestSwarmWaitMidTurnPreservesWorkingState(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &midResp); err != nil {
 		t.Fatalf("decode swarm_wait response: %v", err)
 	}
-	if midResp.State != swarm.MemberStateWorking || midResp.WaitSince != 5 || !midResp.MentionsOnly || midResp.LastReadSeq != 5 {
+	if midResp.Task != "" || midResp.Name != "w-busy" || midResp.State != swarm.MemberStateWorking || midResp.WaitSince != 5 || !midResp.MentionsOnly || midResp.LastReadSeq != 5 {
 		t.Fatalf("unexpected mid-turn swarm_wait member: %+v", midResp)
 	}
 	storedMid := d.lookupMember(snap.SwarmID, "w-busy")
