@@ -26,6 +26,8 @@
     resolveSnapshotRuntimeMetadata,
   } from './env';
   import { defaultEffortForHarness, defaultModelForHarness } from './models';
+  import { invalidateLedgerIndexForEvent } from './ledgerIndex';
+  import { createThreadLookupSelector, type ThreadLookup } from './richRefs';
   import ContextMenu from './ContextMenu.svelte';
   import { openContextMenu, subscribeContextMenu, type ContextMenuItem } from './contextMenu';
   import {
@@ -224,6 +226,8 @@
   let constrainedQuotaAccounts = $derived(nonHealthyQuotaAccounts(usageSnapshot));
   let worstQuota = $derived(worstQuotaStatus(constrainedQuotaAccounts));
   let threads = $state<ThreadsState>(createInitialThreadsState());
+  const selectThreadLookup = createThreadLookupSelector();
+  let threadLookup = $derived<ThreadLookup>(selectThreadLookup(threads));
   let tabStrip = $state<TabStripState>(createInitialTabStrip());
   let activeWorkspaceTab = $derived(getActiveWorkspaceTab(tabStrip));
   let layout = $derived(activeWorkspaceTab.layout);
@@ -356,7 +360,9 @@
       workspaces = workspaces.map((w) => (w.id === ws.id ? ws : w));
     }
     handleSelectWorkspace(ws.id);
-    lastApexEvent = { repoPath: result.root || ws.roots[0] || '', scope: 'all' };
+    const ev: ApexChangedEvent = { repoPath: result.root || ws.roots[0] || '', scope: 'all' };
+    lastApexEvent = ev;
+    invalidateLedgerIndexForEvent(ev, client);
     apexRevision += 1;
 
     void client
@@ -403,12 +409,16 @@
       }
       const root = updatedWs.repos[0]?.path ?? updatedWs.roots[0] ?? '';
       if (root) {
-        lastApexEvent = { repoPath: root, scope: 'all' };
+        const ev: ApexChangedEvent = { repoPath: root, scope: 'all' };
+        lastApexEvent = ev;
+        invalidateLedgerIndexForEvent(ev, client);
       }
     } else if (projectModalWorkspace) {
       const root = projectModalWorkspace.repos[0]?.path ?? projectModalWorkspace.roots[0] ?? '';
       if (root) {
-        lastApexEvent = { repoPath: root, scope: 'all' };
+        const ev: ApexChangedEvent = { repoPath: root, scope: 'all' };
+        lastApexEvent = ev;
+        invalidateLedgerIndexForEvent(ev, client);
       }
     }
     apexRevision += 1;
@@ -1653,6 +1663,7 @@
     const offApex = client.onApexChanged((ev) => {
       lastApexEvent = ev;
       apexRevision += 1;
+      invalidateLedgerIndexForEvent(ev, client);
     });
     const offPrefs = client.onUIPrefsChanged((prefs) => {
       uiPrefs = prefs;
@@ -2116,6 +2127,16 @@
     } else {
       placeThread(threadId);
     }
+  }
+
+  function handleSelectThread(threadId: string): void {
+    const rec = threads.byId[threadId];
+    if (!rec) return;
+    if (rec.info.archived) {
+      void handleUnarchiveThread(threadId);
+      return;
+    }
+    handleFocusThread(threadId);
   }
 
   async function handleDetachThread(threadId: string): Promise<void> {
@@ -3196,6 +3217,8 @@
             handleOpenLedger(repoPath, agent, itemId, 'active')}
           onOpenWorkerDiff={handleOpenWorkerDiff}
           onUpdateTabLabel={handleUpdateTabLabel}
+          {threadLookup}
+          onSelectThread={handleSelectThread}
         />
       </div>
       {#if activeThreadPRLinks.length > 0 && activeThreadId}
