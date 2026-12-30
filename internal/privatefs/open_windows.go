@@ -48,7 +48,8 @@ const (
 
 // openAt opens a single component relative to a pinned directory, or the
 // drive root itself. Deny write and delete sharing to block concurrent
-// hardlink creation, reparse changes and renames during validation and repair.
+// in-place changes and renames during validation and repair. Another
+// directory can still acquire a hard link while this handle is open.
 func openAt(parent syscall.Handle, name string, access, disposition, options uint32, d descriptor) (syscall.Handle, bool, error) {
 	if parent != 0 && !validName(name) {
 		return 0, false, errProtect
