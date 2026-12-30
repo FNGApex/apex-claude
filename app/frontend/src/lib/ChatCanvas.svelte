@@ -7,7 +7,6 @@
   import CollapsibleBlock from './CollapsibleBlock.svelte';
   import {
     HELP_TEXT,
-    parseSlashCommand,
     pickQueuedPromptForUpArrow,
     resolveComposerUpArrowAction,
     resolvePermissionKey,
@@ -89,7 +88,12 @@
     visibleVaultRequests,
     worstQuotaStatus,
   } from './swarm';
-  import { parseSwarmCommand, startPersistentSwarm } from './swarmLaunch';
+  import {
+    parseComposerCommand,
+    parseSwarmCommand,
+    skillsAfterSwarm,
+    startPersistentSwarm,
+  } from './swarmLaunch';
   import type {
     AgentInfo,
     ApexSwarmSnapshot,
@@ -1947,7 +1951,7 @@
 
     if (!trimmed && skillsToSend.length === 0) return;
 
-    const cmd = skillsToSend.length === 0 ? parseSlashCommand(trimmed) : null;
+    const cmd = parseComposerCommand(trimmed, skillsToSend);
     // These run on this machine, so a hosted thread keeps the composer as it is.
     if (cmd?.kind === 'improve' || (cmd?.kind === 'swarm' && !['toggle', 'board'].includes(parseSwarmCommand(cmd.goal).action))) {
       const blocked = hostedCommandNotice(isHosted, cmd.kind);
@@ -2087,11 +2091,14 @@
               },
             );
             if (threadId === targetThreadId) {
+              selectedSkills = skillsAfterSwarm(selectedSkills, skillsToSend, task !== null);
               onOpenSwarm?.(targetSwarm.rootThreadId || targetSwarm.swarmId);
               localNotice = `Persistent cross-ACP swarm active (${targetSwarm.title || targetSwarm.swarmId})${task ? ` — queued feature ${task.id}` : ''}`;
             }
           } catch (err) {
-            restoreFailedSend(raw, raw);
+            // A draft keeps no chips, so there they have to be part of the command text.
+            const draft = skillsToSend.length > 0 && swarm.action === 'task' ? `/swarm ${cmd.goal}` : raw;
+            if (restoreFailedSend(raw, draft)) selectedSkills = skillsToSend;
             if (threadId === targetThreadId) localError = formatError(err);
           }
           return;

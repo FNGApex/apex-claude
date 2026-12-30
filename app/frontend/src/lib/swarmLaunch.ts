@@ -1,5 +1,6 @@
 import type { BackendClient } from './backend';
 import { formatError } from './backend';
+import { parseSlashCommand, type SlashCommand } from './commands';
 import { cleanSwarmGoal, isSwarmBoardCommand } from './swarm';
 import type {
   ApexSwarmSnapshot,
@@ -167,4 +168,28 @@ export function pickSwarmBoardRoot(
   if (activeRootId && live.some((s) => s.rootThreadId === activeRootId)) return activeRootId;
   live.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
   return live.find((s) => isOpenOnScreen(s.rootThreadId!))?.rootThreadId ?? '';
+}
+
+/**
+ * The slash command of a composer submit, or null for a prompt. Selected skill chips turn slash
+ * text into a prompt, except `/swarm`, which must never reach the harness: its chips become part
+ * of the daemon task.
+ */
+export function parseComposerCommand(text: string, skills: readonly string[]): SlashCommand | null {
+  const command = parseSlashCommand(text);
+  if (skills.length === 0) return command;
+  if (command?.kind !== 'swarm') return null;
+  const swarm = parseSwarmCommand(command.goal);
+  if (swarm.action !== 'task') return command;
+  const prefix = skills.map((s) => `/${s}`).join(' ');
+  return { kind: 'swarm', goal: `${prefix}\n${swarm.task}` };
+}
+
+/** Chips left after a `/swarm` submit: the sent ones are used up only by a queued task. */
+export function skillsAfterSwarm(
+  selected: readonly string[],
+  sent: readonly string[],
+  queued: boolean,
+): string[] {
+  return queued ? selected.filter((s) => !sent.includes(s)) : [...selected];
 }
