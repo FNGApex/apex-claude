@@ -283,7 +283,7 @@ describe('host setup', () => {
     if (kind === 'foreign') f.record({ ...login, accountId: 'other' });
     const changed = vi.fn();
     const reopened = createHostSetup(f.client, 'h1', f.watch, changed);
-    reopened.update(f.view(), false);
+    reopened.update(emptyHostHarnessView(), false);
     expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ error: expect.stringContaining('15 minutes') }));
     f.connection(true);
     await tick();
@@ -294,6 +294,56 @@ describe('host setup', () => {
     expect(f.off).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
     reopened.stop();
+  });
+
+  it.each(['missing', 'expired'])('retires the prompt before releasing suppression if refresh fails (%s)', async (kind) => {
+    const f = await fixture(row('codex'));
+    f.setup.start(['codex']);
+    await tick();
+    const login = f.state().login!;
+    f.cancel.mockRejectedValue(new Error('offline'));
+    f.setup.cancel();
+    await tick();
+    const reads = vi.spyOn(f.client, 'hostHarnessLogins').mockRejectedValue(new Error('offline'));
+    if (kind === 'missing') reads.mockResolvedValueOnce([]);
+    f.list.mockRejectedValue(new Error('offline'));
+    const exposed: boolean[] = [];
+    f.change.mockImplementation(() => {
+      if (!pendingSetupCancellation(f.client, 'h1')) exposed.push(f.view().logins.some((l) => !!l.prompt));
+    });
+    await vi.advanceTimersByTimeAsync(kind === 'missing' ? 15_000 : 15 * 60_000);
+    expect(pendingSetupCancellation(f.client, 'h1')).toBe(false);
+    expect(exposed).toContain(false);
+    expect(exposed).not.toContain(true);
+    expect(f.view().logins).toEqual([]);
+    reads.mockResolvedValue([login]);
+    f.list.mockResolvedValue(f.host);
+    await f.watch.reload();
+    f.emit({ hostId: 'h1', login: { ...login, seq: 99 } });
+    expect(f.view().logins).toEqual([]);
+    f.emit({ hostId: 'h1', login: waiting('codex', account.id, 100) });
+    expect(f.view().logins[0].loginId).toBe('login-100');
+    f.watch.stop();
+  });
+
+  it('discards buffered prompts and late snapshots after a confirmed cancellation', async () => {
+    const f = await fixture(row('codex'));
+    f.setup.start(['codex']);
+    await tick();
+    const login = f.state().login!;
+    const stale = structuredClone(f.host);
+    let resolve!: (list: typeof stale) => void;
+    f.list.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const reload = f.watch.reload();
+    await tick();
+    f.emit({ hostId: 'h1', login: { ...login, seq: 101 } });
+    f.setup.cancel();
+    await tick();
+    expect(f.view().logins[0]).toMatchObject({ state: 'cancelled', prompt: undefined });
+    resolve(stale);
+    await reload;
+    f.emit({ hostId: 'h1', login });
+    expect(f.view().logins[0]).toMatchObject({ state: 'cancelled', prompt: undefined });
   });
 
   it('cancels on close, releasing disconnected retry state after 15 minutes', async () => {
@@ -330,6 +380,76 @@ describe('host setup', () => {
       expect(f.cancel).not.toHaveBeenCalled();
       expect(f.change.mock.calls.some(([s]) => s.login?.harness === 'codex')).toBe(false);
     });
+
+  it.each(['before', 'after'])('warns offline when reopened %s a lost start reply following close', async (when) => {
+    const f = await fixture(row('codex'));
+    let reject!: () => void;
+    f.start.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+    f.setup.start(['codex']);
+    await tick();
+    f.setup.stop();
+    f.watch.stop();
+    if (when === 'after') {
+      reject();
+      await tick();
+    }
+    const changed = vi.fn();
+    const reopened = createHostSetup(f.client, 'h1', f.watch, changed);
+    reopened.update(emptyHostHarnessView(), false);
+    if (when === 'before') {
+      reject();
+      await tick();
+    }
+    expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ error: expect.stringMatching(/may be active.*15 minutes/) }));
+    for (const [client, id] of [[f.client, 'h2'], [createMemoryClient(), 'h1']] as const) {
+      const other = vi.fn();
+      const setup = createHostSetup(client, id, f.watch, other);
+      setup.update(f.view(), true);
+      expect(other).toHaveBeenLastCalledWith(expect.objectContaining({ error: undefined }));
+      setup.stop();
+    }
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ error: undefined }));
+    expect(f.cancel).not.toHaveBeenCalled();
+    reopened.stop();
+  });
+
+  it('bounds repeated unknown starts to one warning timer from the last lost reply', async () => {
+    const f = await fixture(row('codex'));
+    f.start.mockRejectedValue(new Error('lost'));
+    f.setup.start(['codex']);
+    await tick();
+    await vi.advanceTimersByTimeAsync(60_000);
+    f.setup.retry('codex');
+    await tick();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    expect(f.state().steps[0].error).toMatch(/15 minutes/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(JSON.stringify(f.state())).not.toMatch(/15 minutes/);
+    expect(f.cancel).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the lost start warning through a late skip and the next submit', async () => {
+    const f = await fixture(row('codex'), row('agy'));
+    let reject!: () => void;
+    f.start.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+    f.setup.start(['codex', 'agy']);
+    await tick();
+    f.setup.skip('codex');
+    f.emit({ hostId: 'h1', login: f.record(waiting('codex', account.id, 1)) });
+    reject();
+    await tick();
+    expect(f.state().error).toMatch(/may be active.*15 minutes/);
+    await f.setup.submit(f.state().login!.loginId, 'mock');
+    await tick();
+    expect(f.status()).toEqual(['Skipped', 'Ready']);
+    expect(f.state().error).toMatch(/may be active.*15 minutes/);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(f.state().error).toBeUndefined();
+    expect(f.cancel).not.toHaveBeenCalled();
+  });
 
   it('does not regress from an event to a late start reply or take over a replacement login', async () => {
     const f = await fixture(row('claude'));
@@ -372,6 +492,28 @@ describe('host setup', () => {
     expect(f.status()).toEqual(['Failed']);
     expect(f.state().login).toBeUndefined();
     expect(f.cancel).not.toHaveBeenCalled();
+  });
+
+  it.each(['skip', 'cancel', 'close'])('rejects a historically rebound ID on a successful start after %s', async (action) => {
+    const f = await fixture(row('codex'));
+    f.emit({ hostId: 'h1', login: waiting('codex', 'other', 10) });
+    await f.watch.reload();
+    expect(f.view().logins).toEqual([]);
+    let reply!: (login: HostHarnessLogin) => void;
+    f.start.mockReturnValueOnce(new Promise((resolve) => { reply = resolve; }));
+    f.setup.start(['codex']);
+    await tick();
+    if (action === 'skip') f.setup.skip('codex');
+    else if (action === 'cancel') f.setup.cancel();
+    else {
+      f.setup.stop();
+      f.watch.stop();
+    }
+    reply(waiting('codex', account.id, 10));
+    await tick();
+    expect(f.cancel).not.toHaveBeenCalled();
+    expect(f.change.mock.calls.every(([s]) => !s.login)).toBe(true);
+    expect(pendingSetupCancellation(f.client, 'h1')).toBe(false);
   });
 
   it('rechecks when the host reconnects before cancellation returns', async () => {
